@@ -150,9 +150,8 @@ test "rust_selection_materializes_and_verifies_only_selected_bins_and_payloads" 
                         std.sys.Fs.remove("$stage/bin/clippy-driver")?
                     }
                     if input == RUST_MINIMAL_SELECTION {
-                        let lib = "$stage/lib/rustlib/wasm32-unknown-unknown/lib"
-                        std.sys.Fs.make_dir_all(lib)?
-                        std.sys.write_text("$lib/libstd-acdd03ff9e5ac310.rlib", "std")?
+                        make_darwin_rust_lld(stage, dist.host_triple)?
+                        make_rust_wasm_std(stage, "wasm32-unknown-unknown")?
                     }
                 }
                 assert publish_rust_sysroot(stage, dest, dist)?
@@ -180,6 +179,12 @@ test "rust_selection_materializes_and_verifies_only_selected_bins_and_payloads" 
                     assert_rust_activation_refused(root, "lib.rs")?
                 } else {
                     assert !std.sys.Fs.exists("$bin/rust-analyzer")?
+                    if input == RUST_MINIMAL_SELECTION {
+                        let path = "$dest/lib/rustlib/${dist.host_triple}/lib/libLLVM.dylib"
+                        std.sys.Fs.remove(path)?
+                        assert_rust_activation_refused(root, "libLLVM.dylib")?
+                        std.sys.Fs.symlink("../../../libLLVM.dylib", path)?
+                    }
                     std.sys.Fs.symlink("$dest/bin/rustc", "$bin/rust-analyzer")?
                     assert_rust_activation_refused(root, "unexpected entries")?
                 }

@@ -1,5 +1,15 @@
 namespace marrow.store
 
+priv fn rust_darwin_wasm(dist: marrow.registry.ResolvedRustDist) -> bool {
+    if dist.target.os() != "darwin" { return false }
+    for component in dist.components {
+        if component.name == "rust-std-wasm32-unknown-unknown" || component.name == "rust-std-wasm32-wasip1" {
+            return true
+        }
+    }
+    false
+}
+
 priv fn rust_sysroot_key(dist: marrow.registry.ResolvedRustDist) -> str {
     let defaults = marrow.core.rust_default_components()
     let legacy = dist.profile == "default" && dist.components.len() == defaults.len
@@ -16,6 +26,8 @@ priv fn rust_sysroot_key(dist: marrow.registry.ResolvedRustDist) -> str {
     // Input bytes still bind the lock, but never split identical installations.
     let identity = std.bytes.Bytes.new()
     identity.push_str("marrow:rust:v2\n${dist.host_triple}\n${dist.channel}\n${dist.profile}\n${dist.manifest_sha256}\n")
+    // Rebuild pre-fix layouts beside the old immutable sysroot, even offline.
+    if rust_darwin_wasm(dist) { identity.push_str("darwin-wasm-lld-v1\n") }
     for component in dist.components {
         identity.push_str("${component.name}\n${component.xz_hash}\n")
     }
@@ -94,10 +106,17 @@ priv fn rust_sentinel(path: str, executable: bool, mut stamp: std.bytes.Bytes) n
     stamp.push_str("${st.inode}:${st.len}\n")
 }
 
+@derive(Copy)
+priv enum RustLayout {
+    PrivateStage,
+    Published,
+}
+
 priv fn rust_layout_marker(
     dir: str,
     key: str,
     dist: marrow.registry.ResolvedRustDist,
+    layout: RustLayout,
 ) -> str needs { std.sys.Fs } fails { StoreError } {
     let stamp = std.bytes.Bytes.new()
     rust_require_dir(dir)?
@@ -112,6 +131,7 @@ priv fn rust_layout_marker(
     rust_require_dir(host)?
     rust_require_dir("$host/lib")?
     rust_sentinel(rust_host_std("$host/lib")?, false, mut stamp)?
+    let llvm_tools = false
     for component in dist.components {
         match component.name {
             "rust-docs" => {
@@ -141,11 +161,34 @@ priv fn rust_layout_marker(
                 rust_sentinel("$lib/src/rust/library/core/src/lib.rs", false, mut stamp)?
             },
             "llvm-tools-preview" => {
+                llvm_tools = true
                 rust_require_dir("$host/bin")?
                 rust_sentinel("$host/bin/llvm-profdata", true, mut stamp)?
                 rust_sentinel("$host/bin/llvm-cov", true, mut stamp)?
             },
             _ => {},
+        }
+    }
+    if rust_darwin_wasm(dist) {
+        rust_require_dir("$host/bin")?
+        rust_sentinel("$host/bin/rust-lld", true, mut stamp)?
+        rust_sentinel("$dir/lib/libLLVM.dylib", false, mut stamp)?
+        // rust-lld searches @loader_path/../lib. Only llvm-tools-preview
+        // ships a second regular copy there. Otherwise link rustc's copy.
+        let path = "$host/lib/libLLVM.dylib"
+        let target = "../../../libLLVM.dylib"
+        if llvm_tools {
+            rust_sentinel(path, false, mut stamp)?
+        } else if !link_matches(path, target) {
+            if layout is .Published {
+                fail StoreError.Core { detail: "expected Rust linker library '$path' to point to '$target'" }
+            }
+            // symlink fails on any existing entry, including dangling links.
+            try {
+                std.sys.Fs.symlink(target, path)?
+            } catch {
+                e => fail io_err(e),
+            }
         }
     }
     if key.starts_with("v1-") { return "$key\n" }
@@ -159,7 +202,7 @@ priv fn rust_sysroot_ready(dir: str, key: str, dist: marrow.registry.ResolvedRus
     }
     let marker: str = std.path.join(dir, ".marrow-complete")
     rust_require_file(marker, false)?
-    let expected = rust_layout_marker(dir, key, dist)?
+    let expected = rust_layout_marker(dir, key, dist, .Published)?
     if verify_regular_file_exact(marker, expected, ExpectedFileMode.EnvPrivate).is_none() {
         fail StoreError.Core { detail: "invalid Rust sysroot marker at '$marker'" }
     }
@@ -447,7 +490,7 @@ priv fn publish_rust_sysroot(
     dist: marrow.registry.ResolvedRustDist,
 ) -> bool needs { std.sys.Fs } fails { StoreError } {
     let key: str = rust_sysroot_key(dist)
-    let marker = rust_layout_marker(stage, key, dist)?
+    let marker = rust_layout_marker(stage, key, dist, .PrivateStage)?
     try {
         std.sys.write_text(std.path.join(stage, ".marrow-complete"), marker)?
     } catch {
