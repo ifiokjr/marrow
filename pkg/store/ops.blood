@@ -861,15 +861,31 @@ priv fn download_single_blob_task(
     task: BlobDownloadTask,
     github_token: Option<str>,
 ) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
-    remove_file_if_exists(task.tmp_file)
-    let dl_res: Result<(), StoreError> = try {
-        download_from_ordered_urls(task.urls.view_of(), task.tmp_file, github_token)?
+    if task.urls.is_empty() {
+        fail StoreError.DownloadFailed { url: "", detail: "no artifact URLs configured" }
     }
-    if dl_res is .Err(e) {
-        remove_file_if_exists(task.tmp_file)
-        fail e
+    let last_err: StoreError = StoreError.DownloadFailed {
+        url: task.urls[0].clone(),
+        detail: "download failed",
     }
-    verify_and_publish_blob_task(task)?
+    for u_idx in 0u64..task.urls.len() {
+        let attempt_path: str = download_attempt_path(task.tmp_file, u_idx)
+        require_absent_download_target(attempt_path)?
+        let dl_res: Result<(), StoreError> = try {
+            download_file(task.urls[u_idx], attempt_path, github_token)?
+        }
+        match dl_res {
+            .Ok(_) => {
+                verify_and_publish_blob_file(task, attempt_path)?
+                return
+            },
+            .Err(e) => {
+                remove_owned_download_entry(attempt_path)
+                last_err = move e
+            },
+        }
+    }
+    fail last_err
 }
 
 priv fn sync_project_with_mode(
@@ -956,7 +972,6 @@ priv fn sync_project_with_mode(
             let verified_hashes: Vec<str> = Vec.new<str>()
             let download_tasks: Vec<BlobDownloadTask> = Vec.new<BlobDownloadTask>()
             let bdir: str = blobs_dir(store_root)
-            let pid_opt: Option<u32> = .None
 
             for m_idx in 0u64..missed_indices.len() {
                 let pkg_idx: u64 = missed_indices[m_idx]
@@ -1011,44 +1026,43 @@ priv fn sync_project_with_mode(
                     pkg,
                     mut reg_dirs_cache,
                 )
-                let pid: u32 = match pid_opt {
-                    .Some(p) => p,
-                    .None => {
-                        let p: u32 = CommandRunner.pid()
-                        pid_opt = .Some(p)
-                        p
-                    },
-                }
                 let task_idx: u64 = download_tasks.len()
-                let short_sha: str = expected_lower[0..16].clone()
-                let tmp_file: str = std.path.join(bdir, ".tmp-dl-$pid-$task_idx-$short_sha")
                 let dest_blob: str = blob_path(store_root, expected_lower)
                 download_tasks.push(BlobDownloadTask {
                     pkg_name: pkg.name.clone(),
                     expected_sha256: pkg.sha256.clone(),
                     expected_lower,
                     dest_blob,
-                    tmp_file,
+                    tmp_file: "",
                     urls: move urls,
                 })
                 plan_steps.push(MissedSyncStep.DownloadedOwner { pkg_idx, task_idx })
             }
 
-            if download_tasks.len() == 1u64 {
-                ensure_dir(bdir)?
-                download_single_blob_task(download_tasks[0], github_token)?
-            } else if download_tasks.len() >= 2u64 {
-                ensure_dir(bdir)?
-                let handled: bool = CommandRunner.download_blobs_batch(
-                    download_tasks,
-                    github_token,
-                    MAX_CONCURRENT_DOWNLOADS,
-                )?
-                if !handled {
-                    for t_idx in 0u64..download_tasks.len() {
-                        download_single_blob_task(download_tasks[t_idx], github_token)?
+            if !download_tasks.is_empty() {
+                let dl_stage_dir: str = create_exclusive_download_dir(bdir)?
+                for t_idx in 0u64..download_tasks.len() {
+                    let short_sha: str = download_tasks[t_idx].expected_lower[0..16].clone()
+                    download_tasks[t_idx].tmp_file = std.path.join(dl_stage_dir, "blob-$t_idx-$short_sha")
+                }
+                let dl_res: Result<(), StoreError> = try {
+                    if download_tasks.len() == 1u64 {
+                        download_single_blob_task(download_tasks[0], github_token)?
+                    } else {
+                        let handled: bool = CommandRunner.download_blobs_batch(
+                            download_tasks,
+                            github_token,
+                            MAX_CONCURRENT_DOWNLOADS,
+                        )?
+                        if !handled {
+                            for t_idx in 0u64..download_tasks.len() {
+                                download_single_blob_task(download_tasks[t_idx], github_token)?
+                            }
+                        }
                     }
                 }
+                cleanup_exclusive_download_dir(dl_stage_dir)
+                dl_res?
             }
 
             for s_idx in 0u64..plan_steps.len() {

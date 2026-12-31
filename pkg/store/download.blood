@@ -2,6 +2,9 @@ namespace marrow.store
 
 pub const MAX_CONCURRENT_DOWNLOADS: u64 = 4u64
 priv const DOWNLOAD_WAIT_SLICE_NS: u64 = 4_000_000u64
+priv const DOWNLOAD_STAGE_PREFIX: str = "marrow-dl"
+priv const DOWNLOAD_STAGE_MODE: u32 = 448u32 // 0o700
+priv const DOWNLOAD_STAGE_ATTEMPTS: u64 = 64u64
 
 @derive(Eq, Show)
 pub struct BlobDownloadTask {
@@ -27,18 +30,154 @@ linear struct ActiveDownload {
     child: std.sys.IoChild,
 }
 
-pub fn verify_and_publish_blob_task(task: BlobDownloadTask) needs { std.sys.Fs } fails { StoreError } {
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(task.tmp_file)?
+// Allocate an exclusive, private 0700 staging directory inside `bdir` (same filesystem
+// as `blobs/sha256/<sha>` for atomic rename) outside `cache gc`'s `.tmp-*` pattern.
+pub fn create_exclusive_download_dir(bdir: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    ensure_dir(bdir)?
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(bdir)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        fail StoreError.Core {
+            detail: "blob store directory '$bdir' must be a real directory (symlinks are not allowed)",
+        }
+    }
+    let (pid, base_nonce) = std.sys.Fs.temp_seed(DOWNLOAD_STAGE_PREFIX)
+    for attempt in 0u64..DOWNLOAD_STAGE_ATTEMPTS {
+        let cand: str = std.os.temp_name(bdir, DOWNLOAD_STAGE_PREFIX, pid, base_nonce + attempt)
+        let mk_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.create_dir_mode(cand, DOWNLOAD_STAGE_MODE)?
+        }
+        match mk_res {
+            .Ok(_) => return cand,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => continue,
+            .Err(e) => fail io_err(e),
+        }
+    }
+    fail StoreError.Io {
+        path: bdir.clone(),
+        detail: "failed to allocate exclusive temporary download directory",
+    }
+}
+
+pub fn cleanup_exclusive_download_dir(stage_dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(stage_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn download_attempt_path(base_tmp: str, attempt_idx: u64) -> str {
+    if attempt_idx == 0u64 {
+        base_tmp.clone()
+    } else {
+        "$base_tmp.try-$attempt_idx"
+    }
+}
+
+priv fn require_absent_download_target(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail io_err(e),
+    }
+    if st_opt.is_some() {
+        fail StoreError.Io {
+            path: path.clone(),
+            detail: "refusing to overwrite pre-existing temporary download path",
+        }
+    }
+}
+
+priv fn remove_owned_download_entry(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_regular_download_nofollow(
+    path: str,
+    pkg_name: str,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
+    let lst: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if lst.kind != std.sys.FileKind.File || lst.nlink > 1u64 {
+        fail StoreError.Core {
+            detail: "downloaded artifact for '$pkg_name' at '$path' must be a regular file (symlinks and non-regular files are not allowed)",
+        }
+    }
+
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail StoreError.Core {
+            detail: "refusing non-regular or symlinked download for '$pkg_name' at '$path' (${e.kind.message()})",
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let fst: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if fst.kind != std.sys.FileKind.File || fst.nlink > 1u64 || fst.inode != lst.inode || fst.dev != lst.dev {
+        fail StoreError.Core {
+            detail: "downloaded artifact for '$pkg_name' at '$path' must be a regular file (symlinks and non-regular files are not allowed)",
+        }
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fst.len)
+    while true {
+        let n: u64 = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+
+    let post: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if post.kind != std.sys.FileKind.File || post.nlink > 1u64 || post.inode != fst.inode || post.dev != fst.dev {
+        fail StoreError.Core {
+            detail: "downloaded artifact for '$pkg_name' at '$path' changed before publication",
+        }
+    }
+    buf
+}
+
+pub fn verify_and_publish_blob_file(
+    task: BlobDownloadTask,
+    tmp_file: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let bytes: std.bytes.Bytes = try {
+        read_regular_download_nofollow(tmp_file, task.pkg_name)?
     } catch {
         e => {
-            remove_file_if_exists(task.tmp_file)
-            fail io_err(e)
+            remove_owned_download_entry(tmp_file)
+            fail e
         },
     }
     let actual: str = marrow.core.sha256_bytes(bytes.view_of())
     if !std.text.eq_ignore_ascii_case(actual, task.expected_lower) {
-        remove_file_if_exists(task.tmp_file)
+        remove_owned_download_entry(tmp_file)
         fail StoreError.ChecksumMismatch {
             pkg: task.pkg_name.clone(),
             expected: task.expected_sha256.clone(),
@@ -46,10 +185,10 @@ pub fn verify_and_publish_blob_task(task: BlobDownloadTask) needs { std.sys.Fs }
         }
     }
     try {
-        std.sys.Fs.rename(task.tmp_file, task.dest_blob)?
+        std.sys.Fs.rename(tmp_file, task.dest_blob)?
     } catch {
         e => {
-            remove_file_if_exists(task.tmp_file)
+            remove_owned_download_entry(tmp_file)
             fail io_err(e)
         },
     }
@@ -122,8 +261,9 @@ priv fn preflight_download_tasks(
         let has_valid: bool = false
         let last_err: StoreError = StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
         for u_idx in 0u64..task.urls.len() {
+            let attempt_path: str = download_attempt_path(task.tmp_file, u_idx)
             let prep_res: Result<PreparedCurl, StoreError> = try {
-                prepare_curl_request(task.urls[u_idx], .Some(task.tmp_file.clone()), true, github_token)?
+                prepare_curl_request(task.urls[u_idx], .Some(attempt_path), true, github_token)?
             }
             match prep_res {
                 .Ok(_) => {
@@ -197,7 +337,7 @@ priv fn drain_abort_active(move active: Vec<ActiveDownload>) needs { std.sys.Fs,
     std.Vec.drain_with(move active, |move slot: ActiveDownload| {
         let ActiveDownload { task_idx: _, next_url_idx: _, safe_url: _, tmp_file, child } = move slot
         child.abort()
-        remove_file_if_exists(tmp_file)
+        remove_owned_download_entry(tmp_file)
     })
 }
 
@@ -217,8 +357,9 @@ priv fn spawn_download_attempt(
         },
     }
     for u_idx in start_url_idx..task.urls.len() {
+        let attempt_path: str = download_attempt_path(task.tmp_file, u_idx)
         let prep_res: Result<PreparedCurl, StoreError> = try {
-            prepare_curl_request(task.urls[u_idx], .Some(task.tmp_file.clone()), true, github_token)?
+            prepare_curl_request(task.urls[u_idx], .Some(attempt_path.clone()), true, github_token)?
         }
         let prep: PreparedCurl = match prep_res {
             .Ok(p) => move p,
@@ -227,7 +368,7 @@ priv fn spawn_download_attempt(
                 continue
             },
         }
-        remove_file_if_exists(task.tmp_file)
+        require_absent_download_target(attempt_path)?
 
         let cmd: std.sys.Command = std.sys.command(program)
         for a_idx in 0u64..prep.args.len() {
@@ -245,7 +386,6 @@ priv fn spawn_download_attempt(
             std.sys.spawn_io(cmd, opts)?
         } catch {
             e => {
-                remove_file_if_exists(task.tmp_file)
                 fail StoreError.Io { path: program.clone(), detail: e.kind.message() }
             },
         }
@@ -266,7 +406,7 @@ priv fn spawn_download_attempt(
                     .BrokenPipe => {},
                     _ => {
                         child.abort()
-                        remove_file_if_exists(task.tmp_file)
+                        remove_owned_download_entry(attempt_path)
                         fail StoreError.Io { path: program.clone(), detail: e.kind.message() }
                     },
                 }
@@ -277,7 +417,7 @@ priv fn spawn_download_attempt(
             task_idx,
             next_url_idx: u_idx + 1u64,
             safe_url: prep.safe_url,
-            tmp_file: task.tmp_file.clone(),
+            tmp_file: attempt_path,
             child: move child,
         }
     }
@@ -408,16 +548,16 @@ priv fn run_download_multiplexer(
                         child.close_exit()?
                     } catch {
                         e => {
-                            remove_file_if_exists(tmp_file)
+                            remove_owned_download_entry(tmp_file)
                             fail StoreError.Io { path: program.clone(), detail: e.kind.message() }
                         },
                     }
                     let code: u8 = exit_to_u8(status)
                     let task: BlobDownloadTask = tasks[task_idx]
                     if code == 0u8 {
-                        verify_and_publish_blob_task(task)?
+                        verify_and_publish_blob_file(task, tmp_file)?
                     } else {
-                        remove_file_if_exists(tmp_file)
+                        remove_owned_download_entry(tmp_file)
                         let dl_err: StoreError = StoreError.DownloadFailed {
                             url: safe_url,
                             detail: "curl failed (exit $code)",

@@ -282,7 +282,7 @@ priv fn dl_test_count_owned_temps(bdir: str) -> u64 needs { std.sys.Fs } {
     }
     let count: u64 = 0u64
     for i in 0u64..entries.len() {
-        if entries[i].name.starts_with(".tmp-dl-") {
+        if entries[i].name.starts_with(".marrow-dl.blood-tmp-") {
             count += 1u64
         }
     }
@@ -313,9 +313,16 @@ test "parallel_batch_bounds_concurrency_to_four_and_overlaps_downloads" {
         std.sys.Fs.make_dir_all(bdir)?
         dl_test_make_fifo(barrier_fifo)?
 
-        // Plant a bystander temp file owned by another process; our sync must NEVER delete it.
+        // Plant both a bystander temp file and the exact legacy collision filename;
+        // our sync must NEVER delete or overwrite either.
         let foreign_tmp: str = std.path.join(bdir, ".tmp-foreign-99999")
         std.sys.write_text(foreign_tmp, "bystander")?
+        let tool01_sha: str = marrow.core.sha256_str("#!/bin/sh\necho tool-01-ok\n")
+        let legacy_collision: str = std.path.join(
+            bdir,
+            ".tmp-dl-${std.sys.Process.pid()}-0-${tool01_sha[0..16]}",
+        )
+        std.sys.write_text(legacy_collision, "bystander-exact-legacy-collision")?
 
         let names: [str; 8] = [
             "tool-01",
@@ -407,9 +414,10 @@ rm -f "$$STATE/active/$$$$"
             }
             assert max_seen == 4u64
 
-            // Owned temps cleaned, bystander temp preserved.
+            // Owned per-sync stage dirs cleaned; bystander and exact legacy collision file preserved.
             assert dl_test_count_owned_temps(bdir) == 0u64
             assert std.sys.Fs.exists(foreign_tmp)?
+            assert std.sys.Fs.read_text(legacy_collision)? == "bystander-exact-legacy-collision"
 
             // Exactly 8 curl invocations occurred on cold sync.
             let call_entries1: Vec<std.sys.DirEntry> = std.sys.Fs.list(calls_dir)?
@@ -1286,6 +1294,259 @@ fi
             assert calls.len() == 2u64
             assert std.sys.Fs.exists(std.path.join(calls_dir, "p-dl1"))?
             assert std.sys.Fs.exists(std.path.join(calls_dir, "p-dl2"))?
+            assert dl_test_count_owned_temps(bdir) == 0u64
+        }
+    }
+}
+
+test "parallel_and_single_reject_symlink_nonregular_and_preserve_collisions" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dl-sec-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let bdir: str = blobs_dir(cache_dir)
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+
+        // 1. Exclusive private 0700 stage dir: unique pid+nonce, outside `.tmp-*` so `cache_gc` leaves it live.
+        let stage1: str = create_exclusive_download_dir(bdir)?
+        let stage2: str = create_exclusive_download_dir(bdir)?
+        assert stage1 != stage2
+        let st1: std.sys.Stat = std.sys.Fs.lstat(stage1)?
+        assert st1.kind == std.sys.FileKind.Dir
+        assert (st1.mode & 511u16) == 448u16
+        assert !std.path.file_name(stage1)?.starts_with(".tmp-")
+        assert std.path.file_name(stage1)?.starts_with(".marrow-dl.blood-tmp-")
+
+        let gc_target: str = std.path.join(bdir, ".tmp-stale-gc-victim")
+        std.sys.write_text(gc_target, "stale")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            let gc_rep: CacheGcReport = cache_gc()
+            assert gc_rep.removed_temps == 1u64
+        }
+        assert !std.sys.Fs.exists(gc_target)?
+        assert std.sys.Fs.exists(stage1)?
+        assert std.sys.Fs.exists(stage2)?
+        cleanup_exclusive_download_dir(stage1)
+        cleanup_exclusive_download_dir(stage2)
+        assert dl_test_count_owned_temps(bdir) == 0u64
+
+        // 2. Pre-existing regular file and dangling symlink at `task.tmp_file` are refused BEFORE
+        //    spawning curl and NEVER deleted by either batch or single-item download paths.
+        let body_a: str = "#!/bin/sh\necho tool-a-valid\n"
+        let sha_a: str = marrow.core.sha256_str(body_a)
+        let body_b: str = "#!/bin/sh\necho tool-b-valid\n"
+        let sha_b: str = marrow.core.sha256_str(body_b)
+
+        let existing_file: str = tmp.join("preexisting-file")?
+        std.sys.write_text(existing_file, "must-remain-untouched")?
+        let dangling_link: str = tmp.join("preexisting-dangling-link")?
+        std.sys.Fs.symlink(tmp.join("does-not-exist-target")?, dangling_link)?
+
+        let u_a: Vec<str> = Vec.new<str>()
+        u_a.push("https://example.invalid/a.bin")
+        let u_b: Vec<str> = Vec.new<str>()
+        u_b.push("https://example.invalid/b.bin")
+        let pre_tasks: Vec<BlobDownloadTask> = Vec.new<BlobDownloadTask>()
+        pre_tasks.push(BlobDownloadTask {
+            pkg_name: "a",
+            expected_sha256: sha_a.clone(),
+            expected_lower: sha_a.clone(),
+            dest_blob: blob_path(cache_dir, sha_a),
+            tmp_file: existing_file.clone(),
+            urls: u_a.clone(),
+        })
+        pre_tasks.push(BlobDownloadTask {
+            pkg_name: "b",
+            expected_sha256: sha_b.clone(),
+            expected_lower: sha_b.clone(),
+            dest_blob: blob_path(cache_dir, sha_b),
+            tmp_file: dangling_link.clone(),
+            urls: move u_b,
+        })
+        let batch_refuse: Result<(), StoreError> = try {
+            run_live_blob_download_batch_with_program("/nonexistent/must-not-run", pre_tasks, .None, 4u64)?
+        }
+        assert batch_refuse.is_err()
+        assert std.sys.Fs.read_text(existing_file)? == "must-remain-untouched"
+        assert std.sys.Fs.lstat(dangling_link)?.kind == std.sys.FileKind.Symlink
+
+        provide { CommandRunner.Noop } {
+            let single_task_file: BlobDownloadTask = BlobDownloadTask {
+                pkg_name: "a",
+                expected_sha256: sha_a.clone(),
+                expected_lower: sha_a.clone(),
+                dest_blob: blob_path(cache_dir, sha_a),
+                tmp_file: existing_file.clone(),
+                urls: u_a.clone(),
+            }
+            let r_single_file: Result<(), StoreError> = try {
+                download_single_blob_task(single_task_file, .None)?
+            }
+            assert r_single_file.is_err()
+            assert std.sys.Fs.read_text(existing_file)? == "must-remain-untouched"
+
+            let single_task_link: BlobDownloadTask = BlobDownloadTask {
+                pkg_name: "a",
+                expected_sha256: sha_a.clone(),
+                expected_lower: sha_a.clone(),
+                dest_blob: blob_path(cache_dir, sha_a),
+                tmp_file: dangling_link.clone(),
+                urls: move u_a,
+            }
+            let r_single_link: Result<(), StoreError> = try {
+                download_single_blob_task(single_task_link, .None)?
+            }
+            assert r_single_link.is_err()
+            assert std.sys.Fs.lstat(dangling_link)?.kind == std.sys.FileKind.Symlink
+        }
+
+        // 3. Symlink curl output pointing to a file with matching SHA-256 MUST be rejected without
+        //    following or publishing, preserving the target file and cleaning owned stage dirs.
+        let target_a: str = tmp.join("symlink-target-a")?
+        std.sys.write_text(target_a, body_a)?
+
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "sym-a", asset: "sym-a.bin", sha: sha_a.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "sym-b", asset: "sym-b.bin", sha: sha_b.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "dir-c", asset: "dir-c.bin", sha: sha_a.clone(), mirrors_line: "" })?
+
+        let hostile_curl: str = tmp.join("hostile-curl.sh")?
+        let hostile_script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+TARGET_A="$target_a"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+case "$$asset" in
+  sym-a.bin)
+    ln -s "$$TARGET_A" "$$dest"
+    ;;
+  sym-b.bin)
+    printf '#!/bin/sh\necho tool-b-valid\n' > "$$dest"
+    ;;
+  dir-c.bin)
+    mkdir "$$dest"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+"""
+        write_executable_file(hostile_curl, hostile_script)?
+
+        // 3a. Parallel batch symlink output rejection
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "symlink-batch"
+
+[registries]
+default = "packages"
+
+[packages]
+"sym-a" = "1.0.0"
+"sym-b" = "1.0.0"
+""")?
+        let exact_old_sym: str = std.path.join(bdir, ".tmp-dl-${std.sys.Process.pid()}-0-${sha_a[0..16]}")
+        std.sys.write_text(exact_old_sym, "keep-old-collision-on-abort")?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(hostile_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let sym_batch_res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert sym_batch_res.is_err()
+            assert !std.sys.Fs.exists(blob_path(cache_dir, sha_a))?
+            assert std.sys.Fs.read_text(target_a)? == body_a
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.read_text(exact_old_sym)? == "keep-old-collision-on-abort"
+            assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+            assert !project_status(root, marrow.core.Target.DarwinArm64)?.env_ready
+        }
+
+        // 3b. Single-item serial symlink output rejection
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "symlink-single"
+
+[registries]
+default = "packages"
+
+[packages]
+"sym-a" = "1.0.0"
+""")?
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(hostile_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let sym_single_res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert sym_single_res.is_err()
+            assert !std.sys.Fs.exists(blob_path(cache_dir, sha_a))?
+            assert std.sys.Fs.read_text(target_a)? == body_a
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.read_text(exact_old_sym)? == "keep-old-collision-on-abort"
+        }
+
+        // 3c. Non-regular directory output rejection
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dir-output"
+
+[registries]
+default = "packages"
+
+[packages]
+"dir-c" = "1.0.0"
+""")?
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(hostile_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let dir_res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert dir_res.is_err()
+            assert !std.sys.Fs.exists(blob_path(cache_dir, sha_a))?
+            assert dl_test_count_owned_temps(bdir) == 0u64
+        }
+
+        // 4. Single-item cold sync success preserves exact legacy collision filename & leaves 0 stage dirs.
+        remove_file_if_exists(blob_path(cache_dir, sha_b))
+        let exact_old_single: str = std.path.join(bdir, ".tmp-dl-${std.sys.Process.pid()}-0-${sha_b[0..16]}")
+        std.sys.write_text(exact_old_single, "keep-old-single-collision")?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "single-collision"
+
+[registries]
+default = "packages"
+
+[packages]
+"sym-b" = "1.0.0"
+""")?
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(hostile_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let ok_single: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert ok_single.downloaded == 1u64
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.read_text(exact_old_single)? == "keep-old-single-collision"
         }
     }
 }
