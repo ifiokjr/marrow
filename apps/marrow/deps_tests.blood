@@ -154,6 +154,62 @@ priv fn populate_single_bin_store(store_root: str, pkg: marrow.core.LockPackage,
     bin_path
 }
 
+// Mock runner that rejects any command execution in negative tests
+layer RejectDepsRunner: marrow.store.CommandRunner {
+    fn run_capture(program: str, _args: Vec<str>, _cwd: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 99u8, stderr: "unexpected command execution" }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 99u8, stderr: "unexpected command execution" }
+    }
+
+    fn run_inherit(program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 99u8, stderr: "unexpected command execution" }
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+}
+
+priv fn write_raw_synced_project(
+    store_root: str,
+    project_root: str,
+    manifest_text: str,
+    lock: marrow.core.Lockfile,
+    target: marrow.core.Target,
+    lockfile_name: str,
+    store_node_bin: str,
+    store_npm_bin: str,
+) -> (str, str) needs { std.sys.Fs } fails { marrow.store.StoreError } {
+    let lock_text: str = marrow.core.serialize_lockfile(lock)
+    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let bdir: str = marrow.store.env_bin_dir(store_root, ekey)
+    try {
+        std.sys.Fs.make_dir_all(project_root)?
+        std.sys.write_text(std.path.join(project_root, "marrow.toml"), manifest_text)?
+        if !lockfile_name.is_empty() {
+            std.sys.write_text(std.path.join(project_root, lockfile_name), "{}")?
+        }
+        std.sys.write_text(std.path.join(project_root, "marrow.lock"), lock_text)?
+        std.sys.Fs.make_dir_all(bdir)?
+        std.sys.write_text(
+            marrow.store.env_ready_path(store_root, ekey),
+            "env_key=$ekey\nproject_root=$project_root\n",
+        )?
+        std.sys.Fs.symlink(store_node_bin, std.path.join(bdir, "node"))?
+        std.sys.Fs.symlink(store_npm_bin, std.path.join(bdir, "npm"))?
+    } catch {
+        e => fail marrow.store.StoreError.Io { path: project_root.clone(), detail: e.kind.message() },
+    }
+    (ekey, bdir)
+}
+
 priv fn write_project_and_materialize(
     store_root: str,
     project_root: str,
@@ -448,9 +504,9 @@ enabled = true
         let ekey_nolock: str = marrow.core.env_key(npm_manifest, "", target.as_str(), r_nolock)
         let bdir_nolock: str = marrow.store.env_bin_dir(store_root, ekey_nolock)
         std.sys.Fs.make_dir_all(bdir_nolock)?
-        std.sys.write_text(marrow.store.env_ready_path(store_root, ekey_nolock), "ready\n")?
+        std.sys.write_text(marrow.store.env_ready_path(store_root, ekey_nolock), "env_key=$ekey_nolock\nproject_root=$r_nolock\n")?
         marrow.store.write_executable_file(std.path.join(bdir_nolock, "npm"), "#!/bin/sh\n")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
             assert run_deps(r_nolock, target, .None) == 1u8
@@ -470,13 +526,13 @@ enabled = true
             packages: move lp1,
         }
         std.sys.write_text(std.path.join(r_unsynced, "marrow.lock"), marrow.core.serialize_lockfile(lock_ok))?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_unsynced, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("not synced")
         }
 
-        // 3. Target mismatch in marrow.lock rejected
+        // 3. Target mismatch in marrow.lock rejected (provisioned directly since materializer rejects missing target store dir)
         let r_target: str = tmp.join("bad-target")?
         let wrong_pkg: marrow.core.LockPackage = make_node_pkg(marrow.core.Target.LinuxX86_64)
         let lp_wrong: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
@@ -486,8 +542,8 @@ enabled = true
             target: marrow.core.Target.LinuxX86_64.as_str(),
             packages: move lp_wrong,
         }
-        let _ = write_project_and_materialize(store_root, r_target, npm_manifest, lock_wrong_target, target, "package-lock.json")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let _ = write_raw_synced_project(store_root, r_target, npm_manifest, lock_wrong_target, target, "package-lock.json", store_node_bin, store_npm_bin)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_target, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("does not match host target")
@@ -511,14 +567,14 @@ npm = "echo fake-npm"
             packages: Vec.new<marrow.core.LockPackage>(),
         }
         let _ = write_project_and_materialize(store_root, r_script_only, script_only_manifest, empty_lock, target, "package-lock.json")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
             assert run_deps(r_script_only, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("shadows pinned executable 'npm'")
         }
 
-        // 5. Same-name project script shadowing pinned node rejected
+        // 5. Same-name project script shadowing pinned node rejected (provisioned directly since materializer rejects bin/script collisions)
         let r_shadow_node: str = tmp.join("shadow-node")?
         let shadow_node_manifest: str = """
 [project]
@@ -533,8 +589,11 @@ enabled = true
 [scripts]
 node = "echo fake-node"
 """
-        let _ = write_project_and_materialize(store_root, r_shadow_node, shadow_node_manifest, lock_ok, target, "package-lock.json")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let (_, bdir_sn) = write_raw_synced_project(store_root, r_shadow_node, shadow_node_manifest, lock_ok, target, "package-lock.json", store_node_bin, store_npm_bin)?
+        let env_node_sn: str = std.path.join(bdir_sn, "node")
+        std.sys.Fs.remove(env_node_sn)?
+        marrow.store.write_executable_file(env_node_sn, "#!/bin/sh\necho fake-node\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_shadow_node, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("shadows pinned executable 'node'")
@@ -550,7 +609,7 @@ name = "absent"
 enabled = true
 """
         let _ = write_project_and_materialize(store_root, r_absent, absent_manifest, empty_lock, target, "package-lock.json")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
             assert run_deps(r_absent, target, .None) == 1u8
@@ -579,7 +638,7 @@ npm = "11.0.0"
 enabled = true
 """
         let _ = write_project_and_materialize(store_root, r_no_node, npm_only_manifest, lock_nonode, target, "package-lock.json")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_no_node, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.lock entry provides pinned 'node'")
@@ -591,7 +650,7 @@ enabled = true
         let env_npm_tf: str = std.path.join(bdir_tf, "npm")
         std.sys.Fs.remove(env_npm_tf)?
         marrow.store.write_executable_file(env_npm_tf, "#!/bin/sh\n")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_tamper_file, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("not a symlink")
@@ -603,13 +662,13 @@ enabled = true
         let env_npm_tl: str = std.path.join(bdir_tl, "npm")
         std.sys.Fs.remove(env_npm_tl)?
         std.sys.Fs.symlink(ambient_npm, env_npm_tl)?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_tamper_link, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("does not point to pinned store binary")
         }
 
-        // 10. Tampered store_key in marrow.lock rejected
+        // 10. Tampered store_key in marrow.lock rejected (provisioned directly since materializer rejects missing store dir and lock parser rejects mismatched store_key)
         let r_bad_skey: str = tmp.join("bad-skey")?
         let bad_pkg: marrow.core.LockPackage = marrow.core.LockPackage {
             name: node_pkg.name.clone(),
@@ -630,14 +689,16 @@ enabled = true
             target: target.as_str(),
             packages: move lp_badskey,
         }
-        let _ = write_project_and_materialize(store_root, r_bad_skey, npm_manifest, lock_badskey, target, "package-lock.json")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let _ = write_raw_synced_project(store_root, r_bad_skey, npm_manifest, lock_badskey, target, "package-lock.json", store_node_bin, store_npm_bin)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_bad_skey, target, .None) == 1u8
-            assert std.sys.Stdio.Capture.stderr_text()?.contains("mismatched store_key")
+            let err_skey: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err_skey.contains("mismatched store_key")
+            assert err_skey.contains("0000000000000000")
         }
 
-        // 11. Duplicate lock providers for npm rejected
+        // 11. Duplicate lock providers for npm rejected (provisioned directly since materializer rejects duplicate bin claims)
         let r_dup: str = tmp.join("dup")?
         let alt_npm_pkg: marrow.core.LockPackage = make_single_bin_pkg("npm", "11.0.0", target)
         let lp_dup: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
@@ -659,8 +720,8 @@ npm = "11.0.0"
 [ecosystems.npm]
 enabled = true
 """
-        let _ = write_project_and_materialize(store_root, r_dup, dup_manifest, lock_dup, target, "package-lock.json")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let _ = write_raw_synced_project(store_root, r_dup, dup_manifest, lock_dup, target, "package-lock.json", store_node_bin, store_npm_bin)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_dup, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("multiple marrow.lock packages provide 'npm'")
@@ -669,7 +730,7 @@ enabled = true
         // 12. Missing frozen project lockfile rejected
         let r_no_proj_lock: str = tmp.join("no-proj-lock")?
         let _ = write_project_and_materialize(store_root, r_no_proj_lock, npm_manifest, lock_ok, target, "")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_no_proj_lock, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("package-lock.json")
@@ -699,7 +760,7 @@ deno = "2.9.10"
 enabled = true
 """
         let _ = write_project_and_materialize(store_root, r_escape, esc_manifest, lock_esc, target, "deno.lock")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_escape, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("escapes store directory")
@@ -718,7 +779,7 @@ node = "22.0.0"
 enabled = true
 """
         let _ = write_project_and_materialize(store_root, r_drift, drift_manifest, lock_ok, target, "package-lock.json")?
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_drift, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("does not match marrow.toml")
