@@ -19,7 +19,7 @@ pub enum RustDistError {
 pub fn RustDistError.message(e: RustDistError) -> str {
     match e {
         .UnsupportedChannel { channel } =>
-            "unsupported Rust toolchain channel '$channel' (reviewed pinned channels: nightly-2023-10-22)",
+            "unsupported Rust toolchain channel '$channel' (reviewed pinned channels: 1.98.0, nightly-2023-10-22)",
         .UnsupportedProfile { profile } =>
             "unsupported Rust toolchain profile '$profile' (supported: default)",
         .UnsupportedHost { target } =>
@@ -61,11 +61,14 @@ priv struct RustChannelPin {
     archive_tag: str,
 }
 
-priv struct RustComponentPin {
-    host_triple: str,
-    name: str,
-    archive_stem: str,
-    xz_hash: str,
+priv struct RustHostPins {
+    rustc: str,
+    cargo: str,
+    rust_std: str,
+    rust_docs: str,
+    docs_host: str,
+    rustfmt: str,
+    clippy: str,
 }
 
 priv fn rust_default_profile_components() -> [str; 6] {
@@ -80,6 +83,15 @@ priv fn rust_default_profile_components() -> [str; 6] {
 }
 
 priv fn find_channel_pin(channel: str) -> Option<RustChannelPin> {
+    if channel == marrow.core.RUST_STABLE_1_98_0_CHANNEL {
+        return .Some(RustChannelPin {
+            channel: channel.clone(),
+            date: "2026-08-20",
+            manifest_file: "channel-rust-1.98.0.toml",
+            manifest_sha256: "3f7d139b73bbbd0004ef6e58b430831c68cdad2b1f64ee2eb35d54c09199489a",
+            archive_tag: channel.clone(),
+        })
+    }
     if channel == RUST_NIGHTLY_2023_10_22_CHANNEL {
         return .Some(RustChannelPin {
             channel: RUST_NIGHTLY_2023_10_22_CHANNEL,
@@ -94,45 +106,96 @@ priv fn find_channel_pin(channel: str) -> Option<RustChannelPin> {
 
 // Upstream source: https://static.rust-lang.org/dist/2023-10-22/channel-rust-nightly.toml
 // Reviewed SHA256: dfe873a6e2247f62851b2a29d0380c3c8e67098e88417f08e977485309f89c02
-priv fn nightly_2023_10_22_pins(host_triple: str) -> Option<[RustComponentPin; 6]> {
+priv fn nightly_2023_10_22_pins(host_triple: str) -> Option<RustHostPins> {
     match host_triple {
-        "aarch64-apple-darwin" => .Some([
-            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "rustc", archive_stem: "rustc", xz_hash: "6cc5c74d36d5ab432e737cd8ac58bb70fd9a23017f07bf3c2debdeaf5e3fae22" },
-            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "cargo", archive_stem: "cargo", xz_hash: "c4cbfbce0818515cde58cbfb23bb409bd44d1ce70a6047a0628121e071a9aaef" },
-            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "rust-std", archive_stem: "rust-std", xz_hash: "b66353c16b41fdd0d69b38c6f7bd533c5c9efe511f5f45a8dcd1dd9c0160e135" },
-            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "rust-docs", archive_stem: "rust-docs", xz_hash: "446aa5d9082d1ba8201495c76e19c0c2f5064556ed300035f84404da7028db63" },
-            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "rustfmt-preview", archive_stem: "rustfmt", xz_hash: "4c5aef8169229ea0ee15b237a1500c7d7fcaea85906eca5a7dd6496e667685f8" },
-            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "clippy-preview", archive_stem: "clippy", xz_hash: "410563d57715e7fdf3ceee79a616d6e22838cefd5533790275f72c18c46eda9e" },
-        ]),
-        "x86_64-apple-darwin" => .Some([
-            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "rustc", archive_stem: "rustc", xz_hash: "bf435bb31885a90471e1136d9262fbe8332cf675fb155bb10518a5c462e1ae84" },
-            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "cargo", archive_stem: "cargo", xz_hash: "edb1bb19fcd608bcdc0c908e0fb46ef08f9ba12a539264b685b02a466137cdbc" },
-            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "rust-std", archive_stem: "rust-std", xz_hash: "50e7269203259e85534909653cbb3d80155785db89fbc304bf6645e07b0404d0" },
-            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "rust-docs", archive_stem: "rust-docs", xz_hash: "7686cd42c33626410783d8e739659ba49ccbd0bdc5b51124d526789a86fb5635" },
-            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "rustfmt-preview", archive_stem: "rustfmt", xz_hash: "a5e2bd0dddeb5e01328cf5c6be55422aedcf113ceace217c1d7c5645214a6c47" },
-            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "clippy-preview", archive_stem: "clippy", xz_hash: "f3998506cef6e320032ce38acb466b44a22d2fecff0a5650eea5e2a125d7ce4d" },
-        ]),
-        "aarch64-unknown-linux-gnu" => .Some([
-            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "rustc", archive_stem: "rustc", xz_hash: "57a00538829f78804baa7efa19be50db536d197a8df19d68af46282d13b4e704" },
-            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "cargo", archive_stem: "cargo", xz_hash: "5bb22f78e383bb2652ceb78ed5b71e7178f8393e3643397e0c8fdd563a24a7a1" },
-            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "rust-std", archive_stem: "rust-std", xz_hash: "85ca8da6f7eb231845005c121a536aef822a36fc7578a16cee471b35c71f99bb" },
-            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "rust-docs", archive_stem: "rust-docs", xz_hash: "addf2f13e95f62ae4bb887f086ad7000274993bab12e7b9f4598fd36044e48bf" },
-            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "rustfmt-preview", archive_stem: "rustfmt", xz_hash: "f6fbed8506fcff8cb44e3cfc6a0063aaddc524bb3cb5329825f430543aa3692a" },
-            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "clippy-preview", archive_stem: "clippy", xz_hash: "258f4a553d6a977638ce5b7a7e677e3cf78e88f57cf1d8cf2bab57d3c861f329" },
-        ]),
-        "x86_64-unknown-linux-gnu" => .Some([
-            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "rustc", archive_stem: "rustc", xz_hash: "617fc87e49c0174712732d2e4c47823c782b618c614189e6660abdf0ea8483a8" },
-            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "cargo", archive_stem: "cargo", xz_hash: "5acf78d024f33ded6abc121ad28981d7b028cd9f7f6d0412557824b2cd864de3" },
-            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "rust-std", archive_stem: "rust-std", xz_hash: "00665984b7233b38f3118d8986b484dc8a4de16c28df3efbfcc3ce54ec2d8454" },
-            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "rust-docs", archive_stem: "rust-docs", xz_hash: "95b010e864683cb5f1adef7f0ae620dd13c63ca2190617edef63f558fdd7e31f" },
-            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "rustfmt-preview", archive_stem: "rustfmt", xz_hash: "bee4e622173b1c11149b295b7ef4b528857a9e3fcbae4ea1b5b69d510dd939c8" },
-            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "clippy-preview", archive_stem: "clippy", xz_hash: "a5a4f19f102cc095ebcf97e850ab603122abcce9a347308c4cf5c212927323cd" },
-        ]),
+        "aarch64-apple-darwin" => .Some(RustHostPins {
+            rustc: "6cc5c74d36d5ab432e737cd8ac58bb70fd9a23017f07bf3c2debdeaf5e3fae22",
+            cargo: "c4cbfbce0818515cde58cbfb23bb409bd44d1ce70a6047a0628121e071a9aaef",
+            rust_std: "b66353c16b41fdd0d69b38c6f7bd533c5c9efe511f5f45a8dcd1dd9c0160e135",
+            rust_docs: "446aa5d9082d1ba8201495c76e19c0c2f5064556ed300035f84404da7028db63",
+            docs_host: host_triple.clone(),
+            rustfmt: "4c5aef8169229ea0ee15b237a1500c7d7fcaea85906eca5a7dd6496e667685f8",
+            clippy: "410563d57715e7fdf3ceee79a616d6e22838cefd5533790275f72c18c46eda9e",
+        }),
+        "x86_64-apple-darwin" => .Some(RustHostPins {
+            rustc: "bf435bb31885a90471e1136d9262fbe8332cf675fb155bb10518a5c462e1ae84",
+            cargo: "edb1bb19fcd608bcdc0c908e0fb46ef08f9ba12a539264b685b02a466137cdbc",
+            rust_std: "50e7269203259e85534909653cbb3d80155785db89fbc304bf6645e07b0404d0",
+            rust_docs: "7686cd42c33626410783d8e739659ba49ccbd0bdc5b51124d526789a86fb5635",
+            docs_host: host_triple.clone(),
+            rustfmt: "a5e2bd0dddeb5e01328cf5c6be55422aedcf113ceace217c1d7c5645214a6c47",
+            clippy: "f3998506cef6e320032ce38acb466b44a22d2fecff0a5650eea5e2a125d7ce4d",
+        }),
+        "aarch64-unknown-linux-gnu" => .Some(RustHostPins {
+            rustc: "57a00538829f78804baa7efa19be50db536d197a8df19d68af46282d13b4e704",
+            cargo: "5bb22f78e383bb2652ceb78ed5b71e7178f8393e3643397e0c8fdd563a24a7a1",
+            rust_std: "85ca8da6f7eb231845005c121a536aef822a36fc7578a16cee471b35c71f99bb",
+            rust_docs: "addf2f13e95f62ae4bb887f086ad7000274993bab12e7b9f4598fd36044e48bf",
+            docs_host: host_triple.clone(),
+            rustfmt: "f6fbed8506fcff8cb44e3cfc6a0063aaddc524bb3cb5329825f430543aa3692a",
+            clippy: "258f4a553d6a977638ce5b7a7e677e3cf78e88f57cf1d8cf2bab57d3c861f329",
+        }),
+        "x86_64-unknown-linux-gnu" => .Some(RustHostPins {
+            rustc: "617fc87e49c0174712732d2e4c47823c782b618c614189e6660abdf0ea8483a8",
+            cargo: "5acf78d024f33ded6abc121ad28981d7b028cd9f7f6d0412557824b2cd864de3",
+            rust_std: "00665984b7233b38f3118d8986b484dc8a4de16c28df3efbfcc3ce54ec2d8454",
+            rust_docs: "95b010e864683cb5f1adef7f0ae620dd13c63ca2190617edef63f558fdd7e31f",
+            docs_host: host_triple.clone(),
+            rustfmt: "bee4e622173b1c11149b295b7ef4b528857a9e3fcbae4ea1b5b69d510dd939c8",
+            clippy: "a5a4f19f102cc095ebcf97e850ab603122abcce9a347308c4cf5c212927323cd",
+        }),
         _ => .None,
     }
 }
 
-priv fn find_component_pins(channel: str, host_triple: str) -> Option<[RustComponentPin; 6]> {
+// https://static.rust-lang.org/dist/2026-08-20/channel-rust-1.98.0.toml
+// The Intel Mac entry points to the same rust-docs archive as Apple Silicon.
+priv fn stable_1_98_0_pins(host_triple: str) -> Option<RustHostPins> {
+    match host_triple {
+        "aarch64-apple-darwin" => .Some(RustHostPins {
+            rustc: "287edbc2e285b9c23ef7b085413b90cb8539909eda9c4b49f2a55ec0b52819d4",
+            cargo: "2c2a8bbf3cba4353c0ca2cf1ba8280603f3ca82ceebb538fee4a1a987147f743",
+            rust_std: "48c05269ed36fb5f0a8438065156891fe59fcb868d90cfed9b7209540d54b2ce",
+            rust_docs: "8ea860c74f037f224ff776a049dcfb30227c09a5d2878c3162d41f2714ddcca9",
+            docs_host: host_triple.clone(),
+            rustfmt: "cec1b153c2331a94a6c8344ac54887917d89a0eef935d9e827bb553713b2f9fa",
+            clippy: "5916330cbbf3a46c172123287f370810cf28b9a0013b971c764054846e7f920a",
+        }),
+        "x86_64-apple-darwin" => .Some(RustHostPins {
+            rustc: "c82d8f536955a9d6fc4465637fce5dcacf1d3913a98b5eb7edd9ead5a8b3f509",
+            cargo: "3526be8588e7f80cf0604ce184dd8af89798786e389d5deea4ae4ffe2f104265",
+            rust_std: "8923fa9d0e0407b8a492e59d568e7aceff75949e1eee2e3e1b60e174373890cb",
+            rust_docs: "8ea860c74f037f224ff776a049dcfb30227c09a5d2878c3162d41f2714ddcca9",
+            docs_host: "aarch64-apple-darwin",
+            rustfmt: "0945a6319424dfb3fb711477de73b4f3f913b2c4a549a4b5a959086f1f19ecd4",
+            clippy: "e4c976879ad68e093522c1079a6c45beb1cdad059fe5b564f8c3950e1a4e0758",
+        }),
+        "aarch64-unknown-linux-gnu" => .Some(RustHostPins {
+            rustc: "00590657f2356d7163ca5ef295283523974c340fa21bb94b420ce794f29b358c",
+            cargo: "5784379d73ac881d15a9e67eed2882cd58c747c276221c23cdf9aff37e015ff6",
+            rust_std: "a36f7ac98af20ef0ba6368aace0345efabbebaef7962eba99f47190fd256162d",
+            rust_docs: "d0332dc7567919abc3d1a22886df8d6945aa8608cd850f41a21e19f051563dfd",
+            docs_host: host_triple.clone(),
+            rustfmt: "8da40e8c7eb1a7619f6b2c74c6351d288a6d8c4e06324fb5a60c14290219c47e",
+            clippy: "bc9b5636170e4b067794bfb8962c6f22b2aee5cb7358f4d9523072bb2976062a",
+        }),
+        "x86_64-unknown-linux-gnu" => .Some(RustHostPins {
+            rustc: "0e37cb339f447fc44d6d781073bacacebfdc5612f2600e4c7e84c266f5f3aced",
+            cargo: "2f512d170d3dd23e16ababcda32ee2e6d5172d861a7af1f504e0b1e270cafab9",
+            rust_std: "f5022e6c95a5ad23cca2513dc8281200f585fa188de6370aa37b128a43f876a3",
+            rust_docs: "5423c5434095fc5def83b9083581033dad589d4df47bae3ffe3f03a3546deb2a",
+            docs_host: host_triple.clone(),
+            rustfmt: "8922a03e68265a74a8040590e28b173fb5d9d49655bb6eacfd880fbd3bef0dc3",
+            clippy: "646c6bd2450ea4c32a3c78ad7a3727294eea1f1519718a3f1487424021695ffa",
+        }),
+        _ => .None,
+    }
+}
+
+priv fn find_component_pins(channel: str, host_triple: str) -> Option<RustHostPins> {
+    if channel == marrow.core.RUST_STABLE_1_98_0_CHANNEL {
+        return stable_1_98_0_pins(host_triple)
+    }
     if channel == RUST_NIGHTLY_2023_10_22_CHANNEL {
         return nightly_2023_10_22_pins(host_triple)
     }
@@ -176,44 +239,40 @@ pub fn resolve_rust_dist(
         }
     }
 
-    let table: [RustComponentPin; 6] = match find_component_pins(pin.channel, host_triple) {
+    let table: RustHostPins = match find_component_pins(pin.channel, host_triple) {
         .Some(t) => t,
         .None => fail RustDistError.UnsupportedHost { target: target.as_str() },
     }
 
     let order: [str; 6] = rust_default_profile_components()
     let components: Vec<RustDistComponent> = Vec.new<RustDistComponent>()
-    for i in 0u64..6u64 {
-        let wanted: str = order[i]
-        let found_idx: Option<u64> = .None
-        for j in 0u64..6u64 {
-            if table[j].name == wanted && table[j].host_triple == host_triple {
-                found_idx = .Some(j)
-            }
-        }
-        let idx: u64 = match found_idx {
-            .Some(j) => j,
-            .None => fail RustDistError.MissingPin {
+    for entry_name in order {
+        let (entry_stem, entry_hash) = match entry_name {
+            "rustc" => ("rustc", table.rustc.clone()),
+            "cargo" => ("cargo", table.cargo.clone()),
+            "rust-std" => ("rust-std", table.rust_std.clone()),
+            "rust-docs" => ("rust-docs", table.rust_docs.clone()),
+            "rustfmt-preview" => ("rustfmt", table.rustfmt.clone()),
+            "clippy-preview" => ("clippy", table.clippy.clone()),
+            _ => fail RustDistError.MissingPin {
                 channel: pin.channel.clone(),
                 host: host_triple.clone(),
-                component: wanted.clone(),
+                component: entry_name.clone(),
             },
         }
-        let entry_name: str = table[idx].name.clone()
-        let entry_stem: str = table[idx].archive_stem.clone()
-        let entry_hash: str = table[idx].xz_hash.clone()
         if !marrow.core.is_valid_sha256_hex(entry_hash) {
             fail RustDistError.InvalidDigest {
                 channel: pin.channel.clone(),
                 host: host_triple.clone(),
-                component: entry_name,
+                component: entry_name.clone(),
                 digest: entry_hash,
             }
         }
-        let archive_name: str = "$entry_stem-${pin.archive_tag}-$host_triple.tar.xz"
+        let archive_host: view str = if entry_name == "rust-docs" { table.docs_host } else { host_triple }
+        let archive_name: str = "$entry_stem-${pin.archive_tag}-$archive_host.tar.xz"
         let url: str = "$RUST_DIST_BASE_URL/${pin.date}/$archive_name"
         components.push(RustDistComponent {
-            name: entry_name,
+            name: entry_name.clone(),
             archive_name,
             url,
             xz_hash: entry_hash,

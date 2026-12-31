@@ -94,6 +94,50 @@ priv fn assert_rust_sync_refused(
     assert !std.sys.Fs.exists("$root/store")?
 }
 
+test "rust_1_98_0_offline_locks_match_reviewed_archives_and_reject_forged_pins" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-stable-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let input = "[toolchain]\nchannel = \"1.98.0\"\nprofile = \"default\"\n"
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        std.sys.write_text("$root/rust-toolchain.toml", input)?
+        let targets: [marrow.core.Target; 4] = [.DarwinArm64, .DarwinX86_64, .LinuxArm64, .LinuxX86_64]
+        // Whole lock digests after checking all 24 URL/hash pairs against the dated manifest.
+        let expected: [str; 4] = [
+            "abd38573e189f3c7864cc9d3ff044d7c889391d6b095049b408f0096d2ad864c",
+            "eeba141aa4cf18c4b8ff3e6318d19dfed7bbd468daa87c3eafa1822606f702eb",
+            "4461534dac931afd67115a6a8ecf104426e2277e131fbdeb85eaea7138ee4411",
+            "d000ebef1cb2c29a980c967276cdd03e789b989c0c4331954eba3f2e721922d2",
+        ]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            for i in 0u64..targets.len {
+                let lock = lock_project(root, true, targets[i])?
+                let text = std.sys.Fs.read_text("$root/marrow.lock")?
+                assert marrow.core.sha256_str(text) == expected[i]
+                assert marrow.core.parse_lockfile(text)? == lock
+                let .Some(pin) = lock.rust else { assert false; return }
+                assert pin.channel == "1.98.0" && pin.profile == "default"
+                assert pin.input_sha256 == marrow.core.sha256_str(input)
+                if targets[i] == marrow.core.Target.DarwinX86_64 {
+                    assert pin.components()[3].url == "https://static.rust-lang.org/dist/2026-08-20/rust-docs-1.98.0-aarch64-apple-darwin.tar.xz"
+                }
+                if targets[i] == marrow.core.Target.DarwinArm64 {
+                    let relock = "marrow lock --target darwin-arm64"
+                    let forged = marrow.core.sha256_str("forged")
+                    assert_rust_sync_refused(root, text.replace(pin.manifest_sha256, forged), relock)?
+                    for c in pin.components() {
+                        assert_rust_sync_refused(root, text.replace(c.url, "https://forged.invalid/archive.tar.xz"), relock)?
+                        assert_rust_sync_refused(root, text.replace(c.sha256, forged), relock)?
+                    }
+                }
+            }
+            assert !std.sys.Fs.exists("$root/store")?
+        }
+    }
+}
+
 test "rust_lock_sync_rejects_missing_stale_and_forged_pins_before_package_work" {
     provide { std.sys.Host, CommandRunner.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-rust-sync-")?

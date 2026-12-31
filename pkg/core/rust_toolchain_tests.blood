@@ -1,5 +1,26 @@
 namespace marrow.core
 
+test "rust_toolchain_accepts_only_reviewed_stable_with_explicit_default_profile" {
+    let input = "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n"
+    let request = parse_rust_toolchain(input)?
+    assert request.channel == "1.98.0" && request.profile == "default"
+    for channel in ["1", "1.98", "1.98.1", "1.98.0 ", "stable-1.98.0", "1.98.0-aarch64-apple-darwin"] {
+        let result = try parse_rust_toolchain(input.replace("1.98.0", channel))
+        assert result.is_err()
+    }
+    for invalid in [
+        input.replace("profile = 'default'", ""),
+        input.replace("default", "minimal"),
+        input.replace("default", "complete"),
+        "${input}components = ['rust-src']",
+        "${input}targets = ['wasm32-unknown-unknown']",
+        "${input}path = '/opt/rust'",
+    ] {
+        let result = try parse_rust_toolchain(invalid)
+        assert result.is_err()
+    }
+}
+
 test "rust_toolchain_valid_double_quoted_and_trailing_comment" {
     let toml: str = "[toolchain]\nchannel = \"nightly-2023-10-22\" # trailing comment\nprofile = \"default\"\n"
     let req: RustToolchainRequest = parse_rust_toolchain(toml)?
