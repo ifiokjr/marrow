@@ -48,11 +48,131 @@ pub fn url_basename(url: str) -> str {
     }
 }
 
+priv struct ClaimedBin {
+    name: str,
+    lower_name: str,
+    owner: str,
+}
+
+priv struct PlannedLink {
+    name: str,
+    target_path: str,
+    owner: str,
+}
+
+priv struct PlannedScript {
+    name: str,
+    spec: marrow.core.ScriptSpec,
+}
+
+priv struct StageContext {
+    store_root: str,
+    env_key: str,
+    project_root: str,
+    home_dir: str,
+    stage_dir: str,
+    stage_bin: str,
+    final_env_dir: str,
+}
+
+priv fn is_valid_bin_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    if name.trim().is_empty() {
+        return false
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(name)
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        // Reject path separators ('/', '\\'), NUL, and ASCII control chars (including \r, \n, \t)
+        if b == 47u8 || b == 92u8 || b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_bin_name(owner: str, name: str) fails { StoreError } {
+    if !is_valid_bin_name(name) {
+        fail StoreError.Core {
+            detail: "invalid binary name '$name' in $owner: must be a single path component without '/', '\\', '.', '..', or control characters",
+        }
+    }
+}
+
+priv fn validate_script_name(name: str) fails { StoreError } {
+    if !is_valid_bin_name(name) {
+        fail StoreError.Core {
+            detail: "invalid script name '$name': must be a single path component without '/', '\\', '.', '..', or control characters",
+        }
+    }
+}
+
+priv fn validate_extract_bins(pkg: marrow.core.LockPackage, kind: ArchiveKind) fails { StoreError } {
+    let owner: str = "package '${pkg.name}'"
+    for i in 0u64..pkg.bins.len() {
+        validate_bin_name(owner, pkg.bins[i])?
+    }
+    if pkg.bins.is_empty() && (kind == ArchiveKind.RawBinary || kind == ArchiveKind.Gzip) {
+        validate_bin_name(owner, pkg.name)?
+    }
+}
+
+priv fn resolve_single_bin_name(pkg: marrow.core.LockPackage) -> str fails { StoreError } {
+    let bin_name: str = if !pkg.bins.is_empty() {
+        pkg.bins[0].clone()
+    } else {
+        pkg.name.clone()
+    }
+    validate_bin_name("package '${pkg.name}'", bin_name)?
+    bin_name
+}
+
+priv fn claim_bin_name(mut claimed: Vec<ClaimedBin>, name: str, owner: str) fails { StoreError } {
+    let lower: str = std.text.ascii_lower_str(name)
+    for i in 0u64..claimed.len() {
+        if claimed[i].name == name {
+            fail StoreError.Core {
+                detail: "duplicate binary name '$name': $owner conflicts with ${claimed[i].owner}",
+            }
+        }
+        if claimed[i].lower_name == lower {
+            fail StoreError.Core {
+                detail: "case-colliding binary name '$name' ($owner) conflicts with '${claimed[i].name}' (${claimed[i].owner})",
+            }
+        }
+    }
+    claimed.push(ClaimedBin { name: name.clone(), lower_name: lower, owner: owner.clone() })
+}
+
+priv fn write_new_executable_bytes_io(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    // 0o755 == 493; CreateNew uses O_CREAT | O_EXCL so it never follows or truncates a symlink
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.CreateNew, 493u32)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail e
+    }
+    if close_res is .Err(e) {
+        fail e
+    }
+}
+
 pub fn extract_blob_to_store(
     blob_file: str,
     pkg: marrow.core.LockPackage,
     store_root: str,
 ) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let asset_name: str = url_basename(pkg.url)
+    let kind: ArchiveKind = detect_archive_kind(asset_name)
+    validate_extract_bins(pkg, kind)?
+
     let final_dir: str = pkg_store_dir(store_root, pkg)
     let already: bool = try {
         std.sys.Fs.exists(final_dir)?
@@ -69,8 +189,6 @@ pub fn extract_blob_to_store(
     remove_if_exists(stage_dir)
     ensure_dir(stage_dir)?
 
-    let asset_name: str = url_basename(pkg.url)
-    let kind: ArchiveKind = detect_archive_kind(asset_name)
     let extract_res: Result<(), StoreError> = try {
         match kind {
             .RawBinary => {
@@ -79,23 +197,19 @@ pub fn extract_blob_to_store(
                 } catch {
                     e => fail io_err(e),
                 }
-                let bin_name: str = if !pkg.bins.is_empty() {
-                    pkg.bins[0].clone()
-                } else {
-                    pkg.name.clone()
-                }
+                let bin_name: str = resolve_single_bin_name(pkg)?
                 let dest_bin: str = std.path.join(stage_dir, bin_name)
-                write_executable_bytes(dest_bin, raw_bytes.view_of())?
+                try {
+                    write_new_executable_bytes_io(dest_bin, raw_bytes.view_of())?
+                } catch {
+                    e => fail io_err(e),
+                }
             },
             .TarGz => run_tar_extract(blob_file, stage_dir, "-xzf", pkg.strip_components)?,
             .TarXz => run_tar_extract(blob_file, stage_dir, "-xJf", pkg.strip_components)?,
             .TarBz2 => run_tar_extract(blob_file, stage_dir, "-xjf", pkg.strip_components)?,
             .Gzip => {
-                let bin_name: str = if !pkg.bins.is_empty() {
-                    pkg.bins[0].clone()
-                } else {
-                    pkg.name.clone()
-                }
+                let bin_name: str = resolve_single_bin_name(pkg)?
                 let dest_bin: str = std.path.join(stage_dir, bin_name)
                 run_gzip_extract(blob_file, dest_bin)?
             },
@@ -184,7 +298,7 @@ priv fn run_tar_extract(archive: str, dest_dir: str, flag: str, strip_components
 priv fn run_gzip_extract(archive: str, dest_bin: str) needs { CommandRunner } fails { StoreError } {
     let args: Vec<str> = Vec.new<str>()
     args.push("-c")
-    args.push("gzip -dc \"$1\" > \"$2\" && chmod +x \"$2\"")
+    args.push("set -C; gzip -dc \"$1\" > \"$2\" && chmod +x \"$2\"")
     args.push("marrow-gzip")
     args.push(archive.clone())
     args.push(dest_bin.clone())
@@ -271,6 +385,9 @@ priv fn run_zip_extract(archive: str, dest_dir: str) needs { CommandRunner } fai
 }
 
 pub fn find_binary_in_dir(dir: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_valid_bin_name(bin_name) {
+        return .None
+    }
     // 1. Direct root: <dir>/<bin_name>
     let direct: str = std.path.join(dir, bin_name)
     if is_file_or_link(direct) {
@@ -305,12 +422,12 @@ pub fn find_binary_in_dir(dir: str, bin_name: str) -> Option<str> needs { std.sy
 
 priv fn is_file_or_link(path: str) -> bool needs { std.sys.Fs } {
     let st: Option<std.sys.Stat> = try {
-        .Some(std.sys.Fs.stat(path)?)
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
     match st {
-        .Some(s) => s.kind == std.sys.FileKind.File || s.kind == std.sys.FileKind.Symlink,
+        .Some(s) => s.kind == std.sys.FileKind.File,
         .None => false,
     }
 }
@@ -400,95 +517,154 @@ pub fn materialize_env(
     remove_if_exists(stage_dir)
 
     let stage_bin: str = std.path.join(stage_dir, "bin")
-    ensure_dir(stage_bin)?
+    let ctx: StageContext = StageContext {
+        store_root: store_root.clone(),
+        env_key: env_key.clone(),
+        project_root: project_root.clone(),
+        home_dir: home_dir.clone(),
+        stage_dir: stage_dir.clone(),
+        stage_bin,
+        final_env_dir,
+    }
 
-    let linked_bins: Vec<str> = Vec.new<str>()
-    let script_bins: Vec<str> = Vec.new<str>()
+    let stage_res: Result<MaterializedEnv, StoreError> = try {
+        materialize_env_into_stage(ctx, manifest, lock)?
+    }
+    match stage_res {
+        .Ok(mat) => mat,
+        .Err(e) => {
+            remove_if_exists(stage_dir)
+            fail e
+        },
+    }
+}
 
-    // 1. Direct OS symlinks to immutable store executables
+priv fn materialize_env_into_stage(
+    ctx: StageContext,
+    manifest: marrow.core.Manifest,
+    lock: marrow.core.Lockfile,
+) -> MaterializedEnv needs { std.sys.Fs } fails { StoreError } {
+    // 1. Validate all package bins and scripts, resolve targets, and reject collisions before writing
+    let claimed: Vec<ClaimedBin> = Vec.new<ClaimedBin>()
+    let planned_links: Vec<PlannedLink> = Vec.new<PlannedLink>()
+    let planned_scripts: Vec<PlannedScript> = Vec.new<PlannedScript>()
+
     for i in 0u64..lock.packages.len() {
         let pkg: marrow.core.LockPackage = lock.packages[i].clone()
-        let pdir: str = pkg_store_dir(store_root, pkg)
+        let pdir: str = pkg_store_dir(ctx.store_root, pkg)
+        let owner: str = "package '${pkg.name}'"
         for j in 0u64..pkg.bins.len() {
             let bin_name: str = pkg.bins[j].clone()
-            if find_binary_in_dir(pdir, bin_name) is .Some(target_path) {
-                let link_path: str = std.path.join(stage_bin, bin_name)
-                remove_file_if_exists(link_path)
-                try {
-                    std.sys.Fs.symlink(target_path, link_path)?
-                } catch {
-                    e => {
-                        remove_if_exists(stage_dir)
-                        fail io_err(e)
-                    },
-                }
-                linked_bins.push(bin_name)
+            validate_bin_name(owner, bin_name)?
+            claim_bin_name(mut claimed, bin_name, owner)?
+            match find_binary_in_dir(pdir, bin_name) {
+                .Some(target_path) => {
+                    planned_links.push(PlannedLink {
+                        name: bin_name,
+                        target_path,
+                        owner: owner.clone(),
+                    })
+                },
+                .None => {
+                    fail StoreError.Core {
+                        detail: "missing declared binary '$bin_name' for package '${pkg.name}' in store directory '$pdir'",
+                    }
+                },
             }
         }
     }
 
-    // 2. Materialize executable [scripts] wrappers with ZERO prefix
     for i in 0u64..manifest.scripts.len() {
         let spec: marrow.core.ScriptSpec = manifest.scripts[i].clone()
-        if spec.name.is_empty() || spec.name.contains("/") || spec.name.contains("..") {
-            continue
+        validate_script_name(spec.name)?
+        let owner: str = "script '${spec.name}'"
+        claim_bin_name(mut claimed, spec.name, owner)?
+        planned_scripts.push(PlannedScript {
+            name: spec.name.clone(),
+            spec,
+        })
+    }
+
+    // 2. Populate staged bin/ directory using exclusive creation (never replacing or truncating symlinks)
+    ensure_dir(ctx.stage_bin)?
+    let linked_bins: Vec<str> = Vec.new<str>()
+    let script_bins: Vec<str> = Vec.new<str>()
+
+    for i in 0u64..planned_links.len() {
+        let link: PlannedLink = planned_links[i].clone()
+        let link_path: str = std.path.join(ctx.stage_bin, link.name)
+        try {
+            std.sys.Fs.symlink(link.target_path, link_path)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => {
+                fail StoreError.Core {
+                    detail: "binary name collision at '$link_path': '${link.name}' (${link.owner}) conflicts with an existing entry in staged bin directory",
+                }
+            },
+            e => fail io_err(e),
         }
-        let script_path: str = std.path.join(stage_bin, spec.name)
-        let wrapper: str = render_script_wrapper(spec)
-        write_executable_file(script_path, wrapper)?
-        script_bins.push(spec.name)
+        linked_bins.push(link.name)
+    }
+
+    for i in 0u64..planned_scripts.len() {
+        let script: PlannedScript = planned_scripts[i].clone()
+        let script_path: str = std.path.join(ctx.stage_bin, script.name)
+        let wrapper: str = render_script_wrapper(script.spec)
+        let script_bytes: Vec<u8> = std.bytes.of_str(wrapper)
+        try {
+            write_new_executable_bytes_io(script_path, script_bytes.view_of())?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => {
+                fail StoreError.Core {
+                    detail: "binary name collision at '$script_path': script '${script.name}' conflicts with an existing entry in staged bin directory",
+                }
+            },
+            e => fail io_err(e),
+        }
+        script_bins.push(script.name)
     }
 
     // 3. Pre-render activation scripts for every supported shell
-    let bin_dirs: Vec<str> = compute_bin_dirs(store_root, env_key, project_root, manifest, home_dir)
+    let bin_dirs: Vec<str> = compute_bin_dirs(ctx.store_root, ctx.env_key, ctx.project_root, manifest, ctx.home_dir)
     let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
     for i in 0u64..6u64 {
         let sh_name: str = shells[i]
         let script: str = render_activate_script(
             sh_name,
-            env_key,
-            project_root,
+            ctx.env_key,
+            ctx.project_root,
             bin_dirs.view_of(),
             manifest.isolation,
             manifest.env.view_of(),
         )?
-        let out_path: str = std.path.join(stage_dir, "env.$sh_name")
+        let out_path: str = std.path.join(ctx.stage_dir, "env.$sh_name")
         try {
             std.sys.write_text(out_path, script)?
         } catch {
-            e => {
-                remove_if_exists(stage_dir)
-                fail io_err(e)
-            },
+            e => fail io_err(e),
         }
     }
 
     // 4. Write ready stamp
-    let ready_file: str = std.path.join(stage_dir, "ready")
+    let ready_file: str = std.path.join(ctx.stage_dir, "ready")
     try {
-        std.sys.write_text(ready_file, "env_key=$env_key\nproject_root=$project_root\n")?
+        std.sys.write_text(ready_file, "env_key=${ctx.env_key}\nproject_root=${ctx.project_root}\n")?
     } catch {
-        e => {
-            remove_if_exists(stage_dir)
-            fail io_err(e)
-        },
+        e => fail io_err(e),
     }
 
     // 5. Atomic swap into envs/<env-key>
-    remove_if_exists(final_env_dir)
+    remove_if_exists(ctx.final_env_dir)
     try {
-        std.sys.Fs.rename(stage_dir, final_env_dir)?
+        std.sys.Fs.rename(ctx.stage_dir, ctx.final_env_dir)?
     } catch {
-        e => {
-            remove_if_exists(stage_dir)
-            fail io_err(e)
-        },
+        e => fail io_err(e),
     }
 
     MaterializedEnv {
-        env_key: env_key.clone(),
-        env_dir: final_env_dir,
-        bin_dir: env_bin_dir(store_root, env_key),
+        env_key: ctx.env_key.clone(),
+        env_dir: ctx.final_env_dir.clone(),
+        bin_dir: env_bin_dir(ctx.store_root, ctx.env_key),
         linked_bins: move linked_bins,
         script_bins: move script_bins,
         bin_dirs: move bin_dirs,
