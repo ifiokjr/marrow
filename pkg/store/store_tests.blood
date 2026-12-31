@@ -201,6 +201,23 @@ layer FakeDownloadRunner(payload: str): CommandRunner needs { std.sys.Fs } {
         RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected command" }
     }
 
+    fn run_capture_stdin(program: str, args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        if program == "curl" {
+            for i in 0u64..args.len() {
+                if args[i] == "-o" && i + 1u64 < args.len() {
+                    let dest: str = args[i + 1u64]
+                    try {
+                        std.sys.write_text(dest, payload)?
+                    } catch {
+                        e => fail io_err(e),
+                    }
+                    return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+                }
+            }
+        }
+        RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected command" }
+    }
+
     fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
         0u8
     }
@@ -404,6 +421,10 @@ layer MissingUnzipRunner: CommandRunner needs { std.sys.Fs } {
         RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected command: $program" }
     }
 
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected command: $program" }
+    }
+
     fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
         0u8
     }
@@ -439,6 +460,308 @@ test "zip_extraction_falls_back_to_python3_when_unzip_missing" {
         }
         let store_dir: str = extract_blob_to_store(blob, pkg, "/cache")?
         assert std.sys.Fs.exists(std.path.join(store_dir, "dprint"))?
+    }
+}
+
+// Records curl invocations (argv + stdin presence) via stdout for fetch_text and dest file for download_file
+layer RecordingCurlRunner: CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        let joined: str = std.text.join(args, "\n")
+        let rec: str = "prog=$program\nstdin=none\n$joined"
+        for i in 0u64..args.len() {
+            if args[i] == "-o" && i + 1u64 < args.len() {
+                try {
+                    std.sys.write_text(args[i + 1u64], rec)?
+                } catch {
+                    e => fail io_err(e),
+                }
+            }
+        }
+        RunnerOutput { exit_code: 0u8, stdout: rec, stderr: "" }
+    }
+
+    fn run_capture_stdin(program: str, args: Vec<str>, _cwd: str, stdin: str) -> RunnerOutput fails { StoreError } {
+        let joined: str = std.text.join(args, "\n")
+        let rec: str = "prog=$program\nstdin=$stdin$joined"
+        for i in 0u64..args.len() {
+            if args[i] == "-o" && i + 1u64 < args.len() {
+                try {
+                    std.sys.write_text(args[i + 1u64], rec)?
+                } catch {
+                    e => fail io_err(e),
+                }
+            }
+        }
+        RunnerOutput { exit_code: 0u8, stdout: rec, stderr: "" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        77u32
+    }
+}
+
+layer FailingCurlRunner(exit_code: u8, stderr_body: str): CommandRunner {
+    fn run_capture(_program: str, _args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        RunnerOutput { exit_code, stdout: "", stderr: stderr_body.clone() }
+    }
+
+    fn run_capture_stdin(_program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        RunnerOutput { exit_code, stdout: "", stderr: stderr_body.clone() }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        78u32
+    }
+}
+
+fn assert_common_curl_flags(rec: str, expected_url: str) needs { std.test.Asserts } {
+    assert rec.contains("prog=curl\n")
+    assert rec.contains("\n-q\n-fsSL\n--globoff\n--proto\n=https\n--proto-redir\n=https\n")
+    assert !rec.contains("--location-trusted")
+    assert rec.contains("\n--url\n$expected_url")
+}
+
+test "curl_auth_scoped_to_github_and_api_github_default_https_port" {
+    let tok: str = "ghp_synthetic_test_token_value"
+    provide { std.sys.MemFs, RecordingCurlRunner } {
+        // GitHub release & API origins receive auth via stdin (never in argv)
+        let gh_urls: [str; 4] = [
+            "https://github.com/org/repo/releases/download/v1.0.0/tool.tar.gz",
+            "https://github.com:443/org/repo/releases/download/v1.0.0/tool.tar.gz",
+            "https://api.github.com/repos/org/repo/releases/latest",
+            "https://api.github.com:443/repos/org/repo/releases/assets/123",
+        ]
+        for i in 0u64..gh_urls.len {
+            let u: str = gh_urls[i]
+            let rec: str = fetch_text(u, .Some(tok.clone()))?
+            assert_common_curl_flags(rec, u)
+            assert rec.contains("stdin=Authorization: Bearer $tok\n")
+            assert rec.contains("\n-H\n@-\n")
+            // Token must not appear in argv lines (everything after the stdin header line)
+            let lines: Vec<str> = rec.lines()
+            for j in 2u64..lines.len() {
+                assert !lines[j].contains(tok)
+            }
+        }
+
+        // Non-GitHub, subdomain, non-default port, userinfo, and CDN origins NEVER receive auth
+        let non_gh_urls: [str; 9] = [
+            "https://objects.githubusercontent.com/github-production-release-asset/1?X-Amz-Signature=sig",
+            "https://raw.githubusercontent.com/org/repo/main/file",
+            "https://gist.github.com/org/1234",
+            "https://github.com.evil.example/file",
+            "https://evil-github.com/file",
+            "https://github.com:8443/org/repo/releases/download/v1/file",
+            "https://api.github.com:444/repos/org/repo/releases/latest",
+            "https://user:pass@github.com/org/repo/releases/download/v1/file",
+            "https://@github.com/org/repo/releases/download/v1/file",
+        ]
+        for i in 0u64..non_gh_urls.len {
+            let u: str = non_gh_urls[i]
+            let rec: str = fetch_text(u, .Some(tok.clone()))?
+            assert_common_curl_flags(rec, u)
+            assert rec.contains("stdin=none\n")
+            assert !rec.contains("\n-H\n")
+            assert !rec.contains("Authorization")
+            assert !rec.contains(tok)
+        }
+    }
+}
+
+test "download_file_applies_same_auth_scope_and_retry_flags" {
+    let tok: str = "ghp_synthetic_dl_token"
+    provide { std.sys.MemFs, RecordingCurlRunner } {
+        std.sys.Fs.make_dir_all("/tmp")?
+
+        let gh_url: str = "https://github.com/org/repo/releases/download/v1/a.tgz"
+        download_file(gh_url, "/tmp/gh.rec", .Some(tok.clone()))?
+        let gh_rec: str = std.sys.Fs.read_text("/tmp/gh.rec")?
+        assert_common_curl_flags(gh_rec, gh_url)
+        assert gh_rec.contains("\n--retry\n2\n")
+        assert gh_rec.contains("\n-o\n/tmp/gh.rec\n")
+        assert gh_rec.contains("stdin=Authorization: Bearer $tok\n")
+        assert gh_rec.contains("\n-H\n@-\n")
+        let gh_lines: Vec<str> = gh_rec.lines()
+        for j in 2u64..gh_lines.len() {
+            assert !gh_lines[j].contains(tok)
+        }
+
+        let api_url: str = "https://api.github.com/repos/org/repo/releases/assets/42"
+        download_file(api_url, "/tmp/api.rec", .Some(tok.clone()))?
+        let api_rec: str = std.sys.Fs.read_text("/tmp/api.rec")?
+        assert_common_curl_flags(api_rec, api_url)
+        assert api_rec.contains("stdin=Authorization: Bearer $tok\n")
+        assert api_rec.contains("\n-H\n@-\n")
+
+        let port_url: str = "https://github.com:8443/org/repo/releases/download/v1/a.tgz"
+        download_file(port_url, "/tmp/port.rec", .Some(tok.clone()))?
+        let port_rec: str = std.sys.Fs.read_text("/tmp/port.rec")?
+        assert_common_curl_flags(port_rec, port_url)
+        assert port_rec.contains("\n--retry\n2\n")
+        assert port_rec.contains("stdin=none\n")
+        assert !port_rec.contains("\n-H\n")
+        assert !port_rec.contains(tok)
+
+        let cdn_url: str = "https://objects.githubusercontent.com/signed?X-Amz-Signature=abc"
+        download_file(cdn_url, "/tmp/cdn.rec", .Some(tok.clone()))?
+        let cdn_rec: str = std.sys.Fs.read_text("/tmp/cdn.rec")?
+        assert_common_curl_flags(cdn_rec, cdn_url)
+        assert cdn_rec.contains("\n--retry\n2\n")
+        assert cdn_rec.contains("stdin=none\n")
+        assert !cdn_rec.contains("\n-H\n")
+        assert !cdn_rec.contains(tok)
+    }
+}
+
+test "curl_rejects_invalid_urls_non_https_and_control_chars" {
+    let tok: str = "ghp_synthetic_tok"
+    provide { std.sys.MemFs, RecordingCurlRunner } {
+        let bad_urls: [str; 8] = [
+            "",
+            "http://github.com/org/repo/releases/download/v1/tool",
+            "file:///etc/passwd",
+            "ftp://github.com/file",
+            "https://github.com/org/repo\nAuthorization: evil",
+            "https://github.com/org/repo\r\nfoo",
+            "https://github.com\\@evil.example/file",
+            "https://github.com/org/repo with spaces",
+        ]
+        for i in 0u64..bad_urls.len {
+            let u: str = bad_urls[i]
+            let r1: Result<str, StoreError> = try fetch_text(u, .Some(tok.clone()))
+            assert r1.is_err()
+            let r2: Result<(), StoreError> = try download_file(u, "/tmp/out", .Some(tok.clone()))
+            assert r2.is_err()
+        }
+
+        // Control chars in GitHub token fail closed on GitHub origin
+        let bad_tok_res: Result<str, StoreError> = try fetch_text("https://github.com/org/repo/file", .Some("abc\r\nX-Injected: 1"))
+        assert bad_tok_res.is_err()
+    }
+}
+
+test "curl_rejects_ambiguous_authorities_and_non_ascii_urls" {
+    let tok: str = "ghp_synthetic_tok"
+    provide { std.sys.MemFs, RecordingCurlRunner } {
+        // Case-insensitive exact ASCII GitHub authorities still receive auth
+        let mixed_case_urls: [str; 2] = [
+            "HTTPS://GITHUB.COM/org/repo/releases/download/v1/tool.tar.gz",
+            "Https://Api.GitHub.Com:443/repos/org/repo/releases/latest",
+        ]
+        for i in 0u64..mixed_case_urls.len {
+            let u: str = mixed_case_urls[i]
+            let rec: str = fetch_text(u, .Some(tok.clone()))?
+            assert_common_curl_flags(rec, u)
+            assert rec.contains("stdin=Authorization: Bearer $tok\n")
+            assert rec.contains("\n-H\n@-\n")
+        }
+
+        // Userinfo masquerading as GitHub authority never receives auth
+        let spoofed_userinfo_urls: [str; 2] = [
+            "https://github.com@evil.example/org/repo/file",
+            "https://github.com:443@evil.example/org/repo/file",
+        ]
+        for i in 0u64..spoofed_userinfo_urls.len {
+            let u: str = spoofed_userinfo_urls[i]
+            let rec: str = fetch_text(u, .Some(tok.clone()))?
+            assert_common_curl_flags(rec, u)
+            assert rec.contains("stdin=none\n")
+            assert !rec.contains("\n-H\n")
+            assert !rec.contains("Authorization")
+            assert !rec.contains(tok)
+        }
+
+        // Ambiguous authority forms, malformed ports, trailing dots, percent-encoded hosts,
+        // bracketed/multiple-delimiter authorities, and non-ASCII/homoglyph URLs fail closed
+        let ambiguous_urls: [str; 18] = [
+            "https://",
+            "https:///github.com/org/repo/file",
+            "https://user:pass@/",
+            "https://:443/org/repo/file",
+            "https://github.com?@evil.example/file",
+            "https://github.com#@evil.example/file",
+            "https://github.com:/org/repo/file",
+            "https://github.com:0443/org/repo/file",
+            "https://github.com:0/org/repo/file",
+            "https://github.com:65536/org/repo/file",
+            "https://github.com:443:8443/org/repo/file",
+            "https://github.com./org/repo/file",
+            "https://github..com/org/repo/file",
+            "https://github%2ecom/org/repo/file",
+            "https://a@b@github.com/org/repo/file",
+            "https://[::1]/org/repo/file",
+            "https://g\u{0456}thub.com/org/repo/file",
+            "https://github.com\u{ff0f}evil.example/file",
+        ]
+        for i in 0u64..ambiguous_urls.len {
+            let u: str = ambiguous_urls[i]
+            let r1: Result<str, StoreError> = try fetch_text(u, .Some(tok.clone()))
+            assert r1.is_err()
+            if r1 is .Err(e) {
+                assert e.message().contains("<invalid-url>")
+            }
+            let r2: Result<(), StoreError> = try download_file(u, "/tmp/out", .Some(tok.clone()))
+            assert r2.is_err()
+        }
+
+        // Non-ASCII bytes in GitHub token also fail closed
+        let non_ascii_tok: Result<str, StoreError> = try fetch_text("https://github.com/org/repo/file", .Some("ghp_tok\u{00e9}"))
+        assert non_ascii_tok.is_err()
+    }
+}
+
+test "curl_errors_strip_signed_query_and_raw_stderr" {
+    let secret_sig: str = "SUPER_SECRET_SIGNED_QUERY_VALUE"
+    let secret_hdr: str = "SUPER_SECRET_BEARER_HEADER"
+    let secret_pass: str = "SUPER_SECRET_USERINFO_PASS"
+    let signed_url: str = "https://objects.githubusercontent.com/asset/bin?X-Amz-Signature=$secret_sig#frag"
+    provide { FailingCurlRunner(22u8, "Authorization: Bearer $secret_hdr $secret_sig") } {
+        let res: Result<str, StoreError> = try fetch_text(signed_url, .None)
+        assert res.is_err()
+        if res is .Err(e) {
+            let msg: str = e.message()
+            assert !msg.contains(secret_sig)
+            assert !msg.contains(secret_hdr)
+            assert msg.contains("https://objects.githubusercontent.com/asset/bin")
+            assert msg.contains("exit 22")
+        }
+
+        // Userinfo, default :443 normalization, query, and fragment are redacted on failure
+        let userinfo_url: str = "https://user:$secret_pass@GITHUB.COM:443/org/repo/file?token=$secret_sig#frag"
+        let res2: Result<str, StoreError> = try fetch_text(userinfo_url, .None)
+        assert res2.is_err()
+        if res2 is .Err(e) {
+            let msg: str = e.message()
+            assert !msg.contains(secret_pass)
+            assert !msg.contains(secret_sig)
+            assert msg.contains("https://github.com/org/repo/file")
+            assert !msg.contains(":443")
+        }
+    }
+}
+
+test "live_command_runner_run_capture_stdin_roundtrip" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let args: Vec<str> = Vec.new<str>()
+        let out: RunnerOutput = CommandRunner.run_capture_stdin("cat", args, "", "Authorization: Bearer synthetic\n")?
+        assert out.exit_code == 0u8
+        assert out.stdout == "Authorization: Bearer synthetic\n"
     }
 }
 

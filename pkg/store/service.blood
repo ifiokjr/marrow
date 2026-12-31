@@ -9,6 +9,7 @@ pub struct RunnerOutput {
 
 pub service CommandRunner default CommandRunner.Live {
     fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError }
+    fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError }
     fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError }
     fn self_path() -> str
     fn pid() -> u32
@@ -25,6 +26,44 @@ pub layer CommandRunner.Live: CommandRunner needs { std.sys.Process } {
         }
         let out: std.sys.Output = try {
             std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
+        }
+        let code: u8 = exit_to_u8(out.status)
+        RunnerOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+    }
+
+    fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError } {
+        let cmd: std.sys.Command = std.sys.command(program)
+        for i in 0u64..args.len() {
+            std.sys.arg(mut cmd, args[i])
+        }
+        if !cwd.is_empty() {
+            std.sys.in_dir(mut cmd, cwd)
+        }
+        let child: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cmd)?
+        } catch {
+            e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
+        }
+        let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stdin.len())
+        payload.push_str(stdin)
+        let write_res: Result<(), std.sys.IoError> = try {
+            child.write_all(payload.view_of())?
+        }
+        payload.zeroize()
+        child.close_stdin()
+        if write_res is .Err(e) {
+            match e.kind {
+                .BrokenPipe => {},
+                _ => {
+                    child.abort()
+                    fail StoreError.Io { path: program.clone(), detail: e.kind.message() }
+                },
+            }
+        }
+        let out: std.sys.Output = try {
+            child.close()?
         } catch {
             e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
         }
@@ -83,6 +122,10 @@ pub layer CommandRunner.Noop: CommandRunner {
         fail StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "disabled in noop runner" }
     }
 
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "disabled in noop runner" }
+    }
+
     fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
         0u8
     }
@@ -110,43 +153,238 @@ priv fn exit_to_u8(status: std.sys.Exit) -> u8 {
     }
 }
 
-pub fn download_file(url: str, dest_path: str, github_token: Option<str>) needs { CommandRunner } fails { StoreError } {
-    let args: Vec<str> = Vec.new<str>()
-    args.push("-fsSL")
-    args.push("--retry")
-    args.push("2")
-    args.push("--connect-timeout")
-    args.push("15")
-    if github_token is .Some(tok) {
-        if !tok.is_empty() {
-            args.push("-H")
-            args.push("Authorization: Bearer $tok")
+priv fn has_disallowed_url_chars(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch <= 0x20u8 || ch >= 0x7fu8 || ch == 0x5cu8 {
+            return true
         }
     }
-    args.push("-o")
-    args.push(dest_path.clone())
-    args.push(url.clone())
-    let out: RunnerOutput = CommandRunner.run_capture("curl", args, "")?
-    if out.exit_code != 0u8 {
-        fail StoreError.DownloadFailed { url: url.clone(), detail: out.stderr.trim() }
+    false
+}
+
+priv fn has_disallowed_token_chars(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch <= 0x20u8 || ch >= 0x7fu8 {
+            return true
+        }
     }
+    false
+}
+
+priv fn is_ascii_alnum(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+}
+
+priv fn is_valid_ascii_host(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 || n > 253u64 {
+        return false
+    }
+    let label_len: u64 = 0u64
+    let prev: u8 = '.'
+    for i in 0u64..n {
+        let ch: u8 = host.byte(i)
+        if ch == '.' {
+            if label_len == 0u64 || prev == '-' {
+                return false
+            }
+            label_len = 0u64
+        } else if is_ascii_alnum(ch) {
+            label_len += 1u64
+            if label_len > 63u64 {
+                return false
+            }
+        } else if ch == '-' {
+            if label_len == 0u64 {
+                return false
+            }
+            label_len += 1u64
+            if label_len > 63u64 {
+                return false
+            }
+        } else {
+            return false
+        }
+        prev = ch
+    }
+    label_len > 0u64 && prev != '-'
+}
+
+priv fn is_valid_strict_port(port_str: str) -> bool {
+    let n: u64 = port_str.len()
+    if n == 0u64 || n > 5u64 || port_str.byte(0u64) == '0' {
+        return false
+    }
+    let val: u64 = 0u64
+    for i in 0u64..n {
+        let ch: u8 = port_str.byte(i)
+        if ch < '0' || ch > '9' {
+            return false
+        }
+        val = val * 10u64 + (ch - '0').to_u64()
+    }
+    val >= 1u64 && val <= 65535u64
+}
+
+// Strict ASCII positive allowlist on the raw authority slice: never matches
+// userinfo, subdomains, trailing dots, non-443 ports, or leading-zero ports.
+priv fn is_github_auth_authority(authority: str) -> bool {
+    std.text.eq_ignore_ascii_case(authority, "github.com")
+        || std.text.eq_ignore_ascii_case(authority, "github.com:443")
+        || std.text.eq_ignore_ascii_case(authority, "api.github.com")
+        || std.text.eq_ignore_ascii_case(authority, "api.github.com:443")
+}
+
+priv fn validate_https_url(url: str) -> (str, bool) fails { StoreError } {
+    let n: u64 = url.len()
+    if n <= 8u64 || has_disallowed_url_chars(url) {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+    }
+    if !std.text.eq_ignore_ascii_case(url[0..8].clone(), "https://") {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "only valid https URLs are allowed" }
+    }
+    let auth_end: u64 = n
+    for i in 8u64..n {
+        let ch: u8 = url.byte(i)
+        if ch == '/' || ch == '?' || ch == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end == 8u64 {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "only valid https URLs are allowed" }
+    }
+    // Reject ambiguous authority termination where '?' or '#' immediately follows authority without '/'.
+    if auth_end < n && url.byte(auth_end) != '/' {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+    }
+    let authority: str = url[8..auth_end].clone()
+
+    let at_pos: Option<u64> = .None
+    for i in 8u64..auth_end {
+        if url.byte(i) == '@' {
+            if at_pos.is_some() {
+                fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+            }
+            at_pos = .Some(i)
+        }
+    }
+    let hostport_start: u64 = match at_pos {
+        .Some(pos) => {
+            for i in 8u64..pos {
+                let ch: u8 = url.byte(i)
+                if ch == '[' || ch == ']' {
+                    fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+                }
+            }
+            pos + 1u64
+        },
+        .None => 8u64,
+    }
+    if hostport_start >= auth_end {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "only valid https URLs are allowed" }
+    }
+
+    let colon_pos: Option<u64> = .None
+    for i in hostport_start..auth_end {
+        if url.byte(i) == ':' {
+            if colon_pos.is_some() {
+                fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+            }
+            colon_pos = .Some(i)
+        }
+    }
+    let (host_raw, port_raw): (str, str) = match colon_pos {
+        .Some(cpos) => {
+            let pstr: str = url[cpos + 1u64..auth_end].clone()
+            if !is_valid_strict_port(pstr) {
+                fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+            }
+            (url[hostport_start..cpos].clone(), pstr)
+        },
+        .None => (url[hostport_start..auth_end].clone(), ""),
+    }
+    if !is_valid_ascii_host(host_raw) {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+    }
+
+    let path_end: u64 = n
+    for i in auth_end..n {
+        let ch: u8 = url.byte(i)
+        if ch == '?' || ch == '#' {
+            path_end = i
+            break
+        }
+    }
+    let safe_host: str = std.text.ascii_lower_str(host_raw)
+    let port_part: str = if port_raw.is_empty() || port_raw == "443" {
+        ""
+    } else {
+        ":$port_raw"
+    }
+    let safe_path: str = if auth_end < path_end {
+        url[auth_end..path_end].clone()
+    } else {
+        "/"
+    }
+    let safe_url: str = "https://$safe_host$port_part$safe_path"
+    (safe_url, is_github_auth_authority(authority))
+}
+
+priv fn run_curl(
+    url: str,
+    dest_path: Option<str>,
+    retry: bool,
+    github_token: Option<str>,
+) -> RunnerOutput needs { CommandRunner } fails { StoreError } {
+    let (safe_url, github_auth) = validate_https_url(url)?
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-q")
+    args.push("-fsSL")
+    args.push("--globoff")
+    args.push("--proto")
+    args.push("=https")
+    args.push("--proto-redir")
+    args.push("=https")
+    if retry {
+        args.push("--retry")
+        args.push("2")
+    }
+    args.push("--connect-timeout")
+    args.push("15")
+    let auth_header: Option<str> = match github_token {
+        .Some(tok) if !tok.is_empty() && github_auth => {
+            if has_disallowed_token_chars(tok) {
+                fail StoreError.DownloadFailed { url: safe_url, detail: "invalid GitHub token" }
+            }
+            args.push("-H")
+            args.push("@-")
+            .Some("Authorization: Bearer $tok\n")
+        },
+        _ => .None,
+    }
+    if dest_path is .Some(dest) {
+        args.push("-o")
+        args.push(dest.clone())
+    }
+    args.push("--url")
+    args.push(url.clone())
+    let out: RunnerOutput = match auth_header {
+        .Some(hdr) => CommandRunner.run_capture_stdin("curl", args, "", hdr)?,
+        .None => CommandRunner.run_capture("curl", args, "")?,
+    }
+    if out.exit_code != 0u8 {
+        fail StoreError.DownloadFailed { url: safe_url, detail: "curl failed (exit ${out.exit_code})" }
+    }
+    out
+}
+
+pub fn download_file(url: str, dest_path: str, github_token: Option<str>) needs { CommandRunner } fails { StoreError } {
+    let _ = run_curl(url, .Some(dest_path.clone()), true, github_token)?
 }
 
 pub fn fetch_text(url: str, github_token: Option<str>) -> str needs { CommandRunner } fails { StoreError } {
-    let args: Vec<str> = Vec.new<str>()
-    args.push("-fsSL")
-    args.push("--connect-timeout")
-    args.push("15")
-    if github_token is .Some(tok) {
-        if !tok.is_empty() {
-            args.push("-H")
-            args.push("Authorization: Bearer $tok")
-        }
-    }
-    args.push(url.clone())
-    let out: RunnerOutput = CommandRunner.run_capture("curl", args, "")?
-    if out.exit_code != 0u8 {
-        fail StoreError.DownloadFailed { url: url.clone(), detail: out.stderr.trim() }
-    }
-    out.stdout
+    run_curl(url, .None, false, github_token)?.stdout
 }
