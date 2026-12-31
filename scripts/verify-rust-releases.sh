@@ -65,7 +65,8 @@ verify_cargo_run_bin() {
       if .name == "cargo-run-bin" and .repo == $repo and .version == $version and .tag == $tag
         and .source_kind == "github-release" and .attestation == "github-provenance"
         and .bins == ["cargo-bin"] and .strip_components == 0 and .mirrors == []
-        and .checksum_asset == "{asset}.sha256" and (has("source_build") | not)
+        and .checksum_asset == "{asset}.sha256"
+        and .source_build == {kind: "cargo", cmd: "cargo install --locked --version =\($version) cargo-run-bin"}
         and .assets == ($pins | with_entries(.value = "cargo-run-bin-{version}-\(.key).tar.gz"))
         and .sha256 == $pins
       then
