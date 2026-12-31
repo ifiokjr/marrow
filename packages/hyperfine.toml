@@ -14,12 +14,14 @@ mirrors = []
 
 [assets]
 darwin-arm64 = "hyperfine-v{version}-aarch64-apple-darwin.tar.gz"
+darwin-x86_64 = "hyperfine-v{version}-x86_64-apple-darwin.tar.gz"
 linux-x86_64 = "hyperfine-v{version}-x86_64-unknown-linux-musl.tar.gz"
 linux-arm64 = "hyperfine-v{version}-aarch64-unknown-linux-musl.tar.gz"
 windows-x86_64 = "hyperfine-v{version}-x86_64-pc-windows-msvc.zip"
 
 [sha256]
 darwin-arm64 = "590b839cfea386b384ce0b42d16daf2910277cf30950656194bb3a5f20dea81e"
+darwin-x86_64 = "8afe204926afefa406ad320cef0672b739e5f676c623fbd6d43d779bacd684e3"
 linux-x86_64 = "38e59087bd65520930a13cf513d8a493b7043741e8ad62349a8a9929eb61bc5c"
 linux-arm64 = "f0591c2cb8f66f2d2624d23979cf96dc99a67cb935f9925c82b9a4e3ffe5b2e1"
 windows-x86_64 = "3dec51acee1060908e67948838d6bc0a7aacde0774acebfa4afb220dcf0bc078"
