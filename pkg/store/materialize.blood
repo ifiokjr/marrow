@@ -194,16 +194,79 @@ priv fn run_gzip_extract(archive: str, dest_bin: str) needs { CommandRunner } fa
     }
 }
 
+priv fn try_zip_extractor(program: str, args: Vec<str>) -> Result<(), str> needs { CommandRunner } {
+    let res: Result<RunnerOutput, StoreError> = try {
+        CommandRunner.run_capture(program, args, "")?
+    }
+    match res {
+        .Ok(out) => {
+            if out.exit_code == 0u8 {
+                .Ok(())
+            } else {
+                let err_msg: str = out.stderr.trim()
+                if err_msg.is_empty() {
+                    .Err("$program exited with ${out.exit_code}")
+                } else {
+                    .Err("$program exited with ${out.exit_code}: $err_msg")
+                }
+            }
+        },
+        .Err(e) => .Err("$program unavailable: ${e.message()}"),
+    }
+}
+
 priv fn run_zip_extract(archive: str, dest_dir: str) needs { CommandRunner } fails { StoreError } {
-    let args: Vec<str> = Vec.new<str>()
-    args.push("-q")
-    args.push("-o")
-    args.push(archive.clone())
-    args.push("-d")
-    args.push(dest_dir.clone())
-    let out: RunnerOutput = CommandRunner.run_capture("unzip", args, "")?
-    if out.exit_code != 0u8 {
-        fail StoreError.ExtractFailed { archive: archive.clone(), detail: out.stderr.trim() }
+    let tried: Vec<str> = Vec.new<str>()
+
+    // 1. unzip -q -o <archive> -d <dest_dir>
+    let u_args: Vec<str> = Vec.new<str>()
+    u_args.push("-q")
+    u_args.push("-o")
+    u_args.push(archive.clone())
+    u_args.push("-d")
+    u_args.push(dest_dir.clone())
+    match try_zip_extractor("unzip", u_args) {
+        .Ok(_) => return,
+        .Err(msg) => tried.push(msg),
+    }
+
+    // 2. python3 -m zipfile -e <archive> <dest_dir>
+    let py_args: Vec<str> = Vec.new<str>()
+    py_args.push("-m")
+    py_args.push("zipfile")
+    py_args.push("-e")
+    py_args.push(archive.clone())
+    py_args.push(dest_dir.clone())
+    match try_zip_extractor("python3", py_args) {
+        .Ok(_) => return,
+        .Err(msg) => tried.push(msg),
+    }
+
+    // 3. 7z x -y -o<dest_dir> <archive>
+    let sz_args: Vec<str> = Vec.new<str>()
+    sz_args.push("x")
+    sz_args.push("-y")
+    sz_args.push("-o$dest_dir")
+    sz_args.push(archive.clone())
+    match try_zip_extractor("7z", sz_args) {
+        .Ok(_) => return,
+        .Err(msg) => tried.push(msg),
+    }
+
+    // 4. bsdtar -xf <archive> -C <dest_dir>
+    let bt_args: Vec<str> = Vec.new<str>()
+    bt_args.push("-xf")
+    bt_args.push(archive.clone())
+    bt_args.push("-C")
+    bt_args.push(dest_dir.clone())
+    match try_zip_extractor("bsdtar", bt_args) {
+        .Ok(_) => return,
+        .Err(msg) => tried.push(msg),
+    }
+
+    fail StoreError.ExtractFailed {
+        archive: archive.clone(),
+        detail: "tried unzip, python3, 7z, bsdtar (${std.text.join(tried, "; ")})",
     }
 }
 

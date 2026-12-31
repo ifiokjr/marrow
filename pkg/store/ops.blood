@@ -1102,8 +1102,8 @@ pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { 
     checks.push(DoctorCheck { name: "target", ok: true, detail: target.as_str() })
     checks.push(DoctorCheck { name: "store_root", ok: !store_root.is_empty(), detail: store_root.clone() })
 
-    let tools: [str; 4] = ["curl", "tar", "unzip", "git"]
-    for i in 0u64..4u64 {
+    let tools: [str; 3] = ["curl", "tar", "git"]
+    for i in 0u64..3u64 {
         let tool: str = tools[i]
         let found: Option<str> = std.sys.which(tool, std.sys.WhichMode.AllowScripts)
         match found {
@@ -1116,6 +1116,24 @@ pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { 
                 checks.push(DoctorCheck { name: "tool:$tool", ok: !required, detail: "not found on PATH" })
             },
         }
+    }
+
+    let zip_candidates: [str; 4] = ["unzip", "python3", "7z", "bsdtar"]
+    let zip_found: Option<str> = .None
+    for i in 0u64..4u64 {
+        if zip_found.is_none() {
+            let cand: str = zip_candidates[i]
+            if std.sys.which(cand, std.sys.WhichMode.AllowScripts) is .Some(path) {
+                zip_found = .Some("$cand ($path)")
+            }
+        }
+    }
+    match zip_found {
+        .Some(detail) => checks.push(DoctorCheck { name: "tool:zip-extractor", ok: true, detail }),
+        .None => {
+            all_ok = false
+            checks.push(DoctorCheck { name: "tool:zip-extractor", ok: false, detail: "none of unzip, python3, 7z, bsdtar found on PATH" })
+        },
     }
 
     match find_project_root(cwd) {

@@ -233,7 +233,9 @@ test "migrate_devenv_realistic_snippet" {
   scripts."lint:format".exec = "dprint check";
 
   enterShell = ''
-    echo "welcome to dev shell"
+    if [ -z "$$CI" ]; then
+      echo "welcome to dev shell"
+    fi
   '';
 }
 """

@@ -104,6 +104,16 @@ priv fn default_migrated_version(name: str) -> str {
     }
 }
 
+priv fn is_plausible_nix_pkg_token(tok: str) -> bool {
+    if tok.starts_with("-") {
+        return false
+    }
+    if tok.contains("$") || tok.contains("\"") || tok.contains("'") || tok.contains("=") || tok.contains("(") || tok.contains(")") || tok.contains(";") || tok.contains("/") {
+        return false
+    }
+    true
+}
+
 priv fn map_nix_pkg_name(raw: str) -> str {
     let cleaned: str = raw.trim()
     if cleaned.starts_with("pkgs.") {
@@ -155,7 +165,7 @@ priv fn extract_nix_packages(nix_text: str) -> Vec<str> {
             let toks: Vec<str> = split_whitespace_tokens(line)
             for ti in 0u64..toks.len() {
                 let tok: str = toks[ti].trim()
-                if tok.is_empty() || tok == "with" || tok == "pkgs;" || tok == "++" || tok == ";" {
+                if tok.is_empty() || tok == "with" || tok == "pkgs;" || tok == "++" || tok == ";" || !is_plausible_nix_pkg_token(tok) {
                     continue
                 }
                 let mapped: str = map_nix_pkg_name(tok)

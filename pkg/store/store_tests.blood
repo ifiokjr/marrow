@@ -381,3 +381,64 @@ DEMO_MODE = "e2e"
     }
 }
 
+layer MissingUnzipRunner: CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        if program == "unzip" {
+            fail StoreError.Io { path: "unzip", detail: "No such file or directory" }
+        }
+        if program == "python3" {
+            // Confirm fallback passes: -m zipfile -e <archive> <dest_dir>
+            if args.len() == 5u64 && args[0] == "-m" && args[1] == "zipfile" && args[2] == "-e" {
+                let dest_dir: str = args[4]
+                try {
+                    std.sys.write_text(std.path.join(dest_dir, "dprint"), "#!/bin/sh\necho dprint-ok\n")?
+                } catch {
+                    e => fail io_err(e),
+                }
+                return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+            }
+        }
+        if program == "chmod" {
+            return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected command: $program" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+}
+
+test "zip_extraction_falls_back_to_python3_when_unzip_missing" {
+    provide { std.sys.MemFs, MissingUnzipRunner } {
+        std.sys.Fs.make_dir_all("/cache/blobs/sha256")?
+        let blob: str = "/cache/blobs/sha256/abc"
+        std.sys.write_text(blob, "fake-zip")?
+
+        let bins: Vec<str> = Vec.new<str>()
+        bins.push("dprint")
+        let pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "dprint",
+            version: "0.67.2",
+            target: "linux-x86_64",
+            url: "https://example.com/dprint-x86_64-unknown-linux-musl.zip",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            source_kind: "github-release",
+            attestation: "github-provenance",
+            bins: move bins,
+            strip_components: 0u64,
+            store_key: "deadbeef00001111",
+        }
+        let store_dir: str = extract_blob_to_store(blob, pkg, "/cache")?
+        assert std.sys.Fs.exists(std.path.join(store_dir, "dprint"))?
+    }
+}
+

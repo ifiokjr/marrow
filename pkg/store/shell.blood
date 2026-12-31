@@ -52,7 +52,7 @@ pub fn render_activate_script(
     env_vars: [marrow.core.EnvVar],
 ) -> str fails { StoreError } {
     match shell {
-        "sh" | "zsh" | "bash" => render_posix_activate(env_key, project_root, bin_dirs, isolation, env_vars),
+        "sh" | "zsh" | "bash" => render_posix_activate(shell, env_key, project_root, bin_dirs, isolation, env_vars),
         "fish" => render_fish_activate(env_key, project_root, bin_dirs, isolation, env_vars),
         "nu" => render_nu_activate(env_key, project_root, bin_dirs, isolation, env_vars),
         "json" => render_json_activate(env_key, project_root, bin_dirs, isolation, env_vars),
@@ -62,7 +62,7 @@ pub fn render_activate_script(
 
 pub fn render_deactivate_script(shell: str) -> str fails { StoreError } {
     match shell {
-        "sh" | "zsh" | "bash" => render_posix_deactivate(),
+        "sh" | "zsh" | "bash" => render_posix_deactivate(shell),
         "fish" => render_fish_deactivate(),
         "nu" => render_nu_deactivate(),
         "json" => "{\"active\":false,\"action\":\"deactivate\"}\n",
@@ -143,6 +143,7 @@ priv fn join_paths_colon(dirs: [str]) -> str {
 }
 
 priv fn render_posix_activate(
+    shell: str,
     env_key: str,
     project_root: str,
     bin_dirs: [str],
@@ -248,11 +249,22 @@ fi
         out.push_byte('\n')
     }
 
+    if shell == "zsh" {
+        out.push_str("rehash 2>/dev/null || true\n")
+    } else {
+        out.push_str("hash -r 2>/dev/null || true\n")
+    }
+
     out.to_str() ?? ""
 }
 
-priv fn render_posix_deactivate() -> str {
-    r#"# marrow env deactivation (posix)
+priv fn render_posix_deactivate(shell: str) -> str {
+    let refresh: str = if shell == "zsh" {
+        "rehash 2>/dev/null || true\n"
+    } else {
+        "hash -r 2>/dev/null || true\n"
+    }
+    let body: str = r#"# marrow env deactivation (posix)
 if [ -n "${MARROW_PREV_PATH+x}" ]; then
   export PATH="$MARROW_PREV_PATH"
   unset MARROW_PREV_PATH
@@ -268,6 +280,7 @@ for _mk in ${MARROW_MANAGED_VARS:-}; do
 done
 unset MARROW_MANAGED_VARS MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE
 "#
+    "$body$refresh"
 }
 
 priv fn render_fish_activate(
