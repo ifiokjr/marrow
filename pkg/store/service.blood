@@ -11,11 +11,12 @@ pub service CommandRunner default CommandRunner.Live {
     fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError }
     fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError }
     fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError }
+    fn download_blobs_batch(tasks: Vec<BlobDownloadTask>, github_token: Option<str>, max_concurrency: u64) -> bool fails { StoreError }
     fn self_path() -> str
     fn pid() -> u32
 }
 
-pub layer CommandRunner.Live: CommandRunner needs { std.sys.Process } {
+pub layer CommandRunner.Live: CommandRunner needs { std.sys.Fs, std.sys.Process, std.sys.Signals } {
     fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
         let cmd: std.sys.Command = std.sys.command(program)
         for i in 0u64..args.len() {
@@ -103,6 +104,11 @@ pub layer CommandRunner.Live: CommandRunner needs { std.sys.Process } {
         exit_to_u8(status)
     }
 
+    fn download_blobs_batch(tasks: Vec<BlobDownloadTask>, github_token: Option<str>, max_concurrency: u64) -> bool fails { StoreError } {
+        run_live_blob_download_batch(tasks, github_token, max_concurrency)?
+        true
+    }
+
     fn self_path() -> str {
         let p: Option<str> = try {
             .Some(std.sys.Process.self_path()?)
@@ -128,6 +134,10 @@ pub layer CommandRunner.Noop: CommandRunner {
 
     fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
         0u8
+    }
+
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
     }
 
     fn self_path() -> str {
@@ -333,12 +343,18 @@ priv fn validate_https_url(url: str) -> (str, bool) fails { StoreError } {
     (safe_url, is_github_auth_authority(authority))
 }
 
-priv fn run_curl(
+priv struct PreparedCurl {
+    args: Vec<str>,
+    safe_url: str,
+    use_github_auth: bool,
+}
+
+priv fn prepare_curl_request(
     url: str,
     dest_path: Option<str>,
     retry: bool,
     github_token: Option<str>,
-) -> RunnerOutput needs { CommandRunner } fails { StoreError } {
+) -> PreparedCurl fails { StoreError } {
     let (safe_url, github_auth) = validate_https_url(url)?
     let args: Vec<str> = Vec.new<str>()
     args.push("-q")
@@ -354,16 +370,16 @@ priv fn run_curl(
     }
     args.push("--connect-timeout")
     args.push("15")
-    let auth_header: Option<str> = match github_token {
+    let use_github_auth: bool = match github_token {
         .Some(tok) if !tok.is_empty() && github_auth => {
             if has_disallowed_token_chars(tok) {
                 fail StoreError.DownloadFailed { url: safe_url, detail: "invalid GitHub token" }
             }
             args.push("-H")
             args.push("@-")
-            .Some("Authorization: Bearer $tok\n")
+            true
         },
-        _ => .None,
+        _ => false,
     }
     if dest_path is .Some(dest) {
         args.push("-o")
@@ -371,12 +387,28 @@ priv fn run_curl(
     }
     args.push("--url")
     args.push(url.clone())
-    let out: RunnerOutput = match auth_header {
-        .Some(hdr) => CommandRunner.run_capture_stdin("curl", args, "", hdr)?,
-        .None => CommandRunner.run_capture("curl", args, "")?,
+    PreparedCurl {
+        args: move args,
+        safe_url,
+        use_github_auth,
+    }
+}
+
+priv fn run_curl(
+    url: str,
+    dest_path: Option<str>,
+    retry: bool,
+    github_token: Option<str>,
+) -> RunnerOutput needs { CommandRunner } fails { StoreError } {
+    let prep: PreparedCurl = prepare_curl_request(url, dest_path, retry, github_token)?
+    let out: RunnerOutput = if prep.use_github_auth {
+        let tok: str = github_token ?? ""
+        CommandRunner.run_capture_stdin("curl", prep.args, "", "Authorization: Bearer $tok\n")?
+    } else {
+        CommandRunner.run_capture("curl", prep.args, "")?
     }
     if out.exit_code != 0u8 {
-        fail StoreError.DownloadFailed { url: safe_url, detail: "curl failed (exit ${out.exit_code})" }
+        fail StoreError.DownloadFailed { url: prep.safe_url, detail: "curl failed (exit ${out.exit_code})" }
     }
     out
 }

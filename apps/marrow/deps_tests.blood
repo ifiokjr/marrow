@@ -71,6 +71,10 @@ layer RecordingDepsRunner(
         exit_code
     }
 
+    fn download_blobs_batch(_tasks: Vec<marrow.store.BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { marrow.store.StoreError } {
+        false
+    }
+
     fn self_path() -> str {
         "/bin/marrow"
     }
@@ -166,6 +170,10 @@ layer RejectDepsRunner: marrow.store.CommandRunner {
 
     fn run_inherit(program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
         fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 99u8, stderr: "unexpected command execution" }
+    }
+
+    fn download_blobs_batch(_tasks: Vec<marrow.store.BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { marrow.store.StoreError } {
+        false
     }
 
     fn self_path() -> str {

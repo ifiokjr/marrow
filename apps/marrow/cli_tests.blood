@@ -455,6 +455,10 @@ layer CliOfflineRecordingRunner(log_file: str): marrow.store.CommandRunner needs
         }
     }
 
+    fn download_blobs_batch(_tasks: Vec<marrow.store.BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { marrow.store.StoreError } {
+        false
+    }
+
     fn self_path() -> str {
         "/bin/marrow"
     }

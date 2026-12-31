@@ -1,0 +1,1552 @@
+namespace marrow.store
+
+// Helper CommandRunner layer that delegates `download_blobs_batch` to the real live
+// IoChild + Signals multiplexer using a test-isolated fake curl binary path (without
+// mutating process-global PATH, so tests stay safe under parallel `blood test`).
+priv layer FakeCurlBatchRunner(fake_curl_path: str): CommandRunner needs { std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
+        let actual_prog: str = if program == "curl" { fake_curl_path.clone() } else { program.clone() }
+        let cmd: std.sys.Command = std.sys.command(actual_prog)
+        for i in 0u64..args.len() {
+            std.sys.arg(mut cmd, args[i])
+        }
+        if !cwd.is_empty() {
+            std.sys.in_dir(mut cmd, cwd)
+        }
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail StoreError.Io { path: actual_prog, detail: e.kind.message() },
+        }
+        RunnerOutput { exit_code: exit_to_u8(out.status), stdout: out.stdout, stderr: out.stderr }
+    }
+
+    fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError } {
+        let actual_prog: str = if program == "curl" { fake_curl_path.clone() } else { program.clone() }
+        let cmd: std.sys.Command = std.sys.command(actual_prog)
+        for i in 0u64..args.len() {
+            std.sys.arg(mut cmd, args[i])
+        }
+        if !cwd.is_empty() {
+            std.sys.in_dir(mut cmd, cwd)
+        }
+        let child: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cmd)?
+        } catch {
+            e => fail StoreError.Io { path: actual_prog.clone(), detail: e.kind.message() },
+        }
+        let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stdin.len())
+        payload.push_str(stdin)
+        let write_res: Result<(), std.sys.IoError> = try {
+            child.write_all(payload.view_of())?
+        }
+        payload.zeroize()
+        child.close_stdin()
+        if write_res is .Err(e) {
+            match e.kind {
+                .BrokenPipe => {},
+                _ => {
+                    child.abort()
+                    fail StoreError.Io { path: actual_prog, detail: e.kind.message() }
+                },
+            }
+        }
+        let out: std.sys.Output = try {
+            child.close()?
+        } catch {
+            e => fail StoreError.Io { path: actual_prog, detail: e.kind.message() },
+        }
+        RunnerOutput { exit_code: exit_to_u8(out.status), stdout: out.stdout, stderr: out.stderr }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn download_blobs_batch(tasks: Vec<BlobDownloadTask>, github_token: Option<str>, max_concurrency: u64) -> bool fails { StoreError } {
+        run_live_blob_download_batch_with_program(fake_curl_path, tasks, github_token, max_concurrency)?
+        true
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        std.sys.Process.pid()
+    }
+}
+
+priv layer InjectSignalWhenActive(
+    active_dir: str,
+    injected_flag: str,
+    min_active: u64,
+    sig: std.sys.Signal,
+): std.sys.Signals needs { std.sys.Fs, std.sys.Signals, std.sys.Signals.TestControl } {
+    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        std.sys.Signals.open(signals)?
+    }
+
+    fn poll_fd(w: view std.sys.SignalWatcher) -> std.Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+
+    fn try_recv(w: std.sys.SignalWatcher) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        let already: bool = try {
+            std.sys.Fs.exists(injected_flag)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !already {
+            let entries: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(active_dir)?
+            } catch {
+                std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+            }
+            if entries.len() >= min_active {
+                let _ = try {
+                    std.sys.write_text(injected_flag, "1")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                std.sys.Signals.Test.inject(sig)
+            }
+        }
+        std.sys.Signals.try_recv(w)?
+    }
+
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+priv layer CountingModeRunner(log_file: str, payload: str): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        dl_test_append_log(log_file, "serial:$program")
+        if program == "chmod" {
+            return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        if program == "curl" {
+            for i in 0u64..args.len() {
+                if args[i] == "-o" && i + 1u64 < args.len() {
+                    try {
+                        std.sys.write_text(args[i + 1u64], payload)?
+                    } catch {
+                        e => fail io_err(e),
+                    }
+                    return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+                }
+            }
+        }
+        if program == "sh" && args.len() == 2u64 && args[0] == "-c" {
+            return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected: $program" }
+    }
+
+    fn run_capture_stdin(program: str, args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        dl_test_append_log(log_file, "serial_stdin:$program")
+        if program == "curl" {
+            for i in 0u64..args.len() {
+                if args[i] == "-o" && i + 1u64 < args.len() {
+                    try {
+                        std.sys.write_text(args[i + 1u64], payload)?
+                    } catch {
+                        e => fail io_err(e),
+                    }
+                    return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+                }
+            }
+        }
+        RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected stdin: $program" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn download_blobs_batch(tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, max_concurrency: u64) -> bool fails { StoreError } {
+        dl_test_append_log(log_file, "batch:count=${tasks.len()}:max=$max_concurrency")
+        false
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        313u32
+    }
+}
+
+priv fn dl_test_append_log(log_file: str, line: str) needs { std.sys.Fs } {
+    let existing_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(log_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let existing: str = existing_opt ?? ""
+    let _ = try {
+        std.sys.write_text(log_file, "$existing$line\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn dl_test_make_fifo(fifo_path: str) needs { std.sys.Process } fails { StoreError } {
+    let cmd: std.sys.Command = std.sys.command("mkfifo")
+    std.sys.arg(mut cmd, fifo_path)
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if exit_to_u8(out.status) != 0u8 {
+        fail StoreError.CommandFailed { program: "mkfifo", code: exit_to_u8(out.status), stderr: out.stderr }
+    }
+}
+
+priv fn dl_test_parse_u64(s: str) -> u64 {
+    let trimmed: str = s.trim()
+    let val: u64 = 0u64
+    for i in 0u64..trimmed.len() {
+        let ch: u8 = trimmed.byte(i)
+        if ch >= '0' && ch <= '9' {
+            val = val * 10u64 + (ch - '0').to_u64()
+        }
+    }
+    val
+}
+
+priv fn dl_test_pid_is_dead(pid_val: u64) -> bool needs { std.sys.Process } {
+    let res: Result<(), std.os.Errno> = try {
+        std.sys.Process.kill(pid_val, 0i32)?
+    }
+    match res {
+        .Ok(_) => false,
+        .Err(err) => err.code == std.os.ESRCH,
+    }
+}
+
+priv struct DlTestRecipe {
+    reg_dir: str,
+    name: str,
+    asset: str,
+    sha: str,
+    mirrors_line: str,
+}
+
+priv fn dl_test_write_raw_recipe(spec: DlTestRecipe) needs { std.sys.Fs } fails { StoreError } {
+    let body: str = """
+name = "${spec.name}"
+version = "1.0.0"
+tag = "v1.0.0"
+description = "Parallel sync test fixture (${spec.name})"
+repo = "marrow-test/${spec.name}"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["${spec.name}"]
+strip_components = 0
+${spec.mirrors_line}
+
+[assets]
+darwin-arm64 = "${spec.asset}"
+darwin-x86_64 = "${spec.asset}"
+linux-x86_64 = "${spec.asset}"
+linux-arm64 = "${spec.asset}"
+
+[sha256]
+darwin-arm64 = "${spec.sha}"
+darwin-x86_64 = "${spec.sha}"
+linux-x86_64 = "${spec.sha}"
+linux-arm64 = "${spec.sha}"
+"""
+    try {
+        std.sys.write_text(std.path.join(spec.reg_dir, "${spec.name}.toml"), body)?
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+priv fn dl_test_count_owned_temps(bdir: str) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(bdir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let count: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].name.starts_with(".marrow-dl.blood-tmp-") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "parallel_batch_bounds_concurrency_to_four_and_overlaps_downloads" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-par-cap4-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let state_dir: str = tmp.join("state")?
+        let active_dir: str = std.path.join(state_dir, "active")
+        let started_dir: str = std.path.join(state_dir, "started")
+        let peaks_dir: str = std.path.join(state_dir, "peaks")
+        let calls_dir: str = std.path.join(state_dir, "calls")
+        let barrier_fifo: str = std.path.join(state_dir, "barrier.fifo")
+        let bdir: str = blobs_dir(cache_dir)
+
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(active_dir)?
+        std.sys.Fs.make_dir_all(started_dir)?
+        std.sys.Fs.make_dir_all(peaks_dir)?
+        std.sys.Fs.make_dir_all(calls_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+        dl_test_make_fifo(barrier_fifo)?
+
+        // Plant both a bystander temp file and the exact legacy collision filename;
+        // our sync must NEVER delete or overwrite either.
+        let foreign_tmp: str = std.path.join(bdir, ".tmp-foreign-99999")
+        std.sys.write_text(foreign_tmp, "bystander")?
+        let tool01_sha: str = marrow.core.sha256_str("#!/bin/sh\necho tool-01-ok\n")
+        let legacy_collision: str = std.path.join(
+            bdir,
+            ".tmp-dl-${std.sys.Process.pid()}-0-${tool01_sha[0..16]}",
+        )
+        std.sys.write_text(legacy_collision, "bystander-exact-legacy-collision")?
+
+        let names: [str; 8] = [
+            "tool-01",
+            "tool-02",
+            "tool-03",
+            "tool-04",
+            "tool-05",
+            "tool-06",
+            "tool-07",
+            "tool-08",
+        ]
+        let manifest_buf: str = "[project]\nname = \"par-cap4\"\n\n[registries]\ndefault = \"packages\"\n\n[packages]\n"
+        for i in 0u64..8u64 {
+            let name: str = names[i]
+            let body: str = "#!/bin/sh\necho $name-ok\n"
+            let sha: str = marrow.core.sha256_str(body)
+            dl_test_write_raw_recipe(DlTestRecipe {
+                reg_dir: reg_dir.clone(),
+                name: name.clone(),
+                asset: "$name.bin",
+                sha,
+                mirrors_line: "",
+            })?
+            manifest_buf = "$manifest_buf\"$name\" = \"1.0.0\"\n"
+        }
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_buf)?
+
+        let fake_curl: str = tmp.join("fake-curl.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="$state_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+name="$${asset%.bin}"
+: > "$$STATE/calls/$$name-$$$$"
+: > "$$STATE/active/$$$$"
+: > "$$STATE/started/$$name"
+count=$$(ls -1 "$$STATE/active" | wc -l | tr -d ' ')
+printf '%s\n' "$$count" > "$$STATE/peaks/$$$$"
+case "$$name" in
+  tool-01|tool-02|tool-03|tool-04)
+    exec 3<>"$$STATE/barrier.fifo"
+    w1=0
+    for f in tool-01 tool-02 tool-03 tool-04; do
+      [[ -e "$$STATE/started/$$f" ]] && w1=$$((w1 + 1))
+    done
+    if [[ "$$w1" -ge 4 ]] && mkdir "$$STATE/wave1-released" 2>/dev/null; then
+      c2=$$(ls -1 "$$STATE/active" | wc -l | tr -d ' ')
+      printf '%s\n' "$$c2" > "$$STATE/peaks/wave1-peak"
+      printf 'go\ngo\ngo\ngo\n' >&3
+    fi
+    read -t 5 _ <&3 || exit 91
+    ;;
+esac
+printf '#!/bin/sh\necho %s-ok\n' "$$name" > "$$dest"
+rm -f "$$STATE/active/$$$$"
+"""
+        write_executable_file(fake_curl, script)?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep1: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep1.total_packages == 8u64
+            assert rep1.downloaded == 8u64
+            assert rep1.cache_hits == 0u64
+            assert rep1.source_built == 0u64
+            assert rep1.linked_bins == 8u64
+
+            // Verify peak concurrency reached 4 and NEVER exceeded 4.
+            let peak_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(peaks_dir)?
+            let max_seen: u64 = 0u64
+            for i in 0u64..peak_entries.len() {
+                let txt: str = std.sys.Fs.read_text(std.path.join(peaks_dir, peak_entries[i].name))?
+                let v: u64 = dl_test_parse_u64(txt)
+                if v > max_seen {
+                    max_seen = v
+                }
+            }
+            assert max_seen == 4u64
+
+            // Owned per-sync stage dirs cleaned; bystander and exact legacy collision file preserved.
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.exists(foreign_tmp)?
+            assert std.sys.Fs.read_text(legacy_collision)? == "bystander-exact-legacy-collision"
+
+            // Exactly 8 curl invocations occurred on cold sync.
+            let call_entries1: Vec<std.sys.DirEntry> = std.sys.Fs.list(calls_dir)?
+            assert call_entries1.len() == 8u64
+
+            // Warm sync hits store cache with ZERO additional curl calls.
+            let rep2: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep2.total_packages == 8u64
+            assert rep2.downloaded == 0u64
+            assert rep2.cache_hits == 8u64
+            assert rep2.env_key == rep1.env_key
+            let call_entries2: Vec<std.sys.DirEntry> = std.sys.Fs.list(calls_dir)?
+            assert call_entries2.len() == 8u64
+        }
+    }
+}
+
+test "parallel_batch_deduplicates_shared_hashes_and_preserves_counts" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-par-dedup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let calls_dir: str = tmp.join("calls")?
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(calls_dir)?
+
+        let shared_body: str = "#!/bin/sh\necho shared-binary\n"
+        let shared_sha: str = marrow.core.sha256_str(shared_body)
+        let unique_body: str = "#!/bin/sh\necho unique-binary\n"
+        let unique_sha: str = marrow.core.sha256_str(unique_body)
+
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "alpha", asset: "alpha.bin", sha: shared_sha.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "beta", asset: "beta.bin", sha: shared_sha, mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "gamma", asset: "gamma.bin", sha: unique_sha, mirrors_line: "" })?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dedup-demo"
+
+[registries]
+default = "packages"
+
+[packages]
+alpha = "1.0.0"
+beta = "1.0.0"
+gamma = "1.0.0"
+""")?
+
+        let fake_curl: str = tmp.join("fake-curl.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+CALLS="$calls_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+: > "$$CALLS/$$asset-$$$$"
+if [[ "$$asset" == "gamma.bin" ]]; then
+  printf '#!/bin/sh\necho unique-binary\n' > "$$dest"
+else
+  printf '#!/bin/sh\necho shared-binary\n' > "$$dest"
+fi
+"""
+        write_executable_file(fake_curl, script)?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            // Cold sync: 3 packages, 2 unique hashes -> only 2 curl downloads (alpha + gamma), beta reuses blob.
+            let rep1: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep1.total_packages == 3u64
+            assert rep1.downloaded == 2u64
+            assert rep1.cache_hits == 1u64
+            assert rep1.linked_bins == 3u64
+
+            let calls1: Vec<std.sys.DirEntry> = std.sys.Fs.list(calls_dir)?
+            assert calls1.len() == 2u64
+
+            // Wipe extracted store dirs while keeping verified blobs -> restores all 3 with 0 curl calls.
+            remove_if_exists(store_packages_dir(cache_dir))
+            let rep2: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep2.total_packages == 3u64
+            assert rep2.downloaded == 0u64
+            assert rep2.cache_hits == 3u64
+            assert rep2.linked_bins == 3u64
+            let calls2: Vec<std.sys.DirEntry> = std.sys.Fs.list(calls_dir)?
+            assert calls2.len() == 2u64
+        }
+    }
+}
+
+test "parallel_batch_mirror_fallback_github_stdin_auth_and_redaction" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-par-auth-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let log_dir: str = tmp.join("logs")?
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(log_dir)?
+
+        let body_a: str = "#!/bin/sh\necho mirror-tool-a\n"
+        let sha_a: str = marrow.core.sha256_str(body_a)
+        let body_b: str = "#!/bin/sh\necho gh-tool-b\n"
+        let sha_b: str = marrow.core.sha256_str(body_b)
+        let tok: str = "ghp_synthetic_parallel_token_98765"
+
+        // tool-a fails on github.com primary and falls back to non-GitHub mirror (must drop auth!)
+        dl_test_write_raw_recipe(DlTestRecipe {
+            reg_dir: reg_dir.clone(),
+            name: "tool-a",
+            asset: "tool-a.bin",
+            sha: sha_a.clone(),
+            mirrors_line: "mirrors = [\"https://mirror.example.invalid/{name}/{asset}\"]",
+        })?
+        dl_test_write_raw_recipe(DlTestRecipe {
+            reg_dir: reg_dir.clone(),
+            name: "tool-b",
+            asset: "tool-b.bin",
+            sha: sha_b.clone(),
+            mirrors_line: "",
+        })?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "auth-mirror"
+
+[registries]
+default = "packages"
+
+[packages]
+"tool-a" = "1.0.0"
+"tool-b" = "1.0.0"
+""")?
+
+        let fake_curl: str = tmp.join("fake-curl.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+LOGS="$log_dir"
+dest=""
+url=""
+has_stdin_flag=0
+all_args=""
+while [[ $$# -gt 0 ]]; do
+  all_args="$$all_args|$$1"
+  case "$$1" in
+    -o) dest="$$2"; all_args="$$all_args|$$2"; shift 2 ;;
+    --url) url="$$2"; all_args="$$all_args|$$2"; shift 2 ;;
+    -H)
+      if [[ "$$2" == "@-" ]]; then has_stdin_flag=1; fi
+      all_args="$$all_args|$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+stdin_data=""
+if [[ "$$has_stdin_flag" -eq 1 ]]; then
+  stdin_data=$$(cat)
+fi
+case "$$url" in
+  https://github.com/*/tool-a.bin)
+    printf 'url=%s\nstdin=%s\nargs=%s\n' "$$url" "$$stdin_data" "$$all_args" > "$$LOGS/a-1-primary.log"
+    printf 'partial-corrupt' > "$$dest"
+    exit 22
+    ;;
+  https://mirror.example.invalid/tool-a/tool-a.bin)
+    printf 'url=%s\nstdin=%s\nargs=%s\n' "$$url" "$$stdin_data" "$$all_args" > "$$LOGS/a-2-mirror.log"
+    printf '#!/bin/sh\necho mirror-tool-a\n' > "$$dest"
+    ;;
+  https://github.com/*/tool-b.bin)
+    printf 'url=%s\nstdin=%s\nargs=%s\n' "$$url" "$$stdin_data" "$$all_args" > "$$LOGS/b-1-primary.log"
+    printf '#!/bin/sh\necho gh-tool-b\n' > "$$dest"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+"""
+        write_executable_file(fake_curl, script)?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+            std.sys.Env.Test.set("GITHUB_TOKEN", tok)
+
+            let rep: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep.total_packages == 2u64
+            assert rep.downloaded == 2u64
+            assert rep.linked_bins == 2u64
+
+            // Primary GitHub attempt for tool-a got stdin auth, never in argv.
+            let log_a1: str = std.sys.Fs.read_text(std.path.join(log_dir, "a-1-primary.log"))?
+            assert log_a1.contains("stdin=Authorization: Bearer $tok\n")
+            assert log_a1.contains("|-H|@-|")
+            assert log_a1.contains("|--proto|=https|--proto-redir|=https|")
+            let a1_lines: Vec<str> = log_a1.lines()
+            assert !a1_lines[2].contains(tok)
+
+            // Fallback non-GitHub mirror for tool-a received ZERO auth in stdin or argv.
+            let log_a2: str = std.sys.Fs.read_text(std.path.join(log_dir, "a-2-mirror.log"))?
+            assert log_a2.contains("stdin=\n")
+            assert !log_a2.contains("-H")
+            assert !log_a2.contains(tok)
+
+            // GitHub primary for tool-b got stdin auth, never in argv.
+            let log_b1: str = std.sys.Fs.read_text(std.path.join(log_dir, "b-1-primary.log"))?
+            assert log_b1.contains("stdin=Authorization: Bearer $tok\n")
+            let b1_lines: Vec<str> = log_b1.lines()
+            assert !b1_lines[2].contains(tok)
+
+            // Redaction check on batch failure with secret userinfo + signed query + token:
+            let secret_pass: str = "SUPER_SECRET_BATCH_PASS"
+            let secret_sig: str = "SUPER_SECRET_BATCH_SIG"
+            let bdir: str = blobs_dir(cache_dir)
+            let fail_tasks: Vec<BlobDownloadTask> = Vec.new<BlobDownloadTask>()
+            let u1: Vec<str> = Vec.new<str>()
+            u1.push("https://user:$secret_pass@mirror.example.invalid:443/fail/one?X-Amz-Signature=$secret_sig#frag")
+            fail_tasks.push(BlobDownloadTask {
+                pkg_name: "fail-one",
+                expected_sha256: sha_a.clone(),
+                expected_lower: sha_a.clone(),
+                dest_blob: blob_path(cache_dir, sha_a),
+                tmp_file: std.path.join(bdir, ".tmp-dl-fail-1"),
+                urls: move u1,
+            })
+            let u2: Vec<str> = Vec.new<str>()
+            u2.push("https://mirror.example.invalid/fail/two?token=$secret_sig")
+            fail_tasks.push(BlobDownloadTask {
+                pkg_name: "fail-two",
+                expected_sha256: sha_b.clone(),
+                expected_lower: sha_b.clone(),
+                dest_blob: blob_path(cache_dir, sha_b),
+                tmp_file: std.path.join(bdir, ".tmp-dl-fail-2"),
+                urls: move u2,
+            })
+            let fail_res: Result<(), StoreError> = try {
+                run_live_blob_download_batch_with_program(fake_curl, fail_tasks, .Some(tok.clone()), 4u64)?
+            }
+            assert fail_res.is_err()
+            if fail_res is .Err(e) {
+                let msg: str = e.message()
+                assert !msg.contains(secret_pass)
+                assert !msg.contains(secret_sig)
+                assert !msg.contains(tok)
+                assert msg.contains("https://mirror.example.invalid/fail/")
+                assert msg.contains("exit 22")
+            }
+            assert !std.sys.Fs.exists(std.path.join(bdir, ".tmp-dl-fail-1"))?
+            assert !std.sys.Fs.exists(std.path.join(bdir, ".tmp-dl-fail-2"))?
+        }
+    }
+}
+
+test "parallel_batch_checksum_mismatch_aborts_inflight_and_bounds_work" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-par-badsha-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let state_dir: str = tmp.join("state")?
+        let pids_dir: str = std.path.join(state_dir, "pids")
+        let launched_dir: str = std.path.join(state_dir, "launched")
+        let hold_fifo: str = std.path.join(state_dir, "hold.fifo")
+        let ready_fifo: str = std.path.join(state_dir, "ready.fifo")
+        let bdir: str = blobs_dir(cache_dir)
+
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(pids_dir)?
+        std.sys.Fs.make_dir_all(launched_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+        dl_test_make_fifo(hold_fifo)?
+        dl_test_make_fifo(ready_fifo)?
+
+        let foreign_tmp: str = std.path.join(bdir, ".tmp-foreign-12345")
+        std.sys.write_text(foreign_tmp, "keep-me")?
+
+        let names: [str; 8] = [
+            "tool-01",
+            "tool-02",
+            "tool-03",
+            "tool-04",
+            "tool-05",
+            "tool-06",
+            "tool-07",
+            "tool-08",
+        ]
+        let bad_expected_sha: str = ""
+        let manifest_buf: str = "[project]\nname = \"badsha-demo\"\n\n[registries]\ndefault = \"packages\"\n\n[packages]\n"
+        for i in 0u64..8u64 {
+            let name: str = names[i]
+            let body: str = "#!/bin/sh\necho $name-ok\n"
+            let sha: str = marrow.core.sha256_str(body)
+            if name == "tool-02" {
+                bad_expected_sha = sha.clone()
+            }
+            dl_test_write_raw_recipe(DlTestRecipe {
+                reg_dir: reg_dir.clone(),
+                name: name.clone(),
+                asset: "$name.bin",
+                sha,
+                mirrors_line: "",
+            })?
+            manifest_buf = "$manifest_buf\"$name\" = \"1.0.0\"\n"
+        }
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_buf)?
+
+        // tool-01, tool-03 & tool-04 stay in-flight blocking on hold.fifo (filling 3 of 4 slots);
+        // once all 3 are in-flight, tool-02 writes corrupt bytes and exits 0 to trigger ChecksumMismatch;
+        // all 3 in-flight children must be aborted & reaped and queued tool-05..08 must never launch.
+        let fake_curl: str = tmp.join("fake-curl.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="$state_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+name="$${asset%.bin}"
+: > "$$STATE/launched/$$name"
+case "$$name" in
+  tool-02)
+    exec 4<>"$$STATE/ready.fifo"
+    read -t 5 _ <&4 || exit 92
+    printf 'CORRUPTED-PAYLOAD-FOR-TOOL-02\n' > "$$dest"
+    ;;
+  tool-01|tool-03|tool-04)
+    exec 3<>"$$STATE/hold.fifo"
+    exec 4<>"$$STATE/ready.fifo"
+    printf '%s\n' "$$$$" > "$$STATE/pids/$$name"
+    printf 'partial' > "$$dest"
+    if [[ -e "$$STATE/pids/tool-01" && -e "$$STATE/pids/tool-03" && -e "$$STATE/pids/tool-04" ]] && mkdir "$$STATE/inflight-ready" 2>/dev/null; then
+      printf 'ready\n' >&4
+    fi
+    read -t 10 _ <&3 || true
+    ;;
+  *)
+    printf '#!/bin/sh\necho %s-ok\n' "$$name" > "$$dest"
+    ;;
+esac
+"""
+        write_executable_file(fake_curl, script)?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert res.is_err()
+            if res is .Err(e) {
+                match e {
+                    .ChecksumMismatch { pkg, .. } => assert pkg == "tool-02",
+                    _ => assert false,
+                }
+            }
+
+            // In-flight children tool-01, tool-03, and tool-04 were killed & reaped cleanly.
+            let pid1: u64 = dl_test_parse_u64(std.sys.Fs.read_text(std.path.join(pids_dir, "tool-01"))?)
+            let pid3: u64 = dl_test_parse_u64(std.sys.Fs.read_text(std.path.join(pids_dir, "tool-03"))?)
+            let pid4: u64 = dl_test_parse_u64(std.sys.Fs.read_text(std.path.join(pids_dir, "tool-04"))?)
+            assert pid1 > 0u64
+            assert pid3 > 0u64
+            assert pid4 > 0u64
+            assert dl_test_pid_is_dead(pid1)
+            assert dl_test_pid_is_dead(pid3)
+            assert dl_test_pid_is_dead(pid4)
+
+            // Queued tasks tool-05..tool-08 were never launched (bounded unfinished work).
+            assert !std.sys.Fs.exists(std.path.join(launched_dir, "tool-05"))?
+            assert !std.sys.Fs.exists(std.path.join(launched_dir, "tool-06"))?
+            assert !std.sys.Fs.exists(std.path.join(launched_dir, "tool-07"))?
+            assert !std.sys.Fs.exists(std.path.join(launched_dir, "tool-08"))?
+
+            // Corrupt blob never published; owned temps cleaned; bystander temp untouched.
+            assert !std.sys.Fs.exists(blob_path(cache_dir, bad_expected_sha))?
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.exists(foreign_tmp)?
+
+            // No lockfile written and no ready env materialized on failure.
+            assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+            let st: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert !st.env_ready
+        }
+    }
+}
+
+test "parallel_batch_signal_interruption_aborts_reaps_cleans_and_closes_watcher" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-par-sig-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let state_dir: str = tmp.join("state")?
+        let active_dir: str = std.path.join(state_dir, "active")
+        let pids_dir: str = std.path.join(state_dir, "pids")
+        let hold_fifo: str = std.path.join(state_dir, "hold.fifo")
+        let bdir: str = blobs_dir(cache_dir)
+
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(active_dir)?
+        std.sys.Fs.make_dir_all(pids_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+        dl_test_make_fifo(hold_fifo)?
+
+        let foreign_tmp: str = std.path.join(bdir, ".tmp-foreign-88888")
+        std.sys.write_text(foreign_tmp, "preserve-foreign")?
+
+        let names: [str; 6] = ["sig-01", "sig-02", "sig-03", "sig-04", "sig-05", "sig-06"]
+        let manifest_buf: str = "[project]\nname = \"sig-demo\"\n\n[registries]\ndefault = \"packages\"\n\n[packages]\n"
+        for i in 0u64..6u64 {
+            let name: str = names[i]
+            let sha: str = marrow.core.sha256_str("#!/bin/sh\necho $name\n")
+            dl_test_write_raw_recipe(DlTestRecipe {
+                reg_dir: reg_dir.clone(),
+                name: name.clone(),
+                asset: "$name.bin",
+                sha,
+                mirrors_line: "",
+            })?
+            manifest_buf = "$manifest_buf\"$name\" = \"1.0.0\"\n"
+        }
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_buf)?
+
+        let fake_curl: str = tmp.join("fake-curl.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="$state_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+name="$${asset%.bin}"
+exec 3<>"$$STATE/hold.fifo"
+printf 'partial' > "$$dest"
+printf '%s\n' "$$$$" > "$$STATE/pids/$$name"
+: > "$$STATE/active/$$name"
+read -t 10 _ <&3 || true
+"""
+        write_executable_file(fake_curl, script)?
+
+        let injected_flag: str = std.path.join(state_dir, "injected-term")
+        provide {
+            std.sys.Env.Test,
+            std.sys.Signals.Test,
+            InjectSignalWhenActive(active_dir, injected_flag, 3u64, std.sys.Signal.Term),
+            FakeCurlBatchRunner(fake_curl),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert res.is_err()
+            if res is .Err(e) {
+                assert e.message().contains("SIGTERM")
+            }
+
+            // SignalWatcher MUST be cleanly closed.
+            assert std.sys.Signals.Test.open_count() == 0u64
+
+            // Every spawned child PID must be dead; queued sig-05/sig-06 never started.
+            let pid_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(pids_dir)?
+            assert pid_entries.len() >= 3u64
+            assert pid_entries.len() <= 4u64
+            for i in 0u64..pid_entries.len() {
+                let pval: u64 = dl_test_parse_u64(std.sys.Fs.read_text(std.path.join(pids_dir, pid_entries[i].name))?)
+                assert pval > 0u64
+                assert dl_test_pid_is_dead(pval)
+            }
+            assert !std.sys.Fs.exists(std.path.join(pids_dir, "sig-05"))?
+            assert !std.sys.Fs.exists(std.path.join(pids_dir, "sig-06"))?
+
+            // Owned temps cleaned, foreign temp untouched, no lockfile or ready env.
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.exists(foreign_tmp)?
+            assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+            let st: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert !st.env_ready
+        }
+    }
+}
+
+test "serial_fallback_for_single_item_dedup_single_offline_and_warm_sync" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-serial-fb-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let log_file: str = tmp.join("runner.log")?
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        let body: str = "#!/bin/sh\necho single-ok\n"
+        let sha: str = marrow.core.sha256_str(body)
+        let body2: str = "#!/bin/sh\necho second-ok\n"
+        let sha2: str = marrow.core.sha256_str(body2)
+
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "solo", asset: "solo.bin", sha: sha.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "twin", asset: "twin.bin", sha: sha.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "other", asset: "other.bin", sha: sha2.clone(), mirrors_line: "" })?
+
+        // 1. Single missing prebuilt -> serial path only (no download_blobs_batch call).
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "fb-demo"
+
+[registries]
+default = "packages"
+
+[packages]
+solo = "1.0.0"
+""")?
+
+        provide { std.sys.Env.Test, CountingModeRunner(log_file, body) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep1: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep1.downloaded == 1u64
+            let log1: str = std.sys.Fs.read_text(log_file)?
+            assert !log1.contains("batch:")
+            assert log1.contains("serial:curl")
+
+            // 2. Warm sync -> zero batch calls and zero curl calls.
+            remove_file_if_exists(log_file)
+            let rep_warm: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep_warm.downloaded == 0u64
+            assert rep_warm.cache_hits == 1u64
+            assert !std.sys.Fs.exists(log_file)?
+
+            // 3. Offline sync -> zero batch calls and zero curl calls.
+            let rep_off: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep_off.cache_hits == 1u64
+            assert !std.sys.Fs.exists(log_file)?
+        }
+
+        // 4. Two packages sharing the exact same missing hash -> dedups to 1 unique blob -> serial path.
+        remove_if_exists(cache_dir)
+        remove_file_if_exists(log_file)
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "fb-demo"
+
+[registries]
+default = "packages"
+
+[packages]
+solo = "1.0.0"
+twin = "1.0.0"
+""")?
+        provide { std.sys.Env.Test, CountingModeRunner(log_file, body) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep_dup: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep_dup.total_packages == 2u64
+            assert rep_dup.downloaded == 1u64
+            assert rep_dup.cache_hits == 1u64
+            let log_dup: str = std.sys.Fs.read_text(log_file)?
+            assert !log_dup.contains("batch:")
+        }
+
+        // 4b. Two distinct missing prebuilts DO invoke download_blobs_batch with max_concurrency = 4.
+        remove_if_exists(cache_dir)
+        remove_file_if_exists(log_file)
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "fb-demo"
+
+[registries]
+default = "packages"
+
+[packages]
+solo = "1.0.0"
+other = "1.0.0"
+""")?
+        provide { std.sys.Env.Test, CountingModeRunner(log_file, body) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            // CountingModeRunner writes `body`, so `other` will fail checksum after batch returns false
+            // and falls back to serial — we only assert that batch was invoked with count=2, max=4.
+            let _ = try sync_project(root, false, marrow.core.Target.DarwinArm64)
+            let log_two: str = std.sys.Fs.read_text(log_file)?
+            assert log_two.contains("batch:count=2:max=4")
+        }
+
+        // 5. Preflight rejects invalid URLs / empty URLs deterministically in task order without spawning.
+        let empty_tasks: Vec<BlobDownloadTask> = Vec.new<BlobDownloadTask>()
+        let bad_u0: Vec<str> = Vec.new<str>()
+        bad_u0.push("http://insecure.example/a.bin")
+        let good_u1: Vec<str> = Vec.new<str>()
+        good_u1.push("https://example.invalid/b.bin")
+        empty_tasks.push(BlobDownloadTask {
+            pkg_name: "bad-first",
+            expected_sha256: sha.clone(),
+            expected_lower: sha.clone(),
+            dest_blob: blob_path(cache_dir, sha),
+            tmp_file: std.path.join(blobs_dir(cache_dir), ".tmp-dl-pre-0"),
+            urls: move bad_u0,
+        })
+        empty_tasks.push(BlobDownloadTask {
+            pkg_name: "good-second",
+            expected_sha256: sha2.clone(),
+            expected_lower: sha2.clone(),
+            dest_blob: blob_path(cache_dir, sha2),
+            tmp_file: std.path.join(blobs_dir(cache_dir), ".tmp-dl-pre-1"),
+            urls: move good_u1,
+        })
+        let pre_res: Result<(), StoreError> = try {
+            run_live_blob_download_batch_with_program("/nonexistent/must-not-spawn", empty_tasks, .None, 4u64)?
+        }
+        assert pre_res.is_err()
+        if pre_res is .Err(e) {
+            assert e.message().contains("only valid https URLs are allowed")
+        }
+    }
+}
+
+test "parallel_batch_preserves_existing_lock_on_sigint_and_spawn_failure" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-par-sigint-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let state_dir: str = tmp.join("state")?
+        let active_dir: str = std.path.join(state_dir, "active")
+        let pids_dir: str = std.path.join(state_dir, "pids")
+        let hold_fifo: str = std.path.join(state_dir, "hold.fifo")
+        let bdir: str = blobs_dir(cache_dir)
+
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(active_dir)?
+        std.sys.Fs.make_dir_all(pids_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+        dl_test_make_fifo(hold_fifo)?
+
+        let sha1: str = marrow.core.sha256_str("#!/bin/sh\necho one\n")
+        let sha2: str = marrow.core.sha256_str("#!/bin/sh\necho two\n")
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "one", asset: "one.bin", sha: sha1, mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "two", asset: "two.bin", sha: sha2, mirrors_line: "" })?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "sigint-lock"
+
+[registries]
+default = "packages"
+
+[packages]
+one = "1.0.0"
+two = "1.0.0"
+""")?
+        let orig_lock: str = "version = 1\ntarget = \"darwin-arm64\"\n"
+        let lock_path: str = std.path.join(root, "marrow.lock")
+        std.sys.write_text(lock_path, orig_lock)?
+
+        // 1. Spawn failure (missing curl executable) leaves existing lock unchanged and no ready env.
+        provide { std.sys.Env.Test, FakeCurlBatchRunner("/nonexistent/marrow-missing-curl") } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let spawn_err: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert spawn_err.is_err()
+            assert std.sys.Fs.read_text(lock_path)? == orig_lock
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            let st1: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert !st1.env_ready
+        }
+
+        // 2. SIGINT during active parallel download aborts & reaps children, cleans temps, keeps existing lock unchanged.
+        let fake_curl: str = tmp.join("fake-curl-int.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="$state_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+name="$${asset%.bin}"
+exec 3<>"$$STATE/hold.fifo"
+printf 'partial' > "$$dest"
+printf '%s\n' "$$$$" > "$$STATE/pids/$$name"
+: > "$$STATE/active/$$name"
+read -t 10 _ <&3 || true
+"""
+        write_executable_file(fake_curl, script)?
+
+        let injected_flag: str = std.path.join(state_dir, "injected-int")
+        provide {
+            std.sys.Env.Test,
+            std.sys.Signals.Test,
+            InjectSignalWhenActive(active_dir, injected_flag, 2u64, std.sys.Signal.Int),
+            FakeCurlBatchRunner(fake_curl),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let int_res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert int_res.is_err()
+            if int_res is .Err(e) {
+                assert e.message().contains("SIGINT")
+            }
+            assert std.sys.Signals.Test.open_count() == 0u64
+            assert std.sys.Fs.read_text(lock_path)? == orig_lock
+            assert dl_test_count_owned_temps(bdir) == 0u64
+
+            let pid_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(pids_dir)?
+            assert pid_entries.len() == 2u64
+            for i in 0u64..pid_entries.len() {
+                let pval: u64 = dl_test_parse_u64(std.sys.Fs.read_text(std.path.join(pids_dir, pid_entries[i].name))?)
+                assert dl_test_pid_is_dead(pval)
+            }
+            let st2: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert !st2.env_ready
+        }
+    }
+}
+
+test "parallel_batch_mixed_store_hit_blob_hit_prebuilt_and_source_build" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-par-mixed-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let calls_dir: str = tmp.join("calls")?
+        let bdir: str = blobs_dir(cache_dir)
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(calls_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+
+        let body_hit: str = "#!/bin/sh\necho hit\n"
+        let sha_hit: str = marrow.core.sha256_str(body_hit)
+        let body_blob: str = "#!/bin/sh\necho blob\n"
+        let sha_blob: str = marrow.core.sha256_str(body_blob)
+        let body_dl1: str = "#!/bin/sh\necho dl1\n"
+        let sha_dl1: str = marrow.core.sha256_str(body_dl1)
+        let body_dl2: str = "#!/bin/sh\necho dl2\n"
+        let sha_dl2: str = marrow.core.sha256_str(body_dl2)
+
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "p-hit", asset: "p-hit.bin", sha: sha_hit.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "p-blob", asset: "p-blob.bin", sha: sha_blob.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "p-dl1", asset: "p-dl1.bin", sha: sha_dl1, mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "p-dl2", asset: "p-dl2.bin", sha: sha_dl2, mirrors_line: "" })?
+        std.sys.write_text(std.path.join(reg_dir, "p-src.toml"), """
+name = "p-src"
+version = "1.0.0"
+tag = "v1.0.0"
+description = "Source build fixture"
+repo = "marrow-test/p-src"
+source_kind = "github-release"
+attestation = "none"
+bins = ["p-src"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "p-src.bin"
+
+[source_build]
+kind = "shell"
+cmd = "printf '#!/bin/sh\\necho src\\n' > p-src && chmod +x p-src"
+""")?
+
+        // Pre-populate store dir for p-hit and cached blob for p-blob.
+        let hit_skey: str = marrow.core.store_key("p-hit", "1.0.0", "darwin-arm64", sha_hit)
+        let hit_dir: str = std.path.join(store_packages_dir(cache_dir), "p-hit-1.0.0-darwin-arm64-$hit_skey")
+        std.sys.Fs.make_dir_all(hit_dir)?
+        write_executable_file(std.path.join(hit_dir, "p-hit"), body_hit)?
+        std.sys.write_text(blob_path(cache_dir, sha_blob), body_blob)?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "mixed-demo"
+
+[registries]
+default = "packages"
+
+[packages]
+"p-hit" = "1.0.0"
+"p-blob" = "1.0.0"
+"p-dl1" = "1.0.0"
+"p-dl2" = "1.0.0"
+"p-src" = { version = "1.0.0", from_source = true }
+""")?
+
+        let fake_curl: str = tmp.join("fake-curl-mixed.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+CALLS="$calls_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+name="$${asset%.bin}"
+: > "$$CALLS/$$name"
+if [[ "$$name" == "p-dl1" ]]; then
+  printf '#!/bin/sh\necho dl1\n' > "$$dest"
+elif [[ "$$name" == "p-dl2" ]]; then
+  printf '#!/bin/sh\necho dl2\n' > "$$dest"
+else
+  exit 22
+fi
+"""
+        write_executable_file(fake_curl, script)?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep.total_packages == 5u64
+            assert rep.downloaded == 2u64
+            assert rep.cache_hits == 2u64
+            assert rep.source_built == 1u64
+            assert rep.linked_bins == 5u64
+
+            let calls: Vec<std.sys.DirEntry> = std.sys.Fs.list(calls_dir)?
+            assert calls.len() == 2u64
+            assert std.sys.Fs.exists(std.path.join(calls_dir, "p-dl1"))?
+            assert std.sys.Fs.exists(std.path.join(calls_dir, "p-dl2"))?
+            assert dl_test_count_owned_temps(bdir) == 0u64
+        }
+    }
+}
+
+test "parallel_and_single_reject_symlink_nonregular_and_preserve_collisions" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dl-sec-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let bdir: str = blobs_dir(cache_dir)
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+
+        // 1. Exclusive private 0700 stage dir: unique pid+nonce, outside `.tmp-*` so `cache_gc` leaves it live.
+        let stage1: str = create_exclusive_download_dir(bdir)?
+        let stage2: str = create_exclusive_download_dir(bdir)?
+        assert stage1 != stage2
+        let st1: std.sys.Stat = std.sys.Fs.lstat(stage1)?
+        assert st1.kind == std.sys.FileKind.Dir
+        assert (st1.mode & 511u16) == 448u16
+        assert !std.path.file_name(stage1)?.starts_with(".tmp-")
+        assert std.path.file_name(stage1)?.starts_with(".marrow-dl.blood-tmp-")
+
+        let gc_target: str = std.path.join(bdir, ".tmp-stale-gc-victim")
+        std.sys.write_text(gc_target, "stale")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            let gc_rep: CacheGcReport = cache_gc()
+            assert gc_rep.removed_temps == 1u64
+        }
+        assert !std.sys.Fs.exists(gc_target)?
+        assert std.sys.Fs.exists(stage1)?
+        assert std.sys.Fs.exists(stage2)?
+        cleanup_exclusive_download_dir(stage1)
+        cleanup_exclusive_download_dir(stage2)
+        assert dl_test_count_owned_temps(bdir) == 0u64
+
+        // 2. Pre-existing regular file and dangling symlink at `task.tmp_file` are refused BEFORE
+        //    spawning curl and NEVER deleted by either batch or single-item download paths.
+        let body_a: str = "#!/bin/sh\necho tool-a-valid\n"
+        let sha_a: str = marrow.core.sha256_str(body_a)
+        let body_b: str = "#!/bin/sh\necho tool-b-valid\n"
+        let sha_b: str = marrow.core.sha256_str(body_b)
+
+        let existing_file: str = tmp.join("preexisting-file")?
+        std.sys.write_text(existing_file, "must-remain-untouched")?
+        let dangling_link: str = tmp.join("preexisting-dangling-link")?
+        std.sys.Fs.symlink(tmp.join("does-not-exist-target")?, dangling_link)?
+
+        let u_a: Vec<str> = Vec.new<str>()
+        u_a.push("https://example.invalid/a.bin")
+        let u_b: Vec<str> = Vec.new<str>()
+        u_b.push("https://example.invalid/b.bin")
+        let pre_tasks: Vec<BlobDownloadTask> = Vec.new<BlobDownloadTask>()
+        pre_tasks.push(BlobDownloadTask {
+            pkg_name: "a",
+            expected_sha256: sha_a.clone(),
+            expected_lower: sha_a.clone(),
+            dest_blob: blob_path(cache_dir, sha_a),
+            tmp_file: existing_file.clone(),
+            urls: u_a.clone(),
+        })
+        pre_tasks.push(BlobDownloadTask {
+            pkg_name: "b",
+            expected_sha256: sha_b.clone(),
+            expected_lower: sha_b.clone(),
+            dest_blob: blob_path(cache_dir, sha_b),
+            tmp_file: dangling_link.clone(),
+            urls: move u_b,
+        })
+        let batch_refuse: Result<(), StoreError> = try {
+            run_live_blob_download_batch_with_program("/nonexistent/must-not-run", pre_tasks, .None, 4u64)?
+        }
+        assert batch_refuse.is_err()
+        assert std.sys.Fs.read_text(existing_file)? == "must-remain-untouched"
+        assert std.sys.Fs.lstat(dangling_link)?.kind == std.sys.FileKind.Symlink
+
+        provide { CommandRunner.Noop } {
+            let single_task_file: BlobDownloadTask = BlobDownloadTask {
+                pkg_name: "a",
+                expected_sha256: sha_a.clone(),
+                expected_lower: sha_a.clone(),
+                dest_blob: blob_path(cache_dir, sha_a),
+                tmp_file: existing_file.clone(),
+                urls: u_a.clone(),
+            }
+            let r_single_file: Result<(), StoreError> = try {
+                download_single_blob_task(single_task_file, .None)?
+            }
+            assert r_single_file.is_err()
+            assert std.sys.Fs.read_text(existing_file)? == "must-remain-untouched"
+
+            let single_task_link: BlobDownloadTask = BlobDownloadTask {
+                pkg_name: "a",
+                expected_sha256: sha_a.clone(),
+                expected_lower: sha_a.clone(),
+                dest_blob: blob_path(cache_dir, sha_a),
+                tmp_file: dangling_link.clone(),
+                urls: move u_a,
+            }
+            let r_single_link: Result<(), StoreError> = try {
+                download_single_blob_task(single_task_link, .None)?
+            }
+            assert r_single_link.is_err()
+            assert std.sys.Fs.lstat(dangling_link)?.kind == std.sys.FileKind.Symlink
+        }
+
+        // 3. Symlink curl output pointing to a file with matching SHA-256 MUST be rejected without
+        //    following or publishing, preserving the target file and cleaning owned stage dirs.
+        let target_a: str = tmp.join("symlink-target-a")?
+        std.sys.write_text(target_a, body_a)?
+
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "sym-a", asset: "sym-a.bin", sha: sha_a.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "sym-b", asset: "sym-b.bin", sha: sha_b.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "dir-c", asset: "dir-c.bin", sha: sha_a.clone(), mirrors_line: "" })?
+
+        let hostile_curl: str = tmp.join("hostile-curl.sh")?
+        let hostile_script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+TARGET_A="$target_a"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+case "$$asset" in
+  sym-a.bin)
+    ln -s "$$TARGET_A" "$$dest"
+    ;;
+  sym-b.bin)
+    printf '#!/bin/sh\necho tool-b-valid\n' > "$$dest"
+    ;;
+  dir-c.bin)
+    mkdir "$$dest"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+"""
+        write_executable_file(hostile_curl, hostile_script)?
+
+        // 3a. Parallel batch symlink output rejection
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "symlink-batch"
+
+[registries]
+default = "packages"
+
+[packages]
+"sym-a" = "1.0.0"
+"sym-b" = "1.0.0"
+""")?
+        let exact_old_sym: str = std.path.join(bdir, ".tmp-dl-${std.sys.Process.pid()}-0-${sha_a[0..16]}")
+        std.sys.write_text(exact_old_sym, "keep-old-collision-on-abort")?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(hostile_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let sym_batch_res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert sym_batch_res.is_err()
+            assert !std.sys.Fs.exists(blob_path(cache_dir, sha_a))?
+            assert std.sys.Fs.read_text(target_a)? == body_a
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.read_text(exact_old_sym)? == "keep-old-collision-on-abort"
+            assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+            assert !project_status(root, marrow.core.Target.DarwinArm64)?.env_ready
+        }
+
+        // 3b. Single-item serial symlink output rejection
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "symlink-single"
+
+[registries]
+default = "packages"
+
+[packages]
+"sym-a" = "1.0.0"
+""")?
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(hostile_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let sym_single_res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert sym_single_res.is_err()
+            assert !std.sys.Fs.exists(blob_path(cache_dir, sha_a))?
+            assert std.sys.Fs.read_text(target_a)? == body_a
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.read_text(exact_old_sym)? == "keep-old-collision-on-abort"
+        }
+
+        // 3c. Non-regular directory output rejection
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dir-output"
+
+[registries]
+default = "packages"
+
+[packages]
+"dir-c" = "1.0.0"
+""")?
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(hostile_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let dir_res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert dir_res.is_err()
+            assert !std.sys.Fs.exists(blob_path(cache_dir, sha_a))?
+            assert dl_test_count_owned_temps(bdir) == 0u64
+        }
+
+        // 4. Single-item cold sync success preserves exact legacy collision filename & leaves 0 stage dirs.
+        remove_file_if_exists(blob_path(cache_dir, sha_b))
+        let exact_old_single: str = std.path.join(bdir, ".tmp-dl-${std.sys.Process.pid()}-0-${sha_b[0..16]}")
+        std.sys.write_text(exact_old_single, "keep-old-single-collision")?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "single-collision"
+
+[registries]
+default = "packages"
+
+[packages]
+"sym-b" = "1.0.0"
+""")?
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(hostile_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let ok_single: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert ok_single.downloaded == 1u64
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert std.sys.Fs.read_text(exact_old_single)? == "keep-old-single-collision"
+        }
+    }
+}
