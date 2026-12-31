@@ -1,5 +1,9 @@
 namespace marrow.store
 
+priv fn rust_environment_tools() -> [str; 7] {
+    ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
+}
+
 /// Read-only preflight for commands using an already loaded project. Projects
 /// without an explicit Rust toolchain need no additional filesystem access.
 pub fn require_rust_environment(
@@ -32,7 +36,7 @@ pub fn require_rust_environment(
     // A ready stamp and a valid sysroot alone do not put the tools on PATH.
     let bin = env_bin_dir(store_root, env_key)
     rust_require_dir(bin)?
-    for tool in ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"] {
+    for tool in rust_environment_tools() {
         let link = std.path.join(bin, tool)
         let dest = try {
             std.sys.Fs.read_link(link)?

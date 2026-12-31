@@ -58,9 +58,9 @@ test "rust_activation_rechecks_input_sysroot_and_links_even_with_a_warm_snapshot
             assert_rust_activation_refused(root, "missing Rust sysroot")?
             make_rust_layout(dest, dist.host_triple)?
             std.sys.write_text("$dest/.marrow-complete", "$id\n")?
-            for entry in std.sys.Fs.list("$dest/bin")? {
-                std.sys.Fs.symlink("$dest/bin/${entry.name}", "${env.bin_dir}/${entry.name}")?
-            }
+            assert_rust_activation_refused(root, "bin/cargo")?
+            let synced = sync_project_offline(root, target)?
+            assert synced.env_dir == env.env_dir
             let snapshot = std.sys.Fs.read_text("${env.env_dir}/env.sh")?
             assert activate_env_synced_only(root, "sh", target)? == snapshot
             assert activate_env(root, "sh", target)? == snapshot
@@ -92,8 +92,8 @@ test "rust_activation_rechecks_input_sysroot_and_links_even_with_a_warm_snapshot
             assert_rust_activation_refused(root, "bin/cargo")?
             std.sys.Fs.symlink("$root/cargo", "${env.bin_dir}/cargo")?
             assert_rust_activation_refused(root, "reviewed Rust sysroot")?
-            std.sys.Fs.remove("${env.bin_dir}/cargo")?
-            std.sys.Fs.symlink("$dest/bin/cargo", "${env.bin_dir}/cargo")?
+            assert sync_project_offline(root, target)? == synced
+            assert std.sys.Fs.read_link("${env.bin_dir}/cargo")? == "$dest/bin/cargo"
             std.sys.write_text("${env.env_dir}/ready", "other project\n")?
             assert_rust_activation_refused(root, "not synced")?
         }

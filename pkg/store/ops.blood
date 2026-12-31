@@ -274,10 +274,12 @@ pub fn lock_project(
     target: marrow.core.Target,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let (_, manifest, _, existing_lock) = load_project_files(project_root)?
+    let rust = resolve_project_rust_lock(project_root, manifest, target)?
     let (lock, serialized) = resolve_project_lock(
         project_root,
         manifest,
         existing_lock,
+        move rust,
         target,
         LockOptions {
             offline,
@@ -302,10 +304,10 @@ priv fn resolve_project_lock(
     project_root: str,
     manifest: marrow.core.Manifest,
     existing_lock: Option<marrow.core.Lockfile>,
+    move rust: Option<marrow.core.RustLock>,
     target: marrow.core.Target,
     opts: LockOptions,
 ) -> (marrow.core.Lockfile, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
-    let rust = resolve_project_rust_lock(project_root, manifest, target)?
     let store_root: str = resolve_store_root()
     let exe_path: str = CommandRunner.self_path()
     let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
@@ -807,9 +809,15 @@ priv fn sync_project_with_mode(
     let github_token: Option<str> = if offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
-    if resolve_project_rust_lock(project_root, manifest, target)? is .Some(pin) {
+    let rust = resolve_project_rust_lock(project_root, manifest, target)?
+    if rust is .Some(pin) {
         verify_rust_lock(maybe_lock, target, pin)?
-        fail StoreError.Core { detail: "sync for explicit Rust toolchains is not supported yet" }
+        if !offline {
+            fail StoreError.Core { detail: "online sync for explicit Rust toolchains is not supported yet; use `marrow sync --offline`" }
+        }
+        if !store_root.starts_with("/") {
+            fail StoreError.Core { detail: "explicit Rust toolchains require an absolute store path; set MARROW_HOME" }
+        }
     }
     if offline {
         for i in 0u64..manifest.packages.len() {
@@ -821,6 +829,11 @@ priv fn sync_project_with_mode(
         }
     }
 
+    // Use the same verified input for preparation and any package-only lock refresh.
+    let sysroot: Option<str> = match rust {
+        .Some(pin) => .Some(prepare_rust_sysroot_offline(store_root, pin.channel, pin.profile, target)?),
+        .None => .None,
+    }
     let need_write_lock: bool = false
     let (lock, final_lock_text) = match maybe_lock {
         .Some(existing) if marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source) => {
@@ -832,6 +845,7 @@ priv fn sync_project_with_mode(
                 project_root,
                 manifest,
                 other_lock,
+                move rust,
                 target,
                 LockOptions {
                     offline,
@@ -936,7 +950,7 @@ priv fn sync_project_with_mode(
     }
 
     let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
-    let mat: MaterializedEnv = materialize_env(store_root, ekey, project_root, manifest, lock, home_dir)?
+    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, sysroot)?
 
     SyncReport {
         env_key: mat.env_key,

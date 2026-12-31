@@ -132,12 +132,12 @@ test "rust_lock_sync_rejects_missing_stale_and_forged_pins_before_package_work" 
             }
 
             std.sys.write_text(file, RUST_INPUT)?
-            assert_rust_sync_refused(root, text, "not supported yet")?
+            assert_rust_sync_refused(root, text, "missing offline Rust directory")?
             std.sys.write_text("$root/marrow.toml", "${RUST_PROJECT}[packages]\nmissing = '1'\n")?
             for source in [false, true] {
                 let online: Result<SyncReport, StoreError> = try sync_project(root, source, .DarwinArm64)
                 let .Err(e) = online else { assert false; return }
-                assert e.message().contains("not supported yet")
+                assert e.message().contains("online sync for explicit Rust toolchains is not supported yet")
             }
             assert std.sys.Fs.read_text("$root/marrow.lock")? == text
             assert !std.sys.Fs.exists("$root/store")?

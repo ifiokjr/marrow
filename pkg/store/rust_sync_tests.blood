@@ -1,0 +1,109 @@
+namespace marrow.store
+
+priv fn assert_rust_sync_unpublished(root: str, expected: str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { std.sys.IoError } {
+    let result: Result<SyncReport, StoreError> = try sync_project_offline(root, .DarwinArm64)
+    let .Err(err) = result else { assert false; return }
+    assert err.message().contains(expected)
+    assert !std.sys.Fs.exists("$root/store/envs")?
+}
+
+test "rust_sync_offline_retries_after_cache_failures_and_reuses_only_reviewed_tools" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-retry-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let target = marrow.core.Target.DarwinArm64
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", target)?
+        let dest = "$store/rust-sysroots/${rust_sysroot_key(dist)}"
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT)?
+        provide { std.sys.Env.Test, RecordingOfflineRunner("$root/commands", "", "") } {
+            std.sys.Env.Test.set("MARROW_HOME", "relative-store")
+            let _ = lock_project(root, true, target)?
+            let text = std.sys.Fs.read_text("$root/marrow.lock")?
+            assert_rust_sync_unpublished(root, "absolute store path")?
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Fs.make_dir_all(blobs_dir(store))?
+            let hash = dist.components[0].xz_hash
+            assert_rust_sync_unpublished(root, hash)?
+            std.sys.write_text(blob_path(store, hash), "corrupt")?
+            assert_rust_sync_unpublished(root, "SHA-256 mismatch")?
+            assert !std.sys.Fs.exists(dest)?
+            std.sys.Fs.remove_tree("$store/blobs")?
+
+            make_rust_layout("$root/stage", dist.host_triple)?
+            write_executable_file("$root/stage/bin/extra", "unreviewed")?
+            assert publish_rust_sysroot("$root/stage", dest, dist)?
+            std.sys.Fs.rename("$dest/bin/rustdoc", "$root/saved")?
+            assert_rust_sync_unpublished(root, "rustdoc")?
+            std.sys.Fs.rename("$root/saved", "$dest/bin/rustdoc")?
+
+            let report = sync_project_offline(root, target)?
+            assert report.total_packages == 0u64 && report.downloaded == 0u64
+            assert report.cache_hits == 0u64 && report.source_built == 0u64
+            assert report.linked_bins == 7u64 && report.script_wrappers == 0u64
+            assert sync_project_offline(root, target)? == report
+            let bin = "${report.env_dir}/bin"
+            assert std.sys.Fs.list(bin)?.len() == 7u64
+            for tool in ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"] {
+                assert std.sys.Fs.read_link("$bin/$tool")? == "$dest/bin/$tool"
+            }
+            std.sys.Fs.remove("$bin/cargo-fmt")?
+            assert sync_project_offline(root, target)? == report
+            assert project_status(root, target)?.env_ready
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+            assert !std.sys.Fs.exists("$root/commands")?
+        }
+    }
+}
+
+test "rust_sync_offline_shares_name_claims_and_reports_with_packages_and_scripts" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-claims-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let target = marrow.core.Target.DarwinArm64
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", target)?
+        let id = rust_sysroot_key(dist)
+        let dest = "$store/rust-sysroots/$id"
+        make_rust_layout(dest, dist.host_triple)?
+        std.sys.write_text("$dest/.marrow-complete", "$id\n")?
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let original = lock_project(root, true, target)?
+            std.sys.write_text("$root/marrow.toml", "${RUST_PROJECT}[scripts]\nRuStC = 'false'\n")?
+            assert_rust_sync_unpublished(root, "case-colliding binary name 'RuStC'")?
+
+            let manifest = "${RUST_PROJECT}[packages]\nhelper = '1'\n[scripts]\nprobe = 'true'\n"
+            std.sys.write_text("$root/marrow.toml", manifest)?
+            let sha = marrow.core.sha256_str("fixture")
+            let pkg = "[package.helper]\nversion = '1'\nsha256 = '$sha'\nbins = ['cargo-clippy']\n"
+            let text = "${marrow.core.serialize_lockfile(original)}\n$pkg"
+            std.sys.write_text("$root/marrow.lock", text)?
+            let lock = marrow.core.parse_lockfile(text)?
+            let dir = pkg_store_dir(store, lock.packages[0])
+            std.sys.Fs.make_dir_all(dir)?
+            write_executable_file("$dir/cargo-clippy", "fixture")?
+            assert_rust_sync_unpublished(root, "duplicate binary name 'cargo-clippy'")?
+
+            std.sys.Fs.rename("$dir/cargo-clippy", "$dir/helper")?
+            std.sys.write_text("$root/marrow.lock", text.replace("['cargo-clippy']", "['helper']"))?
+            let report = sync_project_offline(root, target)?
+            assert report.total_packages == 1u64 && report.cache_hits == 1u64
+            assert report.linked_bins == 8u64 && report.script_wrappers == 1u64
+            assert std.sys.Fs.read_link("${report.env_dir}/bin/helper")? == "$dir/helper"
+            assert project_status(root, target)?.env_ready
+
+            // Removing the package refreshes the lock without changing the verified Rust pin.
+            std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+            let refreshed = sync_project_offline(root, target)?
+            assert refreshed.linked_bins == 7u64 && refreshed.total_packages == 0u64
+            assert marrow.core.parse_lockfile(std.sys.Fs.read_text("$root/marrow.lock")?)? == original
+            assert project_status(root, target)?.env_ready
+        }
+    }
+}
