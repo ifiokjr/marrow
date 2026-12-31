@@ -1,0 +1,60 @@
+namespace marrow.registry
+
+test "wasm_bindgen_cli_resolves_pinned_native_tools" {
+    provide { std.sys.Host } {
+        let index: str = std.sys.Fs.read_text("packages/index.toml")?
+        assert index.contains("\"wasm-bindgen-cli\" = { version = \"0.2.129\", manifest = \"wasm-bindgen-cli.toml\" }")
+
+        let dirs: [str; 1] = ["packages"]
+        let r: Recipe = load_recipe(dirs, "wasm-bindgen-cli")?
+        assert r.name == "wasm-bindgen-cli"
+        assert r.version == "0.2.129"
+        assert r.tag == "0.2.129"
+        assert r.repo == "wasm-bindgen/wasm-bindgen"
+        assert r.source_kind == "github-release"
+        assert r.attestation == "checksum"
+        assert r.strip_components == 1u64
+        assert r.bins.len() == 2u64
+        assert r.bins[0] == "wasm-bindgen"
+        assert r.bins[1] == "wasm-bindgen-test-runner"
+        assert r.source_build.is_none()
+        assert r.assets.len() == 4u64
+        assert r.sha256.len() == 4u64
+
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let triples: [str; 4] = [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+        ]
+        let digests: [str; 4] = [
+            "81d4a23d56b3c3eb8187658329116d50e0b228a93b343825fb71f70179051cd1",
+            "7e028879a68ec53dae14048b55cc5215f6df75b17a9c1426fac8fa086d3202fd",
+            "82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e",
+            "2ed4351c35dd9440308bbb02767d47ea278efe851a52465300f3c94f5b6c2a87",
+        ]
+        let mirrors: Vec<str> = Vec.new<str>()
+        for i in 0u64..4u64 {
+            let res: ResolvedArtifact = resolve_artifact(r, targets[i], "0.2.129", mirrors.view_of(), false)?
+            let asset: str = "wasm-bindgen-0.2.129-${triples[i]}.tar.gz"
+            let url: str = "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.129/$asset"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.asset_name == asset
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == url
+            assert res.checksum_url == .Some("$url.sha256sum")
+            assert res.pinned_sha256 == .Some(digests[i].clone())
+        }
+
+        let unsupported: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r, marrow.core.Target.WindowsX86_64, "0.2.129", mirrors.view_of(), false,
+        )
+        assert unsupported.is_err()
+    }
+}
