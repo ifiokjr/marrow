@@ -102,7 +102,7 @@ Controls language-ecosystem binary exposure and integration inside the materiali
 | `[ecosystems.pnpm]` | `enabled: bool`, `expose_bins: bool` | When `enabled` and `expose_bins` are true, exposes `<project>/node_modules/.bin` and pnpm-managed bins inside the environment view. |
 | `[ecosystems.npm]` | `enabled: bool`, `expose_bins: bool` | Exposes `<project>/node_modules/.bin` for npm workspaces. |
 | `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
-| `[ecosystems.rust]` | `enabled: bool` | Configures Cargo/Rust environment integration (`CARGO_HOME` / workspace target ergonomics without overriding `mbx` if active). |
+| `[ecosystems.rust]` | `enabled: bool`, `toolchain: string` | Set `enabled = true` and `toolchain = "rust-toolchain.toml"` to select the project's locked Rust toolchain. |
 
 > **Note on the `rustup` catalog package:** `packages/rustup.toml` installs only the standalone `rustup` manager binary (the versioned `static.rust-lang.org` `rustup-init` binary materialized under the name `rustup`, so it runs in manager mode rather than installer mode). It does **not** include `cargo`/`rustc`/`rustfmt`/`clippy` proxy symlinks, Rust toolchains, target SDKs, automatic toolchain installation, or shell config changes. Linux targets pin the official `-gnu` binaries so `rustup`'s compile-time default host triple matches glibc Linux hosts (Alpine/musl hosts are not covered by this recipe). Unpinned version resolution fetches `rustup-init.sha256`, matches its `*./rustup-init` entry by distribution basename without downloading the binary at lock time, and fails visibly instead of falling back to download-and-hash if the upstream checksum is unavailable, invalid, or unmatched.
 
@@ -117,6 +117,16 @@ For `npm`, `marrow deps` executes the pinned `node` interpreter directly with th
 - `<pinned node> <pinned npm> ci --ignore-scripts --no-audit --no-fund` (requires `package-lock.json` or `npm-shrinkwrap.json`)
 - `<pinned pnpm> install --frozen-lockfile --ignore-scripts` (requires `pnpm-lock.yaml`)
 - `<pinned deno> install --frozen` (requires `deno.lock`, without granting scripts)
+
+#### Rust cache policy
+
+With an explicit Rust toolchain and a pinned `[packages]` entry such as `mbx = "2.7.1"`, Marrow routes `cargo` through the locked mbx binary. Cargo's registry and Git sources stay in each project's private `CARGO_HOME`. Compatible builds across projects can reuse compiled dependencies through mbx's local action cache, which defaults to the platform cache directory under `mbx/actions`.
+
+Configure the cache in [mbx's global configuration](https://github.com/jdx/mr-boxington/blob/v2.7.1/docs/configuration.md) or the host environment. Marrow rejects `MBX_CACHE_DIR`, every `MBX_REMOTE_*` key and the reserved `MBX_CONFIG_FILE` key in `[env]` for this combination only. With `mbx = "latest"`, no mbx package or no explicit Rust toolchain, the usual `[env]` rules apply.
+
+Cross-machine reuse requires a separately configured [trusted remote](https://github.com/jdx/mr-boxington/blob/v2.7.1/docs/remote-cache.md) with a shared URL and namespace. No remote is enabled by default. Local shells normally read only, so use trusted CI to populate it. Reuse depends on matching inputs including the toolchain, target, compiler flags and Cargo features.
+
+Activation never probes the remote. Marrow leaves inherited cache settings out of snapshots and passes them through to `exec`, `run` and `deps`. This check is not a sandbox. Project code can read inherited credentials and change its own environment. Only expose credentials to trusted code.
 
 #### `[env]`
 Flat map of `KEY = "value"` string pairs exported when the environment is active and restored/unset on exit when `isolation.restore = true`.
