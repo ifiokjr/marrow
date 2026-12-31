@@ -1331,3 +1331,392 @@ in
     assert um.env.len() == 1u64
     assert um.env[0].key == "UNCLOSED_OK" && um.env[0].value == "u-ok"
 }
+
+test "migrate_enter_shell_concat_and_optional_string_across_targets" {
+    let nix: str = r#"{ pkgs, lib, ... }: {
+  packages = with pkgs; [ jq ];
+  enterShell = ''
+    echo common-start
+    echo "''${COMMON_VAR:-ok}" "''$1"
+  '' # comment before plus
+  + /* darwin block */ lib.optionalString pkgs.stdenv.isDarwin ''
+    echo darwin-only
+    echo "''${MAC_VAR:-mac}"
+  '' + (pkgs.lib.optionalString (stdenv.isLinux) (''
+    echo linux-one
+  '' + "echo linux-two\r\necho linux-cr\recho linux-esc-\${LIN_VAR:-lin}\n"))
+  + ''
+    echo common-end
+  '';
+  env.AFTER_SHELL = "still-here";
+  scripts.after.exec = "echo after-ok";
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let darwin_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert darwin_res.unresolved.is_empty()
+    assert !darwin_res.manifest.contains("UNRESOLVED:")
+    // [packages] must not falsely claim target-specific package selection
+    let pkgs_start: u64 = darwin_res.manifest.find("[packages]")?
+    let pkgs_tail: str = darwin_res.manifest[pkgs_start..darwin_res.manifest.len()]
+    let next_sec: u64 = pkgs_tail.find_from("\n[", 1u64)?
+    assert !pkgs_tail[0..next_sec].contains("Target-specific selection")
+    // Hint block annotations and content for darwin-arm64
+    assert darwin_res.manifest.contains("# Hint: original devenv.nix enterShell block")
+    assert darwin_res.manifest.contains("# Target-specific selection for darwin-arm64 (cross-target reuse requires review):")
+    assert darwin_res.manifest.contains("# - stdenv.isDarwin: included")
+    assert darwin_res.manifest.contains("# - stdenv.isLinux: skipped")
+    assert !darwin_res.manifest.contains("# From ")
+    assert !darwin_res.manifest.contains("# Common ")
+    assert darwin_res.manifest.contains("#   echo common-start\n#   echo \"$${COMMON_VAR:-ok}\" \"$$1\"\n#   echo darwin-only\n#   echo \"$${MAC_VAR:-mac}\"\n#   echo common-end\n")
+    assert !darwin_res.manifest.contains("linux-one")
+    assert !darwin_res.manifest.contains("linux-two")
+    assert !darwin_res.manifest.contains("linux-cr")
+    assert !darwin_res.manifest.contains("''$")
+    let dm: Manifest = parse_manifest(darwin_res.manifest)?
+    assert dm.packages.len() == 1u64
+    assert dm.env.len() == 1u64 && dm.env[0].key == "AFTER_SHELL" && dm.env[0].value == "still-here"
+    assert dm.scripts.len() == 1u64 && dm.scripts[0].name == "after"
+
+    let linux_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.LinuxX86_64)
+    assert linux_res.unresolved.is_empty()
+    assert linux_res.manifest.contains("# Target-specific selection for linux-x86_64 (cross-target reuse requires review):")
+    assert linux_res.manifest.contains("# - stdenv.isDarwin: skipped")
+    assert linux_res.manifest.contains("# - stdenv.isLinux: included")
+    assert !linux_res.manifest.contains("# From ")
+    assert !linux_res.manifest.contains("# Common ")
+    assert linux_res.manifest.contains("#   echo common-start\n#   echo \"$${COMMON_VAR:-ok}\" \"$$1\"\n#   echo linux-one\n#   echo linux-two\n#   echo linux-cr\n#   echo linux-esc-$${LIN_VAR:-lin}\n#   echo common-end\n")
+    assert !linux_res.manifest.contains("darwin-only")
+    assert !linux_res.manifest.contains("MAC_VAR")
+    assert !linux_res.manifest.contains("\r")
+    let _ = parse_manifest(linux_res.manifest)?
+
+    let win_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.WindowsX86_64)
+    assert win_res.unresolved.is_empty()
+    assert win_res.manifest.contains("# - stdenv.isDarwin: skipped")
+    assert win_res.manifest.contains("# - stdenv.isLinux: skipped")
+    assert !win_res.manifest.contains("# From ")
+    assert !win_res.manifest.contains("# Common ")
+    assert win_res.manifest.contains("#   echo common-start\n#   echo \"$${COMMON_VAR:-ok}\" \"$$1\"\n#   echo common-end\n")
+    assert !win_res.manifest.contains("darwin-only")
+    assert !win_res.manifest.contains("linux-one")
+    let _ = parse_manifest(win_res.manifest)?
+}
+
+test "migrate_enter_shell_simple_empty_skipped_only_config_and_duplicate" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+
+    // Simple existing hint with escaped shell interpolation keeps plain comment header without target noise
+    let simple: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = ''\n  if [ -z \"''$${CI:-}\" ]; then\n    echo '''ready'''\n  fi\n'';",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert simple.unresolved.is_empty()
+    assert simple.manifest.contains("# Hint: original devenv.nix enterShell block")
+    assert simple.manifest.contains(r#"#   if [ -z "${CI:-}" ]; then"#)
+    assert simple.manifest.contains("#   echo ''ready''")
+    assert !simple.manifest.contains("Target-specific selection")
+    assert !simple.manifest.contains("Common (all targets)")
+    let _ = parse_manifest(simple.manifest)?
+
+    // Empty enterShell still emits hint header cleanly
+    let empty: MigrationResult = migrate_devenv_with_pins_for_target("enterShell = \"\";", pins.view_of(), Target.DarwinArm64)
+    assert empty.unresolved.is_empty()
+    assert empty.manifest.contains("# Hint: original devenv.nix enterShell block")
+    let _ = parse_manifest(empty.manifest)?
+
+    // Skipped-only conditional still annotates target and omits skipped body
+    let skipped: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = lib.optionalString pkgs.stdenv.isLinux '' echo linux-secret '';",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert skipped.unresolved.is_empty()
+    assert skipped.manifest.contains("# Hint: original devenv.nix enterShell block")
+    assert skipped.manifest.contains("# - stdenv.isLinux: skipped")
+    assert !skipped.manifest.contains("linux-secret")
+    let _ = parse_manifest(skipped.manifest)?
+
+    // config.enterShell and config = { enterShell = ...; } both work
+    let cfg_dot: MigrationResult = migrate_devenv_with_pins_for_target(
+        "config.enterShell = \"echo cfg-dot\";",
+        pins.view_of(),
+        Target.LinuxX86_64,
+    )
+    assert cfg_dot.unresolved.is_empty()
+    assert cfg_dot.manifest.contains("#   echo cfg-dot")
+    let _ = parse_manifest(cfg_dot.manifest)?
+
+    let cfg_blk: MigrationResult = migrate_devenv_with_pins_for_target(
+        "config = {\n  enterShell = \"echo cfg-blk\" + lib.optionalString stdenv.isLinux \" + lin\";\n};",
+        pins.view_of(),
+        Target.LinuxX86_64,
+    )
+    assert cfg_blk.unresolved.is_empty()
+    assert cfg_blk.manifest.contains("# - stdenv.isLinux: included\n#   echo cfg-blk + lin\n")
+    assert !cfg_blk.manifest.contains("# From ")
+    assert !cfg_blk.manifest.contains("#   + lin")
+    let _ = parse_manifest(cfg_blk.manifest)?
+
+    // Joined command preserves spaces and omits annotation headers inside the body
+    let cfg_blk_darwin: MigrationResult = migrate_devenv_with_pins_for_target(
+        "config = {\n  enterShell = \"echo cfg-blk\" + lib.optionalString stdenv.isLinux \" + lin\";\n};",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert cfg_blk_darwin.unresolved.is_empty()
+    assert cfg_blk_darwin.manifest.contains("# - stdenv.isLinux: skipped\n#   echo cfg-blk\n")
+    assert !cfg_blk_darwin.manifest.contains("+ lin")
+    let _ = parse_manifest(cfg_blk_darwin.manifest)?
+
+    // Duplicate top-level enterShell reports static line-numbered binding issue and clears partial hint
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    let dup: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo secret-first\";\nenterShell = \"echo secret-second\";\npackages = [ jq ];\n",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert dup.unresolved.len() == 1u64
+    assert dup.unresolved[0].raw == "enterShell-binding:2"
+    assert dup.resolved.len() == 1u64 && dup.resolved[0].name == "jq"
+    assert !dup.manifest.contains("# Hint:")
+    assert !dup.manifest.contains("secret-")
+    let _ = parse_manifest(dup.manifest)?
+}
+
+test "migrate_enter_shell_rejects_dynamic_predicates_and_syntax_without_leaking" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let cases: [str; 15] = [
+        "{\n  enterShell = ''\n    echo safe-lead\n  '' + secretFn '' secret-tail '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + lib.optionalString pkgs.stdenv.isDarwin secretVar;\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + lib.optionalString stdenv.isAarch64 '' secret-arch '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + lib.optionalString true '' secret-bool '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + lib.optionalString (!stdenv.isDarwin) '' secret-neg '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + lib.optionalString (stdenv.isDarwin && stdenv.isAarch64) '' secret-and '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + lib.optional stdenv.isDarwin '' secret-singular '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' $${pkgs.secretPkg}/bin '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + lib.optionalString pkgs.stdenv.isLinux '' $${pkgs.secretLinux}/bin '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' '' secret-noplus '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' ++ '' secret-listconcat '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + ;\n  packages = [ jq ];\n}",
+        "{\n  enterShell = ;\n  packages = [ jq ];\n}",
+        "{\n  enterShell = '' safe-lead '' + ( '' secret-unclosed '';\n  packages = [ jq ];\n}",
+        "{\n  enterShell = if stdenv.isDarwin then \"secret-if\" else \"secret-else\";\n  packages = [ jq ];\n}",
+    ]
+    let expected_raws: [str; 15] = [
+        "enterShell-expr:4",
+        "enterShell-expr:2",
+        "enterShell-predicate:2",
+        "enterShell-predicate:2",
+        "enterShell-predicate:2",
+        "enterShell-predicate:2",
+        "enterShell-expr:2",
+        "enterShell-interpolation:2",
+        "enterShell-interpolation:2",
+        "enterShell-trailing:2",
+        "enterShell-trailing:2",
+        "enterShell-syntax:2",
+        "enterShell-syntax:2",
+        "enterShell-syntax:2",
+        "enterShell-expr:2",
+    ]
+
+    for i in 0u64..15u64 {
+        let res: MigrationResult = migrate_devenv_with_pins_for_target(cases[i], pins.view_of(), Target.DarwinArm64)
+        assert res.unresolved.len() == 1u64
+        assert res.unresolved[0].kind == UnresolvedKind.UnsupportedBinding
+        assert res.unresolved[0].raw == expected_raws[i]
+        let msg: str = res.unresolved[0].message()
+        assert msg.contains("was not fully captured")
+        assert !msg.contains("secret")
+        assert !msg.contains("safe-lead")
+        assert res.manifest.contains("# WARNING: Incomplete migration; 1 unresolved item(s) require manual resolution.")
+        assert res.manifest.contains("# UNRESOLVED: ${expected_raws[i]} - ")
+        assert !res.manifest.contains("# Hint:")
+        assert !res.manifest.contains("secret")
+        assert !res.manifest.contains("safe-lead")
+        assert res.resolved.len() == 1u64 && res.resolved[0].name == "jq"
+        let _ = parse_manifest(res.manifest)?
+    }
+
+    // Extra closing paren and unterminated string and control byte
+    let extra_paren: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = '' safe-lead '');\npackages = [ jq ];\n",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert extra_paren.unresolved.len() == 1u64
+    assert extra_paren.unresolved[0].raw == "enterShell-trailing:1"
+    assert !extra_paren.manifest.contains("# Hint:")
+    assert extra_paren.resolved.len() == 1u64
+    let _ = parse_manifest(extra_paren.manifest)?
+
+    let unterm: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = '' safe-lead '' + '' secret-eof",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert unterm.unresolved.len() == 1u64
+    assert unterm.unresolved[0].raw == "enterShell-syntax:1"
+    assert !unterm.manifest.contains("# Hint:")
+    assert !unterm.manifest.contains("secret")
+    let _ = parse_manifest(unterm.manifest)?
+
+    let ctrl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctrl_buf.push_str("enterShell = \"a")
+    ctrl_buf.push_byte(7u8)
+    ctrl_buf.push_str("secret-ctrl\";\npackages = [ jq ];\n")
+    let ctrl_res: MigrationResult = migrate_devenv_with_pins_for_target(
+        ctrl_buf.to_str() ?? "",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert ctrl_res.unresolved.len() == 1u64
+    assert ctrl_res.unresolved[0].raw == "enterShell-expr:1"
+    assert !ctrl_res.manifest.contains("# Hint:")
+    assert !ctrl_res.manifest.contains("secret-ctrl")
+    assert ctrl_res.resolved.len() == 1u64
+    let _ = parse_manifest(ctrl_res.manifest)?
+
+    // Pure API without a target must not include conditional enterShell unconditionally
+    let no_target: MigrationResult = migrate_devenv_with_pins(
+        "enterShell = '' safe-lead '' + lib.optionalString pkgs.stdenv.isDarwin '' secret-notarget '';",
+        pins.view_of(),
+    )
+    assert no_target.unresolved.len() == 1u64
+    assert no_target.unresolved[0].raw == "enterShell-predicate:1"
+    assert !no_target.manifest.contains("# Hint:")
+    assert !no_target.manifest.contains("secret-notarget")
+    let _ = parse_manifest(no_target.manifest)?
+}
+
+test "migrate_enter_shell_ignores_comments_strings_nested_and_profile_decoys" {
+    let nix: str = r#"{ pkgs, ... }:
+let
+  enterShell = "decoy-let" + badLetExpr;
+in
+{
+  # enterShell = '' decoy-comment '' + lib.optionalString stdenv.isUnknown '' x '';
+  /* enterShell = '' decoy-block '' + secretBlock; */
+  env.NOTE = "enterShell = '' decoy-env '' + badEnv;";
+  scripts.s.exec = "echo 'enterShell = \"decoy-script\"'";
+  other.enterShell = "decoy-other" + badOther;
+  other = {
+    enterShell = "decoy-nested" + badNested;
+  };
+  profiles.ci.module.enterShell = "decoy-profile";
+  enterShell = ''
+    echo real-top-shell
+    echo 'packages = [ decoy-in-shell ]; env.DECOY = "1"; scripts.decoy.exec = "true";'
+  '' + lib.optionalString pkgs.stdenv.isDarwin ''
+    echo real-darwin-shell
+  '';
+  packages = with pkgs; [ jq ];
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert res.unresolved.len() == 1u64
+    assert res.unresolved[0].raw == "profiles-module-enterShell:14"
+    assert !res.manifest.contains("decoy-let")
+    assert !res.manifest.contains("decoy-comment")
+    assert !res.manifest.contains("decoy-block")
+    assert !res.manifest.contains("decoy-other")
+    assert !res.manifest.contains("decoy-nested")
+    assert !res.manifest.contains("decoy-profile")
+    let hint_start: u64 = res.manifest.find("# Hint:")?
+    let hint_sec: str = res.manifest[hint_start..res.manifest.len()]
+    assert !hint_sec.contains("decoy-env")
+    assert !hint_sec.contains("decoy-script")
+    assert hint_sec.contains("#   echo real-top-shell")
+    assert hint_sec.contains("#   echo real-darwin-shell")
+    assert res.resolved.len() == 1u64 && res.resolved[0].name == "jq"
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 1u64
+    assert m.env.len() == 1u64 && m.env[0].key == "NOTE" && m.env[0].value.contains("decoy-env")
+    assert m.scripts.len() == 1u64 && m.scripts[0].name == "s" && m.scripts[0].cmd.contains("decoy-script")
+    assert m.find_script("decoy") is .None
+}
+
+test "migrate_enter_shell_joins_concatenated_literals_before_line_splitting" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+
+    // Adjacent quoted literals preserve space and stay on one line
+    let adj: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo \" + \"hello\";",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert adj.unresolved.is_empty()
+    assert adj.manifest.contains("# Hint: original devenv.nix enterShell block (move setup steps into [scripts] or [env]):\n#   echo hello\n")
+    assert !adj.manifest.contains("#   echo\n")
+    let _ = parse_manifest(adj.manifest)?
+
+    // Adjacent literals with Nix comments around '+' and embedded newlines
+    let commented: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo \" /* c1 */ + # c2\n  \"a\" + \"  b\" + \"\\n\" + \"echo \" + \"second\";",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert commented.unresolved.is_empty()
+    assert commented.manifest.contains("#   echo a  b\n#   echo second\n")
+    let _ = parse_manifest(commented.manifest)?
+
+    // Embedded optionalString joins active branch inline and omits inactive branch without splitting
+    let embedded: str = "enterShell = \"echo \" + lib.optionalString pkgs.stdenv.isLinux \"linux \" + lib.optionalString pkgs.stdenv.isDarwin \"mac \" + \"done\";"
+    let emb_darwin: MigrationResult = migrate_devenv_with_pins_for_target(embedded, pins.view_of(), Target.DarwinArm64)
+    assert emb_darwin.unresolved.is_empty()
+    assert emb_darwin.manifest.contains("# Target-specific selection for darwin-arm64 (cross-target reuse requires review):\n# - stdenv.isDarwin: included\n# - stdenv.isLinux: skipped\n#   echo mac done\n")
+    assert !emb_darwin.manifest.contains("# From ")
+    assert !emb_darwin.manifest.contains("linux")
+    let _ = parse_manifest(emb_darwin.manifest)?
+
+    let emb_linux: MigrationResult = migrate_devenv_with_pins_for_target(embedded, pins.view_of(), Target.LinuxX86_64)
+    assert emb_linux.unresolved.is_empty()
+    assert emb_linux.manifest.contains("# Target-specific selection for linux-x86_64 (cross-target reuse requires review):\n# - stdenv.isDarwin: skipped\n# - stdenv.isLinux: included\n#   echo linux done\n")
+    assert !emb_linux.manifest.contains("# From ")
+    assert !emb_linux.manifest.contains("mac")
+    let _ = parse_manifest(emb_linux.manifest)?
+
+    // Inactive target between two joined fragments produces one seamless command line
+    let between: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo \" + lib.optionalString pkgs.stdenv.isLinux \"linux \" + \"hello\";",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert between.unresolved.is_empty()
+    assert between.manifest.contains("# - stdenv.isLinux: skipped\n#   echo hello\n")
+    assert !between.manifest.contains("#   echo\n")
+    let _ = parse_manifest(between.manifest)?
+
+    // Indented literals: trailing blank line preserves newline, same-line close joins inline
+    let ind_join: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = ''\n  echo '' + \"inline\\n\" + ''\n  line-one\n'' + ''\n  line-two\n'';",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert ind_join.unresolved.is_empty()
+    assert ind_join.manifest.contains("#   echo inline\n#   line-one\n#   line-two\n")
+    let _ = parse_manifest(ind_join.manifest)?
+
+    // Joined payload with TOML-like syntax and CR/LF remains comments only
+    let toml_safe: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo ok\\r\\n\" + \"[env]\\n\" + \"INJECTED = \\\"1\\\"\\r\" + \"echo end\";",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert toml_safe.unresolved.is_empty()
+    assert toml_safe.manifest.contains("#   echo ok\n#   [env]\n#   INJECTED = \"1\"\n#   echo end\n")
+    assert !toml_safe.manifest.contains("\r")
+    let tm: Manifest = parse_manifest(toml_safe.manifest)?
+    assert tm.env.is_empty()
+    assert tm.packages.is_empty()
+    assert tm.scripts.is_empty()
+}
