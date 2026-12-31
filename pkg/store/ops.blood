@@ -118,32 +118,147 @@ pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str,
     (manifest_text, move manifest, lock_text, .Some(move lock))
 }
 
-pub fn parse_checksum_file(text: str, asset_name: str) -> Option<str> {
-    let lines: Vec<str> = text.lines()
-    for i in 0u64..lines.len() {
-        let line: str = lines[i].trim()
-        if line.is_empty() || line.starts_with("#") {
-            continue
+priv fn is_absolute_url(s: str) -> bool {
+    is_https_url(s) || is_http_url(s)
+}
+
+priv fn safe_https_url(url: str) -> Option<str> {
+    let valid: Result<(str, bool), StoreError> = try {
+        validate_https_url(url)?
+    }
+    match valid {
+        .Ok((safe_url, _)) => .Some(safe_url),
+        .Err(_) => .None,
+    }
+}
+
+priv fn checksum_target_basename(asset_name: str) -> Option<str> {
+    let candidate: str = if is_https_url(asset_name) {
+        let .Some(safe_url) = safe_https_url(asset_name) else {
+            return .None
         }
-        // Single bare hash
-        if marrow.core.is_valid_sha256_hex(line) {
-            return .Some(std.text.ascii_lower_str(line))
-        }
-        // Format: "<sha256>  <filename>" or "<sha256> *<filename>" or "SHA256 (<filename>) = <sha256>"
-        if line.len() >= 65u64 {
-            let prefix: str = line[0..64].clone()
-            if marrow.core.is_valid_sha256_hex(prefix) {
-                let rest: str = line[64..line.len()].trim()
-                if rest.starts_with("*") {
-                    rest = rest[1..rest.len()].clone()
+        url_basename(safe_url)
+    } else if is_http_url(asset_name) {
+        return .None
+    } else {
+        asset_name.clone()
+    }
+    if !is_valid_bin_name(candidate) || candidate.trim() != candidate {
+        return .None
+    }
+    .Some(candidate)
+}
+
+priv fn checksum_entry_matches_basename(entry: str, target_name: str) -> bool {
+    if entry == target_name {
+        return true
+    }
+    entry.len() == target_name.len() + 2u64 && entry.starts_with("./") && entry.ends_with(target_name)
+}
+
+priv fn checksum_line_digest_for_basename(line: str, target_name: str) -> Option<str> {
+    let n: u64 = line.len()
+    // BSD format: "SHA256 (<filename>) = <64-hex>"
+    if line.starts_with("SHA256 (") && n > 76u64 {
+        let eq_pos: u64 = n - 68u64
+        if line.byte(eq_pos) == ')'
+            && line.byte(eq_pos + 1u64) == ' '
+            && line.byte(eq_pos + 2u64) == '='
+            && line.byte(eq_pos + 3u64) == ' '
+        {
+            let entry_len: u64 = eq_pos - 8u64
+            if entry_len == target_name.len() || entry_len == target_name.len() + 2u64 {
+                let entry: str = line[8..eq_pos].clone()
+                if checksum_entry_matches_basename(entry, target_name) {
+                    let digest: str = line[(eq_pos + 4u64)..n].clone()
+                    if marrow.core.is_valid_sha256_hex(digest) {
+                        return .Some(std.text.ascii_lower_str(digest))
+                    }
                 }
-                if rest == asset_name || rest.ends_with("/$asset_name") || rest.ends_with("\\$asset_name") {
-                    return .Some(std.text.ascii_lower_str(prefix))
+            }
+        }
+    }
+    // GNU format: "<64-hex><ws>[*]<filename>" (e.g. "hash  name", "hash *./rustup-init")
+    if n > 64u64 {
+        let sep: u8 = line.byte(64u64)
+        if sep == ' ' || sep == '\t' {
+            let pos: u64 = 64u64
+            while pos < n && (line.byte(pos) == ' ' || line.byte(pos) == '\t') {
+                pos += 1u64
+            }
+            if pos < n && line.byte(pos) == '*' {
+                pos += 1u64
+            }
+            let entry_len: u64 = n - pos
+            if entry_len == target_name.len() || entry_len == target_name.len() + 2u64 {
+                let entry: str = line[pos..n].clone()
+                if checksum_entry_matches_basename(entry, target_name) {
+                    let prefix: str = line[0..64].clone()
+                    if marrow.core.is_valid_sha256_hex(prefix) {
+                        return .Some(std.text.ascii_lower_str(prefix))
+                    }
                 }
             }
         }
     }
     .None
+}
+
+priv fn parse_checksum_for_basename(text: str, target_name: str) -> Option<str> {
+    let lines: Vec<str> = text.lines()
+    let non_comment_lines: u64 = 0u64
+    let bare_count: u64 = 0u64
+    let bare_hash: Option<str> = .None
+    let matched: Option<str> = .None
+
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        non_comment_lines += 1u64
+        if marrow.core.is_valid_sha256_hex(line) {
+            bare_count += 1u64
+            bare_hash = .Some(std.text.ascii_lower_str(line))
+            continue
+        }
+        if checksum_line_digest_for_basename(line, target_name) is .Some(digest) {
+            match matched {
+                .Some(prev) => {
+                    if prev != digest {
+                        return .None
+                    }
+                },
+                .None => {
+                    matched = .Some(digest)
+                },
+            }
+        }
+    }
+
+    match matched {
+        .Some(hex) => {
+            if bare_count > 0u64 {
+                .None
+            } else {
+                .Some(hex)
+            }
+        },
+        .None => {
+            if non_comment_lines == 1u64 && bare_count == 1u64 {
+                bare_hash
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+pub fn parse_checksum_file(text: str, asset_name: str) -> Option<str> {
+    let .Some(target_name) = checksum_target_basename(asset_name) else {
+        return .None
+    }
+    parse_checksum_for_basename(text, target_name)
 }
 
 @derive(Copy, Eq, Show)
@@ -360,6 +475,27 @@ priv fn resolve_package_sha256(
     }
     // Try checksum_asset first if available
     if resolved.checksum_url is .Some(cs_url) {
+        if is_absolute_url(resolved.asset_name) {
+            let safe_cs_url: str = safe_https_url(cs_url) ?? "<invalid-url>"
+            let .Some(target_name) = checksum_target_basename(resolved.asset_name) else {
+                fail StoreError.Core {
+                    detail: "cannot match upstream checksum for '$pkg_name' from '$safe_cs_url': invalid distribution asset URL",
+                }
+            }
+            let txt: str = try {
+                fetch_text(cs_url, github_token)?
+            } catch {
+                e => fail StoreError.Core {
+                    detail: "failed to fetch upstream checksum for '$pkg_name': ${e.message()}",
+                },
+            }
+            if parse_checksum_for_basename(txt, target_name) is .Some(hex) {
+                return hex
+            }
+            fail StoreError.Core {
+                detail: "upstream checksum file '$safe_cs_url' had no unique valid SHA-256 entry for '$pkg_name' ('$target_name')",
+            }
+        }
         let cs_text: Option<str> = try {
             .Some(fetch_text(cs_url, github_token)?)
         } catch {

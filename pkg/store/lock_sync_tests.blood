@@ -687,3 +687,531 @@ ripgrep = "16.0.0"
         }
     }
 }
+
+priv fn curl_arg_after(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0u64..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+// Offline deterministic curl fake that serves only the configured checksum URL and fails loudly
+// if any artifact download (`-o <dest>`) is attempted during lock.
+layer ChecksumOnlyCurlRunner(
+    expected_cs_url: str,
+    cs_exit_code: u8,
+    cs_body: str,
+    allow_artifact_fallback: bool,
+    fallback_payload: str,
+): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        if program != "curl" {
+            fail StoreError.CommandFailed {
+                program: program.clone(),
+                code: 97u8,
+                stderr: "unexpected command: $program",
+            }
+        }
+        let req_url: str = curl_arg_after(args, "--url") ?? ""
+        if curl_arg_after(args, "-o") is .Some(dest) {
+            if !allow_artifact_fallback {
+                fail StoreError.CommandFailed {
+                    program: "curl",
+                    code: 99u8,
+                    stderr: "unexpected artifact download at lock: $req_url",
+                }
+            }
+            try {
+                std.sys.write_text(dest, fallback_payload)?
+            } catch {
+                e => fail io_err(e),
+            }
+            return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        if req_url != expected_cs_url {
+            fail StoreError.CommandFailed {
+                program: "curl",
+                code: 98u8,
+                stderr: "unexpected checksum URL: $req_url",
+            }
+        }
+        RunnerOutput { exit_code: cs_exit_code, stdout: cs_body.clone(), stderr: "simulated curl error" }
+    }
+
+    fn run_capture_stdin(program: str, args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        // GitHub-hosted checksum URLs may supply auth via stdin; official-dist URLs must not.
+        if program != "curl" {
+            fail StoreError.CommandFailed {
+                program: program.clone(),
+                code: 97u8,
+                stderr: "unexpected command with stdin: $program",
+            }
+        }
+        let req_url: str = curl_arg_after(args, "--url") ?? ""
+        if curl_arg_after(args, "-o") is .Some(dest) {
+            if !allow_artifact_fallback {
+                fail StoreError.CommandFailed {
+                    program: "curl",
+                    code: 99u8,
+                    stderr: "unexpected artifact download at lock: $req_url",
+                }
+            }
+            try {
+                std.sys.write_text(dest, fallback_payload)?
+            } catch {
+                e => fail io_err(e),
+            }
+            return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        if req_url != expected_cs_url {
+            fail StoreError.CommandFailed {
+                program: "curl",
+                code: 98u8,
+                stderr: "unexpected checksum URL with stdin: $req_url",
+            }
+        }
+        RunnerOutput { exit_code: cs_exit_code, stdout: cs_body.clone(), stderr: "simulated curl error" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        81u32
+    }
+}
+
+test "official_dist_unpinned_lock_matches_checksum_without_downloading_artifact" {
+    provide { std.sys.Host } {
+        let rustup_recipe: str = std.sys.Fs.read_text("packages/rustup.toml")?
+        let node24_recipe: str = std.sys.Fs.read_text("packages/nodejs_24.toml")?
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dist-cs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.write_text(std.path.join(reg_dir, "rustup.toml"), rustup_recipe)?
+        std.sys.write_text(std.path.join(reg_dir, "nodejs_24.toml"), node24_recipe)?
+
+        // 1. Non-default rustup version (1.28.2 != pinned 1.29.4): matches *./rustup-init with ZERO artifact download
+        let rustup_1282_sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let rustup_cs_url: str = "https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init.sha256"
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dist-rustup"
+
+[registries]
+default = "packages"
+
+[packages]
+rustup = "1.28.2"
+""")?
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(rustup_cs_url, 0u8, "$rustup_1282_sha *./rustup-init\n", false, ""),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let locked: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert locked.packages.len() == 1u64
+            assert locked.packages[0].name == "rustup"
+            assert locked.packages[0].version == "1.28.2"
+            assert locked.packages[0].url == "https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init"
+            assert locked.packages[0].sha256 == rustup_1282_sha
+            // Lock must not have downloaded any blob
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 2. Re-locking and syncing cached store path do ZERO network work (CommandRunner.Noop)
+        let locked_disk_text: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+        let locked_disk: marrow.core.Lockfile = try {
+            marrow.core.parse_lockfile(locked_disk_text)?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+        let rustup_store: str = pkg_store_dir(cache_dir, locked_disk.packages[0].clone())
+        std.sys.Fs.make_dir_all(rustup_store)?
+        write_executable_file(std.path.join(rustup_store, "rustup"), "#!/bin/sh\necho fake-rustup\n")?
+
+        provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let relocked: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert relocked.packages[0].sha256 == rustup_1282_sha
+
+            let rep: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep.total_packages == 1u64
+            assert rep.cache_hits == 1u64
+            assert rep.downloaded == 0u64
+        }
+
+        // 3. Non-default nodejs_24 version (24.20.0 != pinned 24.24.0): matches multi-file SHASUMS256.txt with ZERO artifact download
+        remove_file_if_exists(std.path.join(root, "marrow.lock"))
+        let node_arm_sha: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let node_linux_sha: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let node_cs_url: str = "https://nodejs.org/dist/v24.20.0/SHASUMS256.txt"
+        let node_sums: str = """
+$node_arm_sha  node-v24.20.0-darwin-arm64.tar.gz
+1111111111111111111111111111111111111111111111111111111111111111  node-v24.20.0-darwin-x64.tar.gz
+$node_linux_sha  node-v24.20.0-linux-arm64.tar.gz
+2222222222222222222222222222222222222222222222222222222222222222  win-x64/node.exe
+"""
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dist-node"
+
+[registries]
+default = "packages"
+
+[packages]
+nodejs_24 = "24.20.0"
+""")?
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(node_cs_url, 0u8, node_sums, false, ""),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let locked_mac: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert locked_mac.packages.len() == 1u64
+            assert locked_mac.packages[0].version == "24.20.0"
+            assert locked_mac.packages[0].sha256 == node_arm_sha
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+
+            let locked_lin: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.LinuxArm64)?
+            assert locked_lin.packages[0].sha256 == node_linux_sha
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 4. Valid pinned recipes succeed with completely disabled network (CommandRunner.Noop) both offline and online
+        remove_file_if_exists(std.path.join(root, "marrow.lock"))
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dist-pinned"
+
+[registries]
+default = "packages"
+
+[packages]
+rustup = "1.29.4"
+nodejs_24 = "24.24.0"
+""")?
+        provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let pin_offline: marrow.core.Lockfile = lock_project(root, true, marrow.core.Target.DarwinArm64)?
+            assert pin_offline.find_package("rustup") is .Some(rp)
+                && rp.sha256 == "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8"
+            assert pin_offline.find_package("nodejs_24") is .Some(np)
+                && np.sha256 == "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+
+            remove_file_if_exists(std.path.join(root, "marrow.lock"))
+            let pin_online_noop: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert pin_online_noop.find_package("rustup") is .Some(rp2)
+                && rp2.sha256 == "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8"
+            assert pin_online_noop.find_package("nodejs_24") is .Some(np2)
+                && np2.sha256 == "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+        }
+
+        // 5. Offline lock on unpinned non-default version still fails cleanly with MissingChecksum
+        remove_file_if_exists(std.path.join(root, "marrow.lock"))
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dist-offline-unpinned"
+
+[registries]
+default = "packages"
+
+[packages]
+rustup = "1.28.2"
+""")?
+        provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let off_res: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, true, marrow.core.Target.DarwinArm64)
+            assert off_res == .Err(StoreError.MissingChecksum { pkg: "rustup" })
+            assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+        }
+    }
+}
+
+test "official_dist_checksum_failures_fail_visibly_without_artifact_download" {
+    provide { std.sys.Host } {
+        let rustup_recipe: str = std.sys.Fs.read_text("packages/rustup.toml")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dist-fail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.write_text(std.path.join(reg_dir, "rustup.toml"), rustup_recipe)?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dist-fail"
+
+[registries]
+default = "packages"
+
+[packages]
+rustup = "1.28.2"
+""")?
+
+        let cs_url: str = "https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init.sha256"
+        let lock_path: str = std.path.join(root, "marrow.lock")
+
+        // 1. Unavailable checksum (curl exit 22 / HTTP 404): fails visibly, never downloads artifact
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(cs_url, 22u8, "", false, ""),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let r1: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, marrow.core.Target.DarwinArm64)
+            assert r1.is_err()
+            if r1 is .Err(e) {
+                let msg: str = e.message()
+                assert msg.contains("failed to fetch upstream checksum for 'rustup'")
+                assert msg.contains("exit 22")
+                assert !msg.contains("unexpected artifact download")
+            }
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 2. Invalid/malformed checksum content: fails visibly, never downloads artifact
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(cs_url, 0u8, "not-a-valid-sha256 *./rustup-init\n", false, ""),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let r2: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, marrow.core.Target.DarwinArm64)
+            assert r2.is_err()
+            if r2 is .Err(e) {
+                let msg: str = e.message()
+                assert msg.contains("no unique valid SHA-256 entry for 'rustup' ('rustup-init')")
+                assert !msg.contains("unexpected artifact download")
+            }
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 3. Unmatched / wrong-path entry: fails visibly, never downloads artifact
+        let wrong_path_body: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  x86_64-unknown-linux-gnu/rustup-init\n"
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(cs_url, 0u8, wrong_path_body, false, ""),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let r3: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, marrow.core.Target.DarwinArm64)
+            assert r3.is_err()
+            if r3 is .Err(e) {
+                let msg: str = e.message()
+                assert msg.contains("no unique valid SHA-256 entry for 'rustup' ('rustup-init')")
+                assert !msg.contains("unexpected artifact download")
+            }
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 4. Ambiguous conflicting checksum entries: fails visibly, never downloads artifact
+        let conflict_body: str = """
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  rustup-init
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *./rustup-init
+"""
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(cs_url, 0u8, conflict_body, false, ""),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let r4: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, marrow.core.Target.DarwinArm64)
+            assert r4.is_err()
+            if r4 is .Err(e) {
+                let msg: str = e.message()
+                assert msg.contains("no unique valid SHA-256 entry for 'rustup' ('rustup-init')")
+                assert !msg.contains("unexpected artifact download")
+            }
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 5. Redacts signed query / userinfo in checksum failure diagnostics
+        let secret_q: str = "SUPER_SECRET_CS_TOKEN"
+        let signed_cs_url: str = "https://dist.example/v2.0.0/SHASUMS256.txt?token=$secret_q#frag"
+        std.sys.write_text(std.path.join(reg_dir, "signed-dist.toml"), """
+name = "signed-dist"
+version = "1.0.0"
+tag = "1.0.0"
+repo = "org/signed-dist"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "https://dist.example/v{version}/SHASUMS256.txt?token=$secret_q#frag"
+bins = ["signed-dist"]
+
+[assets]
+darwin-arm64 = "https://dist.example/v{version}/signed-dist.tar.gz?dl=1#v{version}"
+""")?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dist-signed-fail"
+
+[registries]
+default = "packages"
+
+[packages]
+signed-dist = "2.0.0"
+""")?
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(signed_cs_url, 0u8, "empty\n", false, ""),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let r5: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, marrow.core.Target.DarwinArm64)
+            assert r5.is_err()
+            if r5 is .Err(e) {
+                let msg: str = e.message()
+                assert !msg.contains(secret_q)
+                assert msg.contains("https://dist.example/v2.0.0/SHASUMS256.txt")
+                assert msg.contains("signed-dist.tar.gz")
+            }
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+    }
+}
+
+test "github_named_asset_checksum_and_no_checksum_recipes_preserved" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-preserve-cs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        // 1. GitHub named-asset recipe with checksum_asset matches without downloading artifact
+        let gh_sha: str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let gh_cs_url: str = "https://github.com/org/ghtool/releases/download/v2.0.0/SHA256SUMS"
+        std.sys.write_text(std.path.join(reg_dir, "ghtool.toml"), """
+name = "ghtool"
+version = "1.0.0"
+tag = "v1.0.0"
+repo = "org/ghtool"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "SHA256SUMS"
+bins = ["ghtool"]
+
+[assets]
+darwin-arm64 = "ghtool-{version}-darwin-arm64.tar.gz"
+""")?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "preserve-gh"
+
+[registries]
+default = "packages"
+
+[packages]
+ghtool = "2.0.0"
+""")?
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(
+                gh_cs_url,
+                0u8,
+                "$gh_sha  ghtool-2.0.0-darwin-arm64.tar.gz\n",
+                false,
+                "",
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let locked_gh: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert locked_gh.packages.len() == 1u64
+            assert locked_gh.packages[0].sha256 == gh_sha
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 2. GitHub named-asset recipe preserves fallback when upstream checksum file is missing (404)
+        remove_file_if_exists(std.path.join(root, "marrow.lock"))
+        let gh_payload: str = "fake-ghtool-2.0.0-tarball"
+        let gh_payload_sha: str = marrow.core.sha256_str(gh_payload)
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(gh_cs_url, 22u8, "", true, gh_payload),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let locked_fb: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert locked_fb.packages[0].sha256 == gh_payload_sha
+            assert std.sys.Fs.exists(blob_path(cache_dir, gh_payload_sha))?
+        }
+
+        // 3. Recipe without checksum_asset (even with absolute https URL) preserves download-and-hash
+        remove_file_if_exists(std.path.join(root, "marrow.lock"))
+        let nocsum_payload: str = "fake-raw-dist-binary"
+        let nocsum_sha: str = marrow.core.sha256_str(nocsum_payload)
+        std.sys.write_text(std.path.join(reg_dir, "nocsum.toml"), """
+name = "nocsum"
+version = "1.0.0"
+tag = "1.0.0"
+repo = "org/nocsum"
+source_kind = "official-dist"
+attestation = "none"
+checksum_asset = ""
+bins = ["nocsum"]
+
+[assets]
+darwin-arm64 = "https://dist.example/v{version}/nocsum-darwin-arm64"
+""")?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "preserve-nocsum"
+
+[registries]
+default = "packages"
+
+[packages]
+nocsum = "2.0.0"
+""")?
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner("", 0u8, "", true, nocsum_payload),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let locked_nc: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert locked_nc.packages[0].sha256 == nocsum_sha
+            assert std.sys.Fs.exists(blob_path(cache_dir, nocsum_sha))?
+        }
+    }
+}

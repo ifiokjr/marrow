@@ -68,6 +68,135 @@ test "archive_kind_and_checksum_file_parsing" {
     assert parse_checksum_file(sums, "missing.tar.gz") == .None
 }
 
+test "url_basename_and_checksum_file_exact_distribution_matching" {
+    // Query/fragment stripping in both orders, archive detection, and empty-path handling
+    assert url_basename("https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init") == "rustup-init"
+    assert url_basename("https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz?download=1#sha256") == "node-v24.24.0-darwin-arm64.tar.gz"
+    assert url_basename("https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz#frag?x=/evil/other.zip") == "node-v24.24.0-darwin-arm64.tar.gz"
+    assert url_basename("https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz?x=/evil/other.zip#frag") == "node-v24.24.0-darwin-arm64.tar.gz"
+    assert detect_archive_kind(url_basename("https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz#sha256")) == ArchiveKind.TarGz
+    assert url_basename("https://example.invalid") == ""
+    assert url_basename("https://example.invalid/") == ""
+    assert url_basename("https://example.invalid/archive/") == ""
+    assert url_basename("https://example.invalid/archive/?a=1#b") == ""
+    // Multi-byte UTF-8 spanning byte 7/8 must never panic in scheme detection
+    assert url_basename("aaaaaa\u{00e9}x.tar.gz") == "aaaaaa\u{00e9}x.tar.gz"
+    assert parse_checksum_file("217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8  aaaaaa\u{00e9}x.tar.gz\n", "aaaaaa\u{00e9}x.tar.gz")
+        == .Some("217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8")
+
+    let rustup_sha: str = "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8"
+    let rustup_upper: str = "217D1F3386B158FA54C14E234BF59B060ABFB955D511E2603E94ACE0467796F8"
+    let other_sha: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    let rustup_url: str = "https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init"
+
+    // GNU binary *./rustup-init, GNU text, *name, ./name, tab, CRLF, BSD, and single bare hash
+    assert parse_checksum_file("$rustup_sha *./rustup-init\n", rustup_url) == .Some(rustup_sha.clone())
+    assert parse_checksum_file("$rustup_upper *./rustup-init\r\n", "$rustup_url?download=1#frag") == .Some(rustup_sha.clone())
+    assert parse_checksum_file("$rustup_sha  rustup-init\n", "$rustup_url#frag?q=1") == .Some(rustup_sha.clone())
+    assert parse_checksum_file("$rustup_sha *rustup-init\n", rustup_url) == .Some(rustup_sha.clone())
+    assert parse_checksum_file("$rustup_sha  ./rustup-init\n", rustup_url) == .Some(rustup_sha.clone())
+    assert parse_checksum_file("$rustup_sha\trustup-init\n", rustup_url) == .Some(rustup_sha.clone())
+    assert parse_checksum_file("SHA256 (rustup-init) = $rustup_upper\n", rustup_url) == .Some(rustup_sha.clone())
+    assert parse_checksum_file("SHA256 (./rustup-init) = $rustup_sha\n", rustup_url) == .Some(rustup_sha.clone())
+    assert parse_checksum_file("# per-asset checksum\n$rustup_upper\n", rustup_url) == .Some(rustup_sha.clone())
+
+    // Node multi-file SHASUMS256.txt fixture
+    let node_arm64_sha: str = "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+    let node_x64_sha: str = "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272"
+    let node_linux_sha: str = "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"
+    let node_sums: str = """
+$node_arm64_sha  node-v24.20.0-darwin-arm64.tar.gz
+$node_x64_sha  node-v24.20.0-darwin-x64.tar.gz
+$other_sha  node-v24.20.0-darwin-arm64.tar.xz
+$node_linux_sha  node-v24.20.0-linux-arm64.tar.gz
+$other_sha  win-x64/node.exe
+$rustup_sha  win-arm64/node.exe
+"""
+    assert parse_checksum_file(
+        node_sums,
+        "https://nodejs.org/dist/v24.20.0/node-v24.20.0-darwin-arm64.tar.gz",
+    ) == .Some(node_arm64_sha)
+    assert parse_checksum_file(
+        node_sums,
+        "https://nodejs.org/dist/v24.20.0/node-v24.20.0-darwin-x64.tar.gz?download=1#sha",
+    ) == .Some(node_x64_sha)
+    assert parse_checksum_file(
+        node_sums,
+        "HTTPS://NODEJS.ORG:443/dist/v24.20.0/node-v24.20.0-linux-arm64.tar.gz#section?x=/fake",
+    ) == .Some(node_linux_sha)
+    // Subdirectory entries win-x64/node.exe and win-arm64/node.exe must NOT match bare basename node.exe
+    assert parse_checksum_file(node_sums, "https://nodejs.org/dist/v24.20.0/node.exe") == .None
+
+    // Reject wrong prefix, wrong suffix, wrong path, extra trailing tokens, and malformed delimiters
+    let bad_entries: [str; 16] = [
+        "$rustup_sha  pre-rustup-init\n",
+        "$rustup_sha  rustup-init.sha256\n",
+        "$rustup_sha  rustup-init.exe\n",
+        "$rustup_sha  x86_64-unknown-linux-gnu/rustup-init\n",
+        "$rustup_sha  ./x86_64-unknown-linux-gnu/rustup-init\n",
+        "$rustup_sha  /rustup-init\n",
+        "$rustup_sha  ../rustup-init\n",
+        "$rustup_sha  ././rustup-init\n",
+        "$rustup_sha  sub\\rustup-init\n",
+        "$rustup_sha  .\\rustup-init\n",
+        "$rustup_sha * rustup-init\n",
+        "$rustup_sha **rustup-init\n",
+        "$rustup_sha  rustup-init extra\n",
+        "${rustup_sha}rustup-init\n",
+        "${rustup_sha}*./rustup-init\n",
+        "${rustup_sha}a  rustup-init\n",
+    ]
+    for i in 0u64..bad_entries.len {
+        assert parse_checksum_file(bad_entries[i], rustup_url) == .None
+        assert parse_checksum_file(bad_entries[i], "rustup-init") == .None
+    }
+
+    // Reject invalid/empty/non-https asset names even against a single bare hash
+    let bad_assets: [str; 9] = [
+        "",
+        ".",
+        "..",
+        "other/rustup-init",
+        "http://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init",
+        "https://static.rust-lang.org",
+        "https://static.rust-lang.org/",
+        "https://static.rust-lang.org/rustup/archive/",
+        "https://static.rust-lang.org/rustup/archive/..",
+    ]
+    for i in 0u64..bad_assets.len {
+        assert parse_checksum_file("$rustup_sha\n", bad_assets[i]) == .None
+        assert parse_checksum_file("$rustup_sha *./rustup-init\n", bad_assets[i]) == .None
+    }
+
+    // Reject ambiguous conflicting matches and multi-line/mixed bare hashes
+    let conflicting_gnu: str = "$rustup_sha  rustup-init\n$other_sha *./rustup-init\n"
+    assert parse_checksum_file(conflicting_gnu, rustup_url) == .None
+
+    let conflicting_bsd: str = "$rustup_sha  rustup-init\nSHA256 (./rustup-init) = $other_sha\n"
+    assert parse_checksum_file(conflicting_bsd, rustup_url) == .None
+
+    let two_bare: str = "$rustup_sha\n$other_sha\n"
+    assert parse_checksum_file(two_bare, rustup_url) == .None
+
+    let mixed_bare_and_named: str = "$rustup_sha\n$other_sha  other.tar.gz\n"
+    assert parse_checksum_file(mixed_bare_and_named, rustup_url) == .None
+
+    let mixed_bare_and_matching: str = "$other_sha\n$rustup_sha  rustup-init\n"
+    assert parse_checksum_file(mixed_bare_and_matching, rustup_url) == .None
+
+    // Non-conflicting duplicate identical digest (case-insensitive) is accepted
+    let dup_same: str = "$rustup_upper  rustup-init\n$rustup_sha *./rustup-init\n"
+    assert parse_checksum_file(dup_same, rustup_url) == .Some(rustup_sha.clone())
+
+    // Combined multi-algorithm checksum file selects valid 64-hex SHA-256 and ignores MD5 / SHA-512
+    let multi_alg: str = """
+d41d8cd98f00b204e9800998ecf8427e  rustup-init
+$rustup_sha *./rustup-init
+cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e  rustup-init
+"""
+    assert parse_checksum_file(multi_alg, rustup_url) == .Some(rustup_sha)
+}
+
 test "materialize_env_symlinks_zero_prefix_scripts_and_warm_activation" {
     provide { std.sys.Host, CommandRunner.Noop } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-mat-")?
