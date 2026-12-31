@@ -282,14 +282,16 @@ User profile planning and switching never consult an implicit current project di
 
 `marrow profile switch [path]` activates an immutable package-only bin generation for already-installed pinned packages on the host target only:
 
-- Uses the same scoped recipe discovery as `profile plan`, performs no network requests, executes no recipes, and makes no shell/dotfile/service changes.
-- Fails before creating or changing `current` if any pinned package is absent from the store (reporting what is missing), if any declared binary name is unsafe or collides (exact or case-insensitive), if any declared binary is missing/dangling/escapes its store directory, or if `current` is a foreign or corrupt entry.
-- Stages immutable generations under `$XDG_STATE_HOME/marrow/profile/gen-<N>` (falling back to `$HOME/.local/state/marrow/profile/gen-<N>`; the selected base variable must be an absolute path) and atomically replaces the relative `current` symlink only after every declared binary passes validation.
-- Repeat `switch` calls on the same valid inputs are a no-op (no new generation is created and `current` is untouched).
+- Uses the same scoped recipe discovery as `profile plan`, performs no network requests, executes no recipes or target artifacts, and makes no shell/dotfile/service changes.
+- Fails before creating or changing `current` if any pinned package is absent from the store (reporting what is missing), if a package root in the store is a symlink (including a symlink to a sibling package) rather than a direct real directory, if any declared binary name is unsafe or collides (exact or case-insensitive), if any declared binary is missing, dangling, escapes its package directory, is not a regular file, or is not effectively executable for the current user, or if `current` is a foreign or corrupt entry. Valid internal symlinks that resolve to an effectively executable regular file inside the same package directory (such as `npm`) are retained.
+- Stages immutable generations under `$XDG_STATE_HOME/marrow/profile/gen-<N>` (falling back to `$HOME/.local/state/marrow/profile/gen-<N>`; the selected base variable must be an absolute path) using exclusive temporary staging paths (never wiping preexisting foreign paths) and atomically replaces the relative `current` symlink only after every declared binary passes validation.
+- Repeat `switch` calls on the same valid inputs are a no-op (no new generation is created and `current` is untouched) only when the active generation passes validation, has well-formed unique metadata headers, and its recorded bin list matches the planned binaries; malformed or mismatched metadata is rejected.
 
 `marrow profile rollback` restores the previous generation recorded in the active generation's immutable metadata without reading the current source manifest:
 
-- Validates that `current` is a managed symlink to a real `gen-<N>` directory (never following foreign links), revalidates the previous generation's `bin/` entries and canonical store targets, and atomically flips `current` back to `gen-<M>`.
+- Performs no network requests and never executes target artifacts.
+- Validates that `current` is a managed symlink to a real `gen-<N>` directory with well-formed unique metadata headers (never following foreign links), revalidates the previous generation's metadata, `bin/` entries, direct real store package roots (rejecting sibling package-root symlinks), canonical store targets inside each package directory, and effective executable permissions, leaving `current` unchanged on any validation failure.
+- Atomically flips `current` back to `gen-<M>` using an exclusive temporary symlink without wiping preexisting foreign staging paths.
 
 ### Planned (Not Yet Supported)
 

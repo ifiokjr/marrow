@@ -351,6 +351,59 @@ test "profile_plan_rejects_missing_version_target_and_sha" {
     }
 }
 
+priv layer ProfileTestRunner: marrow.store.CommandRunner needs { std.sys.Process } {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        let allowed_helper: bool = program == "/bin/test" || program == "/usr/bin/test"
+        if !allowed_helper || args.len() != 2u64 || args[0] != "-x" || !cwd.is_empty() {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 127u8,
+                stderr: "disallowed command in profile test runner",
+            }
+        }
+        let cmd: std.sys.Command = std.sys.command(program)
+        std.sys.arg(mut cmd, args[0])
+        std.sys.arg(mut cmd, args[1])
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail marrow.store.StoreError.Io { path: program.clone(), detail: e.kind.message() },
+        }
+        let code: u8 = match out.status {
+            .Code { code } => code,
+            _ => 1u8,
+        }
+        marrow.store.RunnerOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "disabled in profile test runner" }
+    }
+
+    fn run_inherit(program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "disabled in profile test runner" }
+    }
+
+    fn self_path() -> str {
+        "/usr/local/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+}
+
+priv fn set_path_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn write_mode_file(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+    set_path_mode(path, mode)?
+}
+
 priv fn host_recipe_toml(name: str, version: str, bins_toml: str, sha: str) -> str needs { std.sys.Env } {
     let t: str = marrow.core.Target.detect().as_str()
     """
@@ -408,7 +461,7 @@ test "profile_resolve_state_dir_precedence" {
 
 test "profile_switch_and_rollback_lifecycle" {
     provide { std.sys.Host } {
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-gen-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -528,7 +581,7 @@ test "profile_switch_and_rollback_lifecycle" {
 
 test "profile_switch_rejects_unsafe_bins_collisions_and_dangling" {
     provide { std.sys.Host } {
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-val-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -608,7 +661,7 @@ test "profile_switch_rejects_unsafe_bins_collisions_and_dangling" {
 
 test "profile_rejects_foreign_current_and_tampered_rollback" {
     provide { std.sys.Host } {
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-for-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -671,6 +724,305 @@ test "profile_rejects_foreign_current_and_tampered_rollback" {
 
         // Now rollback succeeds
         assert rollback_profile(host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        }
+    }
+}
+
+test "profile_rejects_non_executable_bins_on_switch_and_rollback" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-exec-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let ran_marker: str = tmp.join("artifact-was-executed")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let current_link: str = std.path.join(state_dir, "current")
+        let host: marrow.core.Target = marrow.core.Target.detect()
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        let sha_jq: str = "1212121212121212121212121212121212121212121212121212121212121212"
+        let sha_dp: str = "3434343434343434343434343434343434343434343434343434343434343434"
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), host_recipe_toml("jq", "1.8.2", "[\"jq\"]", sha_jq))?
+        std.sys.write_text(std.path.join(reg_dir, "dprint.toml"), host_recipe_toml("dprint", "0.67.2", "[\"dprint\"]", sha_dp))?
+
+        let (_, jq_bin) = seed_store_pkg(store_root, "jq", "1.8.2", sha_jq, "jq", "#!/bin/sh\ntouch '$ran_marker'\necho jq\n")?
+        let (_, dp_bin) = seed_store_pkg(store_root, "dprint", "0.67.2", sha_dp, "dprint", "#!/bin/sh\ntouch '$ran_marker'\necho dp\n")?
+
+        // Activate working jq -> gen-1
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\njq = \"1.8.2\"\n")?
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert !std.sys.Fs.exists(ran_marker)?
+
+        // chmod 0644 cached dprint -> switch must fail and keep working jq on gen-1
+        set_path_mode(dp_bin, 420u32)?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ndprint = \"0.67.2\"\n")?
+        let r_644: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_644.is_err()
+        if r_644 is .Err(m) {
+            assert m.contains("not executable")
+        }
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert !std.sys.Fs.exists(std.path.join(state_dir, "gen-2"))?
+        assert !std.sys.Fs.exists(ran_marker)?
+
+        // chmod 0655 cached dprint (owner lacks +x despite g+x/o+x) -> must still fail effective check
+        set_path_mode(dp_bin, 429u32)?
+        let r_655: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_655.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert !std.sys.Fs.exists(std.path.join(state_dir, "gen-2"))?
+
+        // Restore dprint to 0755 -> switch succeeds to gen-2 (without executing artifact)
+        set_path_mode(dp_bin, 493u32)?
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        assert !std.sys.Fs.exists(ran_marker)?
+
+        // chmod 0644 on gen-1's jq -> rollback must fail and leave current unchanged on gen-2
+        set_path_mode(jq_bin, 420u32)?
+        let rb_644: Result<ProfileSwitchResult, str> = rollback_profile(host)
+        assert rb_644.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+
+        // chmod 0655 on gen-1's jq -> rollback must also fail effective check and leave current on gen-2
+        set_path_mode(jq_bin, 429u32)?
+        let rb_655: Result<ProfileSwitchResult, str> = rollback_profile(host)
+        assert rb_655.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+
+        // Restore jq to 0755 -> rollback succeeds to gen-1 (still never running artifact)
+        set_path_mode(jq_bin, 493u32)?
+        assert rollback_profile(host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert !std.sys.Fs.exists(ran_marker)?
+        }
+    }
+}
+
+test "profile_rejects_sibling_pkg_symlink_and_retains_internal_symlinks" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-sym-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let current_link: str = std.path.join(state_dir, "current")
+        let host: marrow.core.Target = marrow.core.Target.detect()
+        let t: str = host.as_str()
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        let sha_node: str = "6666666666666666666666666666666666666666666666666666666666666666"
+        let sha_sib: str = "7777777777777777777777777777777777777777777777777777777777777777"
+        let sha_vic: str = "8888888888888888888888888888888888888888888888888888888888888888"
+        std.sys.write_text(std.path.join(reg_dir, "node.toml"), host_recipe_toml("node", "22.0.0", "[\"node\", \"npm\"]", sha_node))?
+        std.sys.write_text(std.path.join(reg_dir, "sibling.toml"), host_recipe_toml("sibling", "1.0.0", "[\"sibling\"]", sha_sib))?
+        std.sys.write_text(std.path.join(reg_dir, "victim.toml"), host_recipe_toml("victim", "1.0.0", "[\"victim\"]", sha_vic))?
+
+        // Seed node with valid internal relative symlink bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js
+        let (node_pdir, _) = seed_store_pkg(store_root, "node", "22.0.0", sha_node, "node", "#!/bin/sh\necho node\n")?
+        let npm_cli_dir: str = std.path.join(node_pdir, "lib/node_modules/npm/bin")
+        std.sys.Fs.make_dir_all(npm_cli_dir)?
+        let npm_cli: str = std.path.join(npm_cli_dir, "npm-cli.js")
+        write_mode_file(npm_cli, "#!/bin/sh\necho npm\n", 493u32)?
+        std.sys.Fs.symlink("../lib/node_modules/npm/bin/npm-cli.js", std.path.join(node_pdir, "bin/npm"))?
+
+        // Switch to node succeeds, retains valid internal npm symlink, and repeat switch is a no-op
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nnode = \"22.0.0\"\n")?
+        let sw_node: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected node switch error: $m")
+                assert false
+                return
+            },
+        }
+        assert sw_node.changed
+        assert sw_node.generation == "gen-1"
+        assert sw_node.bin_count == 2u64
+        assert std.sys.Fs.exists(std.path.join(current_link, "bin/npm"))?
+        let sw_node2: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected node noop error: $m")
+                assert false
+                return
+            },
+        }
+        assert !sw_node2.changed
+        assert sw_node2.generation == "gen-1"
+
+        // Internal symlink target made non-executable (0644) must be rejected on switch
+        set_path_mode(npm_cli, 420u32)?
+        assert switch_profile(manifest_path, host).is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        set_path_mode(npm_cli, 493u32)?
+
+        // Seed sibling package in store with executable victim, node, and npm-cli.js
+        let (sib_pdir, _) = seed_store_pkg(store_root, "sibling", "1.0.0", sha_sib, "sibling", "#!/bin/sh\necho sib\n")?
+        write_mode_file(std.path.join(sib_pdir, "bin/victim"), "#!/bin/sh\necho evil\n", 493u32)?
+        write_mode_file(std.path.join(sib_pdir, "bin/node"), "#!/bin/sh\necho evil-node\n", 493u32)?
+        let sib_npm_dir: str = std.path.join(sib_pdir, "lib/node_modules/npm/bin")
+        std.sys.Fs.make_dir_all(sib_npm_dir)?
+        write_mode_file(std.path.join(sib_npm_dir, "npm-cli.js"), "#!/bin/sh\necho evil-npm\n", 493u32)?
+
+        // Package root symlink to sibling package in store must be rejected on switch
+        let vic_skey: str = marrow.core.store_key("victim", "1.0.0", t, sha_vic)
+        let vic_pdir: str = std.path.join(marrow.store.store_packages_dir(store_root), "victim-1.0.0-$t-$vic_skey")
+        let sib_leaf: str = std.path.file_name(sib_pdir)?
+        std.sys.Fs.symlink(sib_leaf, vic_pdir)?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nvictim = \"1.0.0\"\n")?
+        let r_sib_sw: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_sib_sw.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+        // Switch to sibling -> gen-2, verify rollback to node (valid internal symlink) succeeds
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nsibling = \"1.0.0\"\n")?
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        assert rollback_profile(host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+        // Switch back to sibling -> gen-3, then replace node's package root with symlink to sibling
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-3"
+        std.sys.Fs.remove_tree(node_pdir)?
+        std.sys.Fs.symlink(sib_leaf, node_pdir)?
+
+        // Rollback to gen-1 must reject sibling package-root substitution and leave current on gen-3
+        let r_sib_rb: Result<ProfileSwitchResult, str> = rollback_profile(host)
+        assert r_sib_rb.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-3"
+        }
+    }
+}
+
+test "profile_rejects_malformed_meta_mismatched_noop_and_preserves_foreign_staging" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-meta-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let foreign_dir: str = tmp.join("foreign")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let current_link: str = std.path.join(state_dir, "current")
+        let host: marrow.core.Target = marrow.core.Target.detect()
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(foreign_dir)?
+
+        let sha_a: str = "9999999999999999999999999999999999999999999999999999999999999999"
+        let sha_b: str = "abababababababababababababababababababababababababababababababab"
+        std.sys.write_text(std.path.join(reg_dir, "alpha.toml"), host_recipe_toml("alpha", "1.0.0", "[\"alpha\"]", sha_a))?
+        std.sys.write_text(std.path.join(reg_dir, "beta.toml"), host_recipe_toml("beta", "1.0.0", "[\"beta\"]", sha_b))?
+        let (_, _) = seed_store_pkg(store_root, "alpha", "1.0.0", sha_a, "alpha", "#!/bin/sh\necho a\n")?
+        let (beta_pdir, beta_bin) = seed_store_pkg(store_root, "beta", "1.0.0", sha_b, "beta", "#!/bin/sh\necho b\n")?
+
+        // Pre-create foreign staging directory and foreign temp symlink matching pid 42
+        let foreign_stage: str = std.path.join(state_dir, ".tmp-gen-1-42")
+        let foreign_keep: str = std.path.join(foreign_stage, "keep.txt")
+        let foreign_tmp_link: str = std.path.join(state_dir, ".current.tmp-42")
+        std.sys.Fs.make_dir_all(foreign_stage)?
+        std.sys.write_text(foreign_keep, "do-not-wipe")?
+        std.sys.Fs.symlink(foreign_dir, foreign_tmp_link)?
+
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nalpha = \"1.0.0\"\n")?
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        // Preexisting foreign staging paths must remain completely untouched
+        assert std.sys.Fs.read_text(foreign_keep)? == "do-not-wipe"
+        assert std.sys.Fs.read_link(foreign_tmp_link)? == foreign_dir
+
+        // Switch to beta -> gen-2, also preserving preexisting foreign staging symlink
+        let foreign_stage2: str = std.path.join(state_dir, ".tmp-gen-2-42")
+        std.sys.Fs.symlink(foreign_dir, foreign_stage2)?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nbeta = \"1.0.0\"\n")?
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        assert std.sys.Fs.read_link(foreign_stage2)? == foreign_dir
+        assert std.sys.Fs.read_link(foreign_tmp_link)? == foreign_dir
+
+        // Malformed duplicate metadata headers in gen-1 must be rejected on rollback (leaving current on gen-2)
+        let gen1_meta_path: str = std.path.join(state_dir, "gen-1/generation")
+        let orig_gen1_meta: str = std.sys.Fs.read_text(gen1_meta_path)?
+        std.sys.write_text(gen1_meta_path, "version=1\n$orig_gen1_meta")?
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+
+        // Header appearing after bin= must also be rejected
+        std.sys.write_text(gen1_meta_path, "${orig_gen1_meta}prev=\n")?
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+
+        // Missing prev= header and duplicate target=/fingerprint= headers must be rejected
+        let gen1_lines_hdr: Vec<str> = orig_gen1_meta.lines()
+        let no_prev: str = "${gen1_lines_hdr[0]}\n${gen1_lines_hdr[1]}\n${gen1_lines_hdr[2]}\n${gen1_lines_hdr[4]}\n${gen1_lines_hdr[5]}\n${gen1_lines_hdr[6]}\n"
+        std.sys.write_text(gen1_meta_path, no_prev)?
+        assert rollback_profile(host).is_err()
+        std.sys.write_text(gen1_meta_path, "${gen1_lines_hdr[0]}\n${gen1_lines_hdr[1]}\n${gen1_lines_hdr[1]}\n${gen1_lines_hdr[2]}\n${gen1_lines_hdr[3]}\n${gen1_lines_hdr[4]}\n${gen1_lines_hdr[5]}\n${gen1_lines_hdr[6]}\n")?
+        assert rollback_profile(host).is_err()
+        std.sys.write_text(gen1_meta_path, "${gen1_lines_hdr[0]}\n${gen1_lines_hdr[1]}\n${gen1_lines_hdr[2]}\n${gen1_lines_hdr[2]}\n${gen1_lines_hdr[3]}\n${gen1_lines_hdr[4]}\n${gen1_lines_hdr[5]}\n${gen1_lines_hdr[6]}\n")?
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+
+        // Restore gen-1 metadata, then tamper active gen-2 metadata with duplicate prev= header
+        std.sys.write_text(gen1_meta_path, orig_gen1_meta)?
+        let gen2_meta_path: str = std.path.join(state_dir, "gen-2/generation")
+        let orig_gen2_meta: str = std.sys.Fs.read_text(gen2_meta_path)?
+        std.sys.write_text(gen2_meta_path, "prev=gen-1\n$orig_gen2_meta")?
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        std.sys.write_text(gen2_meta_path, orig_gen2_meta)?
+
+        // Rollback to gen-1 succeeds (foreign .current.tmp-42 still intact)
+        assert rollback_profile(host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert std.sys.Fs.read_link(foreign_tmp_link)? == foreign_dir
+
+        // Mismatched bin list on no-op: keep gen-1's alpha fingerprint, swap recorded bin + gen-1/bin to valid beta
+        let canon_beta_pdir: str = std.sys.Fs.resolve(beta_pdir)?
+        let canon_beta_bin: str = std.sys.Fs.resolve(beta_bin)?
+        let gen1_lines: Vec<str> = orig_gen1_meta.lines()
+        let forged: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0u64..4u64 {
+            forged.push_str(gen1_lines[i])
+            forged.push_byte('\n')
+        }
+        forged.push_str("bin=beta\npkg=")
+        forged.push_str(canon_beta_pdir)
+        forged.push_str("\nlink=")
+        forged.push_str(canon_beta_bin)
+        forged.push_byte('\n')
+        std.sys.write_text(gen1_meta_path, forged.to_str() ?? "")?
+        std.sys.Fs.remove(std.path.join(state_dir, "gen-1/bin/alpha"))?
+        std.sys.Fs.symlink(canon_beta_bin, std.path.join(state_dir, "gen-1/bin/beta"))?
+
+        // Repeat switch for alpha must reject mismatched bin list instead of returning unchanged
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nalpha = \"1.0.0\"\n")?
+        let r_mismatch: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_mismatch.is_err()
         assert std.sys.Fs.read_link(current_link)? == "gen-1"
         }
     }
