@@ -34,6 +34,23 @@ priv fn is_rust_managed_env_key(key: str) -> bool {
     false
 }
 
+priv fn is_pinned_mbx(spec: marrow.core.PackageSpec) -> bool {
+    spec.name == "mbx" && spec.version != "latest"
+}
+
+// Leave host policy inherited. Reading it into the activation plan would
+// persist endpoints and credentials in the project's shell snapshots.
+priv fn validate_mbx_cache_env(env_vars: [marrow.core.EnvVar]) fails { StoreError } {
+    for entry in env_vars {
+        let key = entry.key
+        if key == "MBX_CACHE_DIR" || key == "MBX_CONFIG_FILE" || key.starts_with("MBX_REMOTE_") {
+            fail StoreError.Core {
+                detail: "remove '$key' from [env] when Rust uses pinned mbx. Configure the cache in the host environment or mbx's global config.toml",
+            }
+        }
+    }
+}
+
 priv fn validate_rust_manifest_env(env_vars: [marrow.core.EnvVar]) fails { StoreError } {
     for i in 0u64..env_vars.len {
         let key: str = env_vars[i].key
@@ -160,6 +177,11 @@ priv fn build_activation_env_plan(
         return (manifest.env.clone(), Vec.new<str>())
     }
     validate_rust_manifest_env(manifest.env.view_of())?
+    for spec in manifest.packages {
+        if is_pinned_mbx(spec) {
+            validate_mbx_cache_env(manifest.env.view_of())?
+        }
+    }
     let paths: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
     let env_vars: Vec<marrow.core.EnvVar> = manifest.env.clone()
     env_vars.push(marrow.core.EnvVar { key: "CARGO_HOME", value: paths.cargo_home })

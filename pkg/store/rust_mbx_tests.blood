@@ -45,6 +45,116 @@ exit 37
     ("$dir/mbx", sysroot)
 }
 
+test "rust_mbx_rejects_cache_overrides_before_downloads_or_activation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mbx-policy-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test, CountingModeRunner("$root/commands", "unexpected") } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "old")
+            let (_, sysroot) = setup_mbx_project(root)?
+            std.sys.Fs.rename(sysroot, "$root/saved")?
+            for key in [
+                "MBX_CACHE_DIR", "MBX_CONFIG_FILE", "MBX_REMOTE_URL", "MBX_REMOTE_NAMESPACE",
+                "MBX_REMOTE_MODE", "MBX_REMOTE_TRUST_WRITES", "MBX_REMOTE_TOKEN", "MBX_REMOTE_FUTURE",
+            ] {
+                let text = "$RUST_PROJECT$MBX_PROJECT\n[env]\n$key = 'private-override'\n"
+                std.sys.write_text("$root/marrow.toml", text)?
+                let sync: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+                let .Err(err) = sync else { assert false; return }
+                assert err.message().contains(key)
+                assert err.message().contains("[env]")
+                assert err.message().contains("host environment")
+                assert !err.message().contains("private-override")
+                assert_rust_sync_unpublished(root, key)?
+                assert_rust_activation_refused(root, key)?
+                let manifest = marrow.core.parse_manifest(text)?
+                let child: Result<std.sys.EnvMap, StoreError> = try build_child_env(root, "unused", manifest, "$root/store")
+                let .Err(child_err) = child else { assert false; return }
+                assert child_err.message() == err.message()
+            }
+            assert !std.sys.Fs.exists("$root/commands")?
+            assert !std.sys.Fs.exists("$root/store/envs")?
+        }
+    }
+}
+
+test "rust_mbx_cache_keys_remain_project_configurable_without_managed_dispatch" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mbx-legacy-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            let _ = setup_mbx_project(root)?
+            let lock = std.sys.Fs.read_text("$root/marrow.lock")?
+            for project in [RUST_PROJECT, MBX_PROJECT, "$RUST_PROJECT${MBX_PROJECT.replace("2.7.1", "latest")}"] {
+                let text = "$project\n[env]\nMBX_CACHE_DIR = 'project-cache'\n"
+                std.sys.write_text("$root/marrow.toml", text)?
+                std.sys.write_text("$root/marrow.lock", lock)?
+                let report = sync_project_offline(root, target)?
+                assert activate_env_synced_only(root, "json", target)?.contains("project-cache")
+                let manifest = marrow.core.parse_manifest(text)?
+                let child = build_child_env(root, report.env_key, manifest, "$root/store")?
+                assert child.get("MBX_CACHE_DIR") == .Some("project-cache")
+            }
+        }
+    }
+}
+
+test "rust_mbx_keeps_host_cache_policy_live_and_out_of_snapshots" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mbx-host-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("MBX_CACHE_DIR", "$root/shared cache")
+            std.sys.Env.Test.set("MBX_CONFIG_FILE", "$root/host.toml")
+            std.sys.Env.Test.set("MBX_REMOTE_URL", "https://fixture.invalid")
+            std.sys.Env.Test.set("MBX_REMOTE_NAMESPACE", "shared/test")
+            std.sys.Env.Test.set("MBX_REMOTE_MODE", "read-only")
+            std.sys.Env.Test.set("MBX_REMOTE_TOKEN", "fixture-before-sync")
+            let (mbx, _) = setup_mbx_project(root)?
+            std.sys.write_text("$root/marrow.toml", "$RUST_PROJECT$MBX_PROJECT\n[env]\nMBX_SUMMARY = 'full'\n")?
+            write_executable_file(mbx, r#"#!/bin/sh
+set -eu
+: > invoked
+test "$MBX_CACHE_DIR" = "$MARROW_PROJECT_ROOT/shared cache"
+test "$MBX_CONFIG_FILE" = "$MARROW_PROJECT_ROOT/host.toml"
+test "$MBX_REMOTE_URL" = https://fixture.invalid
+test "$MBX_REMOTE_NAMESPACE" = shared/test
+test "$MBX_REMOTE_MODE" = read-only
+test "$MBX_REMOTE_TOKEN" = fixture-after-sync
+test "$MBX_SUMMARY" = full
+exit 37
+"#)?
+            let report = sync_project_offline(root, target)?
+            std.sys.Env.Test.set("MBX_REMOTE_TOKEN", "fixture-after-sync")
+            for shell in ["sh", "bash", "zsh", "fish", "nu", "json"] {
+                let snap = std.sys.Fs.read_text("${report.env_dir}/env.$shell")?
+                assert activate_env_synced_only(root, shell, target)? == snap
+                for value in ["MBX_CACHE_DIR", "MBX_CONFIG_FILE", "MBX_REMOTE_", "fixture.invalid", "fixture-before-sync", "fixture-after-sync"] {
+                    assert !snap.contains(value)
+                }
+            }
+            assert !std.sys.Fs.exists("$root/invoked")?
+            let args = Vec.new<str>()
+            args.push("-c")
+            let activation = activate_env_synced_only(root, "sh", target)?
+            args.push("$activation\ntest ! -e invoked || exit 1\ncargo --version")
+            assert CommandRunner.run_inherit("/bin/sh", args, root, .Some(std.sys.Env.snapshot()))? == 37u8
+            assert exec_in_env(root, target, "cargo", Vec.new<str>())? == 37u8
+            assert run_script(root, target, "probe", Vec.new<str>())? == 37u8
+        }
+    }
+}
+
 test "rust_mbx_online_checks_dispatcher_before_downloads_and_reuses_both_pins" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-mbx-online-")?

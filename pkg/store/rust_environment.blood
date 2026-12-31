@@ -18,9 +18,10 @@ priv fn pinned_rust_mbx_dir(
     store_root: str,
 ) -> Option<str> fails { StoreError } {
     for spec in manifest.packages {
-        if spec.name != "mbx" || spec.version == "latest" {
+        if !is_pinned_mbx(spec) {
             continue
         }
+        validate_mbx_cache_env(manifest.env.view_of())?
         if lock is .Some(file) && find_unique_lock_package(file, "mbx") is .Some(pkg)
             && marrow.core.lock_package_matches_spec(pkg, spec, target, false)
             && !spec.from_source && pkg.bins.len() == 1u64 && pkg.bins[0] == "mbx" {

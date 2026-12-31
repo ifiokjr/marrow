@@ -74,6 +74,9 @@ priv fn setup_cargo_project(
 case "$0" in
   */mbx) exit 23 ;;
   */cargo)
+    test "$MBX_CACHE_DIR" = "$MARROW_PROJECT_ROOT/shared cache" || exit 90
+    test "$MBX_REMOTE_URL" = https://fixture.invalid || exit 91
+    test "$MBX_REMOTE_TOKEN" = fixture-token || exit 92
     printf '%s\n' "$CARGO" > dispatched
     exec "$CARGO" "$@"
     ;;
@@ -264,6 +267,9 @@ test "cargo_deps_preserves_locked_mbx_dispatcher" {
             std.sys.Env.Test.set("RUSTC", "$ambient/rustc")
             std.sys.Env.Test.set("RUSTUP_TOOLCHAIN", "nightly-host-trap")
             let (sysroot, env_dir, _mbx) = setup_cargo_project(store_root, root, manifest, target, true, true)?
+            std.sys.Env.Test.set("MBX_CACHE_DIR", "$root/shared cache")
+            std.sys.Env.Test.set("MBX_REMOTE_URL", "https://fixture.invalid")
+            std.sys.Env.Test.set("MBX_REMOTE_TOKEN", "fixture-token")
             let env_bin: str = std.path.join(env_dir, "bin")
             let canonical_root: str = std.sys.Fs.resolve(root)?
             let project_home: str = std.path.join(std.path.join(std.path.normalize(store_root), "rust-homes"), "v1-${marrow.core.sha256_str(canonical_root)}")
@@ -279,12 +285,22 @@ test "cargo_deps_preserves_locked_mbx_dispatcher" {
             )?
 
             assert run_cargo_deps(sub, target, true) == 37u8
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
             assert std.sys.Fs.read_text(std.path.join(root, "dispatched"))? == "$sysroot/bin/cargo\n"
             assert std.sys.Fs.read_text(record_args)? == "<fetch>\n<--locked>\n<--offline>\n"
             assert std.sys.Fs.read_text(record_cwd)? == "$root\n"
             assert std.sys.Fs.read_text(record_path)? == "$env_bin:/usr/bin:/bin"
             assert std.sys.Fs.read_text(record_env)? == "CARGO_HOME=$expected_cargo_home\nRUSTUP_HOME=$expected_rustup_home\nRUSTC=UNSET\nRUSTUP_TOOLCHAIN=UNSET\n"
             assert !std.sys.Fs.exists(trap_file)?
+
+            std.sys.write_text("$root/marrow.toml", "$manifest\n[env]\nMBX_REMOTE_URL = 'private-override'\n")?
+            assert run_cargo_deps(sub, target, true) == 1u8
+            let error = std.sys.Stdio.Capture.stderr_text()?
+            assert error.contains("MBX_REMOTE_URL")
+            for value in ["private-override", "fixture.invalid", "fixture-token"] {
+                assert !error.contains(value)
+            }
         }
     }
 }
