@@ -442,3 +442,99 @@ test "zip_extraction_falls_back_to_python3_when_unzip_missing" {
     }
 }
 
+test "node_dist_tarball_preserves_symlinks_lib_layout_and_strict_env" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-node-layout-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let src_dir: str = std.path.join(root, "node-v26.15.1-test")
+        let src_bin: str = std.path.join(src_dir, "bin")
+        let npm_bin: str = std.path.join(std.path.join(std.path.join(src_dir, "lib"), "node_modules"), "npm")
+        let npm_cli_dir: str = std.path.join(npm_bin, "bin")
+        std.sys.Fs.make_dir_all(src_bin)?
+        std.sys.Fs.make_dir_all(npm_cli_dir)?
+
+        write_executable_file(std.path.join(src_bin, "node"), "#!/bin/sh\necho node-ok\n")?
+        write_executable_file(std.path.join(npm_cli_dir, "npm-cli.js"), "#!/usr/bin/env node\nconsole.log('npm-ok')\n")?
+        write_executable_file(std.path.join(npm_cli_dir, "npx-cli.js"), "#!/usr/bin/env node\nconsole.log('npx-ok')\n")?
+        std.sys.Fs.symlink("../lib/node_modules/npm/bin/npm-cli.js", std.path.join(src_bin, "npm"))?
+        std.sys.Fs.symlink("../lib/node_modules/npm/bin/npx-cli.js", std.path.join(src_bin, "npx"))?
+
+        let store_root: str = tmp.join("cache")?
+        std.sys.Fs.make_dir_all(blobs_dir(store_root))?
+        let archive: str = blob_path(store_root, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+        let tar_args: Vec<str> = Vec.new<str>()
+        tar_args.push("-czf")
+        tar_args.push(archive.clone())
+        tar_args.push("-C")
+        tar_args.push(root.clone())
+        tar_args.push("node-v26.15.1-test")
+        let tar_out: RunnerOutput = CommandRunner.run_capture("tar", tar_args, "")?
+        assert tar_out.exit_code == 0u8
+
+        let bins: Vec<str> = Vec.new<str>()
+        bins.push("node")
+        bins.push("npm")
+        bins.push("npx")
+        let pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "node",
+            version: "26.15.1",
+            target: "darwin-arm64",
+            url: "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz",
+            sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            source_kind: "official-dist",
+            attestation: "checksum",
+            bins: move bins,
+            strip_components: 1u64,
+            store_key: "0123456789abcdef",
+        }
+        let store_dir: str = extract_blob_to_store(archive, pkg, store_root)?
+
+        // Relative symlinks and lib/node_modules/npm tree must survive strip_components = 1
+        assert std.sys.Fs.read_link(std.path.join(std.path.join(store_dir, "bin"), "npm"))? == "../lib/node_modules/npm/bin/npm-cli.js"
+        assert std.sys.Fs.read_link(std.path.join(std.path.join(store_dir, "bin"), "npx"))? == "../lib/node_modules/npm/bin/npx-cli.js"
+        assert std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(std.path.join(store_dir, "lib"), "node_modules"), "npm"), "bin"))?
+
+        let proj_root: str = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(proj_root)?
+        let manifest_text: str = """
+[project]
+name = "node-strict-test"
+
+[isolation]
+mode = "strict"
+restore = true
+
+[packages]
+node = "26.15.1"
+
+[ecosystems.npm]
+enabled = true
+expose_bins = true
+"""
+        let manifest: marrow.core.Manifest = try {
+            marrow.core.parse_manifest(manifest_text)?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+        let lock_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        lock_pkgs.push(move pkg)
+        let lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move lock_pkgs,
+        }
+        let mat: MaterializedEnv = materialize_env(store_root, "nodeenv000000001", proj_root, manifest, lock, "")?
+        assert mat.linked_bins.len() == 3u64
+        assert std.sys.Fs.read_link(std.path.join(mat.bin_dir, "node"))? == std.path.join(std.path.join(store_dir, "bin"), "node")
+        assert std.sys.Fs.read_link(std.path.join(mat.bin_dir, "npm"))? == std.path.join(std.path.join(store_dir, "bin"), "npm")
+        assert std.sys.Fs.read_link(std.path.join(mat.bin_dir, "npx"))? == std.path.join(std.path.join(store_dir, "bin"), "npx")
+
+        let sh_act: str = std.sys.Fs.read_text(env_script_path(store_root, "nodeenv000000001", "sh"))?
+        assert sh_act.contains("export MARROW_ISOLATION_MODE='strict'")
+        assert sh_act.contains("node_modules/.bin:/usr/bin:/bin'")
+    }
+}
+

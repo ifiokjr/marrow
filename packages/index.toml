@@ -20,6 +20,7 @@ schema_version = 1
 "biome" = { version = "2.6.12", manifest = "biome.toml" }
 "deno" = { version = "2.9.10", manifest = "deno.toml" }
 "bun" = { version = "1.5.0", manifest = "bun.toml" }
+"node" = { version = "26.15.1", manifest = "node.toml" }
 "pnpm" = { version = "12.31.0", manifest = "pnpm.toml" }
 "uv" = { version = "0.14.0", manifest = "uv.toml" }
 "starship" = { version = "1.28.1", manifest = "starship.toml" }

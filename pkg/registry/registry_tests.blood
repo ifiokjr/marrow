@@ -136,3 +136,55 @@ darwin-arm64 = "jq-macos-arm64"
         assert by_bin[0].name == "ripgrep"
     }
 }
+
+test "node_official_dist_recipe_resolves_mac_linux_targets" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("packages/node.toml")?
+        let r: Recipe = parse_recipe(text, "node")?
+        assert r.name == "node"
+        assert r.version == "26.15.1"
+        assert r.source_kind == "official-dist"
+        assert r.attestation == "checksum"
+        assert r.strip_components == 1u64
+        assert r.bins.len() == 3u64
+        assert r.bins[0] == "node"
+        assert r.bins[1] == "npm"
+        assert r.bins[2] == "npx"
+
+        let empty_mirrors: Vec<str> = Vec.new<str>()
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let expected_names: [str; 4] = [
+            "node-v26.15.1-darwin-arm64.tar.gz",
+            "node-v26.15.1-darwin-x64.tar.gz",
+            "node-v26.15.1-linux-x64.tar.gz",
+            "node-v26.15.1-linux-arm64.tar.gz",
+        ]
+        for i in 0u64..4u64 {
+            let res: ResolvedArtifact = resolve_artifact(r, targets[i], "26.15.1", empty_mirrors.view_of(), false)?
+            let expected_url: str = "https://nodejs.org/dist/v26.15.1/${expected_names[i]}"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == expected_url
+            assert res.checksum_url == .Some("https://nodejs.org/dist/v26.15.1/SHASUMS256.txt")
+            assert res.pinned_sha256.is_some()
+            if res.pinned_sha256 is .Some(hex) {
+                assert marrow.core.is_valid_sha256_hex(hex)
+            }
+        }
+
+        // Unverified target must fail closed rather than guessing an asset or hash
+        let win: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r,
+            marrow.core.Target.WindowsX86_64,
+            "26.15.1",
+            empty_mirrors.view_of(),
+            false,
+        )
+        assert win.is_err()
+    }
+}

@@ -1,0 +1,39 @@
+[project]
+name = "npm-project"
+description = "Strict Node.js LTS project with matching npm, npx, and local dependency"
+
+[isolation]
+mode = "strict"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+node = "26.15.1"
+
+[ecosystems.pnpm]
+enabled = false
+expose_bins = false
+
+[ecosystems.npm]
+enabled = true
+expose_bins = true
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+NODE_ENV = "development"
+NPM_CONFIG_UPDATE_NOTIFIER = "false"
+
+[scripts]
+start = { cmd = "node index.js", shell = "sh", description = "Run the example entrypoint" }
+versions = { cmd = "node -v && npm -v && npx -v", shell = "sh", description = "Print pinned node, npm, and npx versions" }
+install-offline = { cmd = "npm install --offline --ignore-scripts --no-audit --no-fund", shell = "sh", description = "Link the offline local dependency without running external scripts" }
+check-bin = { cmd = "npx --no-install hello-local marrow", shell = "sh", description = "Run the local dependency binary via npx" }
