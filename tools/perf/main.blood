@@ -1,0 +1,123 @@
+namespace marrow.perf
+
+pub fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let _ = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn help_text() -> str {
+    """
+marrow-perf - reproducible baseline-vs-head performance gate for marrow
+
+USAGE:
+  marrow-perf compare --base-bin <path> --head-bin <path> [options]
+
+OPTIONS:
+  --base-bin <path>                      Baseline marrow binary (required)
+  --head-bin <path>                      Candidate marrow binary (required)
+  --base-label <label>                   Display label for baseline (default: base)
+  --head-label <label>                   Display label for candidate (default: head)
+  --blood-version <version>              Pinned Blood toolchain string for reporting
+  --iterations <n>                       Measured samples per side (default: 21)
+  --warmup <n>                           Warmup pairs per scenario (default: 3)
+  --timeout-ms <ms>                      Per-invocation timeout in ms (default: 30000)
+  --relative-threshold-pct <pct>         Latency relative threshold % (default: 15)
+  --absolute-threshold-ms <ms>           Latency absolute threshold ms (default: 1.5)
+  --size-relative-threshold-pct <pct>    Binary size relative threshold % (default: 5)
+  --size-absolute-threshold-bytes <n>    Binary size absolute threshold bytes (default: 16384)
+  --json-out <path>                      Write full JSON report (with samples)
+  --markdown-out <path>                  Write Markdown summary report
+  --workdir <path>                       Optional fixture working directory
+  --keep-workdir                         Preserve temporary workdir on exit
+  --fail-on-regression                   Exit non-zero on regression or invalid run
+  -h, --help                             Show this help message
+"""
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if args.is_empty() {
+        write_stdout(help_text())
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        write_stdout(help_text())
+        return 0u8
+    }
+    if cmd == "-V" || cmd == "--version" {
+        write_stdout("marrow-perf 0.1.0\n")
+        return 0u8
+    }
+    if cmd != "compare" {
+        std.sys.Stdio.eprintln("error: unknown subcommand '$cmd' (expected 'compare')")
+        return 2u8
+    }
+
+    let rest: Vec<str> = Vec.new<str>()
+    for i in 1u64..args.len() {
+        if args[i] == "-h" || args[i] == "--help" {
+            write_stdout(help_text())
+            return 0u8
+        }
+        rest.push(args[i].clone())
+    }
+
+    let cfg: BenchConfig = try {
+        parse_compare_args(rest.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            return 2u8
+        },
+    }
+
+    let report: ComparisonReport = try {
+        run_comparison(cfg)?
+    } catch {
+        e => {
+            let reason: str = e.message()
+            std.sys.Stdio.eprintln("error: $reason")
+            let reasons: Vec<str> = Vec.new<str>()
+            reasons.push(reason)
+            let failed_report: ComparisonReport = aggregate_report(
+                cfg,
+                host_target_triple(),
+                false,
+                Vec.new<ScenarioResult>(),
+                Vec.new<SizeMetricResult>(),
+                move reasons,
+            )
+            if !cfg.json_out.trim().is_empty() {
+                let _ = write_report_file(cfg.json_out, render_report_json(failed_report))
+            }
+            if !cfg.markdown_out.trim().is_empty() {
+                let _ = write_report_file(cfg.markdown_out, render_report_markdown(failed_report))
+            }
+            return 1u8
+        },
+    }
+
+    write_stdout(render_report_markdown(report))
+
+    if report.status == "invalid" {
+        std.sys.Stdio.eprintln("error: performance gate invalid (${report.invalid_count} invalid check(s))")
+        return 2u8
+    }
+    if cfg.fail_on_regression && report.status != "ok" {
+        std.sys.Stdio.eprintln("error: performance gate failed with ${report.total_regressions} regression(s) (latency: ${report.latency_regressions}, size: ${report.size_regressions})")
+        return 3u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        dispatch(args)
+    }
+}

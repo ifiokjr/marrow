@@ -71,3 +71,48 @@ All budgets below are measured end-to-end on the shipped native Blood release bi
 | **Cold 6-tool sync** (network-excluded, blobs cached in `blobs/sha256/`) | **< 250 ms** | Parallel extraction + SHA-256 verification + view creation across 6 packages |
 
 If a change regresses any budget above its ceiling, it is treated as a performance bug—profiled with `blood profile` and `hyperfine` before merging.
+
+---
+
+## 5. Blocking Performance Gate (CI & Local)
+
+Every pull request runs the blocking **`Performance`** workflow job (`.github/workflows/benchmark.yml`), backed by the native Blood harness in `tools/perf/` (`marrow.perf.main`) and the local runner `scripts/bench.sh`.
+
+### Method
+
+- **Same runner, same fixture, same Blood version**: Both the baseline (`merge-base` against the PR's target branch, including stacked base branches) and the candidate (`HEAD`) are built with `--release` using the exact Blood version pinned in `workspace.blood` and verified via `blood --version` in both worktrees.
+- **Read-only CI permissions**: The workflow runs with `permissions: contents: read`, `persist-credentials: false`, and zero secrets or PR writes. Full JSON (including all raw samples) and Markdown reports are published to the job step summary and uploaded as workflow artifacts.
+- **Offline deterministic fixture**: `marrow-perf` materializes an isolated project outside the repository checkout with 8 pinned local recipes, pre-seeded SHA-256 blobs, 5 `[env]` entries, 5 zero-prefix `[scripts]`, `[ecosystems.pnpm]`, and `[hooks]`. Child processes run with a clean environment (`PATH`, `HOME`, `MARROW_HOME`, `SHELL`, `LC_ALL`) so ambient shell state cannot leak in.
+- **Verification before and during timing**: Both binaries must pass `marrow --version`, offline `marrow lock`/`sync`, `marrow status --json`, `marrow which` (verifying direct OS symlinks into the store), `marrow env --shell json`, and a full POSIX `sh` activation → zero-prefix tool/script/ecosystem execution → deactivation lifecycle. Every warmup and measured iteration also checks exit code `0` and exact/required stdout markers.
+- **Measured CLI scenarios** (21 measured + 3 warmup runs per side in interleaved alternating pairs):
+  - `warm_env_zsh` — actual `marrow env --shell zsh` process on a warm cache hit
+  - `warm_env_json` — actual `marrow env --shell json` process on a warm cache hit
+  - `cached_tool_exec` — actual `marrow exec -- benchtool probe` invoking a cached symlinked store tool
+  - `cached_script_run` — actual `marrow run bench:probe arg1` invoking a cached script that calls the symlinked tool with zero prefix
+  - `shell_activate_and_exec` — POSIX `eval "$(marrow env --shell sh)"` followed by direct zero-prefix `benchtool` and `bench:probe` execution
+  - `warm_sync_noop` — actual `marrow sync` process when blobs, store entries, and env are already cached
+- **Noise-resistant fail-closed thresholds**:
+  - **Latency**: fails closed when **both** `median` and `min` exceed **both** `> +15%` relative **and** `> +1.5 ms` absolute delta.
+  - **Binary footprint** (`binary_bytes` and `binary_gzip_bytes`): fails closed when **both** `> +5%` relative **and** `> +16384 B` (16 KiB) absolute delta are exceeded.
+  - **Fail-closed invariants**: missing/invalid refs, Blood version mismatch, build failure, activation/output mismatch, missing samples, or missing/invalid `compare.json` all fail the `Performance` check.
+
+### Reproducing Locally
+
+```sh
+# Compare HEAD against merge-base with origin/main
+./scripts/bench.sh --fail-on-regression
+
+# Compare a specific baseline ref against HEAD and save reports
+./scripts/bench.sh \
+  --base-ref origin/main \
+  --head-ref HEAD \
+  --json-out target/perf-compare.json \
+  --markdown-out target/perf-compare.md \
+  --fail-on-regression
+
+# Compare two prebuilt binaries directly
+./scripts/bench.sh \
+  --base-bin ./target/marrow-base \
+  --head-bin ./target/marrow-head \
+  --fail-on-regression
+```

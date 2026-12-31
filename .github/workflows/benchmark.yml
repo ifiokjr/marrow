@@ -1,0 +1,337 @@
+name: Performance
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  merge_group:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  performance:
+    name: Performance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      BENCH_ITERATIONS: "21"
+      BENCH_WARMUP: "3"
+      BENCH_RELATIVE_THRESHOLD_PCT: "15"
+      BENCH_ABSOLUTE_THRESHOLD_MS: "1.5"
+      BENCH_SIZE_RELATIVE_THRESHOLD_PCT: "5"
+      BENCH_SIZE_ABSOLUTE_THRESHOLD_BYTES: "16384"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve baseline and candidate refs
+        id: refs
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          MERGE_BASE_REF: ${{ github.event.merge_group.base_ref }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            target_branch="${PR_BASE_REF:-main}"
+            if [[ -z "${PR_HEAD_SHA}" ]]; then
+              echo "::error::pull_request event did not provide head SHA"
+              exit 1
+            fi
+
+            if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              if [[ -n "${PR_NUMBER}" ]]; then
+                git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+              else
+                git fetch --no-tags origin "${PR_HEAD_SHA}"
+              fi
+            fi
+            candidate_ref="$(git rev-parse --verify "${PR_HEAD_SHA}^{commit}")"
+
+            # Resolve against the PR's actual target branch (main or a stacked base branch).
+            if [[ -n "${PR_BASE_SHA}" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              baseline_ref="$(git merge-base "${candidate_ref}" "${PR_BASE_SHA}^{commit}")"
+            else
+              git fetch --no-tags origin "${target_branch}"
+              baseline_ref="$(git merge-base "${candidate_ref}" "origin/${target_branch}")"
+            fi
+          elif [[ "${EVENT_NAME}" == "merge_group" ]]; then
+            candidate_ref="$(git rev-parse --verify "HEAD^{commit}")"
+            target_branch="${MERGE_BASE_REF#refs/heads/}"
+            target_branch="${target_branch:-main}"
+            git fetch --no-tags origin "${target_branch}"
+            baseline_ref="$(git merge-base "${candidate_ref}" "origin/${target_branch}")"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            candidate_ref="$(git rev-parse --verify "HEAD^{commit}")"
+            git fetch --no-tags origin main || true
+            if git rev-parse --verify "origin/main^{commit}" >/dev/null 2>&1; then
+              main_sha="$(git rev-parse --verify "origin/main^{commit}")"
+              if [[ "${candidate_ref}" != "${main_sha}" ]]; then
+                baseline_ref="$(git merge-base "${candidate_ref}" "${main_sha}")"
+              elif git rev-parse --verify "${candidate_ref}^^{commit}" >/dev/null 2>&1; then
+                baseline_ref="$(git rev-parse --verify "${candidate_ref}^^{commit}")"
+              else
+                baseline_ref="${candidate_ref}"
+              fi
+            elif git rev-parse --verify "${candidate_ref}^^{commit}" >/dev/null 2>&1; then
+              baseline_ref="$(git rev-parse --verify "${candidate_ref}^^{commit}")"
+            else
+              baseline_ref="${candidate_ref}"
+            fi
+          else
+            candidate_ref="$(git rev-parse --verify "HEAD^{commit}")"
+            if git rev-parse --verify "${candidate_ref}^^{commit}" >/dev/null 2>&1; then
+              baseline_ref="$(git rev-parse --verify "${candidate_ref}^^{commit}")"
+            else
+              baseline_ref="${candidate_ref}"
+            fi
+          fi
+
+          if [[ ! "${baseline_ref}" =~ ^[0-9a-f]{40}$ || ! "${candidate_ref}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve valid commit SHAs (baseline='${baseline_ref}', candidate='${candidate_ref}')"
+            exit 1
+          fi
+
+          {
+            echo "baseline_ref=${baseline_ref}"
+            echo "candidate_ref=${candidate_ref}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "baseline_ref=${baseline_ref}"
+          echo "candidate_ref=${candidate_ref}"
+
+      - name: Create isolated worktrees
+        id: worktrees
+        shell: bash
+        env:
+          BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
+          CANDIDATE_REF: ${{ steps.refs.outputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+
+          benchmark_root="$(mktemp -d "${RUNNER_TEMP}/marrow-perf-XXXXXX")"
+          baseline_dir="${benchmark_root}/baseline"
+          candidate_dir="${benchmark_root}/candidate"
+
+          git worktree add --detach "${baseline_dir}" "${BASELINE_REF}"
+          git worktree add --detach "${candidate_dir}" "${CANDIDATE_REF}"
+
+          {
+            echo "benchmark_root=${benchmark_root}"
+            echo "baseline_dir=${baseline_dir}"
+            echo "candidate_dir=${candidate_dir}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Ensure Clang and jq are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang jq
+          fi
+          clang --version
+          jq --version
+
+      - name: Install pinned Blood toolchain
+        id: blood
+        shell: bash
+        env:
+          BASELINE_DIR: ${{ steps.worktrees.outputs.baseline_dir }}
+          CANDIDATE_DIR: ${{ steps.worktrees.outputs.candidate_dir }}
+        run: |
+          set -euo pipefail
+
+          blood_version="$(awk -F'"' '/^[[:space:]]*toolchain:[[:space:]]*"/ { print $2; exit }' "${CANDIDATE_DIR}/workspace.blood")"
+          if [[ ! "${blood_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Could not determine pinned Blood version from candidate workspace.blood (got '${blood_version}')"
+            exit 1
+          fi
+
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${blood_version}"
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+          export PATH="${HOME}/.blood/bin:${PATH}"
+
+          actual_version="$(blood --version)"
+          if [[ "${actual_version}" != "blood ${blood_version}"* ]]; then
+            echo "::error::Installed Blood version '${actual_version}' does not match pinned '${blood_version}'"
+            exit 1
+          fi
+
+          # Verify both worktrees dispatch to the exact same pinned Blood compiler binary.
+          base_version="$(cd "${BASELINE_DIR}" && blood --version)"
+          head_version="$(cd "${CANDIDATE_DIR}" && blood --version)"
+          if [[ "${base_version}" != "${actual_version}" || "${head_version}" != "${actual_version}" ]]; then
+            echo "::error::Blood toolchain mismatch across worktrees (installed='${actual_version}', base='${base_version}', head='${head_version}')"
+            exit 1
+          fi
+
+          {
+            echo "version=${blood_version}"
+            echo "version_line=${actual_version}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Pinned Blood toolchain: ${actual_version}"
+
+      - name: Build baseline, candidate, and benchmark harness binaries
+        id: build
+        shell: bash
+        env:
+          BENCHMARK_ROOT: ${{ steps.worktrees.outputs.benchmark_root }}
+          BASELINE_DIR: ${{ steps.worktrees.outputs.baseline_dir }}
+          CANDIDATE_DIR: ${{ steps.worktrees.outputs.candidate_dir }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p "${BENCHMARK_ROOT}/bin"
+          baseline_bin="${BENCHMARK_ROOT}/bin/marrow-base"
+          candidate_bin="${BENCHMARK_ROOT}/bin/marrow-head"
+          harness_bin="${BENCHMARK_ROOT}/bin/marrow-perf"
+
+          (
+            cd "${BASELINE_DIR}"
+            blood build marrow.main --release -o "${baseline_bin}"
+          )
+          (
+            cd "${CANDIDATE_DIR}"
+            blood build marrow.main --release -o "${candidate_bin}"
+            blood build marrow.perf.main --release -o "${harness_bin}"
+          )
+
+          "${baseline_bin}" --version
+          "${candidate_bin}" --version
+          "${harness_bin}" --version
+
+          {
+            echo "baseline_bin=${baseline_bin}"
+            echo "candidate_bin=${candidate_bin}"
+            echo "harness_bin=${harness_bin}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Run performance comparison gate
+        shell: bash
+        env:
+          BENCHMARK_ROOT: ${{ steps.worktrees.outputs.benchmark_root }}
+          BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
+          CANDIDATE_REF: ${{ steps.refs.outputs.candidate_ref }}
+          BASELINE_BIN: ${{ steps.build.outputs.baseline_bin }}
+          CANDIDATE_BIN: ${{ steps.build.outputs.candidate_bin }}
+          HARNESS_BIN: ${{ steps.build.outputs.harness_bin }}
+          BLOOD_VERSION_LINE: ${{ steps.blood.outputs.version_line }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p benchmark-results
+
+          "${HARNESS_BIN}" compare \
+            --base-bin "${BASELINE_BIN}" \
+            --head-bin "${CANDIDATE_BIN}" \
+            --base-label "base:${BASELINE_REF:0:12}" \
+            --head-label "head:${CANDIDATE_REF:0:12}" \
+            --blood-version "${BLOOD_VERSION_LINE}" \
+            --iterations "${BENCH_ITERATIONS}" \
+            --warmup "${BENCH_WARMUP}" \
+            --relative-threshold-pct "${BENCH_RELATIVE_THRESHOLD_PCT}" \
+            --absolute-threshold-ms "${BENCH_ABSOLUTE_THRESHOLD_MS}" \
+            --size-relative-threshold-pct "${BENCH_SIZE_RELATIVE_THRESHOLD_PCT}" \
+            --size-absolute-threshold-bytes "${BENCH_SIZE_ABSOLUTE_THRESHOLD_BYTES}" \
+            --workdir "${BENCHMARK_ROOT}/fixture-run" \
+            --json-out benchmark-results/compare.json \
+            --markdown-out benchmark-results/compare.md \
+            --fail-on-regression
+
+      - name: Verify performance gate report
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -s benchmark-results/compare.json || ! -s benchmark-results/compare.md ]]; then
+            echo "::error::Performance gate did not produce compare.json and compare.md"
+            exit 1
+          fi
+
+          jq -e '
+            .schema_version == 1
+            and .status == "ok"
+            and .verification_ok == true
+            and .summary.scenario_count == 6
+            and .summary.size_metric_count == 2
+            and .summary.total_regressions == 0
+            and .summary.invalid_count == 0
+            and ([.scenarios[].base.samples_us | length] | all(. > 0))
+            and ([.scenarios[].head.samples_us | length] | all(. > 0))
+            and ([.size_metrics[] | .base_bytes > 0 and .head_bytes > 0] | all)
+          ' benchmark-results/compare.json >/dev/null
+
+      - name: Publish benchmark summary
+        if: always()
+        shell: bash
+        env:
+          BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
+          CANDIDATE_REF: ${{ steps.refs.outputs.candidate_ref }}
+          BLOOD_VERSION_LINE: ${{ steps.blood.outputs.version_line }}
+        run: |
+          set -euo pipefail
+          {
+            echo "# Performance Gate Results"
+            echo
+            echo "- Baseline ref: \`${BASELINE_REF:-unresolved}\`"
+            echo "- Candidate ref: \`${CANDIDATE_REF:-unresolved}\`"
+            if [[ -n "${BLOOD_VERSION_LINE:-}" ]]; then
+              echo "- Blood toolchain: \`${BLOOD_VERSION_LINE}\`"
+            fi
+            echo
+            if [[ -f benchmark-results/compare.md ]]; then
+              cat benchmark-results/compare.md
+            else
+              echo "FAIL: Performance comparison report was not generated."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-results
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Clean up worktrees
+        if: always()
+        shell: bash
+        env:
+          BENCHMARK_ROOT: ${{ steps.worktrees.outputs.benchmark_root }}
+          BASELINE_DIR: ${{ steps.worktrees.outputs.baseline_dir }}
+          CANDIDATE_DIR: ${{ steps.worktrees.outputs.candidate_dir }}
+        run: |
+          set +e
+          if [[ -n "${BASELINE_DIR}" ]]; then
+            git worktree remove --force "${BASELINE_DIR}" || true
+          fi
+          if [[ -n "${CANDIDATE_DIR}" ]]; then
+            git worktree remove --force "${CANDIDATE_DIR}" || true
+          fi
+          if [[ -n "${BENCHMARK_ROOT}" ]]; then
+            rm -rf "${BENCHMARK_ROOT}" || true
+          fi
