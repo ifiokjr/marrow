@@ -582,3 +582,602 @@ test "materialize_env_preserves_npm_symlink_layout_and_valid_colon_scripts" {
         assert std.sys.Fs.read_text(env_npm)? == npm_cli_body
     }
 }
+
+priv fn test_set_path_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn test_truncate_file(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, size)?
+}
+
+priv fn test_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.file_id()
+}
+
+priv fn test_dir_has_exact_name(dir: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing: std.os.DirListing = std.sys.Fs.list_lossless(dir)?
+    listing.invalid.is_empty() && dir_listing_has_exact_name(listing.entries.view_of(), name)
+}
+
+test "materialize_env_mode_and_listing_validators_reject_unsafe_modes_wrong_case_and_non_utf8" {
+    // Env private files: reject 000 (both raw 0 and S_IFREG|000), group/other access, exec, special bits
+    assert !is_valid_env_file_mode(0u16)
+    assert !is_valid_env_file_mode(0x8000u16) // 0o100000
+    assert !is_valid_env_file_mode(0x8080u16) // 0o100200 (write-only)
+    assert !is_valid_env_file_mode(0x81c0u16) // 0o100700 (executable)
+    assert !is_valid_env_file_mode(0x81a0u16) // 0o100640 (group-readable)
+    assert !is_valid_env_file_mode(0x8184u16) // 0o100604 (other-readable)
+    assert !is_valid_env_file_mode(0x81a4u16) // 0o100644 (world-readable)
+    assert !is_valid_env_file_mode(0x81b6u16) // 0o100666 (world-rw)
+    assert !is_valid_env_file_mode(0x8980u16) // 0o104600 (setuid)
+    assert !is_valid_env_file_mode(0x8580u16) // 0o102600 (setgid)
+    assert !is_valid_env_file_mode(0x8380u16) // 0o101600 (sticky)
+    assert is_valid_env_file_mode(0x8180u16)  // 0o100600
+    assert is_valid_env_file_mode(0x8100u16)  // 0o100400
+
+    // Script wrappers: reject 000, non-executable, unreadable, group/world-writable, special bits
+    assert !is_valid_script_wrapper_mode(0u16)
+    assert !is_valid_script_wrapper_mode(0x8000u16) // 0o100000
+    assert !is_valid_script_wrapper_mode(0x81a4u16) // 0o100644 (non-executable)
+    assert !is_valid_script_wrapper_mode(0x8180u16) // 0o100600 (non-executable)
+    assert !is_valid_script_wrapper_mode(0x8040u16) // 0o100100 (exec-only, unreadable)
+    assert !is_valid_script_wrapper_mode(0x8049u16) // 0o100111 (exec-only, unreadable)
+    assert !is_valid_script_wrapper_mode(0x81fdu16) // 0o100775 (group-writable)
+    assert !is_valid_script_wrapper_mode(0x81efu16) // 0o100757 (world-writable)
+    assert !is_valid_script_wrapper_mode(0x81ffu16) // 0o100777 (world-writable)
+    assert !is_valid_script_wrapper_mode(0x89edu16) // 0o104755 (setuid)
+    assert !is_valid_script_wrapper_mode(0x85edu16) // 0o102755 (setgid)
+    assert !is_valid_script_wrapper_mode(0x83edu16) // 0o101755 (sticky)
+    assert is_valid_script_wrapper_mode(0x81edu16)  // 0o100755
+    assert is_valid_script_wrapper_mode(0x81e8u16)  // 0o100750
+    assert is_valid_script_wrapper_mode(0x81c0u16)  // 0o100700
+    assert is_valid_script_wrapper_mode(0x816du16)  // 0o100555
+    assert is_valid_script_wrapper_mode(0x8140u16)  // 0o100500
+
+    // Env directories: reject 000, non-writable/non-searchable owner, world-writable, setuid
+    assert !is_valid_env_dir_mode(0u16)
+    assert !is_valid_env_dir_mode(0x4000u16) // 0o040000
+    assert !is_valid_env_dir_mode(0x416du16) // 0o040555
+    assert !is_valid_env_dir_mode(0x41ffu16) // 0o040777 (world-writable)
+    assert !is_valid_env_dir_mode(0x49edu16) // 0o044755 (setuid)
+    assert is_valid_env_dir_mode(0x41edu16)  // 0o040755
+    assert is_valid_env_dir_mode(0x41fdu16)  // 0o040775 (umask 0002)
+    assert is_valid_env_dir_mode(0x41c0u16)  // 0o040700 (umask 0077)
+    assert is_valid_env_dir_mode(0x45edu16)  // 0o042755 (inherited setgid)
+
+    // Listing validators: exact names, wrong case, extra/missing entries, and non-UTF8 invalid entries
+    let links: Vec<PlannedLink> = Vec.new<PlannedLink>()
+    links.push(PlannedLink { name: "jq", target_path: "/store/jq", owner: "package 'jq'" })
+    let scripts: Vec<PlannedScript> = Vec.new<PlannedScript>()
+    scripts.push(PlannedScript { name: "lint:fmt", wrapper: "#!/bin/sh\n" })
+    let shell_files: Vec<PlannedFile> = Vec.new<PlannedFile>()
+    let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
+    for i in 0u64..6u64 {
+        shell_files.push(PlannedFile { name: "env.${shells[i]}", content: "" })
+    }
+    let plan: MaterializePlan = MaterializePlan {
+        planned_links: move links,
+        planned_scripts: move scripts,
+        bin_dirs: Vec.new<str>(),
+        shell_files: move shell_files,
+        ready_text: "env_key=k\nproject_root=/p\n",
+    }
+
+    let ok_env_entries: Vec<std.sys.DirEntry> = Vec.new<std.sys.DirEntry>()
+    ok_env_entries.push(std.sys.DirEntry { name: "bin", kind: std.sys.FileKind.Dir, hidden: false })
+    ok_env_entries.push(std.sys.DirEntry { name: "ready", kind: std.sys.FileKind.File, hidden: false })
+    for i in 0u64..6u64 {
+        ok_env_entries.push(std.sys.DirEntry { name: "env.${shells[i]}", kind: std.sys.FileKind.File, hidden: false })
+    }
+    assert env_listing_matches_plan(
+        std.os.DirListing { entries: ok_env_entries.clone(), invalid: Vec.new<Vec<u8>>() },
+        plan,
+    )
+
+    // Non-UTF8 entry in env root must fail even when all 8 valid UTF-8 entries exist
+    let bad_utf8: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let bad_name: Vec<u8> = Vec.new<u8>()
+    bad_name.push(0xffu8)
+    bad_utf8.push(move bad_name)
+    assert !env_listing_matches_plan(
+        std.os.DirListing { entries: ok_env_entries.clone(), invalid: bad_utf8.clone() },
+        plan,
+    )
+
+    // Wrong case in env root ("ENV.SH" vs "env.sh") must fail
+    let wrong_case_env: Vec<std.sys.DirEntry> = Vec.new<std.sys.DirEntry>()
+    wrong_case_env.push(std.sys.DirEntry { name: "bin", kind: std.sys.FileKind.Dir, hidden: false })
+    wrong_case_env.push(std.sys.DirEntry { name: "ready", kind: std.sys.FileKind.File, hidden: false })
+    wrong_case_env.push(std.sys.DirEntry { name: "ENV.SH", kind: std.sys.FileKind.File, hidden: false })
+    for i in 1u64..6u64 {
+        wrong_case_env.push(std.sys.DirEntry { name: "env.${shells[i]}", kind: std.sys.FileKind.File, hidden: false })
+    }
+    assert !env_listing_matches_plan(
+        std.os.DirListing { entries: move wrong_case_env, invalid: Vec.new<Vec<u8>>() },
+        plan,
+    )
+
+    // bin/ listing: exact match, non-UTF8, wrong case, and extra entry
+    let ok_bin_entries: Vec<std.sys.DirEntry> = Vec.new<std.sys.DirEntry>()
+    ok_bin_entries.push(std.sys.DirEntry { name: "jq", kind: std.sys.FileKind.Symlink, hidden: false })
+    ok_bin_entries.push(std.sys.DirEntry { name: "lint:fmt", kind: std.sys.FileKind.File, hidden: false })
+    assert bin_listing_matches_plan(
+        std.os.DirListing { entries: ok_bin_entries.clone(), invalid: Vec.new<Vec<u8>>() },
+        plan,
+    )
+    assert !bin_listing_matches_plan(
+        std.os.DirListing { entries: ok_bin_entries.clone(), invalid: move bad_utf8 },
+        plan,
+    )
+
+    let wrong_case_bin: Vec<std.sys.DirEntry> = Vec.new<std.sys.DirEntry>()
+    wrong_case_bin.push(std.sys.DirEntry { name: "JQ", kind: std.sys.FileKind.Symlink, hidden: false })
+    wrong_case_bin.push(std.sys.DirEntry { name: "lint:fmt", kind: std.sys.FileKind.File, hidden: false })
+    assert !bin_listing_matches_plan(
+        std.os.DirListing { entries: move wrong_case_bin, invalid: Vec.new<Vec<u8>>() },
+        plan,
+    )
+}
+
+test "materialize_env_reuses_verified_env_preserving_inodes_and_repairs_tampering" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-reuse-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let proj_root: str = tmp.join("project")?
+        std.sys.Fs.make_dir_all(proj_root)?
+
+        let bins: Vec<str> = Vec.new<str>()
+        bins.push("jq")
+        let pkg: marrow.core.LockPackage = test_pkg("jq", "https://example.invalid/jq.tar.gz", move bins, "1111aaaa")
+        let pdir: str = pkg_store_dir(store_root, pkg)
+        std.sys.Fs.make_dir_all(pdir)?
+        let jq_store: str = std.path.join(pdir, "jq")
+        write_executable_file(jq_store, "#!/bin/sh\necho jq-ok\n")?
+
+        let scripts: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+        scripts.push(marrow.core.ScriptSpec { name: "lint:fmt", cmd: "echo fmt-ok", shell: "sh", description: "Fmt" })
+        let manifest: marrow.core.Manifest = empty_manifest(move scripts)
+        let pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        pkgs.push(move pkg)
+        let lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move pkgs,
+        }
+        let ekey: str = "env-reuse-0001"
+        let home_a: str = tmp.join("home-a")?
+
+        // 1. Cold materialize creates env
+        let mat1: MaterializedEnv = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        let env_root: str = mat1.env_dir
+        let bin_dir: str = mat1.bin_dir
+        let ready_p: str = env_ready_path(store_root, ekey)
+        let sh_p: str = env_script_path(store_root, ekey, "sh")
+        let zsh_p: str = env_script_path(store_root, ekey, "zsh")
+        let json_p: str = env_script_path(store_root, ekey, "json")
+        let jq_link: str = std.path.join(bin_dir, "jq")
+        let wrap_p: str = std.path.join(bin_dir, "lint:fmt")
+
+        let id_env1: Option<std.sys.FileId> = test_file_id(env_root)?
+        let id_bin1: Option<std.sys.FileId> = test_file_id(bin_dir)?
+        let id_ready1: Option<std.sys.FileId> = test_file_id(ready_p)?
+        let id_sh1: Option<std.sys.FileId> = test_file_id(sh_p)?
+        let id_jq1: Option<std.sys.FileId> = test_file_id(jq_link)?
+        let id_wrap1: Option<std.sys.FileId> = test_file_id(wrap_p)?
+        assert id_env1.is_some()
+        assert id_ready1.is_some()
+        assert id_wrap1.is_some()
+
+        // 2. Warm no-op reuse MUST preserve every inode with zero disk mutations
+        let mat2: MaterializedEnv = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert mat2 == mat1
+        assert test_file_id(env_root)? == id_env1
+        assert test_file_id(bin_dir)? == id_bin1
+        assert test_file_id(ready_p)? == id_ready1
+        assert test_file_id(sh_p)? == id_sh1
+        assert test_file_id(jq_link)? == id_jq1
+        assert test_file_id(wrap_p)? == id_wrap1
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey))?
+
+        // 3. Tampered env shell content (same-length edit and oversized sparse file) triggers repair
+        let orig_json: str = std.sys.Fs.read_text(json_p)?
+        std.sys.write_text(json_p, "${orig_json[0..(orig_json.len() - 2u64)]}X\n")?
+        let id_before_json: Option<std.sys.FileId> = test_file_id(env_root)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert test_file_id(env_root)? != id_before_json
+        assert std.sys.Fs.read_text(json_p)? == orig_json
+
+        // Oversized sparse file (64 MiB) rejected on st.len mismatch without reading body, then repaired
+        let orig_sh: str = std.sys.Fs.read_text(sh_p)?
+        test_truncate_file(sh_p, 67108864u64)?
+        assert verify_regular_file_exact(sh_p, orig_sh, ExpectedFileMode.EnvPrivate).is_none()
+        let id_before_big: Option<std.sys.FileId> = test_file_id(env_root)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert test_file_id(env_root)? != id_before_big
+        assert std.sys.Fs.lstat(sh_p)?.len == orig_sh.len()
+        assert std.sys.Fs.read_text(sh_p)? == orig_sh
+
+        // 4. Tampered ready stamp and tampered script wrapper trigger repair
+        let orig_ready: str = std.sys.Fs.read_text(ready_p)?
+        std.sys.write_text(ready_p, "env_key=wrong\n")?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.read_text(ready_p)? == orig_ready
+
+        let orig_wrap: str = std.sys.Fs.read_text(wrap_p)?
+        write_executable_file(wrap_p, "#!/bin/sh\necho tampered\n")?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.read_text(wrap_p)? == orig_wrap
+
+        // 5. Missing and extra entries in env root and bin/ trigger repair
+        std.sys.Fs.remove(env_script_path(store_root, ekey, "fish"))?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.exists(env_script_path(store_root, ekey, "fish"))?
+
+        let extra_env: str = std.path.join(env_root, "junk.txt")
+        std.sys.write_text(extra_env, "rogue")?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert !std.sys.Fs.exists(extra_env)?
+
+        let extra_bin: str = std.path.join(bin_dir, "rogue-bin")
+        write_executable_file(extra_bin, "#!/bin/sh\n")?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert !std.sys.Fs.exists(extra_bin)?
+
+        std.sys.Fs.remove(jq_link)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.lstat(jq_link)?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(jq_link)? == jq_store
+
+        // 6. Wrong symlink target and regular file replacing symlink trigger repair
+        let wrong_bin: str = tmp.join("wrong-jq")?
+        write_executable_file(wrong_bin, "#!/bin/sh\necho wrong\n")?
+        std.sys.Fs.remove(jq_link)?
+        std.sys.Fs.symlink(wrong_bin, jq_link)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.read_link(jq_link)? == jq_store
+
+        std.sys.Fs.remove(jq_link)?
+        write_executable_file(jq_link, "#!/bin/sh\necho not-a-symlink\n")?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.lstat(jq_link)?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(jq_link)? == jq_store
+
+        // 7. Planted symlinks at env file, ready, wrapper, bin dir, and env dir must NEVER be followed or corrupt targets
+        let ext_ready: str = tmp.join("ext-ready")?
+        std.sys.write_text(ext_ready, orig_ready)?
+        std.sys.Fs.remove(ready_p)?
+        std.sys.Fs.symlink(ext_ready, ready_p)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.lstat(ready_p)?.kind == std.sys.FileKind.File
+        assert std.sys.Fs.read_text(ext_ready)? == orig_ready
+
+        let ext_zsh: str = tmp.join("ext-zsh")?
+        let orig_zsh: str = std.sys.Fs.read_text(zsh_p)?
+        std.sys.write_text(ext_zsh, orig_zsh)?
+        std.sys.Fs.remove(zsh_p)?
+        std.sys.Fs.symlink(ext_zsh, zsh_p)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.lstat(zsh_p)?.kind == std.sys.FileKind.File
+        assert std.sys.Fs.read_text(ext_zsh)? == orig_zsh
+
+        let ext_wrap: str = tmp.join("ext-wrap")?
+        write_executable_file(ext_wrap, orig_wrap)?
+        std.sys.Fs.remove(wrap_p)?
+        std.sys.Fs.symlink(ext_wrap, wrap_p)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.lstat(wrap_p)?.kind == std.sys.FileKind.File
+        assert std.sys.Fs.read_text(ext_wrap)? == orig_wrap
+
+        let ext_bin_dir: str = tmp.join("ext-bin-copy")?
+        std.sys.Fs.rename(bin_dir, ext_bin_dir)?
+        std.sys.Fs.symlink(ext_bin_dir, bin_dir)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.lstat(bin_dir)?.kind == std.sys.FileKind.Dir
+        assert std.sys.Fs.exists(std.path.join(ext_bin_dir, "lint:fmt"))?
+
+        let ext_env_dir: str = tmp.join("ext-env-copy")?
+        std.sys.Fs.rename(env_root, ext_env_dir)?
+        std.sys.Fs.symlink(ext_env_dir, env_root)?
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert std.sys.Fs.lstat(env_root)?.kind == std.sys.FileKind.Dir
+        assert std.sys.Fs.exists(std.path.join(ext_env_dir, "ready"))?
+
+        // 8. Wrong case on case-insensitive filesystems (bin entry, env file, and env dir leaf) must repair
+        let case_probe: str = tmp.join("case-probe")?
+        std.sys.Fs.make_dir_all(case_probe)?
+        std.sys.write_text(std.path.join(case_probe, "abc"), "x")?
+        let case_insensitive: bool = try {
+            std.sys.Fs.exists(std.path.join(case_probe, "ABC"))?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if case_insensitive {
+            std.sys.Fs.rename(jq_link, std.path.join(bin_dir, "JQ"))?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_dir_has_exact_name(bin_dir, "jq")?
+
+            std.sys.Fs.rename(sh_p, std.path.join(env_root, "ENV.SH"))?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_dir_has_exact_name(env_root, "env.sh")?
+
+            let upper_env_root: str = std.path.join(envs_dir(store_root), "ENV-REUSE-0001")
+            std.sys.Fs.rename(env_root, upper_env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_dir_has_exact_name(envs_dir(store_root), ekey)?
+        }
+
+        // 9. Unix permission tampering (accessible-to-others env files, mode 000, unsafe writable / non-exec wrappers, world-writable dir)
+        if is_unix_target() {
+            // Env file group/other readable -> rejected & repaired to private 0600
+            test_set_path_mode(sh_p, 420u32)? // 0o644
+            let id_p1: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_p1
+            assert is_valid_env_file_mode(std.sys.Fs.lstat(sh_p)?.mode)
+
+            test_set_path_mode(ready_p, 416u32)? // 0o640
+            let id_p2: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_p2
+            assert is_valid_env_file_mode(std.sys.Fs.lstat(ready_p)?.mode)
+
+            test_set_path_mode(sh_p, 388u32)? // 0o604 (other-readable)
+            let id_p2b: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_p2b
+            assert is_valid_env_file_mode(std.sys.Fs.lstat(sh_p)?.mode)
+
+            test_set_path_mode(sh_p, 448u32)? // 0o700 (executable env file)
+            let id_p2c: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_p2c
+            assert is_valid_env_file_mode(std.sys.Fs.lstat(sh_p)?.mode)
+
+            // Env file mode 000 -> rejected & repaired
+            test_set_path_mode(sh_p, 0u32)?
+            let id_p3: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_p3
+            assert is_valid_env_file_mode(std.sys.Fs.lstat(sh_p)?.mode)
+
+            // Non-executable wrapper (0644) and unreadable exec-only wrapper (0100) -> rejected & repaired
+            test_set_path_mode(wrap_p, 420u32)? // 0o644
+            let id_w1: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_w1
+            assert is_valid_script_wrapper_mode(std.sys.Fs.lstat(wrap_p)?.mode)
+
+            test_set_path_mode(wrap_p, 64u32)? // 0o100
+            let id_w1b: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_w1b
+            assert is_valid_script_wrapper_mode(std.sys.Fs.lstat(wrap_p)?.mode)
+
+            // Unsafe group-writable (0775) and world-writable (0777) wrappers -> rejected & repaired
+            test_set_path_mode(wrap_p, 509u32)? // 0o775
+            let id_w2: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_w2
+            assert is_valid_script_wrapper_mode(std.sys.Fs.lstat(wrap_p)?.mode)
+
+            test_set_path_mode(wrap_p, 511u32)? // 0o777
+            let id_w3: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_w3
+            assert is_valid_script_wrapper_mode(std.sys.Fs.lstat(wrap_p)?.mode)
+
+            // Wrapper mode 000 -> rejected & repaired
+            test_set_path_mode(wrap_p, 0u32)?
+            let id_w4: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_w4
+            assert is_valid_script_wrapper_mode(std.sys.Fs.lstat(wrap_p)?.mode)
+
+            // World-writable bin dir (0777) -> rejected & repaired
+            test_set_path_mode(bin_dir, 511u32)? // 0o777
+            let id_d1: Option<std.sys.FileId> = test_file_id(env_root)?
+            let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+            assert test_file_id(env_root)? != id_d1
+            assert is_valid_env_dir_mode(std.sys.Fs.lstat(bin_dir)?.mode)
+        }
+
+        // 10. Missing store binary MUST still fail even when a valid env already exists on disk
+        let id_before_missing: Option<std.sys.FileId> = test_file_id(env_root)?
+        std.sys.Fs.remove(jq_store)?
+        let miss_res: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        }
+        match miss_res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.message().contains("missing declared binary")
+                assert e.message().contains("jq")
+            },
+        }
+        assert test_file_id(env_root)? == id_before_missing
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey))?
+    }
+}
+
+test "materialize_env_invalidates_on_home_change_for_deno_ecosystem" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-deno-home-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let proj_root: str = tmp.join("project")?
+        std.sys.Fs.make_dir_all(proj_root)?
+
+        let ecos: Vec<marrow.core.EcosystemConfig> = Vec.new<marrow.core.EcosystemConfig>()
+        ecos.push(marrow.core.EcosystemConfig { name: "deno", enabled: true, expose_bins: true })
+        let manifest: marrow.core.Manifest = marrow.core.Manifest {
+            project: marrow.core.ProjectMeta { name: "deno-home-test", description: "" },
+            isolation: marrow.core.IsolationConfig { mode: marrow.core.IsolationMode.Overlay, restore: true },
+            registries: marrow.core.RegistriesConfig { default: "packages", mirrors: Vec.new<str>() },
+            packages: Vec.new<marrow.core.PackageSpec>(),
+            ecosystems: move ecos,
+            env: Vec.new<marrow.core.EnvVar>(),
+            scripts: Vec.new<marrow.core.ScriptSpec>(),
+            hooks: Vec.new<marrow.core.HookSpec>(),
+        }
+        let lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: Vec.new<marrow.core.LockPackage>(),
+        }
+        let ekey: str = "env-deno-home"
+        let home_a: str = tmp.join("home-alpha")?
+        let home_b: str = tmp.join("home-beta")?
+
+        let mat_a1: MaterializedEnv = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        let id_a1: Option<std.sys.FileId> = test_file_id(mat_a1.env_dir)?
+        assert std.sys.Fs.read_text(env_script_path(store_root, ekey, "json"))?.contains("$home_a/.deno/bin")
+
+        // Same HOME -> warm reuse preserves inode
+        let _ = materialize_env(store_root, ekey, proj_root, manifest, lock, home_a)?
+        assert test_file_id(mat_a1.env_dir)? == id_a1
+
+        // Changed HOME (same env_key!) -> must NOT reuse stale env, must rewrite with new HOME/.deno/bin
+        let mat_b: MaterializedEnv = materialize_env(store_root, ekey, proj_root, manifest, lock, home_b)?
+        assert test_file_id(mat_b.env_dir)? != id_a1
+        let json_b: str = std.sys.Fs.read_text(env_script_path(store_root, ekey, "json"))?
+        assert json_b.contains("$home_b/.deno/bin")
+        assert !json_b.contains("$home_a/.deno/bin")
+    }
+}
+
+test "warm_sync_online_and_offline_reuse_verified_env_and_invalidate_on_edits_or_missing_store_bin" {
+    let jq_body: str = "#!/bin/sh\necho jq-sync-reuse\n"
+    let jq_sha: str = marrow.core.sha256_str(jq_body)
+    let jq_skey: str = marrow.core.store_key("jq", "1.8.2", "darwin-arm64", jq_sha)
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-sync-reuse-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let fake_home: str = tmp.join("fake-home")?
+        std.sys.Fs.make_dir_all(fake_home)?
+        std.sys.Fs.make_dir_all(blobs_dir(cache_dir))?
+        std.sys.write_text(blob_path(cache_dir, jq_sha), jq_body)?
+
+        let manifest_v1: str = """
+[project]
+name = "sync-reuse-demo"
+
+[packages]
+jq = "1.8.2"
+
+[env]
+APP_MODE = "v1"
+
+[scripts]
+check = "jq --version"
+"""
+        let lock_v1: str = """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64"
+sha256 = "$jq_sha"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["jq"]
+strip_components = 0
+store_key = "$jq_skey"
+"""
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_v1)?
+        std.sys.write_text(std.path.join(root, "marrow.lock"), lock_v1)?
+
+        provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", fake_home)
+
+            // 1. Initial offline sync extracts blob & materializes env
+            let rep1: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep1.total_packages == 1u64
+            assert rep1.downloaded == 0u64
+            assert rep1.cache_hits == 1u64
+            assert rep1.linked_bins == 1u64
+            assert rep1.script_wrappers == 1u64
+            let id1: Option<std.sys.FileId> = test_file_id(rep1.env_dir)?
+            let sh_id1: Option<std.sys.FileId> = test_file_id(env_script_path(cache_dir, rep1.env_key, "sh"))?
+
+            // 2. Warm offline sync AND warm online sync both reuse verified env (inodes preserved)
+            let rep_off: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep_off == rep1
+            assert test_file_id(rep1.env_dir)? == id1
+            assert test_file_id(env_script_path(cache_dir, rep1.env_key, "sh"))? == sh_id1
+
+            let rep_on: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep_on == rep1
+            assert test_file_id(rep1.env_dir)? == id1
+            assert test_file_id(env_script_path(cache_dir, rep1.env_key, "sh"))? == sh_id1
+
+            // 3. Tampering env.json causes next offline sync to repair
+            let json_p: str = env_script_path(cache_dir, rep1.env_key, "json")
+            let orig_json: str = std.sys.Fs.read_text(json_p)?
+            std.sys.write_text(json_p, "{\"active\":false}\n")?
+            let rep_fix: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep_fix == rep1
+            assert test_file_id(rep1.env_dir)? != id1
+            assert std.sys.Fs.read_text(json_p)? == orig_json
+
+            // 4. Editing marrow.toml produces a new env_key and materializes updated env
+            let manifest_v2: str = """
+[project]
+name = "sync-reuse-demo"
+
+[packages]
+jq = "1.8.2"
+
+[env]
+APP_MODE = "v2"
+
+[scripts]
+check = "jq --version"
+"""
+            std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_v2)?
+            let rep2: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep2.env_key != rep1.env_key
+            assert std.sys.Fs.read_text(env_script_path(cache_dir, rep2.env_key, "json"))?.contains("\"APP_MODE\":\"v2\"")
+
+            // 5. Editing marrow.lock produces a new env_key and materializes it
+            std.sys.write_text(std.path.join(root, "marrow.lock"), "$lock_v1\n# lock-comment\n")?
+            let rep3: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep3.env_key != rep2.env_key
+            assert std.sys.Fs.exists(env_ready_path(cache_dir, rep3.env_key))?
+
+            // 6. Deleting store binary causes BOTH online and offline sync to fail clearly
+            let jq_store_bin: str = std.path.join(
+                std.path.join(store_packages_dir(cache_dir), "jq-1.8.2-darwin-arm64-$jq_skey"),
+                "jq",
+            )
+            std.sys.Fs.remove(jq_store_bin)?
+            let fail_off: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert fail_off.is_err()
+            if fail_off is .Err(e) {
+                assert e.message().contains("missing declared binary")
+                assert e.message().contains("jq")
+            }
+            let fail_on: Result<SyncReport, StoreError> = try sync_project(root, false, marrow.core.Target.DarwinArm64)
+            assert fail_on.is_err()
+            if fail_on is .Err(e) {
+                assert e.message().contains("missing declared binary")
+                assert e.message().contains("jq")
+            }
+        }
+    }
+}
