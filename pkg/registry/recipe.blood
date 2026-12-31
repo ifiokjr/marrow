@@ -262,12 +262,14 @@ pub fn resolve_artifact(
                 }
             }
 
-            let checksum_url: Option<str> = if !recipe.checksum_asset.is_empty() && !recipe.repo.is_empty() {
+            let checksum_url: Option<str> = if !recipe.checksum_asset.is_empty() {
                 let expanded_cs: str = expand_template(recipe.checksum_asset, recipe, target, ver, asset_name)
                 if expanded_cs.starts_with("http://") || expanded_cs.starts_with("https://") {
                     .Some(expanded_cs)
-                } else {
+                } else if !recipe.repo.is_empty() {
                     .Some("https://github.com/${recipe.repo}/releases/download/$effective_tag/$expanded_cs")
+                } else {
+                    .None
                 }
             } else {
                 .None

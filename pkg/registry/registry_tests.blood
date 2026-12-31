@@ -393,3 +393,157 @@ darwin-arm64 = "ok.tar.gz"
         assert dotdot.is_err()
     }
 }
+
+test "checksum_url_resolution_without_repo_and_with_templates" {
+    let empty_mirrors: Vec<str> = Vec.new<str>()
+
+    // 1. No repo + explicit absolute URL + version override
+    let no_repo_explicit: Recipe = parse_recipe("""
+name = "custom-dist"
+version = "1.0.0"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "https://dist.example/releases/SHA256SUMS"
+bins = ["custom-dist"]
+[assets]
+darwin-arm64 = "https://dist.example/v{version}/custom-dist-darwin-arm64.tar.gz"
+[sha256]
+darwin-arm64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+""", "custom-dist")?
+    assert no_repo_explicit.repo.is_empty()
+    let exp_default: ResolvedArtifact = resolve_artifact(
+        no_repo_explicit,
+        marrow.core.Target.DarwinArm64,
+        "1.0.0",
+        empty_mirrors.view_of(),
+        false,
+    )?
+    assert exp_default.checksum_url == .Some("https://dist.example/releases/SHA256SUMS")
+    assert exp_default.pinned_sha256 == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let exp_override: ResolvedArtifact = resolve_artifact(
+        no_repo_explicit,
+        marrow.core.Target.DarwinArm64,
+        "2.0.0",
+        empty_mirrors.view_of(),
+        false,
+    )?
+    assert exp_override.urls.len() == 1u64
+    assert exp_override.urls[0] == "https://dist.example/v2.0.0/custom-dist-darwin-arm64.tar.gz"
+    assert exp_override.checksum_url == .Some("https://dist.example/releases/SHA256SUMS")
+    assert exp_override.pinned_sha256 == .None
+
+    // 2. No repo + templated {version} absolute checksum URL + version override
+    let no_repo_versioned: Recipe = parse_recipe("""
+name = "custom-ver"
+version = "1.0.0"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "https://dist.example/v{version}/SHASUMS256.txt"
+bins = ["custom-ver"]
+[assets]
+darwin-arm64 = "https://dist.example/v{version}/custom-ver-darwin-arm64.tar.gz"
+""", "custom-ver")?
+    let ver_res: ResolvedArtifact = resolve_artifact(
+        no_repo_versioned,
+        marrow.core.Target.DarwinArm64,
+        "2.3.4",
+        empty_mirrors.view_of(),
+        false,
+    )?
+    assert ver_res.checksum_url == .Some("https://dist.example/v2.3.4/SHASUMS256.txt")
+
+    // 3. No repo + {asset}.sha256 for absolute asset URL + version override
+    let no_repo_asset_sha: Recipe = parse_recipe("""
+name = "custom-asset"
+version = "1.0.0"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["custom-asset"]
+[assets]
+darwin-arm64 = "https://dist.example/archive/{version}/aarch64-apple-darwin/custom-asset"
+""", "custom-asset")?
+    let asset_sha_res: ResolvedArtifact = resolve_artifact(
+        no_repo_asset_sha,
+        marrow.core.Target.DarwinArm64,
+        "1.5.0",
+        empty_mirrors.view_of(),
+        false,
+    )?
+    assert asset_sha_res.asset_name == "https://dist.example/archive/1.5.0/aarch64-apple-darwin/custom-asset"
+    assert asset_sha_res.checksum_url == .Some("https://dist.example/archive/1.5.0/aarch64-apple-darwin/custom-asset.sha256")
+
+    // 4. Relative checksum_asset without repo returns None; relative {asset}.sha256 without repo returns None
+    let no_repo_relative: Recipe = parse_recipe("""
+name = "rel-norepo"
+version = "1.0.0"
+source_kind = "official-dist"
+checksum_asset = "SHASUMS256.txt"
+bins = ["rel-norepo"]
+[assets]
+darwin-arm64 = "https://dist.example/v{version}/rel-norepo.tar.gz"
+""", "rel-norepo")?
+    let rel_norepo_res: ResolvedArtifact = resolve_artifact(
+        no_repo_relative,
+        marrow.core.Target.DarwinArm64,
+        "2.0.0",
+        empty_mirrors.view_of(),
+        false,
+    )?
+    assert rel_norepo_res.checksum_url == .None
+
+    let no_repo_rel_asset_sha: Recipe = parse_recipe("""
+name = "rel-asset-norepo"
+version = "1.0.0"
+checksum_asset = "{asset}.sha256"
+bins = ["rel-asset-norepo"]
+[assets]
+darwin-arm64 = "rel-asset-norepo-{version}.tar.gz"
+""", "rel-asset-norepo")?
+    let rel_asset_norepo_res: ResolvedArtifact = resolve_artifact(
+        no_repo_rel_asset_sha,
+        marrow.core.Target.DarwinArm64,
+        "2.0.0",
+        empty_mirrors.view_of(),
+        false,
+    )?
+    assert rel_asset_norepo_res.checksum_url == .None
+
+    // 5. Relative checksum_asset with repo constructs GitHub release URL (with version override)
+    let with_repo_relative: Recipe = parse_recipe("""
+name = "rel-repo"
+version = "1.0.0"
+tag = "v1.0.0"
+repo = "org/rel-repo"
+checksum_asset = "{asset}.sha256"
+bins = ["rel-repo"]
+[assets]
+darwin-arm64 = "rel-repo-{version}-darwin-arm64.tar.gz"
+""", "rel-repo")?
+    let rel_repo_res: ResolvedArtifact = resolve_artifact(
+        with_repo_relative,
+        marrow.core.Target.DarwinArm64,
+        "2.0.0",
+        empty_mirrors.view_of(),
+        false,
+    )?
+    assert rel_repo_res.checksum_url == .Some("https://github.com/org/rel-repo/releases/download/v2.0.0/rel-repo-2.0.0-darwin-arm64.tar.gz.sha256")
+
+    // 6. Absent checksum_asset returns None even when repo is present
+    let absent_cs: Recipe = parse_recipe("""
+name = "no-cs"
+version = "1.0.0"
+repo = "org/no-cs"
+bins = ["no-cs"]
+[assets]
+darwin-arm64 = "https://dist.example/v{version}/no-cs.tar.gz"
+""", "no-cs")?
+    let absent_res: ResolvedArtifact = resolve_artifact(
+        absent_cs,
+        marrow.core.Target.DarwinArm64,
+        "2.0.0",
+        empty_mirrors.view_of(),
+        false,
+    )?
+    assert absent_res.checksum_url == .None
+}
