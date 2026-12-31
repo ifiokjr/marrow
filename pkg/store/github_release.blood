@@ -1,0 +1,69 @@
+namespace marrow.store
+
+priv fn release_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '+' && b != '~' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_release_repo(repo: str) -> bool {
+    try {
+        let parts = std.text.split_once(repo, "/")?
+        release_segment(parts.before) && release_segment(parts.after)
+    } catch {
+        NotFound => false,
+    }
+}
+
+// Cursor.field returns the first match. Reject duplicate security-sensitive keys,
+// including keys that use different JSON escapes for the same name.
+priv fn release_field(obj: std.json.Cursor, key: str) -> std.json.Cursor fails { std.json.Bad, NotFound } {
+    let fields = obj
+    let found = false
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq(key) {
+            if found { fail NotFound {} }
+            found = true
+        }
+    }
+    obj.field(key)?
+}
+
+priv fn release_digest(body: str, repo: str, tag: str, resolved: marrow.registry.ResolvedArtifact) -> Option<str> {
+    let bytes: [u8] = body
+    let docs = std.json.Cursor.new(bytes)
+    try {
+        let .Some(doc) = docs.next_doc()? else { return .None }
+        if docs.next_doc()?.is_some() || release_field(doc, "draft")?.as_bool()? ||
+            release_field(doc, "tag_name")?.as_str()? != tag ||
+            release_field(doc, "html_url")?.as_str()? != "https://github.com/$repo/releases/tag/$tag" {
+            return .None
+        }
+        let assets = release_field(doc, "assets")?
+        let found: Option<str> = .None
+        while assets.next_elem()? is .Some(asset) {
+            if release_field(asset, "name")?.as_str()? != resolved.asset_name {
+                continue
+            }
+            if found.is_some() || release_field(asset, "state")?.as_str()? != "uploaded" ||
+                release_field(asset, "browser_download_url")?.as_str()? != resolved.urls[0] {
+                return .None
+            }
+            let digest = release_field(asset, "digest")?.as_str()?
+            if !digest.starts_with("sha256:") || !marrow.core.is_valid_sha256_hex(digest[7u64..digest.len()]) {
+                return .None
+            }
+            found = .Some(std.text.ascii_lower_str(digest[7u64..digest.len()].clone()))
+        }
+        found
+    } catch {
+        std.json.Bad { .. } | NotFound => .None,
+    }
+}

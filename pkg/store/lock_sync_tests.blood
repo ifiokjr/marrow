@@ -1167,13 +1167,14 @@ ghtool = "2.0.0"
             assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
         }
 
-        // 2. GitHub named-asset recipe preserves fallback when upstream checksum file is missing (404)
+        // 2. The recipe's own version preserves download-and-hash on a checksum 404.
         remove_file_if_exists(std.path.join(root, "marrow.lock"))
-        let gh_payload: str = "fake-ghtool-2.0.0-tarball"
+        std.sys.write_text(std.path.join(root, "marrow.toml"), "[packages]\nghtool = \"1.0.0\"\n")?
+        let gh_payload: str = "fake-ghtool-1.0.0-tarball"
         let gh_payload_sha: str = marrow.core.sha256_str(gh_payload)
         provide {
             std.sys.Env.Test,
-            ChecksumOnlyCurlRunner(gh_cs_url, 22u8, "", true, gh_payload),
+            ChecksumOnlyCurlRunner(gh_cs_url.replace("v2.0.0", "v1.0.0"), 22u8, "", true, gh_payload),
         } {
             std.sys.Env.Test.set("MARROW_HOME", cache_dir)
             std.sys.Env.Test.set("HOME", root)
