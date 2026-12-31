@@ -661,3 +661,203 @@ in
     assert !res.manifest.contains("stdenv.isLinux: skipped")
     let _ = parse_manifest(res.manifest)?
 }
+
+test "migrate_profile_packages_detects_dotted_grouped_mixed_quoted_and_config_forms" {
+    let nix: str = r#"{ pkgs, ... }: {
+  packages = with pkgs; [ jq ];
+  profiles.alpha.module.packages = with pkgs; [ secret-alpha ];
+  profiles."beta:quoted".module.packages = [ secret-beta ];
+  profiles."gamma"."module"."packages" = mkSecretGamma;
+  config.profiles.delta.module.packages = [ secret-delta ];
+  config.profiles."eps:cfg".module.packages = with pkgs; [ secret-eps ];
+  profiles /* c */ . /* c */ zeta . module . packages = builtins.attrValues secretZeta;
+  profiles = rec {
+    inherit baseProfile;
+    eta = {
+      priority = 10;
+      module = {
+        env.NOTE = "packages = [ secret-env ];";
+        scripts.s.exec = "echo packages = [ secret-script ]";
+        packages = with pkgs; [ secret-eta ];
+      };
+    };
+    "theta:mix" = {
+      module.packages = let x = [ secret-let-rhs ]; in x;
+    };
+    iota.module = rec {
+      packages = if true then [ secret-if-a ] else [ secret-if-b ];
+    };
+    kappa.module.packages = [ secret-kappa ];
+  } // extraProfiles;
+  config.profiles = {
+    lambda.module.packages = [ secret-lambda ];
+  };
+  config = rec {
+    profiles = {
+      mu.module = {
+        packages = [ secret-mu ];
+      };
+    };
+    profiles.nu.module.packages = [ secret-nu ];
+  };
+  profiles.same1.module.packages = [ secret-s1 ]; profiles.same2.module.packages = [ secret-s2 ];
+  profiles.${secretDynProfile}.module.packages = [ secret-dyn1 ];
+  profiles."${secretDynQuoted}".module.packages = [ secret-dyn2 ];
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "ripgrep", version: "16.0.0" })
+
+    let res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert res.resolved.len() == 1u64
+    assert res.resolved[0].name == "jq"
+    assert res.resolved[0].version == "1.8.2"
+
+    let expected_lines: [u64; 16] = [
+        3u64, 4u64, 5u64, 6u64, 7u64, 8u64,
+        16u64, 20u64, 23u64, 25u64,
+        28u64, 33u64, 36u64,
+        38u64, 38u64, 39u64,
+    ]
+    assert res.unresolved.len() == 17u64
+    for i in 0u64..16u64 {
+        assert res.unresolved[i].kind == UnresolvedKind.UnsupportedBinding
+        assert res.unresolved[i].raw == "profiles-module-packages:${expected_lines[i]}"
+        assert res.unresolved[i].message().contains("line ${expected_lines[i]}")
+        assert res.unresolved[i].message().contains("profiles.<name>.module.packages")
+    }
+    assert res.unresolved[16].kind == UnresolvedKind.UnsupportedBinding
+    assert res.unresolved[16].raw == "profiles-module-packages:40"
+
+    assert res.manifest.contains("# WARNING: Incomplete migration; 17 package token(s) require manual resolution.")
+    assert res.manifest.contains("jq = \"1.8.2\"")
+    let pkgs_start: u64 = res.manifest.find("[packages]")?
+    let pkgs_tail: str = res.manifest[pkgs_start..res.manifest.len()]
+    let next_sec: u64 = pkgs_tail.find_from("\n[", 1u64)?
+    let pkgs_section: str = pkgs_tail[0..next_sec]
+    assert !pkgs_section.contains("secret")
+    assert !res.manifest.contains("secret-alpha")
+    assert !res.manifest.contains("secret-beta")
+    assert !res.manifest.contains("secret-delta")
+    assert !res.manifest.contains("secret-eps")
+    assert !res.manifest.contains("secret-eta")
+    assert !res.manifest.contains("secret-let-rhs")
+    assert !res.manifest.contains("secret-if-")
+    assert !res.manifest.contains("secret-kappa")
+    assert !res.manifest.contains("secret-lambda")
+    assert !res.manifest.contains("secret-mu")
+    assert !res.manifest.contains("secret-nu")
+    assert !res.manifest.contains("secret-s1")
+    assert !res.manifest.contains("secret-s2")
+    assert !res.manifest.contains("secret-dyn")
+    assert !res.manifest.contains("secretZeta")
+    assert !res.manifest.contains("secretDyn")
+    assert !res.manifest.contains("mkSecretGamma")
+    assert !res.manifest.contains("beta:quoted")
+    assert !res.manifest.contains("eps:cfg")
+    assert !res.manifest.contains("theta:mix")
+    for i in 0u64..res.unresolved.len() {
+        let msg: str = res.unresolved[i].message()
+        assert !msg.contains("secret")
+        assert !msg.contains("mkSecretGamma")
+        assert !msg.contains("beta:quoted")
+    }
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 1u64
+    assert m.packages[0].name == "jq"
+}
+
+test "migrate_profile_packages_preserves_pins_after_profiles_and_ignores_decoys" {
+    let nix: str = r#"{ pkgs, profiles ? {}, ... }:
+let
+  profiles.let-a.module.packages = [ decoy-let-a ];
+  helper = {
+    profiles.let-b.module.packages = [ decoy-let-b ];
+  };
+in
+{
+  # profiles.comment.module.packages = [ decoy-comment ];
+  /* profiles.block.module.packages = [ decoy-block ]; */
+  env.NOTE = "profiles.env.module.packages = [ decoy-env ];";
+  scripts.check.exec = ''
+    echo 'profiles.script.module.packages = [ decoy-script ];'
+  '';
+  other.profiles.a.module.packages = [ decoy-other ];
+  other.config.profiles.b.module.packages = [ decoy-other-cfg ];
+  nested = {
+    profiles.c.module.packages = [ decoy-nested ];
+  };
+  config = {
+    other = {
+      profiles.d.module.packages = [ decoy-cfg-nested ];
+    };
+  };
+  profiles.e.packages = [ decoy-no-module ];
+  profiles.f.other.packages = [ decoy-wrong-mid ];
+  profiles.g.module.services.pg.packages = [ decoy-deep ];
+  profiles.h.module.packages.extra = [ decoy-extra ];
+  profiles.i.${dyn}.packages = [ decoy-dyn-mid ];
+  profiles.j.module.${dyn} = [ decoy-dyn-leaf ];
+  profiles.k.module = mkProfile;
+  profiles.l = mkProfile;
+  profiles.real.module.packages = with pkgs; [ decoy-profile-pkg ];
+  packages = with pkgs; [ jq dprint ];
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+    assert res.resolved.len() == 2u64
+    assert res.resolved[0].name == "jq"
+    assert res.resolved[1].name == "dprint"
+    assert res.unresolved.len() == 1u64
+    assert res.unresolved[0].kind == UnresolvedKind.UnsupportedBinding
+    assert res.unresolved[0].raw == "profiles-module-packages:33"
+    let pkgs_start: u64 = res.manifest.find("[packages]")?
+    let pkgs_tail: str = res.manifest[pkgs_start..res.manifest.len()]
+    let next_sec: u64 = pkgs_tail.find_from("\n[", 1u64)?
+    let pkgs_section: str = pkgs_tail[0..next_sec]
+    assert !pkgs_section.contains("decoy-")
+    assert !res.manifest.contains("decoy-let")
+    assert !res.manifest.contains("decoy-comment")
+    assert !res.manifest.contains("decoy-block")
+    assert !res.manifest.contains("decoy-other")
+    assert !res.manifest.contains("decoy-nested")
+    assert !res.manifest.contains("decoy-cfg-nested")
+    assert !res.manifest.contains("decoy-no-module")
+    assert !res.manifest.contains("decoy-wrong-mid")
+    assert !res.manifest.contains("decoy-deep")
+    assert !res.manifest.contains("decoy-extra")
+    assert !res.manifest.contains("decoy-dyn")
+    assert !res.manifest.contains("decoy-profile-pkg")
+    assert res.manifest.contains("# UNRESOLVED: profiles-module-packages:33 - unsupported profiles.<name>.module.packages declaration at line 33 was not imported (manual resolution required)")
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 2u64
+}
+
+test "migrate_profile_packages_unsupported_rhs_does_not_leak_or_break_subsequent_pins" {
+    let nix: str = r#"{ pkgs, ... }: {
+  profiles.ci.module.packages = (pkgs.writeShellScriptBin "x" ''echo secret-shell-payload'');
+  profiles.dev = {
+    module.packages = with pkgs; [ jq ] ++ lib.optionals stdenv.isDarwin [ secret-opt ];
+  };
+  packages = with pkgs; [ dprint ];
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+
+    let res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert res.resolved.len() == 1u64
+    assert res.resolved[0].name == "dprint"
+    assert res.unresolved.len() == 2u64
+    assert res.unresolved[0].raw == "profiles-module-packages:2"
+    assert res.unresolved[1].raw == "profiles-module-packages:4"
+    assert !res.manifest.contains("secret-")
+    assert !res.manifest.contains("jq =")
+    let _ = parse_manifest(res.manifest)?
+}
