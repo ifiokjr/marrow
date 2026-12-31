@@ -21,7 +21,7 @@ pub fn RustDistError.message(e: RustDistError) -> str {
         .UnsupportedChannel { channel } =>
             "unsupported Rust toolchain channel '$channel' (reviewed pinned channels: 1.98.0, nightly-2023-10-22)",
         .UnsupportedProfile { profile } =>
-            "unsupported Rust toolchain profile '$profile' (supported: default)",
+            "unsupported Rust toolchain profile '$profile' for this channel or operation",
         .UnsupportedHost { target } =>
             "unsupported Rust host target '$target' (supported: darwin-arm64, darwin-x86_64, linux-arm64, linux-x86_64)",
         .MissingPin { channel, host, component } =>
@@ -69,17 +69,8 @@ priv struct RustHostPins {
     docs_host: str,
     rustfmt: str,
     clippy: str,
-}
-
-priv fn rust_default_profile_components() -> [str; 6] {
-    [
-        "rustc",
-        "cargo",
-        "rust-std",
-        "rust-docs",
-        "rustfmt-preview",
-        "clippy-preview",
-    ]
+    llvm_tools: Option<str> = .None,
+    rust_analyzer: Option<str> = .None,
 }
 
 priv fn find_channel_pin(channel: str) -> Option<RustChannelPin> {
@@ -160,6 +151,8 @@ priv fn stable_1_98_0_pins(host_triple: str) -> Option<RustHostPins> {
             docs_host: host_triple.clone(),
             rustfmt: "cec1b153c2331a94a6c8344ac54887917d89a0eef935d9e827bb553713b2f9fa",
             clippy: "5916330cbbf3a46c172123287f370810cf28b9a0013b971c764054846e7f920a",
+            llvm_tools: .Some("e072fa083f15c77a3789ec454029a3b447603816213d714678c46d9e5011c769"),
+            rust_analyzer: .Some("d705dbad8ccb574d21bfdd486ad222e7127dac13c86d3798080111be907a818d"),
         }),
         "x86_64-apple-darwin" => .Some(RustHostPins {
             rustc: "c82d8f536955a9d6fc4465637fce5dcacf1d3913a98b5eb7edd9ead5a8b3f509",
@@ -169,6 +162,8 @@ priv fn stable_1_98_0_pins(host_triple: str) -> Option<RustHostPins> {
             docs_host: "aarch64-apple-darwin",
             rustfmt: "0945a6319424dfb3fb711477de73b4f3f913b2c4a549a4b5a959086f1f19ecd4",
             clippy: "e4c976879ad68e093522c1079a6c45beb1cdad059fe5b564f8c3950e1a4e0758",
+            llvm_tools: .Some("6b672c229793cb1c593a1b420c910db291728d5397e9f0579db3ededf5ca9cea"),
+            rust_analyzer: .Some("0d98f17dcbefbefed2798e0240138da661bcd1d0a9ac11a37a8e313929c3b1bd"),
         }),
         "aarch64-unknown-linux-gnu" => .Some(RustHostPins {
             rustc: "00590657f2356d7163ca5ef295283523974c340fa21bb94b420ce794f29b358c",
@@ -178,6 +173,8 @@ priv fn stable_1_98_0_pins(host_triple: str) -> Option<RustHostPins> {
             docs_host: host_triple.clone(),
             rustfmt: "8da40e8c7eb1a7619f6b2c74c6351d288a6d8c4e06324fb5a60c14290219c47e",
             clippy: "bc9b5636170e4b067794bfb8962c6f22b2aee5cb7358f4d9523072bb2976062a",
+            llvm_tools: .Some("36ae262040980fc6503880a14fd52639ac189aa46a780b22ccce086d009d3160"),
+            rust_analyzer: .Some("6d5a938ef325aaead263c38a9052e0f4b2bc1a444fcc3cf49c97f6a6df0896f8"),
         }),
         "x86_64-unknown-linux-gnu" => .Some(RustHostPins {
             rustc: "0e37cb339f447fc44d6d781073bacacebfdc5612f2600e4c7e84c266f5f3aced",
@@ -187,6 +184,8 @@ priv fn stable_1_98_0_pins(host_triple: str) -> Option<RustHostPins> {
             docs_host: host_triple.clone(),
             rustfmt: "8922a03e68265a74a8040590e28b173fb5d9d49655bb6eacfd880fbd3bef0dc3",
             clippy: "646c6bd2450ea4c32a3c78ad7a3727294eea1f1519718a3f1487424021695ffa",
+            llvm_tools: .Some("100c9e4326c2526101c98e751893f5cc8448337a980395f89ebc8f99fc7ce392"),
+            rust_analyzer: .Some("624e3415f1c85906a463b3bac05d6fa9e160124c42e1c2466bb5c24b7855162a"),
         }),
         _ => .None,
     }
@@ -214,18 +213,36 @@ pub fn rust_host_triple(target: marrow.core.Target) -> str fails { RustDistError
     }
 }
 
+/// The legacy installer only supports the unmodified default profile.
 pub fn resolve_rust_dist(
     channel: str,
     profile: str,
     target: marrow.core.Target,
 ) -> ResolvedRustDist fails { RustDistError } {
+    if profile != RUST_DIST_DEFAULT_PROFILE {
+        fail RustDistError.UnsupportedProfile { profile: profile.clone() }
+    }
+    let names = marrow.core.rust_default_components()
+    resolve_rust_archives(channel, profile, target, names)?
+}
+
+/// Resolve the exact normalized request offline using only reviewed pins.
+pub fn resolve_rust_request(
+    request: marrow.core.RustToolchainRequest,
+    target: marrow.core.Target,
+) -> ResolvedRustDist fails { RustDistError } {
+    resolve_rust_archives(request.channel, request.profile, target, request.components())?
+}
+
+priv fn resolve_rust_archives(
+    channel: str,
+    profile: str,
+    target: marrow.core.Target,
+    order: [str],
+) -> ResolvedRustDist fails { RustDistError } {
     let pin: RustChannelPin = match find_channel_pin(channel) {
         .Some(p) => p,
         .None => fail RustDistError.UnsupportedChannel { channel: channel.clone() },
-    }
-
-    if profile != RUST_DIST_DEFAULT_PROFILE {
-        fail RustDistError.UnsupportedProfile { profile: profile.clone() }
     }
 
     let host_triple: str = rust_host_triple(target)?
@@ -244,21 +261,30 @@ pub fn resolve_rust_dist(
         .None => fail RustDistError.UnsupportedHost { target: target.as_str() },
     }
 
-    let order: [str; 6] = rust_default_profile_components()
     let components: Vec<RustDistComponent> = Vec.new<RustDistComponent>()
     for entry_name in order {
-        let (entry_stem, entry_hash) = match entry_name {
-            "rustc" => ("rustc", table.rustc.clone()),
-            "cargo" => ("cargo", table.cargo.clone()),
-            "rust-std" => ("rust-std", table.rust_std.clone()),
-            "rust-docs" => ("rust-docs", table.rust_docs.clone()),
-            "rustfmt-preview" => ("rustfmt", table.rustfmt.clone()),
-            "clippy-preview" => ("clippy", table.clippy.clone()),
-            _ => fail RustDistError.MissingPin {
+        let archive: (str, str, Option<str>) = match entry_name {
+            "rustc" => ("rustc", host_triple.clone(), Option.Some(table.rustc.clone())),
+            "cargo" => ("cargo", host_triple.clone(), Option.Some(table.cargo.clone())),
+            "rust-std" => ("rust-std", host_triple.clone(), Option.Some(table.rust_std.clone())),
+            "rust-docs" => ("rust-docs", table.docs_host.clone(), Option.Some(table.rust_docs.clone())),
+            "rustfmt-preview" => ("rustfmt", host_triple.clone(), Option.Some(table.rustfmt.clone())),
+            "clippy-preview" => ("clippy", host_triple.clone(), Option.Some(table.clippy.clone())),
+            "llvm-tools-preview" => ("llvm-tools", host_triple.clone(), table.llvm_tools.clone()),
+            "rust-analyzer-preview" => ("rust-analyzer", host_triple.clone(), table.rust_analyzer.clone()),
+            // The dated 1.98.0 manifest shares these three pins across all hosts.
+            "rust-src" => ("rust-src", "", Option.Some("0e977492aed5ff137815bf9b4b796e8a85b80fb2367ed64e82d5c5839870f2bf")),
+            "rust-std-wasm32-unknown-unknown" => ("rust-std", "wasm32-unknown-unknown", Option.Some("3bb537c09555b96020a38a3a8810c38908b194eff3c2cb6184a45dda5c6828de")),
+            "rust-std-wasm32-wasip1" => ("rust-std", "wasm32-wasip1", Option.Some("07af7da4d9e943226c438cd5b60ba2b1f23a88c077eb09ccb227a385529c8b08")),
+            _ => ("", "", .None),
+        }
+        let (entry_stem, archive_host, hash) = archive
+        let .Some(entry_hash) = hash else {
+            fail RustDistError.MissingPin {
                 channel: pin.channel.clone(),
                 host: host_triple.clone(),
                 component: entry_name.clone(),
-            },
+            }
         }
         if !marrow.core.is_valid_sha256_hex(entry_hash) {
             fail RustDistError.InvalidDigest {
@@ -268,8 +294,8 @@ pub fn resolve_rust_dist(
                 digest: entry_hash,
             }
         }
-        let archive_host: view str = if entry_name == "rust-docs" { table.docs_host } else { host_triple }
-        let archive_name: str = "$entry_stem-${pin.archive_tag}-$archive_host.tar.xz"
+        let suffix = if archive_host.is_empty() { "" } else { "-$archive_host" }
+        let archive_name: str = "$entry_stem-${pin.archive_tag}$suffix.tar.xz"
         let url: str = "$RUST_DIST_BASE_URL/${pin.date}/$archive_name"
         components.push(RustDistComponent {
             name: entry_name.clone(),
@@ -282,7 +308,7 @@ pub fn resolve_rust_dist(
     ResolvedRustDist {
         channel: pin.channel.clone(),
         date: pin.date.clone(),
-        profile: RUST_DIST_DEFAULT_PROFILE,
+        profile: profile.clone(),
         host_triple,
         target,
         manifest_url: "$RUST_DIST_BASE_URL/${pin.date}/${pin.manifest_file}",

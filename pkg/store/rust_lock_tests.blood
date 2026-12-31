@@ -213,3 +213,140 @@ test "rust_lock_enabled_only_ignores_toolchain_file_and_syncs_normally" {
         }
     }
 }
+
+priv const RUST_MINIMAL_SELECTION: str = """
+[toolchain]
+channel = "1.98.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+
+"""
+
+priv const RUST_FULL_SELECTION: str = """
+[toolchain]
+channel = "1.98.0"
+profile = "default"
+components = [
+  "cargo",
+  "clippy",
+  "rustfmt",
+  "llvm-tools-preview",
+  "rust-analyzer",
+  "rust-src",
+]
+targets = ["wasm32-unknown-unknown", "wasm32-wasip1"]
+
+"""
+
+test "rust_selection_offline_locks_match_the_2026_08_20_manifest_on_all_hosts" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-selection-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        let hosts: [marrow.core.Target; 4] = [.DarwinArm64, .DarwinX86_64, .LinuxArm64, .LinuxX86_64]
+        // Whole lock digests after checking all 68 ordered pairs against the
+        // authenticated manifest. This includes the target-independent source.
+        let minimal: [str; 4] = [
+            "34c24dba1f7430ed4993e621c96fa9b45de3adc93336cbf0cde192c5bfa83a56",
+            "93b38cfe9e99db4a100609280731cf481d9e0d7901c8031769b058e902a5c4e2",
+            "237cdf531f0986c1dd87a39b689963bc375354bfb13cf4c693f819d8f5cb937d",
+            "f7e28dbe955ed0bbb991f0abcf7a534c4837a0d4256ea68992e96cec6eea0029",
+        ]
+        let full: [str; 4] = [
+            "806a34aadbd5a4b734606888d18373ffc6783b4edd79f7da991b666fca1a9d24",
+            "62306d4ea2d48a14d6fd6154873cf6d68e31f9543a306aed5fdbbc669396d834",
+            "f43b1fd9db9f1c66183c381ba4d2b93261438df78326d758f3146aaf61f58d5f",
+            "a8e392c21b50989a87e478251f277a43d2f67a99eec5e3e361fa5c9ebd50dcea",
+        ]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            for input in [RUST_MINIMAL_SELECTION, RUST_FULL_SELECTION] {
+                std.sys.write_text("$root/rust-toolchain.toml", input)?
+                let is_minimal = input == RUST_MINIMAL_SELECTION
+                for i in 0u64..hosts.len {
+                    let lock = lock_project(root, true, hosts[i])?
+                    let text = std.sys.Fs.read_text("$root/marrow.lock")?
+                    let .Some(pin) = lock.rust else { assert false; return }
+                    assert pin.input_sha256 == marrow.core.sha256_str(input)
+                    assert pin.components().len == (if is_minimal { 6u64 } else { 11u64 })
+                    assert marrow.core.sha256_str(text) == (if is_minimal { minimal[i] } else { full[i] })
+                    assert marrow.core.parse_lockfile(text)? == lock
+                    assert marrow.core.serialize_lockfile(lock) == text
+                }
+            }
+            assert !std.sys.Fs.exists("$root/store")?
+        }
+    }
+}
+
+test "rust_selection_rejects_invalid_fields_stale_input_and_forged_or_omitted_additions" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-selection-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let file = "$root/rust-toolchain.toml"
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        std.sys.write_text(file, RUST_FULL_SELECTION)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            let lock = lock_project(root, true, .DarwinArm64)?
+            let .Some(pin) = lock.rust else { assert false; return }
+            let text = marrow.core.serialize_lockfile(lock)
+            for invalid in [
+                text.replace("default", "minimal"), text.replace("1.98.0", "nightly-2023-10-22"),
+                text.replace("rust-src_url", "unknown_url"), text.replace("rust-src_sha256", "unknown_sha256"),
+                text.replace("rust-std-wasm32-wasip1_", "rust-std-wasm32-wasi_"),
+                "${text}rust-src_url = 'https://example.invalid/src.tar.xz'\n",
+            ] {
+                let parsed = try marrow.core.parse_lockfile(invalid)
+                assert parsed.is_err()
+            }
+            let relock = "marrow lock --target darwin-arm64"
+            for i in 6u64..11u64 {
+                let c = pin.components()[i]
+                assert_rust_sync_refused(root, text.replace(c.sha256, marrow.core.sha256_str("forged")), relock)?
+                assert_rust_sync_refused(root, text.replace(c.url, "https://example.invalid/src.tar.xz"), relock)?
+                let pair = "${c.name}_url = \"${c.url}\"\n${c.name}_sha256 = \"${c.sha256}\"\n"
+                assert_rust_sync_refused(root, text.replace(pair, ""), relock)?
+            }
+            std.sys.write_text(file, RUST_FULL_SELECTION.replace("\n", "\r\n"))?
+            assert_rust_sync_refused(root, text, relock)?
+        }
+    }
+}
+
+test "rust_selection_refuses_install_and_activation_even_with_populated_v1_sysroots" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-selection-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let target = marrow.core.Target.DarwinArm64
+        std.sys.write_text("$root/marrow.toml", RUST_ACTIVATION_PROJECT)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "previous")
+            for input in [RUST_MINIMAL_SELECTION, RUST_FULL_SELECTION] {
+                std.sys.write_text("$root/rust-toolchain.toml", input)?
+                let lock = lock_project(root, true, target)?
+                let request = marrow.core.parse_rust_toolchain(input)?
+                let dist = marrow.registry.resolve_rust_request(request, target)?
+                let key = rust_sysroot_key(dist)
+                let dest = "$store/rust-sysroots/$key"
+                make_rust_layout(dest, dist.host_triple)?
+                std.sys.write_text("$dest/.marrow-complete", "$key\n")?
+                assert rust_sysroot_ready(dest, key, dist.host_triple)?
+                for mode in [SyncMode.Offline, SyncMode.Online, SyncMode.OnlineFromSource] {
+                    let result = try sync_project_with_mode(root, mode, target)
+                    let .Err(err) = result else { assert false; return }
+                    assert err.message().contains("locking only")
+                }
+                assert_rust_activation_refused(root, "locking only")?
+                assert !std.sys.Fs.exists("$store/envs")?
+                assert std.sys.Fs.read_text("$root/marrow.lock")? == marrow.core.serialize_lockfile(lock)
+            }
+        }
+    }
+}
