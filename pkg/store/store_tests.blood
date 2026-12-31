@@ -765,3 +765,186 @@ test "live_command_runner_run_capture_stdin_roundtrip" {
     }
 }
 
+test "activate_env_synced_only_blocks_cold_manifests_and_deactivates_on_drift_or_corruption" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-synced-only-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("store")?
+        let proj_a: str = tmp.join("proj-a")?
+        let proj_a_copy: str = tmp.join("proj-a-copy")?
+        let proj_cold: str = tmp.join("proj-cold")?
+        let proj_bad_toml: str = tmp.join("proj-bad-toml")?
+        let proj_bad_utf8: str = tmp.join("proj-bad-utf8")?
+        let proj_bad_lock: str = tmp.join("proj-bad-lock")?
+        std.sys.Fs.make_dir_all(proj_a)?
+        std.sys.Fs.make_dir_all(proj_a_copy)?
+        std.sys.Fs.make_dir_all(proj_cold)?
+        std.sys.Fs.make_dir_all(proj_bad_toml)?
+        std.sys.Fs.make_dir_all(proj_bad_utf8)?
+        std.sys.Fs.make_dir_all(proj_bad_lock)?
+
+        let manifest_a_text: str = """
+[project]
+name = "proj-a"
+
+[isolation]
+mode = "strict"
+restore = true
+
+[env]
+PROJECT_A_VAR = "synced-a"
+"""
+        let lock_a: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: Vec.new<marrow.core.LockPackage>(),
+        }
+        let lock_a_text: str = marrow.core.serialize_lockfile(lock_a)
+        let manifest_a: marrow.core.Manifest = try {
+            marrow.core.parse_manifest(manifest_a_text)?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+
+        std.sys.write_text(std.path.join(proj_a, "marrow.toml"), manifest_a_text)?
+        std.sys.write_text(std.path.join(proj_a, "marrow.lock"), lock_a_text)?
+        std.sys.write_text(std.path.join(proj_a_copy, "marrow.toml"), manifest_a_text)?
+        std.sys.write_text(std.path.join(proj_a_copy, "marrow.lock"), lock_a_text)?
+
+        let cold_manifest_text: str = """
+[project]
+name = "proj-cold"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[env]
+UNTRUSTED_VAR = "must-not-auto-export"
+"""
+        std.sys.write_text(std.path.join(proj_cold, "marrow.toml"), cold_manifest_text)?
+        std.sys.write_text(std.path.join(proj_bad_toml, "marrow.toml"), "[[[ not valid toml at all\nEVIL=1\n")?
+
+        let invalid_utf8: Vec<u8> = Vec.new<u8>()
+        invalid_utf8.push(0xffu8)
+        invalid_utf8.push(0xfeu8)
+        invalid_utf8.push(0xfdu8)
+        invalid_utf8.push(0x80u8)
+        std.sys.Fs.write(std.path.join(proj_bad_utf8, "marrow.toml"), invalid_utf8)?
+
+        std.sys.write_text(std.path.join(proj_bad_lock, "marrow.toml"), manifest_a_text)?
+        std.sys.Fs.make_dir_all(std.path.join(proj_bad_lock, "marrow.lock"))?
+
+        let ekey_a: str = marrow.core.env_key(manifest_a_text, lock_a_text, "darwin-arm64", proj_a)
+        let _ = materialize_env(store_root, ekey_a, proj_a, manifest_a, lock_a, "/tmp/home")?
+
+        // Plant a legacy pre-update v1 snapshot for proj_cold to prove v2 invalidates it once
+        let legacy_v1_key: str = marrow.core.short_hash(
+            marrow.core.sha256_str("marrow:env:v1\ntarget=darwin-arm64\nroot=$proj_cold\n---manifest---\n$cold_manifest_text\n---lock---\n"),
+        )
+        let legacy_dir: str = env_dir(store_root, legacy_v1_key)
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        std.sys.write_text(std.path.join(legacy_dir, "ready"), "env_key=$legacy_v1_key\nproject_root=$proj_cold\n")?
+        std.sys.write_text(
+            std.path.join(legacy_dir, "env.zsh"),
+            "# marrow env activation (posix)\nexport MARROW_ACTIVE_ENV='$legacy_v1_key'\nexport MARROW_PROJECT_ROOT='$proj_cold'\nexport UNTRUSTED_VAR='legacy-v1'\nrehash 2>/dev/null || true\n",
+        )?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+
+            // 1. Cold/unsynced project: synced-only emits nothing (or active:false JSON) and never exports vars/paths
+            assert activate_env_synced_only(proj_cold, "zsh", marrow.core.Target.DarwinArm64)? == ""
+            assert activate_env_synced_only(proj_cold, "bash", marrow.core.Target.DarwinArm64)? == ""
+            assert activate_env_synced_only(proj_cold, "fish", marrow.core.Target.DarwinArm64)? == ""
+            assert activate_env_synced_only(proj_cold, "nu", marrow.core.Target.DarwinArm64)? == ""
+            assert activate_env_synced_only(proj_cold, "json", marrow.core.Target.DarwinArm64)? == "{\"active\":false}\n"
+
+            // Invalid TOML in cold project does not error or cold-parse in synced-only mode
+            assert activate_env_synced_only(proj_bad_toml, "zsh", marrow.core.Target.DarwinArm64)? == ""
+            assert activate_env_synced_only(proj_bad_toml, "json", marrow.core.Target.DarwinArm64)? == "{\"active\":false}\n"
+
+            // Manual `activate_env` still allows cold rendering on valid manifest
+            let manual_cold: str = activate_env(proj_cold, "zsh", marrow.core.Target.DarwinArm64)?
+            assert manual_cold.contains("export UNTRUSTED_VAR='must-not-auto-export'")
+            assert manual_cold.contains("node_modules/.bin")
+
+            // 2. Synced project A activates across zsh, bash, fish, nu, json
+            let act_zsh: str = activate_env_synced_only(proj_a, "zsh", marrow.core.Target.DarwinArm64)?
+            assert act_zsh.contains("export MARROW_ACTIVE_ENV='$ekey_a'")
+            assert act_zsh.contains("export PROJECT_A_VAR='synced-a'")
+            let act_json: str = activate_env_synced_only(proj_a, "json", marrow.core.Target.DarwinArm64)?
+            assert act_json.contains("\"active\":true")
+            assert act_json.contains("\"env_key\":\"$ekey_a\"")
+            let act_nu: str = activate_env_synced_only(proj_a, "nu", marrow.core.Target.DarwinArm64)?
+            assert act_nu.contains("MARROW_ACTIVE_ENV = \"$ekey_a\"")
+
+            // Different target or copied absolute project root must NOT activate
+            assert activate_env_synced_only(proj_a, "zsh", marrow.core.Target.LinuxX86_64)? == ""
+            assert activate_env_synced_only(proj_a_copy, "zsh", marrow.core.Target.DarwinArm64)? == ""
+
+            // 3. Active project A switching to unsynced, copied, invalid UTF-8, or unreadable lock project MUST deactivate
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", ekey_a)
+
+            let sw_cold_zsh: str = activate_env_synced_only(proj_cold, "zsh", marrow.core.Target.DarwinArm64)?
+            assert sw_cold_zsh.contains("# marrow env deactivation (posix)")
+            assert !sw_cold_zsh.contains("UNTRUSTED_VAR")
+
+            let sw_cold_json: str = activate_env_synced_only(proj_cold, "json", marrow.core.Target.DarwinArm64)?
+            assert sw_cold_json == "{\"active\":false,\"action\":\"deactivate\"}\n"
+
+            let sw_copy: str = activate_env_synced_only(proj_a_copy, "zsh", marrow.core.Target.DarwinArm64)?
+            assert sw_copy.contains("# marrow env deactivation (posix)")
+
+            let sw_bad_utf8: str = activate_env_synced_only(proj_bad_utf8, "zsh", marrow.core.Target.DarwinArm64)?
+            assert sw_bad_utf8.contains("# marrow env deactivation (posix)")
+
+            let sw_bad_lock: str = activate_env_synced_only(proj_bad_lock, "zsh", marrow.core.Target.DarwinArm64)?
+            assert sw_bad_lock.contains("# marrow env deactivation (posix)")
+
+            // 4. Editing marrow.toml or marrow.lock invalidates snapshot and deactivates active env
+            std.sys.write_text(std.path.join(proj_a, "marrow.toml"), "$manifest_a_text\n# changed\n")?
+            let drifted_m: str = activate_env_synced_only(proj_a, "zsh", marrow.core.Target.DarwinArm64)?
+            assert drifted_m.contains("# marrow env deactivation (posix)")
+            assert !drifted_m.contains("PROJECT_A_VAR='synced-a'")
+            std.sys.write_text(std.path.join(proj_a, "marrow.toml"), manifest_a_text)?
+
+            std.sys.write_text(std.path.join(proj_a, "marrow.lock"), "$lock_a_text\n# changed\n")?
+            let drifted_l: str = activate_env_synced_only(proj_a, "zsh", marrow.core.Target.DarwinArm64)?
+            assert drifted_l.contains("# marrow env deactivation (posix)")
+            std.sys.write_text(std.path.join(proj_a, "marrow.lock"), lock_a_text)?
+
+            // 5. Corrupted ready file or corrupted/missing snapshot returns deactivation (never emits corrupted snapshot)
+            let ready_p: str = env_ready_path(store_root, ekey_a)
+            let orig_ready: str = std.sys.Fs.read_text(ready_p)?
+            std.sys.write_text(ready_p, "env_key=$ekey_a\nproject_root=/wrong/root\n")?
+            let bad_ready: str = activate_env_synced_only(proj_a, "zsh", marrow.core.Target.DarwinArm64)?
+            assert bad_ready.contains("# marrow env deactivation (posix)")
+            std.sys.write_text(ready_p, orig_ready)?
+
+            let zsh_snap_p: str = env_script_path(store_root, ekey_a, "zsh")
+            let orig_zsh_snap: str = std.sys.Fs.read_text(zsh_snap_p)?
+            std.sys.write_text(zsh_snap_p, "echo corrupted-truncated-script")?
+            let bad_zsh_snap: str = activate_env_synced_only(proj_a, "zsh", marrow.core.Target.DarwinArm64)?
+            assert bad_zsh_snap.contains("# marrow env deactivation (posix)")
+            assert !bad_zsh_snap.contains("corrupted-truncated-script")
+            std.sys.write_text(zsh_snap_p, orig_zsh_snap)?
+
+            let json_snap_p: str = env_script_path(store_root, ekey_a, "json")
+            let orig_json_snap: str = std.sys.Fs.read_text(json_snap_p)?
+            std.sys.write_text(json_snap_p, "{\"active\":true,\"truncated\":")?
+            let bad_json_snap: str = activate_env_synced_only(proj_a, "json", marrow.core.Target.DarwinArm64)?
+            assert bad_json_snap == "{\"active\":false,\"action\":\"deactivate\"}\n"
+            std.sys.write_text(json_snap_p, orig_json_snap)?
+
+            // Relative path must never activate in synced-only mode
+            let rel_out: str = activate_env_synced_only("relative/path", "zsh", marrow.core.Target.DarwinArm64)?
+            assert rel_out.contains("# marrow env deactivation (posix)")
+        }
+    }
+}

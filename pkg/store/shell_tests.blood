@@ -1,0 +1,161 @@
+namespace marrow.store
+
+test "shell_env_ident_validation_and_reserved_filtering" {
+    let bin_dirs: [str; 1] = ["/cache/envs/enva/bin"]
+    let env_vars: [marrow.core.EnvVar; 13] = [
+        marrow.core.EnvVar { key: "GOOD_VAR", value: "ok" },
+        marrow.core.EnvVar { key: "_leading_underscore", value: "ok2" },
+        marrow.core.EnvVar { key: "", value: "bad" },
+        marrow.core.EnvVar { key: "1BAD", value: "bad" },
+        marrow.core.EnvVar { key: "BAD-KEY", value: "bad" },
+        marrow.core.EnvVar { key: "BAD KEY", value: "bad" },
+        marrow.core.EnvVar { key: "PATH", value: "/evil" },
+        marrow.core.EnvVar { key: "PWD", value: "/evil" },
+        marrow.core.EnvVar { key: "MARROW_ACTIVE_ENV", value: "evil" },
+        marrow.core.EnvVar { key: "MARROW_PREV_PATH", value: "/evil" },
+        marrow.core.EnvVar { key: "MARROW_PREV_VARS", value: "evil" },
+        marrow.core.EnvVar { key: "MARROW_PREV_SET_GOOD_VAR", value: "0" },
+        marrow.core.EnvVar { key: "MARROW_PREV_VAR_GOOD_VAR", value: "evil" },
+    ]
+    let iso: marrow.core.IsolationConfig = marrow.core.IsolationConfig {
+        mode: marrow.core.IsolationMode.Overlay,
+        restore: true,
+    }
+
+    let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
+    for i in 0u64..6u64 {
+        let s: str = shells[i]
+        let out: str = render_activate_script(s, "enva", "/proj", bin_dirs, iso, env_vars)?
+        assert out.contains("GOOD_VAR")
+        assert out.contains("_leading_underscore")
+        assert !out.contains("1BAD")
+        assert !out.contains("BAD-KEY")
+        assert !out.contains("BAD KEY")
+        assert !out.contains("/evil")
+        assert !out.contains("MARROW_PREV_SET_GOOD_VAR") || s == "sh" || s == "zsh" || s == "bash" || s == "fish"
+        if s == "json" {
+            assert !out.contains("MARROW_PREV_PATH")
+            assert !out.contains("MARROW_PREV_VARS")
+            assert !out.contains("MARROW_PREV_SET_GOOD_VAR")
+            assert !out.contains("MARROW_PREV_VAR_GOOD_VAR")
+            assert !out.contains("\"PATH\"")
+            assert !out.contains("\"PWD\"")
+        }
+    }
+}
+
+test "shell_duplicate_env_keys_deduplicated_last_wins" {
+    let bin_dirs: [str; 1] = ["/cache/envs/enva/bin"]
+    let env_vars: [marrow.core.EnvVar; 3] = [
+        marrow.core.EnvVar { key: "DUP", value: "first" },
+        marrow.core.EnvVar { key: "OTHER", value: "two" },
+        marrow.core.EnvVar { key: "DUP", value: "second" },
+    ]
+    let iso: marrow.core.IsolationConfig = marrow.core.IsolationConfig {
+        mode: marrow.core.IsolationMode.Overlay,
+        restore: true,
+    }
+
+    let sh_out: str = render_activate_script("zsh", "enva", "/proj", bin_dirs, iso, env_vars)?
+    assert sh_out.contains("export MARROW_MANAGED_VARS='DUP OTHER'")
+    assert sh_out.contains("export DUP='second'")
+    assert !sh_out.contains("export DUP='first'")
+
+    let js_out: str = render_activate_script("json", "enva", "/proj", bin_dirs, iso, env_vars)?
+    assert js_out.contains("\"DUP\":\"second\"")
+    assert !js_out.contains("\"DUP\":\"first\"")
+}
+
+test "shell_nu_double_quote_uses_braced_unicode_escapes" {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_str(r#"a"b\c"#)
+    raw.push_byte('\n')
+    raw.push_byte('\r')
+    raw.push_byte('\t')
+    raw.push_byte(7u8)
+    raw.push_byte(8u8)
+    raw.push_byte(12u8)
+    raw.push_byte(27u8)
+    raw.push_str(r#"$HOME(id)`id`"#)
+    let quoted: str = nu_double_quote(raw.to_str() ?? "")
+    assert quoted.starts_with("\"")
+    assert quoted.ends_with("\"")
+    assert quoted.contains("\\\"")
+    assert quoted.contains("\\\\")
+    assert quoted.contains("\\n")
+    assert quoted.contains("\\r")
+    assert quoted.contains("\\t")
+    assert quoted.contains("\\b")
+    assert quoted.contains("\\f")
+    assert quoted.contains("\\u{07}")
+    assert quoted.contains("\\u{1b}")
+    assert !quoted.contains("\\u0007")
+    assert !quoted.contains("\\u001b")
+}
+
+test "shell_activate_safety_and_reversibility_invariants" {
+    let empty_bins: [str; 0] = []
+    let bin_dirs: [str; 1] = ["/cache/envs/envb/bin"]
+    let empty_vars: [marrow.core.EnvVar; 0] = []
+    let restore_ov: marrow.core.IsolationConfig = marrow.core.IsolationConfig {
+        mode: marrow.core.IsolationMode.Overlay,
+        restore: true,
+    }
+    let norestore_ov: marrow.core.IsolationConfig = marrow.core.IsolationConfig {
+        mode: marrow.core.IsolationMode.Overlay,
+        restore: false,
+    }
+
+    // Empty bin_dirs must never prepend an empty PATH entry ('':"$MARROW_PREV_PATH")
+    let sh_empty: str = render_activate_script("zsh", "enva", "/proj", empty_bins, restore_ov, empty_vars)?
+    assert !sh_empty.contains(r#"'':"$MARROW_PREV_PATH""#)
+    assert !sh_empty.contains(r#"'':"$PATH""#)
+    assert sh_empty.contains("unset MARROW_MANAGED_VARS")
+
+    // zsh, bash, fish, nu avoid eval in activate/deactivate scripts
+    let zsh_act: str = render_activate_script("zsh", "envb", "/proj", bin_dirs, norestore_ov, empty_vars)?
+    let bash_act: str = render_activate_script("bash", "envb", "/proj", bin_dirs, norestore_ov, empty_vars)?
+    let fish_act: str = render_activate_script("fish", "envb", "/proj", bin_dirs, norestore_ov, empty_vars)?
+    let nu_act: str = render_activate_script("nu", "envb", "/proj", bin_dirs, norestore_ov, empty_vars)?
+    assert !zsh_act.contains("eval ")
+    assert !bash_act.contains("eval ")
+    assert !fish_act.contains("eval ")
+    assert !nu_act.contains("eval ")
+    assert !render_deactivate_script("zsh")?.contains("eval ")
+    assert !render_deactivate_script("bash")?.contains("eval ")
+    assert !render_deactivate_script("fish")?.contains("eval ")
+    assert !render_deactivate_script("nu")?.contains("eval ")
+
+    // Switching into restore=false still restores prior env vars and PATH
+    assert zsh_act.contains("MARROW_MANAGED_VARS")
+    assert zsh_act.contains("MARROW_PREV_PATH_SET")
+    assert zsh_act.contains(r#"${(P)_m_flag:-0}"#)
+    assert bash_act.contains(r#"${!_m_flag:-0}"#)
+    assert fish_act.contains("MARROW_MANAGED_VARS")
+    assert fish_act.contains("MARROW_PREV_PATH_SET")
+    assert nu_act.contains("MARROW_PREV_VARS")
+    assert nu_act.contains("MARROW_PREV_PATH_SET")
+
+    // POSIX sh validates identifier with case and uses double-quoted deferred expansion
+    let sh_act: str = render_activate_script("sh", "envb", "/proj", bin_dirs, restore_ov, empty_vars)?
+    assert sh_act.contains(r#"while [ -n "$_m_rest" ]; do"#)
+    assert sh_act.contains(r#"case "$_mk" in"#)
+    assert sh_act.contains(r#"eval "export ${_mk}=\"\${MARROW_PREV_VAR_${_mk}-}\"""#)
+
+    // Shell hooks capture absolute executable path before strict PATH can hide marrow
+    // and invoke `marrow env --synced-only` so automatic cd hooks never activate cold manifests
+    let zsh_hook: str = render_shell_hook("zsh")?
+    let bash_hook: str = render_shell_hook("bash")?
+    let fish_hook: str = render_shell_hook("fish")?
+    let nu_hook: str = render_shell_hook("nu")?
+    assert zsh_hook.contains("whence -p marrow")
+    assert zsh_hook.contains("env --synced-only --shell zsh")
+    assert bash_hook.contains("type -P marrow")
+    assert bash_hook.contains("env --synced-only --shell bash")
+    assert fish_hook.contains("command -s marrow")
+    assert fish_hook.contains("env --synced-only --shell fish")
+    assert nu_hook.contains("which marrow | where type == external")
+    assert nu_hook.contains("env --synced-only --shell json")
+    assert nu_hook.contains("MARROW_PREV_VARS")
+    assert nu_hook.contains("MARROW_PREV_PATH_SET")
+}

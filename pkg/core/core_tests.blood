@@ -210,6 +210,12 @@ test "hash_determinism_and_env_key_invalidation" {
     assert k_base != k_lock
     assert k_base != k_target
     assert k_base != k_root
+
+    // v2 namespace invalidates pre-update v1 env keys and prevents delimiter collisions
+    let legacy_v1: str = short_hash(sha256_str("marrow:env:v1\ntarget=darwin-arm64\nroot=/proj\n---manifest---\nm1\n---lock---\nl1"))
+    assert k_base != legacy_v1
+    let k_delim: str = env_key("m1\n---lock---\nl1", "", "darwin-arm64", "/proj")
+    assert k_base != k_delim
 }
 
 test "migrate_devenv_realistic_snippet" {

@@ -33,7 +33,44 @@ pub fn fish_single_quote(s: str) -> str {
 }
 
 pub fn nu_double_quote(s: str) -> str {
-    marrow.core.json_str(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte('"')
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u{")
+            out.push_byte(hex_lower_nibble(b >> 4u8))
+            out.push_byte(hex_lower_nibble(b & 15u8))
+            out.push_byte('}')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn hex_lower_nibble(v: u8) -> u8 {
+    if v < 10u8 {
+        '0' + v
+    } else {
+        'a' + (v - 10u8)
+    }
 }
 
 pub fn is_supported_shell(shell: str) -> bool {
@@ -73,19 +110,31 @@ pub fn render_deactivate_script(shell: str) -> str fails { StoreError } {
 pub fn render_shell_hook(shell: str) -> str fails { StoreError } {
     match shell {
         "zsh" => r#"# marrow shell hook for zsh
+if [ -z "${_marrow_bin:-}" ] || [ ! -x "${_marrow_bin:-}" ]; then
+  _marrow_bin="$(whence -p marrow 2>/dev/null || command -v marrow 2>/dev/null || printf '%s' marrow)"
+fi
 _marrow_hook() {
-  eval "$(marrow env --shell zsh)"
+  local _marrow_out
+  if _marrow_out="$("$_marrow_bin" env --synced-only --shell zsh)"; then
+    eval "$_marrow_out"
+  fi
 }
 autoload -Uz add-zsh-hook
 add-zsh-hook chpwd _marrow_hook
 _marrow_hook
 "#,
         "bash" => r#"# marrow shell hook for bash
+if [ -z "${_marrow_bin:-}" ] || [ ! -x "${_marrow_bin:-}" ]; then
+  _marrow_bin="$(type -P marrow 2>/dev/null || command -v marrow 2>/dev/null || printf '%s' marrow)"
+fi
 _marrow_last_pwd=""
 _marrow_hook() {
   if [ "$PWD" != "$_marrow_last_pwd" ]; then
     _marrow_last_pwd="$PWD"
-    eval "$(marrow env --shell bash)"
+    local _marrow_out
+    if _marrow_out="$("$_marrow_bin" env --synced-only --shell bash)"; then
+      eval "$_marrow_out"
+    fi
   fi
 }
 case ";${PROMPT_COMMAND:-};" in
@@ -95,34 +144,120 @@ esac
 _marrow_hook
 "#,
         "fish" => r#"# marrow shell hook for fish
+if not set -q _marrow_bin; or not test -x "$_marrow_bin"
+  set -l _marrow_found (command -s marrow 2>/dev/null)
+  if test -n "$_marrow_found"
+    set -g _marrow_bin $_marrow_found
+  else
+    set -g _marrow_bin marrow
+  end
+end
 function _marrow_hook --on-variable PWD
-  marrow env --shell fish | source
+  set -l _marrow_out ("$_marrow_bin" env --synced-only --shell fish)
+  set -l _marrow_rc $status
+  if test $_marrow_rc -eq 0; and set -q _marrow_out[1]
+    printf '%s\n' $_marrow_out | source
+  end
 end
 _marrow_hook
 "#,
         "nu" => r#"# marrow shell hook for nushell
+let _marrow_bin = (which marrow | where type == external | get -o 0.path | default "marrow")
 $env.config = ($env.config | upsert hooks.env_change.PWD (
   ($env.config.hooks.env_change.PWD? | default []) | append {|before, after|
-    let state = (marrow env --shell json | from json)
+    let _m_raw = (try { ^$_marrow_bin env --synced-only --shell json } catch { "" })
+    if ($_m_raw | str trim | is-empty) { return }
+    let state = (try { $_m_raw | from json } catch { return })
+    let _m_reserved = ["PATH", "PWD", "OLDPWD", "MARROW_ACTIVE_ENV", "MARROW_PROJECT_ROOT", "MARROW_ISOLATION_MODE", "MARROW_PREV_PATH", "MARROW_PREV_PATH_SET", "MARROW_MANAGED_VARS", "MARROW_PREV_VARS"]
     if ($state.active? == true) {
-      if not ("MARROW_PREV_PATH" in $env) {
-        $env.MARROW_PREV_PATH = $env.PATH
+      let _m_restore = ($state.restore? | default true)
+      let _m_prev_active = ($env.MARROW_ACTIVE_ENV? | default "")
+      let _m_switching = (($_m_prev_active != "") and ($_m_prev_active != $state.env_key))
+      if $_m_switching {
+        for _m in (($env.MARROW_PREV_VARS? | default {}) | transpose key entry) {
+          if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
+            if ($_m.entry.set? == true) {
+              load-env { ($_m.key): $_m.entry.val }
+            } else if ($_m.key in $env) {
+              hide-env $_m.key
+            }
+          }
+        }
+        if ("MARROW_PREV_VARS" in $env) { hide-env MARROW_PREV_VARS }
+        if (not $_m_restore) {
+          if (($env.MARROW_PREV_PATH_SET? | default null) == false) {
+            if ("PATH" in $env) { hide-env PATH }
+          } else if ("MARROW_PREV_PATH" in $env) {
+            $env.PATH = $env.MARROW_PREV_PATH
+          }
+          if ("MARROW_PREV_PATH" in $env) { hide-env MARROW_PREV_PATH }
+          if ("MARROW_PREV_PATH_SET" in $env) { hide-env MARROW_PREV_PATH_SET }
+        }
+      }
+      if $_m_restore {
+        if (not ("MARROW_PREV_PATH_SET" in $env)) and (not ("MARROW_PREV_PATH" in $env)) {
+          if ("PATH" in $env) {
+            $env.MARROW_PREV_PATH = $env.PATH
+            $env.MARROW_PREV_PATH_SET = true
+          } else {
+            $env.MARROW_PREV_PATH_SET = false
+          }
+        }
       }
       if ($state.mode == "strict") {
-        $env.PATH = ($state.path_entries | append ["/usr/bin", "/bin"])
+        $env.PATH = (($state.path_entries? | default []) | append ["/usr/bin", "/bin"])
+      } else if $_m_restore {
+        $env.PATH = (($state.path_entries? | default []) | append ($env.MARROW_PREV_PATH? | default []))
       } else {
-        $env.PATH = ($state.path_entries | append $env.MARROW_PREV_PATH)
+        $env.PATH = (($state.path_entries? | default []) | append ($env.PATH? | default []))
       }
       $env.MARROW_ACTIVE_ENV = $state.env_key
       $env.MARROW_PROJECT_ROOT = $state.project_root
-      load-env $state.env
-    } else if ("MARROW_ACTIVE_ENV" in $env) {
-      if ("MARROW_PREV_PATH" in $env) {
-        $env.PATH = $env.MARROW_PREV_PATH
-        hide-env MARROW_PREV_PATH
+      $env.MARROW_ISOLATION_MODE = ($state.mode? | default "overlay")
+      let _m_env_items = (($state.env? | default {}) | transpose key val)
+      if $_m_restore {
+        mut _m_prev = ($env.MARROW_PREV_VARS? | default {})
+        for _m in $_m_env_items {
+          if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
+            if not ($_m.key in $_m_prev) {
+              if ($_m.key in $env) {
+                $_m_prev = ($_m_prev | upsert $_m.key { set: true, val: ($env | get $_m.key) })
+              } else {
+                $_m_prev = ($_m_prev | upsert $_m.key { set: false, val: "" })
+              }
+            }
+            load-env { ($_m.key): $_m.val }
+          }
+        }
+        $env.MARROW_PREV_VARS = $_m_prev
+      } else {
+        for _m in $_m_env_items {
+          if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
+            load-env { ($_m.key): $_m.val }
+          }
+        }
       }
-      hide-env MARROW_ACTIVE_ENV
+    } else if (("MARROW_ACTIVE_ENV" in $env) or ("MARROW_PREV_PATH" in $env) or ("MARROW_PREV_PATH_SET" in $env) or ("MARROW_PREV_VARS" in $env)) {
+      if (($env.MARROW_PREV_PATH_SET? | default null) == false) {
+        if ("PATH" in $env) { hide-env PATH }
+      } else if ("MARROW_PREV_PATH" in $env) {
+        $env.PATH = $env.MARROW_PREV_PATH
+      }
+      if ("MARROW_PREV_PATH" in $env) { hide-env MARROW_PREV_PATH }
+      if ("MARROW_PREV_PATH_SET" in $env) { hide-env MARROW_PREV_PATH_SET }
+      for _m in (($env.MARROW_PREV_VARS? | default {}) | transpose key entry) {
+        if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
+          if ($_m.entry.set? == true) {
+            load-env { ($_m.key): $_m.entry.val }
+          } else if ($_m.key in $env) {
+            hide-env $_m.key
+          }
+        }
+      }
+      if ("MARROW_PREV_VARS" in $env) { hide-env MARROW_PREV_VARS }
+      if ("MARROW_ACTIVE_ENV" in $env) { hide-env MARROW_ACTIVE_ENV }
       if ("MARROW_PROJECT_ROOT" in $env) { hide-env MARROW_PROJECT_ROOT }
+      if ("MARROW_ISOLATION_MODE" in $env) { hide-env MARROW_ISOLATION_MODE }
     }
   }
 ))
@@ -142,6 +277,64 @@ priv fn join_paths_colon(dirs: [str]) -> str {
     out.to_str() ?? ""
 }
 
+priv fn emit_posix_restore_managed(mut out: std.bytes.Bytes, shell: str) {
+    out.push_str(r#"if [ -n "${MARROW_MANAGED_VARS:-}" ]; then
+  _m_rest="${MARROW_MANAGED_VARS} "
+  while [ -n "$_m_rest" ]; do
+    _mk="${_m_rest%% *}"
+    _m_rest="${_m_rest#* }"
+    case "$_mk" in
+      ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*|[0123456789]*|PATH|PWD|OLDPWD|MARROW_ACTIVE_ENV|MARROW_PROJECT_ROOT|MARROW_ISOLATION_MODE|MARROW_PREV_PATH|MARROW_PREV_PATH_SET|MARROW_MANAGED_VARS|MARROW_PREV_VARS|MARROW_PREV_SET_*|MARROW_PREV_VAR_*) continue ;;
+    esac
+"#)
+    if shell == "zsh" {
+        out.push_str(r#"    _m_flag="MARROW_PREV_SET_${_mk}"
+    _m_val="MARROW_PREV_VAR_${_mk}"
+    if [ "${(P)_m_flag:-0}" = "1" ]; then
+      export "${_mk}=${(P)_m_val-}"
+    else
+      unset "$_mk"
+    fi
+    unset "$_m_flag" "$_m_val"
+"#)
+    } else if shell == "bash" {
+        out.push_str(r#"    _m_flag="MARROW_PREV_SET_${_mk}"
+    _m_val="MARROW_PREV_VAR_${_mk}"
+    if [ "${!_m_flag:-0}" = "1" ]; then
+      export "${_mk}=${!_m_val-}"
+    else
+      unset "$_mk"
+    fi
+    unset "$_m_flag" "$_m_val"
+"#)
+    } else {
+        out.push_str(r#"    eval "_m_was=\${MARROW_PREV_SET_${_mk}:-0}"
+    if [ "$_m_was" = "1" ]; then
+      eval "export ${_mk}=\"\${MARROW_PREV_VAR_${_mk}-}\""
+    else
+      unset "$_mk"
+    fi
+    unset "MARROW_PREV_SET_${_mk}" "MARROW_PREV_VAR_${_mk}"
+"#)
+    }
+    out.push_str(r#"  done
+  unset _m_rest _mk _m_flag _m_val _m_was
+fi
+unset MARROW_MANAGED_VARS
+"#)
+}
+
+priv fn emit_posix_restore_path(mut out: std.bytes.Bytes) {
+    out.push_str(r#"if [ "${MARROW_PREV_PATH_SET:-}" = "0" ]; then
+  unset PATH
+elif [ -n "${MARROW_PREV_PATH+x}" ]; then
+  export PATH="$MARROW_PREV_PATH"
+  unset MARROW_PREV_PATH
+fi
+unset MARROW_PREV_PATH_SET
+"#)
+}
+
 priv fn render_posix_activate(
     shell: str,
     env_key: str,
@@ -153,23 +346,23 @@ priv fn render_posix_activate(
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("# marrow env activation (posix)\n")
 
+    out.push_str(r#"if [ -n "${MARROW_ACTIVE_ENV:-}" ] && [ "${MARROW_ACTIVE_ENV}" != "#)
+    out.push_str(sh_single_quote(env_key))
+    out.push_str(" ]; then\n")
+    emit_posix_restore_managed(mut out, shell)
+    if !isolation.restore {
+        emit_posix_restore_path(mut out)
+    }
+    out.push_str("fi\n")
+
     if isolation.restore {
-        out.push_str(r#"if [ -n "${MARROW_ACTIVE_ENV:-}" ] && [ "${MARROW_ACTIVE_ENV}" != "#)
-        out.push_str(sh_single_quote(env_key))
-        out.push_str(r#" ]; then
-  for _mk in ${MARROW_MANAGED_VARS:-}; do
-    eval "_m_was=\${MARROW_PREV_SET_${_mk}:-0}"
-    if [ "$_m_was" = "1" ]; then
-      eval "export ${_mk}=\${MARROW_PREV_VAR_${_mk}}"
-    else
-      unset "$_mk"
-    fi
-    unset "MARROW_PREV_SET_${_mk}" "MARROW_PREV_VAR_${_mk}"
-  done
-  unset MARROW_MANAGED_VARS
-fi
-if [ -z "${MARROW_PREV_PATH+x}" ]; then
-  export MARROW_PREV_PATH="$PATH"
+        out.push_str(r#"if [ -z "${MARROW_PREV_PATH_SET+x}" ] && [ -z "${MARROW_PREV_PATH+x}" ]; then
+  if [ -n "${PATH+x}" ]; then
+    export MARROW_PREV_PATH="$PATH"
+    export MARROW_PREV_PATH_SET=1
+  else
+    export MARROW_PREV_PATH_SET=0
+  fi
 fi
 "#)
     }
@@ -178,15 +371,34 @@ fi
     match isolation.mode {
         .Overlay => {
             if isolation.restore {
-                out.push_str("export PATH=")
-                out.push_str(sh_single_quote(joined))
-                out.push_str(r#":"$MARROW_PREV_PATH""#)
-                out.push_byte('\n')
+                if joined.is_empty() {
+                    out.push_str(r#"if [ -n "${MARROW_PREV_PATH+x}" ]; then
+  export PATH="$MARROW_PREV_PATH"
+else
+  unset PATH
+fi
+"#)
+                } else {
+                    out.push_str(r#"if [ -n "${MARROW_PREV_PATH:-}" ]; then
+  export PATH="#)
+                    out.push_str(sh_single_quote(joined))
+                    out.push_str(r#":"$MARROW_PREV_PATH"
+else
+  export PATH="#)
+                    out.push_str(sh_single_quote(joined))
+                    out.push_str("\nfi\n")
+                }
+            } else if joined.is_empty() {
+                // Keep PATH as-is when overlaying empty bin_dirs without restore.
             } else {
-                out.push_str("export PATH=")
+                out.push_str(r#"if [ -n "${PATH:-}" ]; then
+  export PATH="#)
                 out.push_str(sh_single_quote(joined))
-                out.push_str(r#":"$PATH""#)
-                out.push_byte('\n')
+                out.push_str(r#":"$PATH"
+else
+  export PATH="#)
+                out.push_str(sh_single_quote(joined))
+                out.push_str("\nfi\n")
             }
         },
         .Strict => {
@@ -209,13 +421,11 @@ fi
     out.push_str(sh_single_quote(isolation.mode.as_str()))
     out.push_byte('\n')
 
+    let managed: Vec<marrow.core.EnvVar> = collect_managed_env_vars(env_vars)
     let managed_keys: Vec<str> = Vec.new<str>()
-    for i in 0u64..env_vars.len {
-        let k: str = env_vars[i].key.clone()
-        let v: str = env_vars[i].value.clone()
-        if !is_safe_env_ident(k) {
-            continue
-        }
+    for i in 0u64..managed.len() {
+        let k: str = managed[i].key.clone()
+        let v: str = managed[i].value.clone()
         managed_keys.push(k.clone())
         if isolation.restore {
             out.push_str(r#"if [ -z "${MARROW_PREV_SET_"#)
@@ -243,10 +453,14 @@ fi
         out.push_byte('\n')
     }
 
-    if isolation.restore && !managed_keys.is_empty() {
-        out.push_str("export MARROW_MANAGED_VARS=")
-        out.push_str(sh_single_quote(std.text.join(managed_keys, " ")))
-        out.push_byte('\n')
+    if isolation.restore {
+        if managed_keys.is_empty() {
+            out.push_str("unset MARROW_MANAGED_VARS\n")
+        } else {
+            out.push_str("export MARROW_MANAGED_VARS=")
+            out.push_str(sh_single_quote(std.text.join(managed_keys, " ")))
+            out.push_byte('\n')
+        }
     }
 
     if shell == "zsh" {
@@ -259,28 +473,57 @@ fi
 }
 
 priv fn render_posix_deactivate(shell: str) -> str {
-    let refresh: str = if shell == "zsh" {
-        "rehash 2>/dev/null || true\n"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("# marrow env deactivation (posix)\n")
+    emit_posix_restore_path(mut out)
+    emit_posix_restore_managed(mut out, shell)
+    out.push_str("unset MARROW_MANAGED_VARS MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE\n")
+    if shell == "zsh" {
+        out.push_str("rehash 2>/dev/null || true\n")
     } else {
-        "hash -r 2>/dev/null || true\n"
+        out.push_str("hash -r 2>/dev/null || true\n")
     }
-    let body: str = r#"# marrow env deactivation (posix)
-if [ -n "${MARROW_PREV_PATH+x}" ]; then
-  export PATH="$MARROW_PREV_PATH"
-  unset MARROW_PREV_PATH
-fi
-for _mk in ${MARROW_MANAGED_VARS:-}; do
-  eval "_m_was=\${MARROW_PREV_SET_${_mk}:-0}"
-  if [ "$_m_was" = "1" ]; then
-    eval "export ${_mk}=\${MARROW_PREV_VAR_${_mk}}"
-  else
-    unset "$_mk"
-  fi
-  unset "MARROW_PREV_SET_${_mk}" "MARROW_PREV_VAR_${_mk}"
-done
-unset MARROW_MANAGED_VARS MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE
-"#
-    "$body$refresh"
+    out.to_str() ?? ""
+}
+
+priv fn emit_fish_restore_managed(mut out: std.bytes.Bytes) {
+    out.push_str(r#"if set -q MARROW_MANAGED_VARS
+  for _mk in $MARROW_MANAGED_VARS
+    if not string match -rq '^[A-Za-z_][A-Za-z0-9_]*$' -- $_mk
+      continue
+    end
+    switch $_mk
+      case PATH PWD OLDPWD MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE MARROW_PREV_PATH MARROW_PREV_PATH_SET MARROW_MANAGED_VARS MARROW_PREV_VARS 'MARROW_PREV_SET_*' 'MARROW_PREV_VAR_*'
+        continue
+    end
+    set -l _flag_var "MARROW_PREV_SET_$_mk"
+    set -l _val_var "MARROW_PREV_VAR_$_mk"
+    if set -q $_flag_var; and test "$$_flag_var" = "1"
+      if set -q $_val_var
+        set -gx $_mk $$_val_var
+      else
+        set -gx $_mk ""
+      end
+    else
+      set -e $_mk
+    end
+    set -e $_flag_var
+    set -e $_val_var
+  end
+  set -e MARROW_MANAGED_VARS
+end
+"#)
+}
+
+priv fn emit_fish_restore_path(mut out: std.bytes.Bytes) {
+    out.push_str(r#"if set -q MARROW_PREV_PATH_SET; and test "$MARROW_PREV_PATH_SET" = "0"
+  set -e PATH
+else if set -q MARROW_PREV_PATH
+  set -gx PATH $MARROW_PREV_PATH
+  set -e MARROW_PREV_PATH
+end
+set -e MARROW_PREV_PATH_SET
+"#)
 }
 
 priv fn render_fish_activate(
@@ -292,29 +535,74 @@ priv fn render_fish_activate(
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("# marrow env activation (fish)\n")
+    out.push_str(r#"if set -q MARROW_ACTIVE_ENV; and test "$MARROW_ACTIVE_ENV" != "#)
+    out.push_str(fish_single_quote(env_key))
+    out.push_byte('\n')
+    emit_fish_restore_managed(mut out)
+    if !isolation.restore {
+        emit_fish_restore_path(mut out)
+    }
+    out.push_str("end\n")
+
     if isolation.restore {
-        out.push_str(r#"if not set -q MARROW_PREV_PATH
-  set -gx MARROW_PREV_PATH $PATH
+        out.push_str(r#"if not set -q MARROW_PREV_PATH_SET; and not set -q MARROW_PREV_PATH
+  if set -q PATH
+    set -gx MARROW_PREV_PATH $PATH
+    set -gx MARROW_PREV_PATH_SET 1
+  else
+    set -gx MARROW_PREV_PATH_SET 0
+  end
 end
 "#)
     }
 
-    out.push_str("set -gx PATH")
-    for i in 0u64..bin_dirs.len {
-        out.push_byte(' ')
-        out.push_str(fish_single_quote(bin_dirs[i]))
-    }
     match isolation.mode {
         .Overlay => {
             if isolation.restore {
-                out.push_str(r#" $MARROW_PREV_PATH"#)
-                out.push_byte('\n')
-            } else {
-                out.push_str(r#" $PATH"#)
-                out.push_byte('\n')
+                if bin_dirs.len == 0u64 {
+                    out.push_str(r#"if set -q MARROW_PREV_PATH
+  set -gx PATH $MARROW_PREV_PATH
+else
+  set -e PATH
+end
+"#)
+                } else {
+                    out.push_str("if set -q MARROW_PREV_PATH\n  set -gx PATH")
+                    for i in 0u64..bin_dirs.len {
+                        out.push_byte(' ')
+                        out.push_str(fish_single_quote(bin_dirs[i]))
+                    }
+                    out.push_str(r#" $MARROW_PREV_PATH
+else
+  set -gx PATH"#)
+                    for i in 0u64..bin_dirs.len {
+                        out.push_byte(' ')
+                        out.push_str(fish_single_quote(bin_dirs[i]))
+                    }
+                    out.push_str("\nend\n")
+                }
+            } else if bin_dirs.len > 0u64 {
+                out.push_str("if set -q PATH\n  set -gx PATH")
+                for i in 0u64..bin_dirs.len {
+                    out.push_byte(' ')
+                    out.push_str(fish_single_quote(bin_dirs[i]))
+                }
+                out.push_str(r#" $PATH
+else
+  set -gx PATH"#)
+                for i in 0u64..bin_dirs.len {
+                    out.push_byte(' ')
+                    out.push_str(fish_single_quote(bin_dirs[i]))
+                }
+                out.push_str("\nend\n")
             }
         },
         .Strict => {
+            out.push_str("set -gx PATH")
+            for i in 0u64..bin_dirs.len {
+                out.push_byte(' ')
+                out.push_str(fish_single_quote(bin_dirs[i]))
+            }
             out.push_str(" /usr/bin /bin\n")
         },
     }
@@ -327,13 +615,11 @@ end
     out.push_str(fish_single_quote(isolation.mode.as_str()))
     out.push_byte('\n')
 
+    let managed: Vec<marrow.core.EnvVar> = collect_managed_env_vars(env_vars)
     let managed_keys: Vec<str> = Vec.new<str>()
-    for i in 0u64..env_vars.len {
-        let k: str = env_vars[i].key.clone()
-        let v: str = env_vars[i].value.clone()
-        if !is_safe_env_ident(k) {
-            continue
-        }
+    for i in 0u64..managed.len() {
+        let k: str = managed[i].key.clone()
+        let v: str = managed[i].value.clone()
         managed_keys.push(k.clone())
         if isolation.restore {
             out.push_str("if not set -q MARROW_PREV_SET_")
@@ -357,42 +643,55 @@ end
         out.push_byte('\n')
     }
 
-    if isolation.restore && !managed_keys.is_empty() {
-        out.push_str("set -gx MARROW_MANAGED_VARS")
-        for i in 0u64..managed_keys.len() {
-            out.push_byte(' ')
-            out.push_str(fish_single_quote(managed_keys[i]))
+    if isolation.restore {
+        if managed_keys.is_empty() {
+            out.push_str("set -e MARROW_MANAGED_VARS\n")
+        } else {
+            out.push_str("set -gx MARROW_MANAGED_VARS")
+            for i in 0u64..managed_keys.len() {
+                out.push_byte(' ')
+                out.push_str(fish_single_quote(managed_keys[i]))
+            }
+            out.push_byte('\n')
         }
-        out.push_byte('\n')
     }
 
     out.to_str() ?? ""
 }
 
 priv fn render_fish_deactivate() -> str {
-    r#"# marrow env deactivation (fish)
-if set -q MARROW_PREV_PATH
-  set -gx PATH $MARROW_PREV_PATH
-  set -e MARROW_PREV_PATH
-end
-if set -q MARROW_MANAGED_VARS
-  for _mk in $MARROW_MANAGED_VARS
-    set -l _flag_var "MARROW_PREV_SET_$_mk"
-    set -l _val_var "MARROW_PREV_VAR_$_mk"
-    if test "$$_flag_var" = "1"
-      set -gx $_mk $$_val_var
-    else
-      set -e $_mk
-    end
-    set -e $_flag_var
-    set -e $_val_var
-  end
-  set -e MARROW_MANAGED_VARS
-end
-set -e MARROW_ACTIVE_ENV
-set -e MARROW_PROJECT_ROOT
-set -e MARROW_ISOLATION_MODE
-"#
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("# marrow env deactivation (fish)\n")
+    emit_fish_restore_path(mut out)
+    emit_fish_restore_managed(mut out)
+    out.push_str("set -e MARROW_ACTIVE_ENV\nset -e MARROW_PROJECT_ROOT\nset -e MARROW_ISOLATION_MODE\n")
+    out.to_str() ?? ""
+}
+
+priv fn emit_nu_restore_managed(mut out: std.bytes.Bytes) {
+    out.push_str(r#"let _m_reserved = ["PATH", "PWD", "OLDPWD", "MARROW_ACTIVE_ENV", "MARROW_PROJECT_ROOT", "MARROW_ISOLATION_MODE", "MARROW_PREV_PATH", "MARROW_PREV_PATH_SET", "MARROW_MANAGED_VARS", "MARROW_PREV_VARS"]
+for _m in (($env.MARROW_PREV_VARS? | default {}) | transpose key entry) {
+  if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
+    if ($_m.entry.set? == true) {
+      load-env { ($_m.key): $_m.entry.val }
+    } else if ($_m.key in $env) {
+      hide-env $_m.key
+    }
+  }
+}
+if ("MARROW_PREV_VARS" in $env) { hide-env MARROW_PREV_VARS }
+"#)
+}
+
+priv fn emit_nu_restore_path(mut out: std.bytes.Bytes) {
+    out.push_str(r#"if (($env.MARROW_PREV_PATH_SET? | default null) == false) {
+  if ("PATH" in $env) { hide-env PATH }
+} else if ("MARROW_PREV_PATH" in $env) {
+  $env.PATH = $env.MARROW_PREV_PATH
+}
+if ("MARROW_PREV_PATH" in $env) { hide-env MARROW_PREV_PATH }
+if ("MARROW_PREV_PATH_SET" in $env) { hide-env MARROW_PREV_PATH_SET }
+"#)
 }
 
 priv fn render_nu_activate(
@@ -404,9 +703,25 @@ priv fn render_nu_activate(
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("# marrow env activation (nushell)\n")
+    out.push_str(r#"if ((($env.MARROW_ACTIVE_ENV? | default "") != "") and (($env.MARROW_ACTIVE_ENV? | default "") != "#)
+    out.push_str(nu_double_quote(env_key))
+    out.push_str(")) {\n")
+    emit_nu_restore_managed(mut out)
+    if !isolation.restore {
+        emit_nu_restore_path(mut out)
+    }
+    out.push_str("}\n")
+
     if isolation.restore {
-        out.push_str(r#"if not ("MARROW_PREV_PATH" in $env) { $env.MARROW_PREV_PATH = $env.PATH }"#)
-        out.push_byte('\n')
+        out.push_str(r#"if (not ("MARROW_PREV_PATH_SET" in $env)) and (not ("MARROW_PREV_PATH" in $env)) {
+  if ("PATH" in $env) {
+    $env.MARROW_PREV_PATH = $env.PATH
+    $env.MARROW_PREV_PATH_SET = true
+  } else {
+    $env.MARROW_PREV_PATH_SET = false
+  }
+}
+"#)
     }
     out.push_str(r#"$env.PATH = (["#)
     for i in 0u64..bin_dirs.len {
@@ -418,10 +733,10 @@ priv fn render_nu_activate(
     match isolation.mode {
         .Overlay => {
             if isolation.restore {
-                out.push_str(r#"] | append $env.MARROW_PREV_PATH)"#)
+                out.push_str(r#"] | append ($env.MARROW_PREV_PATH? | default []))"#)
                 out.push_byte('\n')
             } else {
-                out.push_str(r#"] | append $env.PATH)"#)
+                out.push_str(r#"] | append ($env.PATH? | default []))"#)
                 out.push_byte('\n')
             }
         },
@@ -439,30 +754,66 @@ $env.MARROW_PROJECT_ROOT = "#)
 $env.MARROW_ISOLATION_MODE = "#)
     out.push_str(nu_double_quote(isolation.mode.as_str()))
     out.push_byte('\n')
-    for i in 0u64..env_vars.len {
-        let k: str = env_vars[i].key.clone()
-        if !is_safe_env_ident(k) {
-            continue
+
+    let managed: Vec<marrow.core.EnvVar> = collect_managed_env_vars(env_vars)
+    if isolation.restore {
+        if managed.is_empty() {
+            out.push_str(r#"if ("MARROW_PREV_VARS" in $env) { hide-env MARROW_PREV_VARS }"#)
+            out.push_byte('\n')
+        } else {
+            out.push_str(r#"mut _m_prev = ($env.MARROW_PREV_VARS? | default {})"#)
+            out.push_byte('\n')
+            for i in 0u64..managed.len() {
+                let k: str = managed[i].key.clone()
+                let kq: str = nu_double_quote(k)
+                let vq: str = nu_double_quote(managed[i].value)
+                out.push_str("if not (")
+                out.push_str(kq)
+                out.push_str(r#" in $_m_prev) {
+  if ("#)
+                out.push_str(kq)
+                out.push_str(r#" in $env) {
+    $_m_prev = ($_m_prev | upsert "#)
+                out.push_str(kq)
+                out.push_str(r#" { set: true, val: ($env | get "#)
+                out.push_str(kq)
+                out.push_str(r#") })
+  } else {
+    $_m_prev = ($_m_prev | upsert "#)
+                out.push_str(kq)
+                out.push_str(" { set: false, val: \"\" })\n  }\n}\nload-env { ")
+                out.push_str(kq)
+                out.push_str(": ")
+                out.push_str(vq)
+                out.push_str(" }\n")
+            }
+            out.push_str(r#"$env.MARROW_PREV_VARS = $_m_prev"#)
+            out.push_byte('\n')
         }
-        out.push_str(r#"$env."#)
-        out.push_str(k)
-        out.push_str(" = ")
-        out.push_str(nu_double_quote(env_vars[i].value))
-        out.push_byte('\n')
+    } else {
+        for i in 0u64..managed.len() {
+            let kq: str = nu_double_quote(managed[i].key)
+            let vq: str = nu_double_quote(managed[i].value)
+            out.push_str("load-env { ")
+            out.push_str(kq)
+            out.push_str(": ")
+            out.push_str(vq)
+            out.push_str(" }\n")
+        }
     }
     out.to_str() ?? ""
 }
 
 priv fn render_nu_deactivate() -> str {
-    r#"# marrow env deactivation (nushell)
-if ("MARROW_PREV_PATH" in $env) {
-  $env.PATH = $env.MARROW_PREV_PATH
-  hide-env MARROW_PREV_PATH
-}
-if ("MARROW_ACTIVE_ENV" in $env) { hide-env MARROW_ACTIVE_ENV }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("# marrow env deactivation (nushell)\n")
+    emit_nu_restore_path(mut out)
+    emit_nu_restore_managed(mut out)
+    out.push_str(r#"if ("MARROW_ACTIVE_ENV" in $env) { hide-env MARROW_ACTIVE_ENV }
 if ("MARROW_PROJECT_ROOT" in $env) { hide-env MARROW_PROJECT_ROOT }
 if ("MARROW_ISOLATION_MODE" in $env) { hide-env MARROW_ISOLATION_MODE }
-"#
+"#)
+    out.to_str() ?? ""
 }
 
 priv fn render_json_activate(
@@ -484,16 +835,60 @@ priv fn render_json_activate(
     out.push_str(",\"path_entries\":")
     out.push_str(marrow.core.json_str_array(bin_dirs))
     out.push_str(",\"env\":{")
-    for i in 0u64..env_vars.len {
+    let managed: Vec<marrow.core.EnvVar> = collect_managed_env_vars(env_vars)
+    for i in 0u64..managed.len() {
         if i > 0u64 {
             out.push_str(",")
         }
-        out.push_str(marrow.core.json_str(env_vars[i].key))
+        out.push_str(marrow.core.json_str(managed[i].key))
         out.push_byte(':')
-        out.push_str(marrow.core.json_str(env_vars[i].value))
+        out.push_str(marrow.core.json_str(managed[i].value))
     }
     out.push_str("}}\n")
     out.to_str() ?? "{}\n"
+}
+
+priv fn collect_managed_env_vars(env_vars: [marrow.core.EnvVar]) -> Vec<marrow.core.EnvVar> {
+    let out: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>()
+    for i in 0u64..env_vars.len {
+        let k: str = env_vars[i].key.clone()
+        if !is_managed_env_key(k) {
+            continue
+        }
+        let v: str = env_vars[i].value.clone()
+        let mut_idx: Option<u64> = .None
+        for j in 0u64..out.len() {
+            if out[j].key == k {
+                mut_idx = .Some(j)
+                break
+            }
+        }
+        if mut_idx is .Some(idx) {
+            out[idx] = marrow.core.EnvVar { key: k, value: v }
+        } else {
+            out.push(marrow.core.EnvVar { key: k, value: v })
+        }
+    }
+    out
+}
+
+priv fn is_managed_env_key(k: str) -> bool {
+    if !is_safe_env_ident(k) {
+        return false
+    }
+    match k {
+        "PATH"
+        | "PWD"
+        | "OLDPWD"
+        | "MARROW_ACTIVE_ENV"
+        | "MARROW_PROJECT_ROOT"
+        | "MARROW_ISOLATION_MODE"
+        | "MARROW_PREV_PATH"
+        | "MARROW_PREV_PATH_SET"
+        | "MARROW_MANAGED_VARS"
+        | "MARROW_PREV_VARS" => false,
+        _ => !k.starts_with("MARROW_PREV_SET_") && !k.starts_with("MARROW_PREV_VAR_"),
+    }
 }
 
 priv fn is_safe_env_ident(k: str) -> bool {

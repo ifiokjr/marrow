@@ -25,7 +25,7 @@ COMMANDS:
   init [--template rust|deno|pnpm|minimal]   Create a starter marrow.toml
   lock [--offline]                           Resolve and write deterministic marrow.lock
   sync [--from-source]                       Fetch, verify, extract, and materialize env
-  env [--shell sh|zsh|bash|fish|nu|json]     Emit fast activation/deactivation script
+  env [--shell <shell>] [--synced-only]      Emit fast activation/deactivation script
   hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
   exec -- <cmd...>                           Run a command inside the isolated env
   run <script> [args...]                     Run a named [scripts] entry in the env
@@ -279,6 +279,7 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 
 priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let shell: str = detect_default_shell()
+    let synced_only: bool = false
     let i: u64 = 0u64
     while i < args.len {
         let a: str = args[i]
@@ -295,8 +296,11 @@ priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         } else if a == "--json" {
             shell = "json"
             i += 1u64
+        } else if a == "--synced-only" {
+            synced_only = true
+            i += 1u64
         } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow env [--shell sh|zsh|bash|fish|nu|json]\n")
+            write_stdout("usage: marrow env [--shell sh|zsh|bash|fish|nu|json] [--synced-only]\n")
             return 0u8
         } else {
             write_stderr("error: unexpected argument '$a' for `marrow env`")
@@ -312,7 +316,11 @@ priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
     let script: str = try {
-        marrow.store.activate_env(cwd, shell, target)?
+        if synced_only {
+            marrow.store.activate_env_synced_only(cwd, shell, target)?
+        } else {
+            marrow.store.activate_env(cwd, shell, target)?
+        }
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
