@@ -1,6 +1,7 @@
 Package {
     name: "marrow.store"
     version: "0.1.0"
+    ffi: Ffi {}
     deps: [
         Dep { name: "marrow.core", source: .Path { path: "../core" } }
         Dep { name: "marrow.registry", source: .Path { path: "../registry" } }

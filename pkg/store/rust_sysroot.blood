@@ -94,6 +94,8 @@ priv fn extract_rust_components(
     store_root: str,
     stage: str,
     dist: marrow.registry.ResolvedRustDist,
+    lock: std.os.Fd,
+    mut running: bool,
 ) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     // Verify the private snapshot tar will reopen, even if the shared cache changes.
     let inputs: str = std.path.join(stage, ".inputs")
@@ -116,9 +118,25 @@ priv fn extract_rust_components(
     for i in 0u64..dist.components.len() {
         let component: marrow.registry.RustDistComponent = dist.components[i]
         let args: Vec<str> = rust_tar_args(component, dist.host_triple, archives[i], stage)
-        let out: RunnerOutput = CommandRunner.run_capture("tar", args, "")?
-        if out.exit_code != 0u8 {
-            fail StoreError.ExtractFailed { archive: component.archive_name.clone(), detail: "tar exited ${out.exit_code}: ${out.stderr}" }
+        let log = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$inputs/tar-$i.log"), .ReadWriteCreateNew, 384u32)?
+        } catch {
+            e => fail io_err(e),
+        }
+        defer std.sys.Fs.close_quiet(move log)
+        if std.sys.Fs.native_fd(lock).is_none() || std.sys.Fs.native_fd(log).is_none() {
+            fail StoreError.Core { detail: "Rust extraction requires native lock and log descriptors" }
+        }
+        let code = CommandRunner.run_rust_tar(args, lock, log, mut running)?
+        if code != 0u8 {
+            let stderr = try {
+                let bytes = std.bytes.Bytes.new()
+                let _ = std.sys.Fs.read_at(log, 0u64, 65536u64, mut bytes)?
+                std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move bytes))
+            } catch {
+                e => fail io_err(e),
+            }
+            fail StoreError.ExtractFailed { archive: component.archive_name.clone(), detail: "tar exited $code: $stderr" }
         }
     }
     try {
@@ -195,15 +213,19 @@ pub fn prepare_rust_sysroot_offline(
     } catch {
         e => fail io_err(e),
     }
+    let running = false
     let result: Result<(), StoreError> = try {
         let stage = init_rust_stage(scratch, name)?
-        extract_rust_components(store_root, stage, dist)?
+        extract_rust_components(store_root, stage, dist, lock, mut running)?
         let _ = publish_rust_sysroot(stage, dest, dist)?
     }
-    try {
-        std.sys.Fs.remove_tree(scratch)?
-    } catch {
-        e => fail io_err(e),
+    // On an indeterminate wait, only a later exclusive GC can prove quiescence.
+    if !running {
+        try {
+            std.sys.Fs.remove_tree(scratch)?
+        } catch {
+            e => fail io_err(e),
+        }
     }
     if result is .Err(e) {
         fail e
@@ -211,7 +233,8 @@ pub fn prepare_rust_sysroot_offline(
     dest
 }
 
-priv const RUST_STAGE_PREFIX: str = ".marrow-rust-stage-v1-"
+// A v1 installer could die leaving a live extractor without a lock.
+priv const RUST_STAGE_PREFIX: str = ".marrow-rust-stage-v2-"
 
 priv fn rust_stage_name(pid: i32, nonce: u64) -> str {
     "$RUST_STAGE_PREFIX$pid-$nonce"
@@ -349,4 +372,53 @@ priv fn gc_rust_stages(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.Io
         }
     }
     removed
+}
+
+priv fn check_tar_action(code: i32) fails { std.os.Errno } {
+    if code != 0 {
+        fail std.os.Errno { code }
+    }
+}
+
+// The writer's descriptor is close-on-exec. Duplicate it only in the child,
+// before exec, so even a killed writer leaves tar holding the same flock.
+priv fn spawn_rust_tar(args: Vec<str>, lock: std.os.Fd, log: std.os.Fd) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    check_tar_action(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let fd = lock.borrow().raw_fd()
+    let err = log.borrow().raw_fd()
+    if fd < 3 || err < 3 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    // Copy stderr first because the child lock slot may reuse the log fd.
+    check_tar_action(std.sys.ProcSys.actions_dup(mut actions, err, 2))?
+    let inherited = if fd == 3 { 4 } else { 3 }
+    check_tar_action(std.sys.ProcSys.actions_dup(mut actions, fd, inherited))?
+    check_tar_action(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0u16))?
+    check_tar_action(std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0u16))?
+    let argv: Vec<str> = ["tar"]
+    for i in 0u64..args.len() {
+        argv.push(args[i].clone())
+    }
+    let pid = std.sys.SpawnPid { value: 0 }
+    check_tar_action(std.sys.ProcSys.spawn_attrs(mut pid, "tar", .Some(actions), .None, argv, std.sys.inherited_env())?)?
+    pid.value
+}
+
+priv fn wait_rust_tar(pid: i32) -> u8 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let _ = try {
+            std.sys.ProcSys.wait(pid, mut status, 0)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                fail std.os.Errno { code }
+            },
+        }
+        break exit_to_u8(std.sys.wait_exit(status.value))
+    }
 }
