@@ -656,9 +656,80 @@ test "curl_rejects_invalid_urls_non_https_and_control_chars" {
     }
 }
 
+test "curl_rejects_ambiguous_authorities_and_non_ascii_urls" {
+    let tok: str = "ghp_synthetic_tok"
+    provide { std.sys.MemFs, RecordingCurlRunner } {
+        // Case-insensitive exact ASCII GitHub authorities still receive auth
+        let mixed_case_urls: [str; 2] = [
+            "HTTPS://GITHUB.COM/org/repo/releases/download/v1/tool.tar.gz",
+            "Https://Api.GitHub.Com:443/repos/org/repo/releases/latest",
+        ]
+        for i in 0u64..mixed_case_urls.len {
+            let u: str = mixed_case_urls[i]
+            let rec: str = fetch_text(u, .Some(tok.clone()))?
+            assert_common_curl_flags(rec, u)
+            assert rec.contains("stdin=Authorization: Bearer $tok\n")
+            assert rec.contains("\n-H\n@-\n")
+        }
+
+        // Userinfo masquerading as GitHub authority never receives auth
+        let spoofed_userinfo_urls: [str; 2] = [
+            "https://github.com@evil.example/org/repo/file",
+            "https://github.com:443@evil.example/org/repo/file",
+        ]
+        for i in 0u64..spoofed_userinfo_urls.len {
+            let u: str = spoofed_userinfo_urls[i]
+            let rec: str = fetch_text(u, .Some(tok.clone()))?
+            assert_common_curl_flags(rec, u)
+            assert rec.contains("stdin=none\n")
+            assert !rec.contains("\n-H\n")
+            assert !rec.contains("Authorization")
+            assert !rec.contains(tok)
+        }
+
+        // Ambiguous authority forms, malformed ports, trailing dots, percent-encoded hosts,
+        // bracketed/multiple-delimiter authorities, and non-ASCII/homoglyph URLs fail closed
+        let ambiguous_urls: [str; 18] = [
+            "https://",
+            "https:///github.com/org/repo/file",
+            "https://user:pass@/",
+            "https://:443/org/repo/file",
+            "https://github.com?@evil.example/file",
+            "https://github.com#@evil.example/file",
+            "https://github.com:/org/repo/file",
+            "https://github.com:0443/org/repo/file",
+            "https://github.com:0/org/repo/file",
+            "https://github.com:65536/org/repo/file",
+            "https://github.com:443:8443/org/repo/file",
+            "https://github.com./org/repo/file",
+            "https://github..com/org/repo/file",
+            "https://github%2ecom/org/repo/file",
+            "https://a@b@github.com/org/repo/file",
+            "https://[::1]/org/repo/file",
+            "https://g\u{0456}thub.com/org/repo/file",
+            "https://github.com\u{ff0f}evil.example/file",
+        ]
+        for i in 0u64..ambiguous_urls.len {
+            let u: str = ambiguous_urls[i]
+            let r1: Result<str, StoreError> = try fetch_text(u, .Some(tok.clone()))
+            assert r1.is_err()
+            if r1 is .Err(e) {
+                assert e.message().contains("<invalid-url>")
+            }
+            let r2: Result<(), StoreError> = try download_file(u, "/tmp/out", .Some(tok.clone()))
+            assert r2.is_err()
+        }
+
+        // Non-ASCII bytes in GitHub token also fail closed
+        let non_ascii_tok: Result<str, StoreError> = try fetch_text("https://github.com/org/repo/file", .Some("ghp_tok\u{00e9}"))
+        assert non_ascii_tok.is_err()
+    }
+}
+
 test "curl_errors_strip_signed_query_and_raw_stderr" {
     let secret_sig: str = "SUPER_SECRET_SIGNED_QUERY_VALUE"
     let secret_hdr: str = "SUPER_SECRET_BEARER_HEADER"
+    let secret_pass: str = "SUPER_SECRET_USERINFO_PASS"
     let signed_url: str = "https://objects.githubusercontent.com/asset/bin?X-Amz-Signature=$secret_sig#frag"
     provide { FailingCurlRunner(22u8, "Authorization: Bearer $secret_hdr $secret_sig") } {
         let res: Result<str, StoreError> = try fetch_text(signed_url, .None)
@@ -669,6 +740,18 @@ test "curl_errors_strip_signed_query_and_raw_stderr" {
             assert !msg.contains(secret_hdr)
             assert msg.contains("https://objects.githubusercontent.com/asset/bin")
             assert msg.contains("exit 22")
+        }
+
+        // Userinfo, default :443 normalization, query, and fragment are redacted on failure
+        let userinfo_url: str = "https://user:$secret_pass@GITHUB.COM:443/org/repo/file?token=$secret_sig#frag"
+        let res2: Result<str, StoreError> = try fetch_text(userinfo_url, .None)
+        assert res2.is_err()
+        if res2 is .Err(e) {
+            let msg: str = e.message()
+            assert !msg.contains(secret_pass)
+            assert !msg.contains(secret_sig)
+            assert msg.contains("https://github.com/org/repo/file")
+            assert !msg.contains(":443")
         }
     }
 }

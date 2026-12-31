@@ -154,11 +154,9 @@ priv fn exit_to_u8(status: std.sys.Exit) -> u8 {
 }
 
 priv fn has_disallowed_url_chars(s: str) -> bool {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
-    b.push_str(s)
-    for i in 0u64..b.len() {
-        let ch: u8 = b.byte(i)
-        if ch <= 0x20u8 || ch == 0x7fu8 || ch == 0x5cu8 {
+    for i in 0u64..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch <= 0x20u8 || ch >= 0x7fu8 || ch == 0x5cu8 {
             return true
         }
     }
@@ -166,67 +164,173 @@ priv fn has_disallowed_url_chars(s: str) -> bool {
 }
 
 priv fn has_disallowed_token_chars(s: str) -> bool {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
-    b.push_str(s)
-    for i in 0u64..b.len() {
-        let ch: u8 = b.byte(i)
-        if ch <= 0x20u8 || ch == 0x7fu8 {
+    for i in 0u64..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch <= 0x20u8 || ch >= 0x7fu8 {
             return true
         }
     }
     false
 }
 
-priv fn has_authority_at(url: str) -> bool {
-    // Expects url to start with an 8-byte "https://" prefix (case-insensitive).
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(url.len())
-    b.push_str(url)
-    for i in 8u64..b.len() {
-        let ch: u8 = b.byte(i)
-        if ch == 0x2fu8 || ch == 0x3fu8 || ch == 0x23u8 {
-            return false
-        }
-        if ch == 0x40u8 {
-            return true
-        }
-    }
-    false
+priv fn is_ascii_alnum(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
 }
 
-priv fn validate_https_url(url: str) -> (std.url.Url, str, str) fails { StoreError } {
-    if url.len() < 8u64 || has_disallowed_url_chars(url) {
-        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
-    }
-    if std.text.ascii_lower_str(url[0..8].clone()) != "https://" {
-        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "only valid https URLs are allowed" }
-    }
-    let parsed: std.url.Url = try {
-        std.url.parse(url)?
-    } catch {
-        std.Malformed { .. } => fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" },
-    }
-    let scheme: str = std.text.ascii_lower_str(parsed.scheme)
-    let host: str = std.text.ascii_lower_str(parsed.host)
-    if scheme != "https" || host.is_empty() {
-        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "only valid https URLs are allowed" }
-    }
-    let port_part: str = match parsed.port {
-        .Some(p) => ":$p",
-        .None => "",
-    }
-    let safe_url: str = "https://$host$port_part${parsed.path}"
-    (move parsed, host, safe_url)
-}
-
-priv fn is_github_auth_origin(parsed: std.url.Url, host: str, raw_url: str) -> bool {
-    if !parsed.userinfo.is_empty() || has_authority_at(raw_url) {
+priv fn is_valid_ascii_host(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 || n > 253u64 {
         return false
     }
-    let default_port: bool = match parsed.port {
-        .None => true,
-        .Some(p) => p == 443u16,
+    let label_len: u64 = 0u64
+    let prev: u8 = '.'
+    for i in 0u64..n {
+        let ch: u8 = host.byte(i)
+        if ch == '.' {
+            if label_len == 0u64 || prev == '-' {
+                return false
+            }
+            label_len = 0u64
+        } else if is_ascii_alnum(ch) {
+            label_len += 1u64
+            if label_len > 63u64 {
+                return false
+            }
+        } else if ch == '-' {
+            if label_len == 0u64 {
+                return false
+            }
+            label_len += 1u64
+            if label_len > 63u64 {
+                return false
+            }
+        } else {
+            return false
+        }
+        prev = ch
     }
-    default_port && (host == "github.com" || host == "api.github.com")
+    label_len > 0u64 && prev != '-'
+}
+
+priv fn is_valid_strict_port(port_str: str) -> bool {
+    let n: u64 = port_str.len()
+    if n == 0u64 || n > 5u64 || port_str.byte(0u64) == '0' {
+        return false
+    }
+    let val: u64 = 0u64
+    for i in 0u64..n {
+        let ch: u8 = port_str.byte(i)
+        if ch < '0' || ch > '9' {
+            return false
+        }
+        val = val * 10u64 + (ch - '0').to_u64()
+    }
+    val >= 1u64 && val <= 65535u64
+}
+
+// Strict ASCII positive allowlist on the raw authority slice: never matches
+// userinfo, subdomains, trailing dots, non-443 ports, or leading-zero ports.
+priv fn is_github_auth_authority(authority: str) -> bool {
+    std.text.eq_ignore_ascii_case(authority, "github.com")
+        || std.text.eq_ignore_ascii_case(authority, "github.com:443")
+        || std.text.eq_ignore_ascii_case(authority, "api.github.com")
+        || std.text.eq_ignore_ascii_case(authority, "api.github.com:443")
+}
+
+priv fn validate_https_url(url: str) -> (str, bool) fails { StoreError } {
+    let n: u64 = url.len()
+    if n <= 8u64 || has_disallowed_url_chars(url) {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+    }
+    if !std.text.eq_ignore_ascii_case(url[0..8].clone(), "https://") {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "only valid https URLs are allowed" }
+    }
+    let auth_end: u64 = n
+    for i in 8u64..n {
+        let ch: u8 = url.byte(i)
+        if ch == '/' || ch == '?' || ch == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end == 8u64 {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "only valid https URLs are allowed" }
+    }
+    // Reject ambiguous authority termination where '?' or '#' immediately follows authority without '/'.
+    if auth_end < n && url.byte(auth_end) != '/' {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+    }
+    let authority: str = url[8..auth_end].clone()
+
+    let at_pos: Option<u64> = .None
+    for i in 8u64..auth_end {
+        if url.byte(i) == '@' {
+            if at_pos.is_some() {
+                fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+            }
+            at_pos = .Some(i)
+        }
+    }
+    let hostport_start: u64 = match at_pos {
+        .Some(pos) => {
+            for i in 8u64..pos {
+                let ch: u8 = url.byte(i)
+                if ch == '[' || ch == ']' {
+                    fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+                }
+            }
+            pos + 1u64
+        },
+        .None => 8u64,
+    }
+    if hostport_start >= auth_end {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "only valid https URLs are allowed" }
+    }
+
+    let colon_pos: Option<u64> = .None
+    for i in hostport_start..auth_end {
+        if url.byte(i) == ':' {
+            if colon_pos.is_some() {
+                fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+            }
+            colon_pos = .Some(i)
+        }
+    }
+    let (host_raw, port_raw): (str, str) = match colon_pos {
+        .Some(cpos) => {
+            let pstr: str = url[cpos + 1u64..auth_end].clone()
+            if !is_valid_strict_port(pstr) {
+                fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+            }
+            (url[hostport_start..cpos].clone(), pstr)
+        },
+        .None => (url[hostport_start..auth_end].clone(), ""),
+    }
+    if !is_valid_ascii_host(host_raw) {
+        fail StoreError.DownloadFailed { url: "<invalid-url>", detail: "invalid URL" }
+    }
+
+    let path_end: u64 = n
+    for i in auth_end..n {
+        let ch: u8 = url.byte(i)
+        if ch == '?' || ch == '#' {
+            path_end = i
+            break
+        }
+    }
+    let safe_host: str = std.text.ascii_lower_str(host_raw)
+    let port_part: str = if port_raw.is_empty() || port_raw == "443" {
+        ""
+    } else {
+        ":$port_raw"
+    }
+    let safe_path: str = if auth_end < path_end {
+        url[auth_end..path_end].clone()
+    } else {
+        "/"
+    }
+    let safe_url: str = "https://$safe_host$port_part$safe_path"
+    (safe_url, is_github_auth_authority(authority))
 }
 
 priv fn run_curl(
@@ -235,7 +339,7 @@ priv fn run_curl(
     retry: bool,
     github_token: Option<str>,
 ) -> RunnerOutput needs { CommandRunner } fails { StoreError } {
-    let (parsed, host, safe_url) = validate_https_url(url)?
+    let (safe_url, github_auth) = validate_https_url(url)?
     let args: Vec<str> = Vec.new<str>()
     args.push("-q")
     args.push("-fsSL")
@@ -251,7 +355,7 @@ priv fn run_curl(
     args.push("--connect-timeout")
     args.push("15")
     let auth_header: Option<str> = match github_token {
-        .Some(tok) if !tok.is_empty() && is_github_auth_origin(parsed, host, url) => {
+        .Some(tok) if !tok.is_empty() && github_auth => {
             if has_disallowed_token_chars(tok) {
                 fail StoreError.DownloadFailed { url: safe_url, detail: "invalid GitHub token" }
             }
