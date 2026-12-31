@@ -564,6 +564,8 @@ pub struct MaterializedEnv {
     pub bin_dirs: Vec<str>,
 }
 
+/// Materialize package binaries and scripts only. Project sync also supplies
+/// the prepared sysroot when the manifest explicitly requests Rust.
 pub fn materialize_env(
     store_root: str,
     env_key: str,
@@ -571,6 +573,18 @@ pub fn materialize_env(
     manifest: marrow.core.Manifest,
     lock: marrow.core.Lockfile,
     home_dir: str,
+) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    materialize_prepared_env(store_root, env_key, project_root, manifest, lock, home_dir, .None)?
+}
+
+priv fn materialize_prepared_env(
+    store_root: str,
+    env_key: str,
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    lock: marrow.core.Lockfile,
+    home_dir: str,
+    sysroot: Option<str>,
 ) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     // 1. Validate all planned tools, script names, collisions, and render artifacts once before touching disk
     let plan: MaterializePlan = build_materialize_plan(
@@ -580,8 +594,12 @@ pub fn materialize_env(
         manifest,
         lock,
         home_dir,
+        sysroot,
     )?
 
+    if sysroot.is_some() {
+        let _ = check_store_pkg_dir_hit(envs_dir(store_root), "rust")?
+    }
     let final_env_dir: str = env_dir(store_root, env_key)
     if verify_existing_env(final_env_dir, plan) {
         return materialized_env_from_plan(store_root, env_key, move final_env_dir, move plan)
@@ -621,10 +639,23 @@ priv fn build_materialize_plan(
     manifest: marrow.core.Manifest,
     lock: marrow.core.Lockfile,
     home_dir: str,
+    sysroot: Option<str>,
 ) -> MaterializePlan needs { std.sys.Fs } fails { StoreError } {
     let claimed: Vec<ClaimedBin> = Vec.new<ClaimedBin>()
     let planned_links: Vec<PlannedLink> = Vec.new<PlannedLink>()
     let planned_scripts: Vec<PlannedScript> = Vec.new<PlannedScript>()
+
+    if sysroot is .Some(dir) {
+        let owner = "Rust toolchain"
+        for tool in rust_environment_tools() {
+            claim_bin_name(mut claimed, tool, owner)?
+            planned_links.push(PlannedLink {
+                name: tool.clone(),
+                target_path: std.path.join(dir, "bin/$tool"),
+                owner: owner.clone(),
+            })
+        }
+    }
 
     for i in 0u64..lock.packages.len() {
         let pkg: marrow.core.LockPackage = lock.packages[i].clone()
@@ -950,7 +981,7 @@ priv fn verify_existing_env(
         }
     }
 
-    // 6. Verify every planned package bin is a real symlink pointing to the exact resolved store binary path
+    // 6. Verify every planned link points to the exact resolved store binary path
     for i in 0u64..plan.planned_links.len() {
         let link_path: str = std.path.join(final_bin_dir, plan.planned_links[i].name)
         let st: std.sys.Stat = try {
