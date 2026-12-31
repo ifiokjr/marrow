@@ -137,7 +137,7 @@ darwin-arm64 = "jq-macos-arm64"
     }
 }
 
-test "cargo_run_bin_resolves_only_reviewed_prebuilts" {
+test "cargo_run_bin_defaults_to_reviewed_prebuilts_and_requires_opt_in_for_source" {
     provide { std.sys.Host } {
         let text: str = std.sys.Fs.read_text("packages/cargo-run-bin.toml")?
         let r: Recipe = parse_recipe(text, "cargo-run-bin")?
@@ -162,6 +162,7 @@ test "cargo_run_bin_resolves_only_reviewed_prebuilts" {
             let asset: str = "cargo-run-bin-1.7.5-${targets[i].as_str()}.tar.gz"
             let url: str = "https://github.com/ifiokjr/marrow/releases/download/cargo-run-bin-v1.7.5/$asset"
             assert res.kind == ArtifactKind.Prebuilt
+            assert res.source_build_cmd.is_empty()
             assert res.asset_name == asset
             assert res.urls.len() == 1u64
             assert res.urls[0] == url
@@ -180,10 +181,15 @@ test "cargo_run_bin_resolves_only_reviewed_prebuilts" {
             )
             assert missing.is_err()
         }
-        let source: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
-            r, targets[0], "1.7.5", mirrors.view_of(), true,
+        let source = resolve_artifact(r, targets[0], "1.7.5", mirrors.view_of(), true)?
+        assert source.kind == ArtifactKind.SourceBuild
+        assert source.source_build_kind == "cargo"
+        assert source.source_build_cmd == "cargo install --locked --version =1.7.5 cargo-run-bin"
+
+        let override_source: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r, targets[0], "1.7.6", mirrors.view_of(), true,
         )
-        assert source.is_err()
+        assert override_source.is_err()
         let other = resolve_artifact(r, targets[0], "1.7.6", mirrors.view_of(), false)?
         assert other.pinned_sha256.is_none()
     }

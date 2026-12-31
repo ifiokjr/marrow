@@ -78,19 +78,24 @@ test "source_build_catalog_commands_preserve_defaults_and_overrides" {
     provide { std.sys.Host } {
         let dirs: [str; 1] = ["packages"]
         let recipes = list_recipes(dirs)?
-        let count = 0u64
+        let templated_count = 0u64
         let version = "9.8.7-rc.1+build.4"
         for i in 0u64..recipes.len() {
             let recipe = recipes[i].clone()
             if recipe.source_build is .Some(sb) {
-                count += 1u64
                 let expected = sb.cmd.replace("{version}", recipe.version).replace("{tag}", recipe.tag)
                 assert source_command(recipe, "")? == expected
                 assert source_command(recipe, "latest")? == expected
                 assert source_command(recipe, recipe.version)? == expected
-                assert source_command(recipe, version)? == expected.replace(recipe.version, version)
+                if sb.cmd.contains("{version}") || sb.cmd.contains("{tag}") {
+                    templated_count += 1u64
+                    assert source_command(recipe, version)? == expected.replace(recipe.version, version)
+                } else {
+                    let other: Result<str, RegistryError> = try source_command(recipe, version)
+                    assert other.is_err()
+                }
             }
         }
-        assert count >= 24u64
+        assert templated_count >= 24u64
     }
 }
