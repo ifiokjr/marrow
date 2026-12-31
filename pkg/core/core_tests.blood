@@ -278,7 +278,7 @@ test "migrate_devenv_realistic_snippet" {
     assert m.env[0].value == "info"
 
     let .Some(s_check) = m.find_script("check") else { assert false; return }
-    assert s_check.cmd == "cargo test && dprint check"
+    assert s_check.cmd == "cargo test\ndprint check"
     let .Some(s_lint) = m.find_script("lint:format") else { assert false; return }
     assert s_lint.cmd == "dprint check"
     assert res.manifest.contains("welcome to dev shell")
