@@ -88,11 +88,31 @@ pub fn render_activate_script(
     isolation: marrow.core.IsolationConfig,
     env_vars: [marrow.core.EnvVar],
 ) -> str fails { StoreError } {
+    let none: [str; 0] = []
+    render_activate_with_unsets(shell, env_key, project_root, bin_dirs, isolation, env_vars, none)?
+}
+
+priv struct ManagedVar {
+    key: str,
+    value: Option<str>,
+}
+
+// Unsets participate in the same snapshot as assignments. An empty string is a value.
+priv fn render_activate_with_unsets(
+    shell: str,
+    env_key: str,
+    project_root: str,
+    bin_dirs: [str],
+    isolation: marrow.core.IsolationConfig,
+    env_vars: [marrow.core.EnvVar],
+    unsets: [str],
+) -> str fails { StoreError } {
+    let managed = collect_managed_env_vars(env_vars, unsets)?
     match shell {
-        "sh" | "zsh" | "bash" => render_posix_activate(shell, env_key, project_root, bin_dirs, isolation, env_vars),
-        "fish" => render_fish_activate(env_key, project_root, bin_dirs, isolation, env_vars),
-        "nu" => render_nu_activate(env_key, project_root, bin_dirs, isolation, env_vars),
-        "json" => render_json_activate(env_key, project_root, bin_dirs, isolation, env_vars),
+        "sh" | "zsh" | "bash" => render_posix_activate(shell, env_key, project_root, bin_dirs, isolation, managed.view_of()),
+        "fish" => render_fish_activate(env_key, project_root, bin_dirs, isolation, managed.view_of()),
+        "nu" => render_nu_activate(env_key, project_root, bin_dirs, isolation, managed.view_of()),
+        "json" => render_json_activate(env_key, project_root, bin_dirs, isolation, managed.view_of()),
         other => fail StoreError.UnsupportedShell { shell: other.clone() },
     }
 }
@@ -214,29 +234,26 @@ $env.config = ($env.config | upsert hooks.env_change.PWD (
       $env.MARROW_ACTIVE_ENV = $state.env_key
       $env.MARROW_PROJECT_ROOT = $state.project_root
       $env.MARROW_ISOLATION_MODE = ($state.mode? | default "overlay")
-      let _m_env_items = (($state.env? | default {}) | transpose key val)
-      if $_m_restore {
-        mut _m_prev = ($env.MARROW_PREV_VARS? | default {})
-        for _m in $_m_env_items {
-          if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
-            if not ($_m.key in $_m_prev) {
-              if ($_m.key in $env) {
-                $_m_prev = ($_m_prev | upsert $_m.key { set: true, val: ($env | get $_m.key) })
-              } else {
-                $_m_prev = ($_m_prev | upsert $_m.key { set: false, val: "" })
-              }
+      let _m_env = ($state.env? | default {})
+      let _m_unset = ($state.unset? | default [])
+      mut _m_prev = ($env.MARROW_PREV_VARS? | default {})
+      for _mk in (($_m_env | columns) | append $_m_unset) {
+        if (($_mk =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_mk not-in $_m_reserved) and not ($_mk | str starts-with "MARROW_PREV_SET_") and not ($_mk | str starts-with "MARROW_PREV_VAR_")) {
+          if $_m_restore and not ($_mk in $_m_prev) {
+            if ($_mk in $env) {
+              $_m_prev = ($_m_prev | upsert $_mk { set: true, val: ($env | get $_mk) })
+            } else {
+              $_m_prev = ($_m_prev | upsert $_mk { set: false, val: "" })
             }
-            load-env { ($_m.key): $_m.val }
           }
-        }
-        $env.MARROW_PREV_VARS = $_m_prev
-      } else {
-        for _m in $_m_env_items {
-          if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
-            load-env { ($_m.key): $_m.val }
+          if ($_mk in $_m_unset) {
+            if ($_mk in $env) { hide-env $_mk }
+          } else {
+            load-env { ($_mk): ($_m_env | get $_mk) }
           }
         }
       }
+      if $_m_restore { $env.MARROW_PREV_VARS = $_m_prev }
     } else if (("MARROW_ACTIVE_ENV" in $env) or ("MARROW_PREV_PATH" in $env) or ("MARROW_PREV_PATH_SET" in $env) or ("MARROW_PREV_VARS" in $env)) {
       if (($env.MARROW_PREV_PATH_SET? | default null) == false) {
         if ("PATH" in $env) { hide-env PATH }
@@ -341,7 +358,7 @@ priv fn render_posix_activate(
     project_root: str,
     bin_dirs: [str],
     isolation: marrow.core.IsolationConfig,
-    env_vars: [marrow.core.EnvVar],
+    managed: [ManagedVar],
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("# marrow env activation (posix)\n")
@@ -421,11 +438,9 @@ else
     out.push_str(sh_single_quote(isolation.mode.as_str()))
     out.push_byte('\n')
 
-    let managed: Vec<marrow.core.EnvVar> = collect_managed_env_vars(env_vars)
     let managed_keys: Vec<str> = Vec.new<str>()
-    for i in 0u64..managed.len() {
+    for i in 0u64..managed.len {
         let k: str = managed[i].key.clone()
-        let v: str = managed[i].value.clone()
         managed_keys.push(k.clone())
         if isolation.restore {
             out.push_str(r#"if [ -z "${MARROW_PREV_SET_"#)
@@ -446,10 +461,15 @@ else
             out.push_str(k)
             out.push_str("=0\n  fi\nfi\n")
         }
-        out.push_str("export ")
-        out.push_str(k)
-        out.push_byte('=')
-        out.push_str(sh_single_quote(v))
+        if managed[i].value is .Some(v) {
+            out.push_str("export ")
+            out.push_str(k)
+            out.push_byte('=')
+            out.push_str(sh_single_quote(v))
+        } else {
+            out.push_str("unset -v ")
+            out.push_str(k)
+        }
         out.push_byte('\n')
     }
 
@@ -531,7 +551,7 @@ priv fn render_fish_activate(
     project_root: str,
     bin_dirs: [str],
     isolation: marrow.core.IsolationConfig,
-    env_vars: [marrow.core.EnvVar],
+    managed: [ManagedVar],
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("# marrow env activation (fish)\n")
@@ -615,11 +635,9 @@ else
     out.push_str(fish_single_quote(isolation.mode.as_str()))
     out.push_byte('\n')
 
-    let managed: Vec<marrow.core.EnvVar> = collect_managed_env_vars(env_vars)
     let managed_keys: Vec<str> = Vec.new<str>()
-    for i in 0u64..managed.len() {
+    for i in 0u64..managed.len {
         let k: str = managed[i].key.clone()
-        let v: str = managed[i].value.clone()
         managed_keys.push(k.clone())
         if isolation.restore {
             out.push_str("if not set -q MARROW_PREV_SET_")
@@ -636,10 +654,14 @@ else
             out.push_str(k)
             out.push_str(" 0\n  end\nend\n")
         }
-        out.push_str("set -gx ")
-        out.push_str(k)
-        out.push_byte(' ')
-        out.push_str(fish_single_quote(v))
+        if managed[i].value is .Some(v) {
+            out.push_str("set -gx ")
+            out.push_str(k)
+            out.push_byte(' ')
+            out.push_str(fish_single_quote(v))
+        } else {
+            out.push_str("if set -qg $k; set -eg $k; end")
+        }
         out.push_byte('\n')
     }
 
@@ -699,7 +721,7 @@ priv fn render_nu_activate(
     project_root: str,
     bin_dirs: [str],
     isolation: marrow.core.IsolationConfig,
-    env_vars: [marrow.core.EnvVar],
+    managed: [ManagedVar],
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("# marrow env activation (nushell)\n")
@@ -755,51 +777,45 @@ $env.MARROW_ISOLATION_MODE = "#)
     out.push_str(nu_double_quote(isolation.mode.as_str()))
     out.push_byte('\n')
 
-    let managed: Vec<marrow.core.EnvVar> = collect_managed_env_vars(env_vars)
-    if isolation.restore {
-        if managed.is_empty() {
-            out.push_str(r#"if ("MARROW_PREV_VARS" in $env) { hide-env MARROW_PREV_VARS }"#)
-            out.push_byte('\n')
-        } else {
-            out.push_str(r#"mut _m_prev = ($env.MARROW_PREV_VARS? | default {})"#)
-            out.push_byte('\n')
-            for i in 0u64..managed.len() {
-                let k: str = managed[i].key.clone()
-                let kq: str = nu_double_quote(k)
-                let vq: str = nu_double_quote(managed[i].value)
-                out.push_str("if not (")
-                out.push_str(kq)
-                out.push_str(r#" in $_m_prev) {
+    if isolation.restore && managed.len == 0u64 {
+        out.push_str("if (\"MARROW_PREV_VARS\" in $$env) { hide-env MARROW_PREV_VARS }\n")
+    }
+    if isolation.restore && managed.len > 0u64 {
+        out.push_str(r#"mut _m_prev = ($env.MARROW_PREV_VARS? | default {})"#)
+        out.push_byte('\n')
+    }
+    for i in 0u64..managed.len {
+        let kq: str = nu_double_quote(managed[i].key)
+        if isolation.restore {
+            out.push_str("if not (")
+            out.push_str(kq)
+            out.push_str(r#" in $_m_prev) {
   if ("#)
-                out.push_str(kq)
-                out.push_str(r#" in $env) {
+            out.push_str(kq)
+            out.push_str(r#" in $env) {
     $_m_prev = ($_m_prev | upsert "#)
-                out.push_str(kq)
-                out.push_str(r#" { set: true, val: ($env | get "#)
-                out.push_str(kq)
-                out.push_str(r#") })
+            out.push_str(kq)
+            out.push_str(r#" { set: true, val: ($env | get "#)
+            out.push_str(kq)
+            out.push_str(r#") })
   } else {
     $_m_prev = ($_m_prev | upsert "#)
-                out.push_str(kq)
-                out.push_str(" { set: false, val: \"\" })\n  }\n}\nload-env { ")
-                out.push_str(kq)
-                out.push_str(": ")
-                out.push_str(vq)
-                out.push_str(" }\n")
-            }
-            out.push_str(r#"$env.MARROW_PREV_VARS = $_m_prev"#)
-            out.push_byte('\n')
+            out.push_str(kq)
+            out.push_str(" { set: false, val: \"\" })\n  }\n}\n")
         }
-    } else {
-        for i in 0u64..managed.len() {
-            let kq: str = nu_double_quote(managed[i].key)
-            let vq: str = nu_double_quote(managed[i].value)
+        if managed[i].value is .Some(v) {
             out.push_str("load-env { ")
             out.push_str(kq)
             out.push_str(": ")
-            out.push_str(vq)
+            out.push_str(nu_double_quote(v))
             out.push_str(" }\n")
+        } else {
+            out.push_str("if ($kq in $$env) { hide-env $kq }\n")
         }
+    }
+    if isolation.restore && managed.len > 0u64 {
+        out.push_str(r#"$env.MARROW_PREV_VARS = $_m_prev"#)
+        out.push_byte('\n')
     }
     out.to_str() ?? ""
 }
@@ -821,7 +837,7 @@ priv fn render_json_activate(
     project_root: str,
     bin_dirs: [str],
     isolation: marrow.core.IsolationConfig,
-    env_vars: [marrow.core.EnvVar],
+    managed: [ManagedVar],
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("{\"active\":true,\"env_key\":")
@@ -835,27 +851,38 @@ priv fn render_json_activate(
     out.push_str(",\"path_entries\":")
     out.push_str(marrow.core.json_str_array(bin_dirs))
     out.push_str(",\"env\":{")
-    let managed: Vec<marrow.core.EnvVar> = collect_managed_env_vars(env_vars)
-    for i in 0u64..managed.len() {
-        if i > 0u64 {
-            out.push_str(",")
+    let unsets = Vec.new<str>()
+    let first = true
+    for i in 0u64..managed.len {
+        if managed[i].value is .Some(v) {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            out.push_str(marrow.core.json_str(managed[i].key))
+            out.push_byte(':')
+            out.push_str(marrow.core.json_str(v))
+        } else {
+            unsets.push(managed[i].key.clone())
         }
-        out.push_str(marrow.core.json_str(managed[i].key))
-        out.push_byte(':')
-        out.push_str(marrow.core.json_str(managed[i].value))
     }
-    out.push_str("}}\n")
+    out.push_byte('}')
+    if !unsets.is_empty() {
+        out.push_str(",\"unset\":")
+        out.push_str(marrow.core.json_str_array(unsets.view_of()))
+    }
+    out.push_str("}\n")
     out.to_str() ?? "{}\n"
 }
 
-priv fn collect_managed_env_vars(env_vars: [marrow.core.EnvVar]) -> Vec<marrow.core.EnvVar> {
-    let out: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>()
+priv fn collect_managed_env_vars(env_vars: [marrow.core.EnvVar], unsets: [str]) -> Vec<ManagedVar> fails { StoreError } {
+    let out = Vec.new<ManagedVar>()
     for i in 0u64..env_vars.len {
         let k: str = env_vars[i].key.clone()
         if !is_managed_env_key(k) {
             continue
         }
-        let v: str = env_vars[i].value.clone()
+        let item = ManagedVar { key: k.clone(), value: .Some(env_vars[i].value.clone()) }
         let mut_idx: Option<u64> = .None
         for j in 0u64..out.len() {
             if out[j].key == k {
@@ -864,10 +891,24 @@ priv fn collect_managed_env_vars(env_vars: [marrow.core.EnvVar]) -> Vec<marrow.c
             }
         }
         if mut_idx is .Some(idx) {
-            out[idx] = marrow.core.EnvVar { key: k, value: v }
+            out[idx] = item
         } else {
-            out.push(marrow.core.EnvVar { key: k, value: v })
+            out.push(item)
         }
+    }
+    for i in 0u64..unsets.len {
+        let k = unsets[i]
+        // Zsh ties path to PATH. The other names are used by the hooks and restore loops.
+        if !is_managed_env_key(k) || k == "path" || k == "_mk" || k == "_flag_var" || k == "_val_var"
+            || k.starts_with("_m_") || k.starts_with("_marrow_") {
+            fail StoreError.Core { detail: "invalid or reserved managed unset name" }
+        }
+        for j in 0u64..out.len() {
+            if out[j].key == k {
+                fail StoreError.Core { detail: "duplicate or conflicting managed unset: $k" }
+            }
+        }
+        out.push(ManagedVar { key: k.clone(), value: .None })
     }
     out
 }

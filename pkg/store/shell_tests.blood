@@ -159,3 +159,128 @@ test "shell_activate_safety_and_reversibility_invariants" {
     assert nu_hook.contains("MARROW_PREV_VARS")
     assert nu_hook.contains("MARROW_PREV_PATH_SET")
 }
+
+test "shell_managed_unsets_validate_before_rendering" {
+    let iso = marrow.core.IsolationConfig { mode: .Overlay, restore: true }
+    let bins: [str; 0] = []
+    let vars = [marrow.core.EnvVar { key: "SET", value: "" }]
+    let none: [str; 0] = []
+    for shell in ["sh", "bash", "zsh", "fish", "nu", "json"] {
+        for key in [
+            "", "1bad", "A B", "X;exit", "X\nY", "PATH", "path", "PWD", "OLDPWD", "_mk", "_m_flag",
+            "MARROW_ACTIVE_ENV", "MARROW_MANAGED_VARS", "MARROW_PREV_SET_X", "MARROW_PREV_VAR_X", "SET",
+        ] {
+            let result = try render_activate_with_unsets(shell, "a", "/a", bins, iso, vars, ["OK", key.clone()])
+            let .Err(StoreError.Core { .. }) = result else { assert false }
+        }
+        let duplicate = try render_activate_with_unsets(shell, "a", "/a", bins, iso, vars, ["OK", "OK"])
+        let .Err(StoreError.Core { .. }) = duplicate else { assert false }
+        let ordinary = render_activate_script(shell, "a", "/a", bins, iso, vars)?
+        assert render_activate_with_unsets(shell, "a", "/a", bins, iso, vars, none)? == ordinary
+        if shell == "json" {
+            assert !ordinary.contains("\"unset\"")
+            let json = render_activate_with_unsets(shell, "a", "/a", bins, iso, vars, ["CARGO", "RUSTC"])?
+            assert json.contains(r#""env":{"SET":""},"unset":["CARGO", "RUSTC"]"#)
+        }
+    }
+}
+
+// Check the exported environment in the same child process for every shell.
+priv fn shell_fixture_check() -> str {
+    r#"#!/bin/sh
+set -eu
+case "$1" in
+  active) [ "$MARROW_ACTIVE_ENV" = a ] ;;
+  ordinary) [ "$MARROW_ACTIVE_ENV" = b ] ;;
+esac
+case "$1" in
+  active|unrestored|permanent)
+    [ "${CARGO+x}${RUSTC+x}${RUSTC_WRAPPER+x}${RUSTC_WORKSPACE_WRAPPER+x}${RUSTUP_TOOLCHAIN+x}" = "" ]
+    [ "$PROJECT_VAR" = "project" ]
+    ;;
+  ordinary|left)
+    [ "$CARGO" = "$EXPECTED" ]
+    [ "$RUSTC" = "" ]
+    [ "${RUSTC_WRAPPER+x}" = "" ]
+    [ "$RUSTC_WORKSPACE_WRAPPER" = "two words" ]
+    [ "$RUSTUP_TOOLCHAIN" = "fixture" ]
+    [ "${PROJECT_VAR+x}" = "" ]
+    ;;
+esac
+if [ "$1" = left ] || [ "$1" = permanent ]; then
+  [ "${MARROW_ACTIVE_ENV+x}${MARROW_MANAGED_VARS+x}${MARROW_PREV_VARS+x}${MARROW_PREV_SET_CARGO+x}${MARROW_PREV_VAR_CARGO+x}" = "" ]
+fi
+echo "$1"
+"#
+}
+
+priv fn append_shell_step(mut script: std.bytes.Bytes, shell: str, activation: str, check: str) {
+    if shell == "json" {
+        script.push_str("$$env.FIXTURE_JSON = ")
+        script.push_str(nu_double_quote(activation))
+        script.push_str("\ndo --env ($$env.config.hooks.env_change.PWD | last) '' ''\n")
+    } else {
+        script.push_str(activation)
+    }
+    script.push_str("/bin/sh ./check $check\n")
+}
+
+test "shell_managed_unsets_round_trip_in_installed_shells" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-shell-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text(tmp.join("check")?, shell_fixture_check())?
+        write_executable_file(tmp.join("marrow")?, "#!/bin/sh\nprintf '%s\\n' \"$$FIXTURE_JSON\"\n")?
+        let dirs = (std.sys.Env.var("PATH") ?? "/usr/bin:/bin").split(":")
+        let bins: [str; 0] = []
+        let vars = [marrow.core.EnvVar { key: "PROJECT_VAR", value: "project" }]
+        let empty: [marrow.core.EnvVar; 0] = []
+        let keys = ["CARGO", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN"]
+        let restore = marrow.core.IsolationConfig { mode: .Overlay, restore: true }
+        let permanent = marrow.core.IsolationConfig { mode: .Overlay, restore: false }
+        for shell in ["sh", "bash", "zsh", "fish", "nu", "json"] {
+            let program = if shell == "json" { "nu" } else { shell }
+            let .Some(path) = resolve_prog_in_dirs(program, dirs.view_of()) else { continue }
+            let value = r#"a b'"; $(exit 17) `exit 18` $HOME \ *"#
+            let args = Vec.new<str>()
+            for arg in [
+                "-i", "HOME=$root", "PATH=$root:/usr/bin:/bin", "EXPECTED=$value", "CARGO=$value",
+                "RUSTC=", "RUSTC_WORKSPACE_WRAPPER=two words", "RUSTUP_TOOLCHAIN=fixture", path,
+            ] {
+                args.push(arg.clone())
+            }
+            match program {
+                "nu" => args.push("-n"),
+                "fish" => args.push("--no-config"),
+                "zsh" => args.push("-f"),
+                "bash" => {
+                    args.push("--noprofile")
+                    args.push("--norc")
+                },
+                _ => {},
+            }
+            let script = std.bytes.Bytes.new()
+            if shell == "json" {
+                script.push_str(render_shell_hook("nu")?)
+            }
+            let active = render_activate_with_unsets(shell, "a", "/a", bins, restore, vars, keys)?
+            let ordinary = render_activate_script(shell, "b", "/b", bins, restore, empty)?
+            let leave = render_deactivate_script(shell)?
+            let once = render_activate_with_unsets(shell, "c", "/c", bins, permanent, vars, keys)?
+            append_shell_step(mut script, shell, active, "active")
+            append_shell_step(mut script, shell, active, "active")
+            append_shell_step(mut script, shell, ordinary, "ordinary")
+            append_shell_step(mut script, shell, active, "active")
+            append_shell_step(mut script, shell, leave, "left")
+            append_shell_step(mut script, shell, once, "unrestored")
+            append_shell_step(mut script, shell, leave, "permanent")
+            args.push("-c")
+            args.push(script.to_str() ?? "")
+            let out = CommandRunner.run_capture("/usr/bin/env", args, root)?
+            std.test.assert_eq(shell, out.stderr, "")
+            std.test.assert_eq(shell, out.stdout, "active\nactive\nordinary\nactive\nleft\nunrestored\npermanent\n")
+            assert out.exit_code == 0u8
+        }
+    }
+}
