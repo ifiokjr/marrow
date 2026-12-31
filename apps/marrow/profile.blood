@@ -69,6 +69,14 @@ priv struct ActiveGenState {
     unchanged: bool,
 }
 
+priv struct ProfileLockError {
+    msg: str,
+}
+
+priv linear struct ProfileWriteLock {
+    fd: std.os.Fd,
+}
+
 const PROFILE_USAGE: str = "usage: marrow profile <plan|switch|rollback> [path] [--target <triple>]"
 
 pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
@@ -551,6 +559,13 @@ pub fn switch_profile(
 
     let (planned_bins, fingerprint) = plan_profile_bins(profile, reg_dirs.view_of(), ctx, target)?
 
+    let lock: ProfileWriteLock = try {
+        acquire_profile_lock(state_dir, true)?
+    } catch {
+        ProfileLockError { msg } => return .Err(msg),
+    }
+    defer release_profile_lock(move lock)
+
     let check_ctx: GenCheckCtx = GenCheckCtx {
         state_dir: state_dir.clone(),
         target_str: ctx.target_str.clone(),
@@ -749,12 +764,6 @@ priv fn commit_profile_generation(
     spec: StageSpec,
     planned_bins: [PlannedProfileBin],
 ) -> Result<str, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
-    try {
-        std.sys.Fs.make_dir_all(state_dir)?
-    } catch {
-        e => return .Err(cat3("failed to create profile state directory '", state_dir, cat2("': ", e.kind.message()))),
-    }
-
     let max_num: u64 = max_gen_number_in_dir(state_dir, cur_gen_num)
     if max_num == 18446744073709551615u64 {
         return .Err("profile generation counter exhausted")
@@ -798,10 +807,25 @@ pub fn rollback_profile(
     let state_dir: str = resolve_profile_state_dir()?
     let ctx: ProfileStoreCtx = build_store_ctx(target)
 
-    if !is_real_dir(state_dir) {
-        return .Err(cat3("no active profile generation found in '", state_dir, "'"))
+    match stat_path(state_dir) {
+        .None => return .Err(cat3("no active profile generation found in '", state_dir, "'")),
+        .Some(st) if st.kind != std.sys.FileKind.Dir => {
+            return .Err(cat3("profile state path '", state_dir, "' is not a real directory"))
+        },
+        .Some(_) => {},
     }
     let current_link: str = std.path.join(state_dir, "current")
+    if stat_path(current_link).is_none() && stat_path(profile_lock_path(state_dir)).is_none() {
+        return .Err(cat3("no active profile generation found at '", current_link, "'"))
+    }
+
+    let lock: ProfileWriteLock = try {
+        acquire_profile_lock(state_dir, false)?
+    } catch {
+        ProfileLockError { msg } => return .Err(msg),
+    }
+    defer release_profile_lock(move lock)
+
     if stat_path(current_link).is_none() {
         return .Err(cat3("no active profile generation found at '", current_link, "'"))
     }
@@ -829,6 +853,97 @@ pub fn rollback_profile(
     atomic_replace_current_symlink(state_dir, current_link, cur_meta.prev, pid)?
 
     .Ok(format_switch_result(cur_meta.prev, prev_meta.bins.len(), true, "profile: rolled back ", cur_gen_name))
+}
+
+priv fn profile_lock_path(state_dir: str) -> str {
+    std.path.join(state_dir, ".lock")
+}
+
+@inline(never)
+priv fn acquire_profile_lock(
+    state_dir: str,
+    create_dir: bool,
+) -> ProfileWriteLock needs { std.sys.Fs } fails { ProfileLockError } {
+    match stat_path(state_dir) {
+        .Some(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                fail ProfileLockError { msg: cat3("profile state path '", state_dir, "' is not a real directory") }
+            }
+        },
+        .None => {
+            if !create_dir {
+                fail ProfileLockError { msg: cat3("no active profile generation found in '", state_dir, "'") }
+            }
+            try {
+                std.sys.Fs.make_dir_all(state_dir)?
+            } catch {
+                e => fail ProfileLockError { msg: cat3("failed to create profile state directory '", state_dir, cat2("': ", e.kind.message())) },
+            }
+            if !is_real_dir(state_dir) {
+                fail ProfileLockError { msg: cat3("profile state path '", state_dir, "' is not a real directory") }
+            }
+        },
+    }
+
+    let lock_path: str = profile_lock_path(state_dir)
+    if stat_path(lock_path) is .Some(st) {
+        if st.kind != std.sys.FileKind.File {
+            fail ProfileLockError { msg: cat3("foreign profile lock entry at '", lock_path, "' (expected a regular file)") }
+        }
+    }
+
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail ProfileLockError { msg: cat3("failed to open profile lock '", lock_path, cat2("': ", e.kind.message())) },
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+
+    let fd_stat: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail ProfileLockError { msg: cat3("failed to inspect profile lock '", lock_path, cat2("': ", e.kind.message())) },
+    }
+    if fd_stat.kind != std.sys.FileKind.File {
+        fail ProfileLockError { msg: cat3("foreign profile lock entry at '", lock_path, "' (expected a regular file)") }
+    }
+
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => {
+            fail ProfileLockError { msg: cat3("profile state '", state_dir, "' is busy (another profile switch or rollback is in progress)") }
+        },
+        e => {
+            fail ProfileLockError { msg: cat3("failed to lock profile state '", lock_path, cat2("': ", e.kind.message())) }
+        },
+    }
+
+    if !is_real_dir(state_dir) {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) ?? ()
+        fail ProfileLockError { msg: cat3("profile state path '", state_dir, "' is not a real directory") }
+    }
+    let same_lock: bool = match stat_path(lock_path) {
+        .Some(ps) => {
+            ps.kind == std.sys.FileKind.File
+                && ((fd_stat.inode == 0u64 && fd_stat.inode_hi == 0u64)
+                    || (ps.dev == fd_stat.dev && ps.inode == fd_stat.inode && ps.inode_hi == fd_stat.inode_hi))
+        },
+        .None => false,
+    }
+    if !same_lock {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) ?? ()
+        fail ProfileLockError { msg: cat3("profile lock '", lock_path, "' changed during acquisition") }
+    }
+
+    ProfileWriteLock { fd: move fd }
+}
+
+@inline(never)
+priv fn release_profile_lock(move lock: ProfileWriteLock) needs { std.sys.Fs } {
+    let ProfileWriteLock { fd } = move lock
+    std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
 }
 
 @inline(never)

@@ -1027,3 +1027,255 @@ test "profile_rejects_malformed_meta_mismatched_noop_and_preserves_foreign_stagi
         }
     }
 }
+
+priv fn assert_no_profile_temp_residue(state_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(state_dir)?
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name
+        assert !name.starts_with(".tmp-")
+        assert !name.starts_with(".current.tmp-")
+    }
+}
+
+test "profile_writer_lock_lifecycle_and_contention" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let lock_path: str = profile_lock_path(state_dir)
+        let current_link: str = std.path.join(state_dir, "current")
+        let host: marrow.core.Target = marrow.core.Target.detect()
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        let sha_a: str = "1313131313131313131313131313131313131313131313131313131313131313"
+        let sha_b: str = "2424242424242424242424242424242424242424242424242424242424242424"
+        let sha_m: str = "3535353535353535353535353535353535353535353535353535353535353535"
+        std.sys.write_text(std.path.join(reg_dir, "alpha.toml"), host_recipe_toml("alpha", "1.0.0", "[\"alpha\"]", sha_a))?
+        std.sys.write_text(std.path.join(reg_dir, "beta.toml"), host_recipe_toml("beta", "2.0.0", "[\"beta\"]", sha_b))?
+        std.sys.write_text(std.path.join(reg_dir, "missing.toml"), host_recipe_toml("missing", "1.0.0", "[\"missing\"]", sha_m))?
+        let (_, _) = seed_store_pkg(store_root, "alpha", "1.0.0", sha_a, "alpha", "#!/bin/sh\necho a\n")?
+        let (_, _) = seed_store_pkg(store_root, "beta", "2.0.0", sha_b, "beta", "#!/bin/sh\necho b\n")?
+
+        // Cold misses for both switch and rollback must not create state_dir or .lock
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nmissing = \"1.0.0\"\n")?
+        assert switch_profile(manifest_path, host).is_err()
+        assert rollback_profile(host).is_err()
+        assert !std.sys.Fs.exists(state_dir)?
+        assert !std.sys.Fs.exists(lock_path)?
+
+        // Cold rollback on an empty existing state_dir must not create .lock
+        std.sys.Fs.make_dir_all(state_dir)?
+        assert rollback_profile(host).is_err()
+        assert !std.sys.Fs.exists(lock_path)?
+
+        // Direct guard lifecycle: acquire -> contend busy -> release -> re-acquire
+        let g1: ProfileWriteLock = try {
+            acquire_profile_lock(state_dir, false)?
+        } catch {
+            ProfileLockError { msg } => {
+                std.sys.Stdio.eprintln("unexpected g1 lock error: $msg")
+                assert false
+                return
+            },
+        }
+        let g2_busy: bool = try {
+            let g2: ProfileWriteLock = acquire_profile_lock(state_dir, false)?
+            release_profile_lock(move g2)
+            false
+        } catch {
+            ProfileLockError { msg } => msg.contains("busy"),
+        }
+        assert g2_busy
+        release_profile_lock(move g1)
+
+        // First switch succeeds -> gen-1 (prev=)
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nalpha = \"1.0.0\"\n")?
+        let sw1: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected sw1 error: $m")
+                assert false
+                return
+            },
+        }
+        assert sw1.changed && sw1.generation == "gen-1"
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert_no_profile_temp_residue(state_dir)?
+
+        // Hold an independent exclusive flock on .lock: switch (new and no-op) and rollback must all fail busy
+        {
+            let holder1: std.os.Fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move holder1)
+            std.sys.Fs.lock(holder1, std.os.FlockMode.ExclusiveNonBlocking)?
+
+            // Even a repeat no-op switch must fail busy (lock precedes reading current)
+            let r_noop_busy: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+            assert r_noop_busy.is_err()
+            if r_noop_busy is .Err(m) {
+                assert m.contains("busy")
+            }
+
+            // Mutating switch to beta must fail busy without creating gen-2 or temp residue
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nbeta = \"2.0.0\"\n")?
+            let r_sw_busy: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+            assert r_sw_busy.is_err()
+            if r_sw_busy is .Err(m) {
+                assert m.contains("busy")
+            }
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+            assert !std.sys.Fs.exists(std.path.join(state_dir, "gen-2"))?
+            assert_no_profile_temp_residue(state_dir)?
+
+            // Rollback while locked must also fail busy
+            let r_rb_busy1: Result<ProfileSwitchResult, str> = rollback_profile(host)
+            assert r_rb_busy1.is_err()
+            if r_rb_busy1 is .Err(m) {
+                assert m.contains("busy")
+            }
+            // Block exit closes holder1 without explicit unlock (models OS release on crash/exit)
+        }
+
+        // Switch to beta now succeeds cleanly with prev=gen-1
+        let sw2: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected sw2 error: $m")
+                assert false
+                return
+            },
+        }
+        assert sw2.changed && sw2.generation == "gen-2"
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        let gen2_meta: str = std.sys.Fs.read_text(std.path.join(state_dir, "gen-2/generation"))?
+        assert gen2_meta.contains("\nprev=gen-1\n")
+
+        // Hold lock again -> rollback must fail busy and keep gen-2 active
+        {
+            let holder2: std.os.Fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move holder2)
+            std.sys.Fs.lock(holder2, std.os.FlockMode.ExclusiveNonBlocking)?
+            let r_rb_busy2: Result<ProfileSwitchResult, str> = rollback_profile(host)
+            assert r_rb_busy2.is_err()
+            if r_rb_busy2 is .Err(m) {
+                assert m.contains("busy")
+            }
+            assert std.sys.Fs.read_link(current_link)? == "gen-2"
+            assert_no_profile_temp_residue(state_dir)?
+        }
+
+        // After holder2 closes -> rollback succeeds back to gen-1
+        let rb: ProfileSwitchResult = match rollback_profile(host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected rb error: $m")
+                assert false
+                return
+            },
+        }
+        assert rb.changed && rb.generation == "gen-1"
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert_no_profile_temp_residue(state_dir)?
+        }
+    }
+}
+
+test "profile_writer_lock_rejects_foreign_lock_and_state_paths" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-flk-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let foreign_dir: str = tmp.join("foreign-dir")?
+        let foreign_file: str = tmp.join("foreign-file")?
+        let dangling_target: str = tmp.join("never-created")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let lock_path: str = profile_lock_path(state_dir)
+        let current_link: str = std.path.join(state_dir, "current")
+        let host: marrow.core.Target = marrow.core.Target.detect()
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(foreign_dir)?
+        std.sys.write_text(foreign_file, "keep-foreign-file")?
+
+        let sha_a: str = "4646464646464646464646464646464646464646464646464646464646464646"
+        let sha_b: str = "5757575757575757575757575757575757575757575757575757575757575757"
+        std.sys.write_text(std.path.join(reg_dir, "alpha.toml"), host_recipe_toml("alpha", "1.0.0", "[\"alpha\"]", sha_a))?
+        std.sys.write_text(std.path.join(reg_dir, "beta.toml"), host_recipe_toml("beta", "2.0.0", "[\"beta\"]", sha_b))?
+        let (_, _) = seed_store_pkg(store_root, "alpha", "1.0.0", sha_a, "alpha", "#!/bin/sh\necho a\n")?
+        let (_, _) = seed_store_pkg(store_root, "beta", "2.0.0", sha_b, "beta", "#!/bin/sh\necho b\n")?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nalpha = \"1.0.0\"\n")?
+
+        // Foreign regular file at state_dir -> refused without modification
+        std.sys.Fs.make_dir_all(std.path.join(xdg_state, "marrow"))?
+        std.sys.write_text(state_dir, "not-a-dir")?
+        assert switch_profile(manifest_path, host).is_err()
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_text(state_dir)? == "not-a-dir"
+        std.sys.Fs.remove(state_dir)?
+
+        // Foreign symlink at state_dir -> refused without touching target dir
+        std.sys.Fs.symlink(foreign_dir, state_dir)?
+        assert switch_profile(manifest_path, host).is_err()
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(state_dir)? == foreign_dir
+        assert !std.sys.Fs.exists(std.path.join(foreign_dir, ".lock"))?
+        std.sys.Fs.remove(state_dir)?
+
+        // Establish valid gen-1 -> gen-2, then remove .lock to plant foreign entries at .lock
+        assert switch_profile(manifest_path, host).is_ok()
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nbeta = \"2.0.0\"\n")?
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        std.sys.Fs.remove(lock_path)?
+
+        // 1. Foreign symlink at .lock -> existing external file
+        std.sys.Fs.symlink(foreign_file, lock_path)?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nalpha = \"1.0.0\"\n")?
+        assert switch_profile(manifest_path, host).is_err()
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(lock_path)? == foreign_file
+        assert std.sys.Fs.read_text(foreign_file)? == "keep-foreign-file"
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        std.sys.Fs.remove(lock_path)?
+
+        // 2. Foreign dangling symlink at .lock -> must not create target or delete symlink
+        std.sys.Fs.symlink(dangling_target, lock_path)?
+        assert switch_profile(manifest_path, host).is_err()
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(lock_path)? == dangling_target
+        assert !std.sys.Fs.exists(dangling_target)?
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        std.sys.Fs.remove(lock_path)?
+
+        // 3. Foreign directory at .lock -> must not wipe directory or its contents
+        std.sys.Fs.make_dir_all(lock_path)?
+        let keep_in_dir: str = std.path.join(lock_path, "keep.txt")
+        std.sys.write_text(keep_in_dir, "keep-foreign-dir")?
+        assert switch_profile(manifest_path, host).is_err()
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_text(keep_in_dir)? == "keep-foreign-dir"
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+
+        // Manual recovery: remove foreign directory at .lock -> rollback succeeds
+        std.sys.Fs.remove_tree(lock_path)?
+        assert rollback_profile(host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert_no_profile_temp_residue(state_dir)?
+        }
+    }
+}
