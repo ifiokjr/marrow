@@ -109,7 +109,7 @@ Marrow prioritizes fast, SHA-256-verified prebuilt binaries over local compilati
    - During `sync`, mirrors must still match the SHA-256 digest in `marrow.lock` before extraction. During `lock`, mirrors are tried if upstream download fails during the download-and-hash fallback.
 3. **Tier 3 — Explicit Opt-In `--from-source` Secondary Path**
    - Packages may declare a `[source_build]` recipe with a `kind` and a `cmd`. Commands without `{version}` or `{tag}` accept only the recipe version. For `cargo-run-bin`, the opt-in command is `cargo install --locked --version =1.7.5 cargo-run-bin`.
-   - Marrow never silently falls back to building from source. Source builds run only when explicitly requested with `marrow sync --from-source` or per-package `from_source = true` in `marrow.toml` (refused by `marrow sync --offline`).
+   - Source builds require `marrow sync --from-source` or per-package `from_source = true` in `marrow.toml`. `marrow sync --offline` rejects the flag. With per-package opt-in, it reuses a valid local installation or fails without building.
    - Source-build lock entries record a synthetic `sha256` and `attestation = "none"`; `sync` verifies the lock command still matches the recipe before running `sh -c <cmd>`, and outputs are not content-hashed afterward.
 
 ---
