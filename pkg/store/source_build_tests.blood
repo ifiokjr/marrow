@@ -72,6 +72,33 @@ chmod +x "$$CARGO_INSTALL_ROOT/bin/widget"
     }
 }
 
+test "source_build_reserves_completion_marker_without_following_links" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-marker-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let cache = source_fixture(root)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", cache)
+            std.sys.Env.Test.set("HOME", root)
+            std.sys.write_text("$cache/outside", "unchanged\n")?
+            for cmd in ["ln -s ../../outside", "ln -s ../../absent", "touch"] {
+                std.sys.write_text("$cache/install.sh", """
+set -eu
+echo valid > widget
+chmod +x widget
+$cmd .marrow-complete
+""")?
+                let result: Result<SyncReport, StoreError> = try sync_project(root, false, marrow.core.Target.DarwinArm64)
+                assert std.sys.Fs.read_text("$cache/outside")? == "unchanged\n"
+                assert !std.sys.Fs.exists("$cache/absent")?
+                assert result.is_err()
+                assert std.sys.Fs.list("$cache/store")?.is_empty()
+            }
+        }
+    }
+}
+
 test "source_build_accepts_only_a_complete_concurrent_winner" {
     provide { std.sys.Host, CommandRunner.Live } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-winner-")?

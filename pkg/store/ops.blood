@@ -1230,7 +1230,15 @@ priv fn run_source_build(pkg: marrow.core.LockPackage, store_root: str) -> bool 
     }
     try {
         std.sys.Fs.remove_tree("$stage/.marrow-cargo-home")?
-        std.sys.write_text("$stage/.marrow-complete", "${pkg.store_key}\n")?
+        // Only Marrow may supply this file. CreateNew rejects even dangling links.
+        let marker = std.path.OsPath.from_str("$stage/.marrow-complete")
+        let fd = std.sys.Fs.open_mode_os(marker, .CreateNew, 384u32)? // 0600
+        let bytes = std.bytes.of_str("${pkg.store_key}\n")
+        let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+        std.sys.Fs.close(move fd)?
+        if written is .Err(e) {
+            fail e
+        }
     } catch {
         e => fail io_err(e),
     }
