@@ -35,6 +35,7 @@ schema_version = 1
 "cargo-llvm-cov" = { version = "0.9.4", manifest = "cargo-llvm-cov.toml" }
 "cargo-insta" = { version = "1.49.0", manifest = "cargo-insta.toml" }
 "wasm-pack" = { version = "0.15.2", manifest = "wasm-pack.toml" }
+"wasm-bindgen-cli" = { version = "0.2.129", manifest = "wasm-bindgen-cli.toml" }
 "mdbook" = { version = "0.5.4", manifest = "mdbook.toml" }
 "shellcheck" = { version = "0.12.0", manifest = "shellcheck.toml" }
 "mbx" = { version = "2.7.1", manifest = "mbx.toml" }
