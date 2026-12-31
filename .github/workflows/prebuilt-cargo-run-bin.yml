@@ -106,8 +106,16 @@ jobs:
           [[ "${rustc_ver}" == "rustc ${RUST_TOOLCHAIN} "* && "${cargo_ver}" == "cargo ${RUST_TOOLCHAIN} "* && "${rust_host}" == "${expected_host}" ]] || {
             echo "::error::Toolchain mismatch: ${rustc_ver} / ${cargo_ver} / ${rust_host}"; exit 1; }
 
-          (cd "${src}" && cargo fetch --locked && cargo build --frozen --release --bin "${BIN_NAME}")
-          bin="${src}/target/release/${BIN_NAME}"
+          if [[ "${TARGET}" == linux-x86_64 ]]; then
+            # Keep the GNU host toolchain, but avoid a runtime dependency on the runner's glibc.
+            rust_target=x86_64-unknown-linux-musl
+            rustup target add --toolchain "${RUST_TOOLCHAIN}" "${rust_target}"
+            (cd "${src}" && cargo fetch --locked && cargo build --frozen --release --target "${rust_target}" --bin "${BIN_NAME}")
+            bin="${src}/target/${rust_target}/release/${BIN_NAME}"
+          else
+            (cd "${src}" && cargo fetch --locked && cargo build --frozen --release --bin "${BIN_NAME}")
+            bin="${src}/target/release/${BIN_NAME}"
+          fi
           [[ -f "${bin}" && ! -L "${bin}" && -x "${bin}" ]] || { echo "::error::Missing executable ${BIN_NAME}"; exit 1; }
           bin_sha="$(shasum -a 256 "${bin}" | awk '{print $1}')"
 
@@ -141,7 +149,13 @@ jobs:
           [[ "$(shasum -a 256 "${extract}/${BIN_NAME}" | awk '{print $1}')" == "${bin_sha}" ]] || { echo "::error::Extracted binary hash mismatch"; exit 1; }
           file_out="$(file "${extract}/${BIN_NAME}")"
           case "${TARGET}" in
-            linux-x86_64) [[ "${file_out}" == *"ELF 64-bit"* && "${file_out}" == *"x86-64"* ]] || { echo "::error::Bad arch: ${file_out}"; exit 1; } ;;
+            linux-x86_64)
+              [[ "${file_out}" == *"ELF 64-bit"* && "${file_out}" == *"x86-64"* ]] || { echo "::error::Bad arch: ${file_out}"; exit 1; }
+              elf="$(LC_ALL=C readelf -W -l -d "${extract}/${BIN_NAME}")"
+              [[ ( "${file_out}" == *"statically linked"* || "${file_out}" == *"static-pie linked"* ) &&
+                 "${elf}" == *LOAD* && "${elf}" != *INTERP* && "${elf}" != *"(NEEDED)"* ]] || {
+                echo "::error::Expected a static Linux executable: ${file_out}"; exit 1; }
+              ;;
             darwin-arm64) [[ "${file_out}" == *"Mach-O 64-bit"* && "${file_out}" == *"arm64"* ]] || { echo "::error::Bad arch: ${file_out}"; exit 1; } ;;
           esac
           version_out="$("${extract}/${BIN_NAME}" --version)"
@@ -218,10 +232,19 @@ jobs:
               tar -tzf "${archive}" | cmp - <(printf 'LICENSE\ncargo-bin\n')
               tar -tvzf "${archive}" | awk '{print $1}' | cmp - <(printf '%s\n' -rw-r--r-- -rwxr-xr-x)
 
-              # Inspect the binary as data. Drain the stream after file reads its prefix.
-              kind="$(tar -xOzf "${archive}" cargo-bin | { file -b -; cat >/dev/null; })"
+              # Inspect only as data. readelf needs a seekable file.
+              bin="$(mktemp)"
+              trap 'unlink "${bin}"' EXIT
+              tar -xOzf "${archive}" cargo-bin > "${bin}"
+              kind="$(file -b "${bin}")"
               case "${target}:${kind}" in
-                linux-x86_64:ELF\ 64-bit*x86-64*|darwin-arm64:Mach-O\ 64-bit*arm64*) ;;
+                linux-x86_64:ELF\ 64-bit*x86-64*)
+                  elf="$(LC_ALL=C readelf -W -l -d "${bin}")"
+                  [[ ( "${kind}" == *"statically linked"* || "${kind}" == *"static-pie linked"* ) &&
+                     "${elf}" == *LOAD* && "${elf}" != *INTERP* && "${elf}" != *"(NEEDED)"* ]] || {
+                    echo "::error::Expected a static Linux executable"; exit 1; }
+                  ;;
+                darwin-arm64:Mach-O\ 64-bit*arm64*) ;;
                 *) echo "::error::Unexpected binary format for ${target}"; exit 1 ;;
               esac
             )
