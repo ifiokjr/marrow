@@ -925,8 +925,15 @@ priv fn sync_project_with_mode(
     }
 
     // Use the same verified input for preparation and any package-only lock refresh.
-    let sysroot: Option<str> = match rust {
-        .Some(pin) => .Some(prepare_rust_sysroot_offline(store_root, pin.channel, pin.profile, target)?),
+    let prepared: Option<PreparedRust> = match rust {
+        .Some(pin) => {
+            let mbx_dir = pinned_rust_mbx_dir(manifest, maybe_lock, target, store_root)?
+            if mbx_dir.is_some() {
+                let _ = check_store_pkg_dir_hit(store_packages_dir(store_root), "mbx")?
+            }
+            let sysroot = prepare_rust_sysroot_offline(store_root, pin.channel, pin.profile, target)?
+            .Some(PreparedRust { sysroot, mbx_dir })
+        },
         .None => .None,
     }
     let need_write_lock: bool = false
@@ -1113,7 +1120,7 @@ priv fn sync_project_with_mode(
     }
 
     let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
-    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, sysroot)?
+    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared)?
 
     SyncReport {
         env_key: mat.env_key,
