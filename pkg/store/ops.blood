@@ -963,7 +963,7 @@ priv fn sync_project_with_mode(
                 let _ = check_store_pkg_dir_hit(store_packages_dir(store_root), "mbx")?
             }
             let sysroot = prepare_rust_sysroot(store_root, dist, offline)?
-            (.Some(move pin), .Some(PreparedRust { sysroot, mbx_dir }))
+            (.Some(move pin), .Some(PreparedRust { sysroot, tools: rust_environment_tools(dist), mbx_dir }))
         },
         .None => (.None, .None),
     }

@@ -1,0 +1,21 @@
+name = "cargo-run-bin"
+version = "1.7.5"
+tag = "cargo-run-bin-v1.7.5"
+description = "Run version-pinned Cargo tools declared in Cargo.toml"
+homepage = "https://crates.io/crates/cargo-run-bin"
+license = "MIT"
+repo = "ifiokjr/marrow"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = "{asset}.sha256"
+bins = ["cargo-bin"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "cargo-run-bin-{version}-darwin-arm64.tar.gz"
+linux-x86_64 = "cargo-run-bin-{version}-linux-x86_64.tar.gz"
+
+[sha256]
+darwin-arm64 = "ba8c0ea82034ac79efc513476ef6eb0cf783d7eb54577f0d25d7528ff806fe45"
+linux-x86_64 = "11018234b92d9b96bd07425913da3c9b8356bc291bd7e29c4eaaeb2fc4543138"
