@@ -6,8 +6,9 @@
   <title>marrow — Brand Identity</title>
   <style>
     :root {
+      --background: var(--marrow-ivory);
       --foreground: #111318;
-      --muted-foreground: #64748B;
+      --muted-foreground: #59697F;
       --card: #F8F7F4;
       --border: rgba(100, 116, 139, 0.24);
       --radius: 12px;
@@ -19,12 +20,14 @@
       --marrow-amber-dark: #F59E0B;
       --marrow-amber-light: #D97706;
       --marrow-slate: #64748B;
+      --marrow-slate-light: #94A3B8;
     }
 
     @media (prefers-color-scheme: dark) {
       :root {
+        --background: var(--marrow-obsidian);
         --foreground: #F4F1EA;
-        --muted-foreground: #94A3B8;
+        --muted-foreground: var(--marrow-slate-light);
         --card: #14171D;
         --border: rgba(148, 163, 184, 0.18);
       }
@@ -37,6 +40,7 @@
     html, body {
       margin: 0;
       padding: 0;
+      background: var(--background);
       color: var(--foreground);
       font-family: var(--font-sans);
       line-height: 1.5;
@@ -218,6 +222,12 @@
       flex: 0 0 auto;
     }
 
+    .usage-note {
+      margin: 10px 0 0;
+      font-size: 12.5px;
+      color: var(--muted-foreground);
+    }
+
     /* 3. Small-size legibility strip */
     .legibility-stack {
       display: grid;
@@ -295,7 +305,7 @@
       padding-bottom: 10px;
       border-bottom: 1px solid rgba(244, 241, 234, 0.08);
       font-size: 11px;
-      color: var(--marrow-slate);
+      color: var(--marrow-slate-light);
     }
 
     .terminal-title {
@@ -323,11 +333,10 @@
       word-break: break-word;
     }
 
-    .t-prompt { color: var(--marrow-slate); }
+    .t-prompt, .t-dim { color: #7C8CA3; }
     .t-cmd { color: var(--marrow-ivory); font-weight: 600; }
     .t-amber { color: var(--marrow-amber-dark); font-weight: 600; }
-    .t-muted { color: #94A3B8; }
-    .t-dim { color: var(--marrow-slate); }
+    .t-muted { color: var(--marrow-slate-light); }
 
     /* 5. Palette & Geometry */
     .palette-grid {
@@ -568,6 +577,7 @@
           </div>
         </div>
       </div>
+      <p class="usage-note">Inline monochrome SVGs inherit the text color through <code>currentColor</code>. As standalone images, they usually default to black. On dark backgrounds, use the dark-theme artwork or set <code>color</code> inside the SVG.</p>
     </section>
 
     <!-- 3. Small-Size Legibility Strip -->
