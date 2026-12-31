@@ -1,0 +1,141 @@
+namespace marrow.registry
+
+test "binaryen_recipe_resolves_verified_targets_and_bins" {
+    provide { std.sys.Host } {
+        let index_text: str = std.sys.Fs.read_text("packages/index.toml")?
+        assert index_text.contains("\"binaryen\" = { version = \"134.a\", manifest = \"binaryen.toml\" }")
+
+        let text: str = std.sys.Fs.read_text("packages/binaryen.toml")?
+        let r: Recipe = parse_recipe(text, "binaryen")?
+        assert r.name == "binaryen"
+        assert r.version == "134.a"
+        assert r.tag == "version_134.a"
+        assert r.repo == "WebAssembly/binaryen"
+        assert r.source_kind == "github-release"
+        assert r.attestation == "checksum"
+        assert r.checksum_asset == "{asset}.sha256"
+        assert r.strip_components == 1u64
+
+        let expected_bins: [str; 12] = [
+            "wasm-opt",
+            "wasm-as",
+            "wasm-dis",
+            "wasm2js",
+            "wasm-metadce",
+            "wasm-merge",
+            "wasm-split",
+            "wasm-ctor-eval",
+            "wasm-emscripten-finalize",
+            "wasm-reduce",
+            "wasm-shell",
+            "wasm-embed",
+        ]
+        assert r.bins.len() == 12u64
+        for i in 0u64..12u64 {
+            assert r.bins[i] == expected_bins[i]
+        }
+
+        // Verify no binary name collides with any other recipe in packages/
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("packages")?
+        for i in 0u64..entries.len() {
+            let fname: str = entries[i].name
+            if !fname.ends_with(".toml") || fname == "index.toml" || fname == "binaryen.toml" {
+                continue
+            }
+            let other_text: str = std.sys.Fs.read_text(std.path.join("packages", fname))?
+            let other: Recipe = parse_recipe(other_text, fname[0..(fname.len() - 5u64)].clone())?
+            for j in 0u64..other.bins.len() {
+                for k in 0u64..r.bins.len() {
+                    assert other.bins[j] != r.bins[k]
+                }
+            }
+        }
+
+        let empty_mirrors: Vec<str> = Vec.new<str>()
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let expected_assets: [str; 4] = [
+            "binaryen-version_134.a-arm64-macos.tar.gz",
+            "binaryen-version_134.a-x86_64-macos.tar.gz",
+            "binaryen-version_134.a-x86_64-linux.tar.gz",
+            "binaryen-version_134.a-aarch64-linux.tar.gz",
+        ]
+        let expected_shas: [str; 4] = [
+            "59b85a599916ea2956cf2cd83d7daf26911b3aa695c2102bb1daf39b818d732c",
+            "d79456af91d338282f04bce729445c84da569442b91fb1f0eab2c94175ed99ac",
+            "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd",
+            "9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df",
+        ]
+        for i in 0u64..4u64 {
+            let res: ResolvedArtifact = resolve_artifact(
+                r,
+                targets[i],
+                "134.a",
+                empty_mirrors.view_of(),
+                false,
+            )?
+            let expected_url: str = "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/${expected_assets[i]}"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.asset_name == expected_assets[i]
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == expected_url
+            assert res.checksum_url == .Some("$expected_url.sha256")
+            assert res.pinned_sha256 == .Some(expected_shas[i].clone())
+            if res.pinned_sha256 is .Some(hex) {
+                assert marrow.core.is_valid_sha256_hex(hex)
+            }
+        }
+
+        // Version override derives tag cleanly without keeping the .a suffix
+        let override_res: ResolvedArtifact = resolve_artifact(
+            r,
+            marrow.core.Target.DarwinArm64,
+            "133",
+            empty_mirrors.view_of(),
+            false,
+        )?
+        assert override_res.asset_name == "binaryen-version_133-arm64-macos.tar.gz"
+        assert override_res.urls.len() == 1u64
+        assert override_res.urls[0] == "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-arm64-macos.tar.gz"
+        assert override_res.checksum_url == .Some("https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-arm64-macos.tar.gz.sha256")
+        assert override_res.pinned_sha256 == .None
+
+        // Unverified targets fail closed rather than guessing an asset or digest
+        let win_x64: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r,
+            marrow.core.Target.WindowsX86_64,
+            "134.a",
+            empty_mirrors.view_of(),
+            false,
+        )
+        assert win_x64.is_err()
+    }
+}
+
+test "binaryen_migrates_from_devenv_with_catalog_pin" {
+    provide { std.sys.Host } {
+        let reg_dirs: [str; 1] = ["packages"]
+        let r: Recipe = load_recipe(reg_dirs, "binaryen")?
+        let pins: Vec<marrow.core.PackagePin> = Vec.new<marrow.core.PackagePin>()
+        pins.push(marrow.core.PackagePin {
+            name: r.name.clone(),
+            version: r.version.clone(),
+        })
+        let nix: str = "{ pkgs, ... }: { packages = [ pkgs.binaryen ]; }\n"
+        let res: marrow.core.MigrationResult = marrow.core.migrate_devenv_with_pins_for_target(
+            nix,
+            pins.view_of(),
+            marrow.core.Target.DarwinArm64,
+        )
+        assert res.unresolved.is_empty()
+        assert res.manifest.contains("binaryen = \"134.a\"")
+        let m: marrow.core.Manifest = marrow.core.parse_manifest(res.manifest)?
+        assert m.packages.len() == 1u64
+        assert m.packages[0].name == "binaryen"
+        assert m.packages[0].version == "134.a"
+    }
+}
