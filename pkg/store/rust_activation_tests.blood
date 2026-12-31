@@ -1,0 +1,408 @@
+namespace marrow.store
+
+priv fn rust_isolation_manifest(extra_env: str) -> str {
+    """
+[ecosystems.rust]
+enabled = true
+toolchain = "rust-toolchain.toml"
+
+[scripts]
+probe = "sh ./inspect.sh"
+
+[env]
+CUSTOM_RUST_TEST = "ok"
+$extra_env
+"""
+}
+
+priv fn setup_fake_rust_project(
+    root: str,
+    store: str,
+    manifest: str,
+    target: marrow.core.Target,
+) -> (marrow.core.Lockfile, str, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError, std.sys.IoError, marrow.registry.RustDistError, std.Malformed } {
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text("$root/marrow.toml", manifest)?
+    std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT)?
+    let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", target)?
+    let id = rust_sysroot_key(dist)
+    let dest = "$store/rust-sysroots/$id"
+    if !std.sys.Fs.exists("$dest/.marrow-complete")? {
+        make_rust_layout(dest, dist.host_triple)?
+        std.sys.write_text("$dest/.marrow-complete", "$id\n")?
+    }
+    let lock = lock_project(root, true, target)?
+    let lock_text = std.sys.Fs.read_text("$root/marrow.lock")?
+    let key = marrow.core.env_key(manifest, lock_text, target.as_str(), root)
+    (move lock, lock_text, key)
+}
+
+priv fn inspect_env_script() -> str {
+    r#"#!/bin/sh
+set -eu
+printf 'CARGO_HOME=%s\n' "${CARGO_HOME-__UNSET__}"
+printf 'RUSTUP_HOME=%s\n' "${RUSTUP_HOME-__UNSET__}"
+printf 'CARGO=%s\n' "${CARGO-__UNSET__}"
+printf 'RUSTC=%s\n' "${RUSTC-__UNSET__}"
+printf 'RUSTDOC=%s\n' "${RUSTDOC-__UNSET__}"
+printf 'RUSTC_WRAPPER=%s\n' "${RUSTC_WRAPPER-__UNSET__}"
+printf 'RUSTC_WORKSPACE_WRAPPER=%s\n' "${RUSTC_WORKSPACE_WRAPPER-__UNSET__}"
+printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUSTUP_TOOLCHAIN-__UNSET__}"
+printf 'CARGO_BUILD_RUSTC=%s\n' "${CARGO_BUILD_RUSTC-__UNSET__}"
+printf 'CARGO_BUILD_RUSTC_WRAPPER=%s\n' "${CARGO_BUILD_RUSTC_WRAPPER-__UNSET__}"
+printf 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=%s\n' "${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER-__UNSET__}"
+printf 'CARGO_BUILD_RUSTDOC=%s\n' "${CARGO_BUILD_RUSTDOC-__UNSET__}"
+printf 'CUSTOM_RUST_TEST=%s\n' "${CUSTOM_RUST_TEST-__UNSET__}"
+printf 'FIRST_PATH=%s\n' "${PATH%%:*}"
+"#
+}
+
+test "rust_activation_sets_private_homes_clears_overrides_and_restores_shell" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-iso-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let store = "$base/store"
+        let fake_home = "$base/home"
+        let proj = "$base/proj"
+        let target = marrow.core.Target.DarwinArm64
+        std.sys.Fs.make_dir_all("$fake_home/.cargo")?
+        std.sys.Fs.make_dir_all("$fake_home/.rustup")?
+        let manifest = rust_isolation_manifest("PATH = '/ambient/bin'")
+        std.sys.Fs.make_dir_all(proj)?
+        write_executable_file("$proj/inspect.sh", inspect_env_script())?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("CARGO_HOME", "$fake_home/.cargo")
+            std.sys.Env.Test.set("RUSTUP_HOME", "")
+            std.sys.Env.Test.set("CARGO", "/trap/cargo")
+            std.sys.Env.Test.set("RUSTC", "")
+            std.sys.Env.Test.set("RUSTDOC", "/trap/rustdoc")
+            std.sys.Env.Test.set("RUSTC_WRAPPER", "/trap/wrapper")
+            std.sys.Env.Test.set("RUSTC_WORKSPACE_WRAPPER", "/trap/ws-wrapper")
+            std.sys.Env.Test.set("RUSTUP_TOOLCHAIN", "trap-toolchain")
+            std.sys.Env.Test.set("CARGO_BUILD_RUSTC", "/trap/build-rustc")
+            std.sys.Env.Test.set("CARGO_BUILD_RUSTC_WRAPPER", "/trap/build-wrapper")
+            std.sys.Env.Test.set("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "")
+            std.sys.Env.Test.set("CARGO_BUILD_RUSTDOC", "/trap/build-rustdoc")
+
+            let (_, _, key) = setup_fake_rust_project(proj, store, manifest, target)?
+            let synced = sync_project_offline(proj, target)?
+            let expected_homes = resolve_rust_home_paths(store, proj)?
+            let parsed_manifest = marrow.core.parse_manifest(manifest)?
+
+            // Verify all four Marrow-owned Rust home directories are created with exact mode 0700
+            if is_unix_target() {
+                for dir in [
+                    expected_homes.homes_dir.clone(),
+                    expected_homes.project_home_dir.clone(),
+                    expected_homes.cargo_home.clone(),
+                    expected_homes.rustup_home.clone(),
+                ] {
+                    let st = std.sys.Fs.lstat(dir)?
+                    assert st.kind == std.sys.FileKind.Dir
+                    assert (st.mode & 0x0fffu16) == 0x01c0u16
+                }
+            }
+
+            let child = build_child_env(proj, key, parsed_manifest, store)?
+            assert child.get("CARGO_HOME") == .Some(expected_homes.cargo_home.clone())
+            assert child.get("RUSTUP_HOME") == .Some(expected_homes.rustup_home.clone())
+            for k in rust_override_unsets() {
+                assert child.get(k).is_none()
+            }
+            let expected_bin = env_bin_dir(store, key)
+            assert child.get("PATH") == .Some("$expected_bin:/usr/bin:/bin")
+            assert child.get("CUSTOM_RUST_TEST") == .Some("ok")
+
+            // Verify shell snapshot matches live activation byte-for-byte
+            let snap_sh = std.sys.Fs.read_text("${synced.env_dir}/env.sh")?
+            assert activate_env(proj, "sh", target)? == snap_sh
+            assert activate_env_synced_only(proj, "sh", target)? == snap_sh
+            let snap_json = activate_env_synced_only(proj, "json", target)?
+            assert snap_json.contains(r#""CARGO_HOME":"#)
+            assert snap_json.contains(r#""RUSTUP_HOME":"#)
+            assert snap_json.contains(r#""unset":["CARGO", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTDOC"]"#)
+
+            // Prove activation + deactivation round-trip in POSIX sh, restoring set, empty, and unset values
+            let leave_sh = render_deactivate_script("sh")?
+            let script = """
+set -eu
+$snap_sh
+echo "---ACTIVE---"
+sh ./inspect.sh
+$leave_sh
+echo "---LEFT---"
+sh ./inspect.sh
+"""
+            let args = Vec.new<str>()
+            for arg in [
+                "-i",
+                "HOME=$fake_home",
+                "PATH=/usr/bin:/bin",
+                "CARGO_HOME=$fake_home/.cargo",
+                "RUSTUP_HOME=",
+                "CARGO=/trap/cargo",
+                "RUSTC=",
+                "RUSTDOC=/trap/rustdoc",
+                "RUSTC_WRAPPER=/trap/wrapper",
+                "RUSTC_WORKSPACE_WRAPPER=/trap/ws-wrapper",
+                "RUSTUP_TOOLCHAIN=trap-toolchain",
+                "CARGO_BUILD_RUSTC=/trap/build-rustc",
+                "CARGO_BUILD_RUSTC_WRAPPER=/trap/build-wrapper",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
+                "CARGO_BUILD_RUSTDOC=/trap/build-rustdoc",
+                "/bin/sh",
+                "-c",
+                script,
+            ] {
+                args.push(arg.clone())
+            }
+            let out = CommandRunner.run_capture("/usr/bin/env", args, proj)?
+            assert out.stderr == ""
+            assert out.exit_code == 0u8
+            let expected_out = """
+---ACTIVE---
+CARGO_HOME=${expected_homes.cargo_home}
+RUSTUP_HOME=${expected_homes.rustup_home}
+CARGO=__UNSET__
+RUSTC=__UNSET__
+RUSTDOC=__UNSET__
+RUSTC_WRAPPER=__UNSET__
+RUSTC_WORKSPACE_WRAPPER=__UNSET__
+RUSTUP_TOOLCHAIN=__UNSET__
+CARGO_BUILD_RUSTC=__UNSET__
+CARGO_BUILD_RUSTC_WRAPPER=__UNSET__
+CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=__UNSET__
+CARGO_BUILD_RUSTDOC=__UNSET__
+CUSTOM_RUST_TEST=ok
+FIRST_PATH=$expected_bin
+---LEFT---
+CARGO_HOME=$fake_home/.cargo
+RUSTUP_HOME=
+CARGO=/trap/cargo
+RUSTC=
+RUSTDOC=/trap/rustdoc
+RUSTC_WRAPPER=/trap/wrapper
+RUSTC_WORKSPACE_WRAPPER=/trap/ws-wrapper
+RUSTUP_TOOLCHAIN=trap-toolchain
+CARGO_BUILD_RUSTC=/trap/build-rustc
+CARGO_BUILD_RUSTC_WRAPPER=/trap/build-wrapper
+CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=
+CARGO_BUILD_RUSTDOC=/trap/build-rustdoc
+CUSTOM_RUST_TEST=__UNSET__
+FIRST_PATH=/usr/bin
+"""
+            std.test.assert_eq("sh round-trip", out.stdout, "$expected_out\n")
+
+            // Verify host traps untouched
+            assert std.sys.Fs.list("$fake_home/.cargo")?.is_empty()
+            assert std.sys.Fs.list("$fake_home/.rustup")?.is_empty()
+
+            // Verify exec/run parity via child env (same CARGO_HOME, RUSTUP_HOME, unsets, PATH)
+            let exec_args = Vec.new<str>()
+            exec_args.push("-c")
+            exec_args.push("test \"$$CARGO_HOME\" = '${expected_homes.cargo_home}' && test \"$$RUSTUP_HOME\" = '${expected_homes.rustup_home}' && test -z \"$${CARGO+x}$${RUSTC+x}$${RUSTDOC+x}$${RUSTC_WRAPPER+x}$${RUSTC_WORKSPACE_WRAPPER+x}$${RUSTUP_TOOLCHAIN+x}$${CARGO_BUILD_RUSTC+x}$${CARGO_BUILD_RUSTC_WRAPPER+x}$${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER+x}$${CARGO_BUILD_RUSTDOC+x}\"")
+            assert exec_in_env(proj, target, "sh", exec_args)? == 0u8
+            assert run_script(proj, target, "probe", Vec.new<str>())? == 0u8
+
+            // Tampering CARGO_HOME in snapshot is rejected
+            std.sys.write_text("${synced.env_dir}/env.sh", snap_sh.replace(expected_homes.cargo_home, "$fake_home/.cargo"))?
+            let tampered: Result<str, StoreError> = try activate_env(proj, "sh", target)
+            assert tampered.is_err()
+        }
+    }
+}
+
+test "rust_activation_rejects_conflicting_manifest_env_and_unsafe_symlinks" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-guard-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let store = "$base/store"
+        let proj = "$base/proj"
+        let target = marrow.core.Target.DarwinArm64
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text("$proj/rust-toolchain.toml", RUST_INPUT)?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            for managed in [
+                "CARGO_HOME", "RUSTUP_HOME", "CARGO", "RUSTC", "RUSTDOC",
+                "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN",
+                "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTDOC",
+            ] {
+                let bad_manifest = rust_isolation_manifest("$managed = '/override'")
+                let _ = setup_fake_rust_project(proj, store, bad_manifest, target)?
+                let sync_res: Result<SyncReport, StoreError> = try sync_project_offline(proj, target)
+                assert sync_res.is_err()
+                let act_res: Result<str, StoreError> = try activate_env(proj, "sh", target)
+                assert act_res.is_err()
+            }
+
+            // Valid sync creates real directories
+            let good_manifest = rust_isolation_manifest("")
+            let (_, _, _) = setup_fake_rust_project(proj, store, good_manifest, target)?
+            let _ = sync_project_offline(proj, target)?
+            let homes = resolve_rust_home_paths(store, proj)?
+            let trap = "$base/trap-dir"
+            std.sys.Fs.make_dir_all(trap)?
+
+            // Replacing cargo home with a symlink fails both sync and activation
+            std.sys.Fs.remove_tree(homes.cargo_home)?
+            std.sys.Fs.symlink(trap, homes.cargo_home)?
+            let sym_sync: Result<SyncReport, StoreError> = try sync_project_offline(proj, target)
+            assert sym_sync.is_err()
+            let sym_act: Result<str, StoreError> = try activate_env(proj, "sh", target)
+            assert sym_act.is_err()
+            std.sys.Fs.remove(homes.cargo_home)?
+            std.sys.Fs.make_dir_all(homes.cargo_home)?
+
+            // Replacing rustup home with a symlink fails both sync and activation
+            std.sys.Fs.remove_tree(homes.rustup_home)?
+            std.sys.Fs.symlink(trap, homes.rustup_home)?
+            assert (try sync_project_offline(proj, target)).is_err()
+            assert (try activate_env(proj, "sh", target)).is_err()
+            std.sys.Fs.remove(homes.rustup_home)?
+            std.sys.Fs.make_dir_all(homes.rustup_home)?
+
+            // Replacing rust-homes with a symlink fails
+            std.sys.Fs.remove_tree(homes.homes_dir)?
+            std.sys.Fs.symlink(trap, homes.homes_dir)?
+            assert (try sync_project_offline(proj, target)).is_err()
+            assert (try activate_env(proj, "sh", target)).is_err()
+        }
+    }
+}
+
+test "rust_activation_rejects_insecure_existing_home_dir_modes" {
+    if !is_unix_target() {
+        return
+    }
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-mode-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let store = "$base/store"
+        let proj = "$base/proj"
+        let target = marrow.core.Target.DarwinArm64
+        let manifest = rust_isolation_manifest("")
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let _ = setup_fake_rust_project(proj, store, manifest, target)?
+            let _ = sync_project_offline(proj, target)?
+            let homes = resolve_rust_home_paths(store, proj)?
+
+            for dir in [
+                homes.homes_dir.clone(),
+                homes.project_home_dir.clone(),
+                homes.cargo_home.clone(),
+                homes.rustup_home.clone(),
+            ] {
+                for bad_mode in ["0755", "0770", "0775", "0777", "0500"] {
+                    let chmod_args = Vec.new<str>()
+                    chmod_args.push(bad_mode.clone())
+                    chmod_args.push(dir.clone())
+                    let out = CommandRunner.run_capture("chmod", chmod_args, proj)?
+                    assert out.exit_code == 0u8
+                    assert (try sync_project_offline(proj, target)).is_err()
+                    assert (try activate_env(proj, "sh", target)).is_err()
+                }
+                let fix_args = Vec.new<str>()
+                fix_args.push("0700")
+                fix_args.push(dir.clone())
+                let fix_out = CommandRunner.run_capture("chmod", fix_args, proj)?
+                assert fix_out.exit_code == 0u8
+            }
+            assert (try activate_env(proj, "sh", target)).is_ok()
+        }
+    }
+}
+
+test "rust_activation_project_separation_canonical_symlink_and_lock_stability" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-sep-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let store = "$base/store"
+        let proj_a = "$base/proj-a"
+        let proj_a_link = "$base/proj-a-link"
+        let proj_b = "$base/proj-b"
+        let target = marrow.core.Target.DarwinArm64
+        let manifest = rust_isolation_manifest("")
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let (_, _, key_a1) = setup_fake_rust_project(proj_a, store, manifest, target)?
+            std.sys.Fs.symlink(proj_a, proj_a_link)?
+            let (_, _, key_b) = setup_fake_rust_project(proj_b, store, manifest, target)?
+
+            let homes_a = resolve_rust_home_paths(store, proj_a)?
+            let homes_a_link = resolve_rust_home_paths(store, proj_a_link)?
+            let homes_b = resolve_rust_home_paths(store, proj_b)?
+
+            // Same canonical project via symlink shares the same home
+            assert homes_a.cargo_home == homes_a_link.cargo_home
+            assert homes_a.rustup_home == homes_a_link.rustup_home
+
+            // Distinct projects get distinct private homes
+            assert homes_a.cargo_home != homes_b.cargo_home
+            assert homes_a.rustup_home != homes_b.rustup_home
+
+            // Sync both projects and verify lockfile comment churn changes env_key but NOT homes
+            let sync_a1 = sync_project_offline(proj_a, target)?
+            let _ = sync_project_offline(proj_b, target)?
+            let lock_text = std.sys.Fs.read_text("$proj_a/marrow.lock")?
+            let lock_churned = "# churn comment\n$lock_text"
+            let key_a2 = marrow.core.env_key(manifest, lock_churned, target.as_str(), proj_a)
+            assert key_a1 != key_a2
+            let parsed = marrow.core.parse_manifest(manifest)?
+            let child1 = build_child_env(proj_a, sync_a1.env_key, parsed, store)?
+            let child2 = build_child_env(proj_a, key_a2, parsed, store)?
+            assert child1.get("CARGO_HOME") == child2.get("CARGO_HOME")
+            assert child1.get("RUSTUP_HOME") == child2.get("RUSTUP_HOME")
+            assert child1.get("CARGO_HOME") == .Some(homes_a.cargo_home)
+            assert child1.get("RUSTUP_HOME") == .Some(homes_a.rustup_home)
+        }
+    }
+}
+
+test "rust_activation_preserves_non_rust_behavior" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-nonrust-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let store = "$base/store"
+        let proj = "$base/proj"
+        let target = marrow.core.Target.DarwinArm64
+        let manifest = """
+[ecosystems.rust]
+enabled = true
+
+[env]
+CARGO_HOME = "/custom/cargo"
+RUSTC = "/custom/rustc"
+"""
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text("$proj/marrow.toml", manifest)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("RUSTUP_TOOLCHAIN", "keep-me")
+            let _ = lock_project(proj, true, target)?
+            let _ = sync_project_offline(proj, target)?
+            let parsed = marrow.core.parse_manifest(manifest)?
+            let lock_text = std.sys.Fs.read_text("$proj/marrow.lock")?
+            let key = marrow.core.env_key(manifest, lock_text, target.as_str(), proj)
+            let child = build_child_env(proj, key, parsed, store)?
+            assert child.get("CARGO_HOME") == .Some("/custom/cargo")
+            assert child.get("RUSTC") == .Some("/custom/rustc")
+            assert child.get("RUSTUP_TOOLCHAIN") == .Some("keep-me")
+            assert !std.sys.Fs.exists("$store/rust-homes")?
+        }
+    }
+}

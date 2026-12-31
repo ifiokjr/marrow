@@ -1,0 +1,189 @@
+namespace marrow.store
+
+priv struct RustHomePaths {
+    homes_dir: str,
+    project_home_dir: str,
+    cargo_home: str,
+    rustup_home: str,
+}
+
+priv fn rust_override_unsets() -> [str; 10] {
+    [
+        "CARGO",
+        "RUSTC",
+        "RUSTDOC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTDOC",
+    ]
+}
+
+priv fn is_rust_managed_env_key(key: str) -> bool {
+    if key == "CARGO_HOME" || key == "RUSTUP_HOME" {
+        return true
+    }
+    for managed in rust_override_unsets() {
+        if key == managed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_rust_manifest_env(env_vars: [marrow.core.EnvVar]) fails { StoreError } {
+    for i in 0u64..env_vars.len {
+        let key: str = env_vars[i].key
+        if is_rust_managed_env_key(key) {
+            fail StoreError.Core {
+                detail: "environment variable '$key' is managed by Marrow for explicit Rust toolchains and cannot be set in [env]",
+            }
+        }
+    }
+}
+
+priv fn resolve_rust_home_paths(
+    store_root: str,
+    project_root: str,
+) -> RustHomePaths needs { std.sys.Fs } fails { StoreError } {
+    let norm_store: str = std.path.normalize(store_root)
+    if !norm_store.starts_with("/") {
+        fail StoreError.Core {
+            detail: "explicit Rust toolchains require an absolute store path; set MARROW_HOME",
+        }
+    }
+    let canonical_root: str = try {
+        std.sys.Fs.resolve(project_root)?
+    } catch {
+        e => fail StoreError.Core {
+            detail: "cannot canonicalize Rust project root '$project_root': ${e.kind.message()}",
+        },
+    }
+    if canonical_root.is_empty() {
+        fail StoreError.Core {
+            detail: "cannot canonicalize Rust project root '$project_root'",
+        }
+    }
+    let project_key: str = "v1-${marrow.core.sha256_str(canonical_root)}"
+    let homes_dir: str = std.path.join(norm_store, "rust-homes")
+    let project_home_dir: str = std.path.join(homes_dir, project_key)
+    let cargo_home: str = std.path.join(project_home_dir, "cargo")
+    let rustup_home: str = std.path.join(project_home_dir, "rustup")
+    RustHomePaths {
+        homes_dir,
+        project_home_dir,
+        cargo_home,
+        rustup_home,
+    }
+}
+
+priv fn is_valid_rust_home_dir_mode(mode: u16) -> bool {
+    let perm: u16 = mode & 0x0fffu16 // 0o7777
+    // Require exact owner rwx (0o0700) and reject all special/group/other bits (0o7077).
+    perm == 0x01c0u16
+}
+
+priv fn check_rust_dir_stat(path: str, st: std.sys.Stat) fails { StoreError } {
+    if st.kind != std.sys.FileKind.Dir {
+        fail StoreError.Core {
+            detail: "Rust directory '$path' must be a real directory (symlinks are not allowed)",
+        }
+    }
+    if is_unix_target() && !is_valid_rust_home_dir_mode(st.mode) {
+        fail StoreError.Core {
+            detail: "unsafe permissions on Rust directory '$path' (expected mode 0700)",
+        }
+    }
+}
+
+priv fn require_real_rust_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail StoreError.Core {
+                detail: "missing Rust environment directory '$path'; run `marrow sync --offline` first",
+            }
+        },
+        e => fail io_err(e),
+    }
+    check_rust_dir_stat(path, st)?
+}
+
+priv fn ensure_real_rust_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail io_err(e),
+    }
+    if st_opt is .Some(st) {
+        check_rust_dir_stat(path, st)?
+        return
+    }
+    let created: Result<(), std.sys.IoError> = try {
+        // 0o700 == 448: private to the current user, no group/other access.
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+    }
+    match created {
+        .Ok(()) | .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {},
+        .Err(e) => fail io_err(e),
+    }
+    require_real_rust_dir(path)?
+}
+
+priv fn verify_rust_home_dirs(paths: RustHomePaths, store_root: str) needs { std.sys.Fs } fails { StoreError } {
+    rust_require_dir(std.path.normalize(store_root))?
+    require_real_rust_dir(paths.homes_dir)?
+    require_real_rust_dir(paths.project_home_dir)?
+    require_real_rust_dir(paths.cargo_home)?
+    require_real_rust_dir(paths.rustup_home)?
+}
+
+priv fn ensure_rust_home_dirs(paths: RustHomePaths, store_root: str) needs { std.sys.Fs } fails { StoreError } {
+    rust_require_dir(std.path.normalize(store_root))?
+    ensure_real_rust_dir(paths.homes_dir)?
+    ensure_real_rust_dir(paths.project_home_dir)?
+    ensure_real_rust_dir(paths.cargo_home)?
+    ensure_real_rust_dir(paths.rustup_home)?
+}
+
+priv fn build_activation_env_plan(
+    store_root: str,
+    project_root: str,
+    manifest: marrow.core.Manifest,
+) -> (Vec<marrow.core.EnvVar>, Vec<str>) needs { std.sys.Fs } fails { StoreError } {
+    if manifest.rust_toolchain.is_none() {
+        return (manifest.env.clone(), Vec.new<str>())
+    }
+    validate_rust_manifest_env(manifest.env.view_of())?
+    let paths: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
+    let env_vars: Vec<marrow.core.EnvVar> = manifest.env.clone()
+    env_vars.push(marrow.core.EnvVar { key: "CARGO_HOME", value: paths.cargo_home })
+    env_vars.push(marrow.core.EnvVar { key: "RUSTUP_HOME", value: paths.rustup_home })
+    let unsets: Vec<str> = Vec.new<str>()
+    for key in rust_override_unsets() {
+        unsets.push(key.clone())
+    }
+    (move env_vars, move unsets)
+}
+
+priv fn render_activation_for_shell(
+    snap: SnapshotTarget,
+    bin_dirs: [str],
+    manifest: marrow.core.Manifest,
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let (env_vars, unsets) = build_activation_env_plan(snap.store_root, snap.project_root, manifest)?
+    render_activate_with_unsets(
+        snap.shell,
+        snap.env_key,
+        snap.project_root,
+        bin_dirs,
+        manifest.isolation,
+        env_vars.view_of(),
+        unsets.view_of(),
+    )?
+}
