@@ -10,6 +10,12 @@ permissions: {}
 
 env:
   CRATE_VERSION: "1.7.5"
+  NOTICES_FILE: THIRD-PARTY-NOTICES.txt
+  LINUX_NOTICES_SHA256: ec644e02dffea20803f80a3b295ad313cf8251000ba641b6d1d3031c4bb2fba6
+  DARWIN_NOTICES_SHA256: c33246b441f1a04d84a922f8e51a217b854f321f9e754130802d23524d3bb526
+  RUST_LIBRARY_SHA256: 025c0dd1236493fcd5b6386b68453852e6528722bd5f8dce5949e94d225e7a60
+  MUSL_COPYRIGHT_SHA256: f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af
+  LIBUNWIND_LICENSE_SHA256: b5efebcaca80879234098e52d1725e6d9eb8fb96a19fce625d39184b705f7b6d
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -37,6 +43,7 @@ jobs:
           CRATE_URL: https://static.crates.io/crates/cargo-run-bin/cargo-run-bin-1.7.5.crate
           CRATE_SHA256: 1ba4ea665f68a2042470ec6e27a36755783ebd3367b90bec2fb100f9d5012fd8
           CARGO_LOCK_SHA256: 98bfb22827e022f2255d3745ddd9ca3bf0579637da3f3eb20b02e1a9aa4c81f8
+          MUSL_ARCHIVE_SHA256: 7d5b0b6062521e4627e099e4c9dc8248d32a30285e959b7eecaa780cf8cfd4a4
           LICENSE_FILE: LICENSE
           BIN_NAME: cargo-bin
           RUST_TOOLCHAIN: "1.90.0"
@@ -62,6 +69,7 @@ jobs:
               echo "- Source SHA-256: \`${crate_sha:-not-run}\` (pin: \`${CRATE_SHA256}\`)"
               echo "- Cargo.lock SHA-256: \`${lock_sha:-not-run}\` (pin: \`${CARGO_LOCK_SHA256}\`)"
               echo "- License: \`${LICENSE_FILE}\` SHA-256 \`${license_sha:-not-run}\`"
+              echo "- Registry notices: \`${NOTICES_FILE}\` SHA-256 \`${notices_sha:-not-run}\`"
               echo "- Rust: \`${RUST_TOOLCHAIN}\` (\`${rustc_ver:-not-run}\`, \`${cargo_ver:-not-run}\`, host \`${rust_host:-not-run}\`)"
               echo "- Binary SHA-256: \`${bin_sha:-not-run}\` (\`${file_out:-not-run}\`)"
               echo "- Archive: \`${archive_name:-not-built}\` SHA-256 \`${archive_sha:-not-run}\`"
@@ -74,8 +82,12 @@ jobs:
           trap finish EXIT
 
           case "${TARGET}" in
-            linux-x86_64) expected_os="Linux" expected_s="Linux" expected_m="x86_64" expected_host="x86_64-unknown-linux-gnu" ;;
-            darwin-arm64) expected_os="macOS" expected_s="Darwin" expected_m="arm64" expected_host="aarch64-apple-darwin" ;;
+            linux-x86_64)
+              expected_os="Linux" expected_s="Linux" expected_m="x86_64" expected_host="x86_64-unknown-linux-gnu"
+              rust_target=x86_64-unknown-linux-musl expected_notices="${LINUX_NOTICES_SHA256}" ;;
+            darwin-arm64)
+              expected_os="macOS" expected_s="Darwin" expected_m="arm64" expected_host="aarch64-apple-darwin"
+              rust_target="${expected_host}" expected_notices="${DARWIN_NOTICES_SHA256}" ;;
             *) echo "::error::Unsupported target: ${TARGET}"; exit 1 ;;
           esac
           [[ "${RUNNER_OS}" == "${expected_os}" && "${uname_s}" == "${expected_s}" && "${uname_m}" == "${expected_m}" ]] || {
@@ -106,46 +118,140 @@ jobs:
           [[ "${rustc_ver}" == "rustc ${RUST_TOOLCHAIN} "* && "${cargo_ver}" == "cargo ${RUST_TOOLCHAIN} "* && "${rust_host}" == "${expected_host}" ]] || {
             echo "::error::Toolchain mismatch: ${rustc_ver} / ${cargo_ver} / ${rust_host}"; exit 1; }
 
+          # Cargo and rustc can use different spellings of a symlinked runner temp directory.
+          physical_workdir="$(cd "${workdir}" && pwd -P)"
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${workdir}=/cargo-build"
+          if [[ "${physical_workdir}" != "${workdir}" ]]; then
+            CARGO_ENCODED_RUSTFLAGS+=$'\x1f'"--remap-path-prefix=${physical_workdir}=/cargo-build"
+          fi
+
           if [[ "${TARGET}" == linux-x86_64 ]]; then
             # Keep the GNU host toolchain, but avoid a runtime dependency on the runner's glibc.
-            rust_target=x86_64-unknown-linux-musl
             rustup target add --toolchain "${RUST_TOOLCHAIN}" "${rust_target}"
-            (cd "${src}" && cargo fetch --locked && cargo build --frozen --release --target "${rust_target}" --bin "${BIN_NAME}")
+          fi
+          (cd "${src}" && cargo fetch --locked)
+
+          # Use the binary's normal dependency graph, not every package in Cargo.lock.
+          stage="${workdir}/stage" out="${workdir}/out" extract="${workdir}/extract" corrupt="${workdir}/corrupt"
+          (
+            export LC_ALL=C
+            cd "${src}"
+            cargo tree --frozen --target "${rust_target}" --edges normal --prefix none --format '{p}' |
+              awk -v root="${CRATE_NAME}" -v version="v${CRATE_VERSION}" '
+                NR == 1 { if ($1 != root || $2 != version) exit 1; next }
+                $1 !~ /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/ || $2 !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { exit 1 }
+                NF != 2 && !(NF == 3 && ($3 == "(proc-macro)" || $3 == "(*)")) { exit 1 }
+                { print $1 "-" substr($2, 2) }
+                END { if (NR < 2) exit 1 }
+              ' | sort -u > "${workdir}/deps" || { echo "::error::Invalid Cargo dependency tree" >&2; exit 1; }
+
+            # This locked fetch populates exactly one registry in the private Cargo home.
+            shopt -s nullglob dotglob
+            registries=("${CARGO_HOME}"/registry/src/*)
+            [[ ${#registries[@]} -eq 1 && -d "${registries[0]}" && ! -L "${registries[0]}" ]] || {
+              echo "::error::Expected one registry source directory" >&2; exit 1; }
+            cd "${registries[0]}"
+            while IFS= read -r dep; do
+              [[ -d "${dep}" && ! -L "${dep}" ]] || { echo "::error::Invalid source for ${dep}" >&2; exit 1; }
+              files=("${dep}"/{LICENSE,COPYRIGHT,COPYING,NOTICE,UNLICENSE}*)
+              [[ ${#files[@]} -gt 0 ]] || { echo "::error::Missing notices for ${dep}" >&2; exit 1; }
+              for path in "${files[@]}"; do
+                [[ "${path##*/}" =~ ^[a-zA-Z0-9._-]+$ &&
+                   "$(find "${path}" -maxdepth 0 -type f -links 1 -size +0c)" == "${path}" ]] || {
+                  echo "::error::Invalid notice for ${dep}" >&2; exit 1; }
+                printf '%s\n' "${path}"
+              done
+            done < "${workdir}/deps" > "${workdir}/notice-paths"
+            sort "${workdir}/notice-paths" | while IFS= read -r path; do
+              printf '=== %s ===\n' "${path}"
+              cat "${path}"
+              printf '\n'
+            done
+          ) > "${stage}/${NOTICES_FILE}"
+          notices_sha="$(shasum -a 256 "${stage}/${NOTICES_FILE}" | awk '{print $1}')"
+          [[ "${notices_sha}" == "${expected_notices}" ]] || { echo "::error::Registry notices mismatch: ${notices_sha}"; exit 1; }
+
+          if [[ "${TARGET}" == linux-x86_64 ]]; then
+            (cd "${src}" && cargo build --frozen --release --target "${rust_target}" --bin "${BIN_NAME}")
             bin="${src}/target/${rust_target}/release/${BIN_NAME}"
           else
-            (cd "${src}" && cargo fetch --locked && cargo build --frozen --release --bin "${BIN_NAME}")
+            (cd "${src}" && cargo build --frozen --release --bin "${BIN_NAME}")
             bin="${src}/target/release/${BIN_NAME}"
           fi
           [[ -f "${bin}" && ! -L "${bin}" && -x "${bin}" ]] || { echo "::error::Missing executable ${BIN_NAME}"; exit 1; }
+          if LC_ALL=C grep -aF 'prebuilt-cargo-run-bin.' "${bin}" >/dev/null; then
+            echo "::error::Build directory leaked into ${BIN_NAME}"; exit 1
+          elif [[ $? -ne 1 ]]; then
+            echo "::error::Could not scan ${BIN_NAME} for build paths"; exit 1
+          fi
           bin_sha="$(shasum -a 256 "${bin}" | awk '{print $1}')"
 
-          stage="${workdir}/stage" out="${workdir}/out" extract="${workdir}/extract" corrupt="${workdir}/corrupt"
           cp "${src}/${LICENSE_FILE}" "${stage}/${LICENSE_FILE}"
           cp "${bin}" "${stage}/${BIN_NAME}"
-          chmod 0644 "${stage}/${LICENSE_FILE}"; chmod 0755 "${stage}/${BIN_NAME}"
-          TZ=UTC touch -t 197001010000.00 "${stage}/${LICENSE_FILE}" "${stage}/${BIN_NAME}"
+          sysroot="$(rustc --print sysroot)"
+          library="${sysroot}/share/doc/rust/COPYRIGHT-library.html"
+          [[ -f "${library}" && ! -L "${library}" ]] || { echo "::error::Missing regular Rust library notice"; exit 1; }
+          cp "${library}" "${stage}/COPYRIGHT-library.html"
+
+          # Keep explicit C order for both GNU tar and bsdtar.
+          docs=(COPYRIGHT-library.html "${LICENSE_FILE}")
+          if [[ "${TARGET}" == linux-x86_64 ]]; then
+            fetch_notice() {
+              curl -q -fsS --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 --max-filesize 2097152 -o "$1" "$2"
+            }
+            musl="${workdir}/download/musl-1.2.3.tar.gz"
+            fetch_notice "${musl}" https://www.musl-libc.org/releases/musl-1.2.3.tar.gz
+            printf '%s  %s\n' "${MUSL_ARCHIVE_SHA256}" "${musl}" | shasum -a 256 -c -
+            tar -xOzf "${musl}" musl-1.2.3/COPYRIGHT > "${stage}/MUSL-COPYRIGHT"
+            # libunwind from the LLVM revision bundled with Rust 1.90.0.
+            fetch_notice "${stage}/LICENSE-libunwind.txt" \
+              https://raw.githubusercontent.com/rust-lang/llvm-project/e8a2ffcf322f45b8dce82c65ab27a3e2430a6b51/libunwind/LICENSE.TXT
+            docs+=(LICENSE-libunwind.txt MUSL-COPYRIGHT)
+          fi
+          docs+=("${NOTICES_FILE}")
+          members=("${docs[@]}" "${BIN_NAME}")
+
+          verify_notices() (
+            cd "$1"
+            {
+              printf '%s  %s\n' "${expected_notices}" "${NOTICES_FILE}" "${RUST_LIBRARY_SHA256}" COPYRIGHT-library.html
+              if [[ "${TARGET}" == linux-x86_64 ]]; then
+                printf '%s  %s\n' "${MUSL_COPYRIGHT_SHA256}" MUSL-COPYRIGHT "${LIBUNWIND_LICENSE_SHA256}" LICENSE-libunwind.txt
+              fi
+            } | shasum -a 256 -c -
+          )
+          verify_notices "${stage}"
+          (
+            cd "${stage}"
+            chmod 0644 "${docs[@]}"
+            chmod 0755 "${BIN_NAME}"
+            TZ=UTC touch -t 197001010000.00 "${members[@]}"
+          )
 
           archive_name="${CRATE_NAME}-${CRATE_VERSION}-${TARGET}.tar.gz"
           checksum_name="${archive_name}.sha256"
           archive="${out}/${archive_name}"
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            LC_ALL=C TZ=UTC tar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+            LC_ALL=C TZ=UTC tar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${members[@]}" | gzip -n > "${archive}"
           elif command -v gtar >/dev/null 2>&1; then
-            LC_ALL=C TZ=UTC gtar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+            LC_ALL=C TZ=UTC gtar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${members[@]}" | gzip -n > "${archive}"
           else
-            LC_ALL=C TZ=UTC COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs --no-acls --no-fflags --no-mac-metadata --uid=0 --gid=0 --uname='' --gname='' --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+            LC_ALL=C TZ=UTC COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs --no-acls --no-fflags --no-mac-metadata --uid=0 --gid=0 --uname='' --gname='' --numeric-owner -C "${stage}" -cf - "${members[@]}" | gzip -n > "${archive}"
           fi
 
           archive_sha="$(shasum -a 256 "${archive}" | awk '{print $1}')"
           printf '%s  %s\n' "${archive_sha}" "${archive_name}" > "${out}/${checksum_name}"
           (cd "${out}" && shasum -a 256 -c "${checksum_name}")
-          [[ "$(tar -tzf "${archive}" | tr '\n' ' ' | sed 's/ $//')" == "${LICENSE_FILE} ${BIN_NAME}" ]] || { echo "::error::Unexpected archive entries"; exit 1; }
-          TZ=UTC tar -tvzf "${archive}"
+          tar -tzf "${archive}" | cmp - <(printf '%s\n' "${members[@]}")
+          TZ=UTC tar -tvzf "${archive}" | tee "${workdir}/listing"
+          awk '{print $1, $NF}' "${workdir}/listing" |
+            cmp - <(printf -- '-rw-r--r-- %s\n' "${docs[@]}"; printf -- '-rwxr-xr-x %s\n' "${BIN_NAME}")
 
           tar -xzf "${archive}" -C "${extract}"
-          [[ "$(find "${extract}" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" == "${LICENSE_FILE} ${BIN_NAME}" ]] || {
+          [[ "$(find "${extract}" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" == "${members[*]}" ]] || {
             echo "::error::Unexpected extracted entries"; exit 1; }
           cmp -s "${src}/${LICENSE_FILE}" "${extract}/${LICENSE_FILE}"
+          verify_notices "${extract}"
           [[ "$(shasum -a 256 "${extract}/${BIN_NAME}" | awk '{print $1}')" == "${bin_sha}" ]] || { echo "::error::Extracted binary hash mismatch"; exit 1; }
           file_out="$(file "${extract}/${BIN_NAME}")"
           case "${TARGET}" in
@@ -229,8 +335,28 @@ jobs:
               done
               # Compare the entire sidecar without following paths supplied by it.
               sha256sum "${archive}" | cmp - "${archive}.sha256"
-              tar -tzf "${archive}" | cmp - <(printf 'LICENSE\ncargo-bin\n')
-              tar -tvzf "${archive}" | awk '{print $1}' | cmp - <(printf '%s\n' -rw-r--r-- -rwxr-xr-x)
+              docs=(COPYRIGHT-library.html LICENSE)
+              case "${target}" in
+                linux-x86_64)
+                  expected_notices="${LINUX_NOTICES_SHA256}"
+                  docs+=(LICENSE-libunwind.txt MUSL-COPYRIGHT) ;;
+                darwin-arm64) expected_notices="${DARWIN_NOTICES_SHA256}" ;;
+              esac
+              docs+=("${NOTICES_FILE}")
+              tar -tzf "${archive}" | cmp - <(printf '%s\n' "${docs[@]}" cargo-bin)
+              tar -tvzf "${archive}" | awk '{print $1, $NF}' |
+                cmp - <(printf -- '-rw-r--r-- %s\n' "${docs[@]}"; printf '%s\n' '-rwxr-xr-x cargo-bin')
+              verify_notice() {
+                local digest
+                digest="$(tar -xOzf "${archive}" "$1" | sha256sum | awk '{print $1}')"
+                [[ "${digest}" == "$2" ]] || { echo "::error::Archived $1 hash mismatch"; exit 1; }
+              }
+              verify_notice "${NOTICES_FILE}" "${expected_notices}"
+              verify_notice COPYRIGHT-library.html "${RUST_LIBRARY_SHA256}"
+              if [[ "${target}" == linux-x86_64 ]]; then
+                verify_notice LICENSE-libunwind.txt "${LIBUNWIND_LICENSE_SHA256}"
+                verify_notice MUSL-COPYRIGHT "${MUSL_COPYRIGHT_SHA256}"
+              fi
 
               # Inspect only as data. readelf needs a seekable file.
               bin="$(mktemp)"
