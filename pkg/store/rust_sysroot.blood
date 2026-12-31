@@ -90,31 +90,167 @@ priv fn rust_sysroot_ready(dir: str, key: str, host: str) -> bool needs { std.sy
     true
 }
 
-priv fn extract_rust_components(
-    store_root: str,
-    stage: str,
-    dist: marrow.registry.ResolvedRustDist,
-    lock: std.os.Fd,
-    mut running: bool,
-) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
-    // Verify the private snapshot tar will reopen, even if the shared cache changes.
-    let inputs: str = std.path.join(stage, ".inputs")
-    ensure_dir(blobs_dir(inputs))?
-    let archives: Vec<str> = Vec.new<str>()
-    for i in 0u64..dist.components.len() {
-        let component: marrow.registry.RustDistComponent = dist.components[i]
-        let source: str = blob_path(store_root, component.xz_hash)
-        rust_require_file(source, false)?
-        try {
-            let _ = std.sys.Fs.copy_file(source, blob_path(inputs, component.xz_hash))?
+priv const MAX_CONCURRENT_RUST_TAR: u64 = 4u64
+priv const RUST_TAR_WAIT_SLICE_NS: u64 = 4_000_000u64
+priv const MAX_RUST_MERGE_DEPTH: u64 = 64u64
+
+pub struct RustTarTask {
+    pub archive_name: str,
+    pub args: Vec<str>,
+    pub log_path: str,
+}
+
+linear struct ActiveRustTar {
+    task_idx: u64,
+    pid: i32,
+    exited: Option<u8>,
+    log: std.os.Fd,
+}
+
+@derive(Copy)
+priv enum TarWaitResult {
+    StillRunning,
+    Exited { code: u8 },
+}
+
+priv fn rust_tar_priority(name: str) -> u64 {
+    match name {
+        "rustc" => 0u64,
+        "rust-docs" => 1u64,
+        "rust-std" => 2u64,
+        _ => 3u64,
+    }
+}
+
+// Start the largest/heaviest archives first so up to 4 concurrent tar
+// extractors overlap their critical paths cleanly.
+priv fn rust_tar_launch_order(components: [marrow.registry.RustDistComponent]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity<u64>(components.len)
+    for rank in 0u64..4u64 {
+        for i in 0u64..components.len {
+            if rust_tar_priority(components[i].name) == rank {
+                order.push(i)
+            }
+        }
+    }
+    order
+}
+
+priv fn read_rust_tar_log(log: std.os.Fd) -> str needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(log, 0u64, 65536u64, mut bytes)?
+        std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move bytes))
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+priv fn merge_rust_component_dir(
+    src_root: str,
+    dst_root: str,
+    component_name: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let src_st: std.sys.Stat = try {
+        std.sys.Fs.lstat(src_root)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let dst_st: std.sys.Stat = try {
+        std.sys.Fs.lstat(dst_root)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if src_st.kind != .Dir || dst_st.kind != .Dir {
+        fail StoreError.Core {
+            detail: "Rust component merge for '$component_name' requires real directories",
+        }
+    }
+    merge_rust_dir_entries(src_root, dst_root, component_name, 0u64, "")?
+}
+
+priv fn merge_rust_dir_entries(
+    src_dir: str,
+    dst_dir: str,
+    component_name: str,
+    depth: u64,
+    rel_prefix: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    if depth > MAX_RUST_MERGE_DEPTH {
+        fail StoreError.Core {
+            detail: "Rust component '$component_name' exceeded merge depth limit at '$rel_prefix'",
+        }
+    }
+    let listing = try {
+        std.sys.Fs.list_lossless(src_dir)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if !listing.invalid.is_empty() {
+        fail StoreError.Core {
+            detail: "Rust component '$component_name' contains a non-UTF-8 entry in '$src_dir'",
+        }
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(listing.entries.len())
+    for i in 0u64..listing.entries.len() {
+        names.push(listing.entries[i].name.clone())
+    }
+    std.Vec.sort(mut names)
+    for i in 0u64..names.len() {
+        let name: str = names[i]
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") {
+            fail StoreError.Core {
+                detail: "Rust component '$component_name' contains an invalid entry name '$name'",
+            }
+        }
+        if depth == 0u64 && (name == ".inputs" || name == ".marrow-complete" || name == ".marrow-stage") {
+            fail StoreError.Core {
+                detail: "Rust component '$component_name' collides with reserved stage entry '$name'",
+            }
+        }
+        let rel: str = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let src_path: str = std.path.join(src_dir, name)
+        let dst_path: str = std.path.join(dst_dir, name)
+        let src_st: std.sys.Stat = try {
+            std.sys.Fs.lstat(src_path)?
         } catch {
             e => fail io_err(e),
         }
-        let .Some(archive) = verify_cached_blob(inputs, component.name, component.xz_hash)? else {
-            fail StoreError.Core { detail: "missing offline Rust archive '${component.archive_name}'" }
+        let dst_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(dst_path)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            e => fail io_err(e),
         }
-        archives.push(archive)
+        match dst_opt {
+            .None => {
+                try {
+                    std.sys.Fs.rename(src_path, dst_path)?
+                } catch {
+                    e => fail io_err(e),
+                }
+            },
+            .Some(dst_st) => {
+                if src_st.kind == .Dir && dst_st.kind == .Dir {
+                    merge_rust_dir_entries(src_path, dst_path, component_name, depth + 1u64, rel)?
+                } else {
+                    fail StoreError.Core {
+                        detail: "Rust component '$component_name' collides with existing entry at '$rel'",
+                    }
+                }
+            },
+        }
     }
+}
+
+priv fn extract_rust_components_serial(
+    stage: str,
+    inputs: str,
+    dist: marrow.registry.ResolvedRustDist,
+    archives: [str],
+    lock: std.os.Fd,
+    mut running: bool,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     for i in 0u64..dist.components.len() {
         let component: marrow.registry.RustDistComponent = dist.components[i]
         let args: Vec<str> = rust_tar_args(component, dist.host_triple, archives[i], stage)
@@ -129,21 +265,102 @@ priv fn extract_rust_components(
         }
         let code = CommandRunner.run_rust_tar(args, lock, log, mut running)?
         if code != 0u8 {
-            let stderr = try {
-                let bytes = std.bytes.Bytes.new()
-                let _ = std.sys.Fs.read_at(log, 0u64, 65536u64, mut bytes)?
-                std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move bytes))
-            } catch {
-                e => fail io_err(e),
-            }
+            let stderr = read_rust_tar_log(log)?
             fail StoreError.ExtractFailed { archive: component.archive_name.clone(), detail: "tar exited $code: $stderr" }
         }
     }
+}
+
+priv fn extract_rust_components(
+    store_root: str,
+    stage: str,
+    dist: marrow.registry.ResolvedRustDist,
+    lock: std.os.Fd,
+    mut running: bool,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    // Verify EVERY private snapshot tar will reopen before spawning any child,
+    // even if the shared cache changes concurrently.
+    let inputs: str = std.path.join(stage, ".inputs")
+    ensure_dir(stage)?
     try {
-        std.sys.Fs.remove_tree(inputs)?
+        std.sys.Fs.create_dir_mode(inputs, 448u32)?
     } catch {
         e => fail io_err(e),
     }
+    let res: Result<(), StoreError> = try {
+        ensure_dir(blobs_dir(inputs))?
+        let archives: Vec<str> = Vec.new<str>()
+        for i in 0u64..dist.components.len() {
+            let component: marrow.registry.RustDistComponent = dist.components[i]
+            let source: str = blob_path(store_root, component.xz_hash)
+            rust_require_file(source, false)?
+            try {
+                let _ = std.sys.Fs.copy_file(source, blob_path(inputs, component.xz_hash))?
+            } catch {
+                e => fail io_err(e),
+            }
+            let .Some(archive) = verify_cached_blob(inputs, component.name, component.xz_hash)? else {
+                fail StoreError.Core { detail: "missing offline Rust archive '${component.archive_name}'" }
+            }
+            archives.push(archive)
+        }
+        if !dist.components.is_empty() {
+            let parts_root: str = std.path.join(inputs, "parts")
+            try {
+                std.sys.Fs.create_dir_mode(parts_root, 448u32)?
+            } catch {
+                e => fail io_err(e),
+            }
+            let part_dirs: Vec<str> = Vec.with_capacity<str>(dist.components.len())
+            for i in 0u64..dist.components.len() {
+                let part_dir: str = std.path.join(parts_root, "$i")
+                try {
+                    std.sys.Fs.create_dir_mode(part_dir, 448u32)?
+                } catch {
+                    e => fail io_err(e),
+                }
+                part_dirs.push(part_dir)
+            }
+            let order: Vec<u64> = rust_tar_launch_order(dist.components.view_of())
+            let tasks: Vec<RustTarTask> = Vec.with_capacity<RustTarTask>(order.len())
+            for k in 0u64..order.len() {
+                let idx: u64 = order[k]
+                let component: marrow.registry.RustDistComponent = dist.components[idx]
+                tasks.push(RustTarTask {
+                    archive_name: component.archive_name.clone(),
+                    args: rust_tar_args(component, dist.host_triple, archives[idx], part_dirs[idx]),
+                    log_path: "$inputs/tar-$idx.log",
+                })
+            }
+            if CommandRunner.run_rust_tar_batch(tasks, lock, MAX_CONCURRENT_RUST_TAR, mut running)? {
+                for i in 0u64..dist.components.len() {
+                    merge_rust_component_dir(part_dirs[i], stage, dist.components[i].name)?
+                }
+            } else {
+                extract_rust_components_serial(
+                    stage,
+                    inputs,
+                    dist,
+                    archives.view_of(),
+                    lock,
+                    mut running,
+                )?
+            }
+        }
+    }
+    if !running {
+        try {
+            std.sys.Fs.remove_tree(inputs)?
+        } catch {
+            e => {
+                if res is .Err(orig) {
+                    fail orig
+                }
+                fail io_err(e)
+            },
+        }
+    }
+    res?
 }
 
 // True only if this call moved its own stage. A competing publication must
@@ -404,12 +621,28 @@ priv fn check_tar_action(code: i32) fails { std.os.Errno } {
 // The writer's descriptor is close-on-exec. Duplicate it only in the child,
 // before exec, so even a killed writer leaves tar holding the same flock.
 priv fn spawn_rust_tar(args: Vec<str>, lock: std.os.Fd, log: std.os.Fd) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    spawn_rust_tar_program("tar", args, lock, log)?
+}
+
+priv fn spawn_rust_tar_program(
+    program: str,
+    args: Vec<str>,
+    lock: std.os.Fd,
+    log: std.os.Fd,
+) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
     let actions = std.sys.SpawnActions { words: [0u64; 12] }
     check_tar_action(std.sys.ProcSys.actions_init(mut actions))?
     defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    check_tar_action(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let empty_mask = std.sys.SigSet { words: [0u64; 16] }
+    check_tar_action(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGMASK))?
+    check_tar_action(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+    check_tar_action(std.sys.ProcSys.attrs_sigmask(mut attrs, mut empty_mask))?
     let fd = lock.borrow().raw_fd()
     let err = log.borrow().raw_fd()
-    if fd < 3 || err < 3 {
+    if fd < 3 || err < 3 || fd == err {
         fail std.os.Errno { code: std.os.EINVAL }
     }
     // Copy stderr first because the child lock slot may reuse the log fd.
@@ -418,19 +651,22 @@ priv fn spawn_rust_tar(args: Vec<str>, lock: std.os.Fd, log: std.os.Fd) -> i32 n
     check_tar_action(std.sys.ProcSys.actions_dup(mut actions, fd, inherited))?
     check_tar_action(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0u16))?
     check_tar_action(std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0u16))?
-    let argv: Vec<str> = ["tar"]
+    let argv: Vec<str> = [program.clone()]
     for i in 0u64..args.len() {
         argv.push(args[i].clone())
     }
     let pid = std.sys.SpawnPid { value: 0 }
-    check_tar_action(std.sys.ProcSys.spawn_attrs(mut pid, "tar", .Some(actions), .None, argv, std.sys.inherited_env())?)?
+    check_tar_action(std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), argv, std.sys.inherited_env())?)?
+    if pid.value <= 0 {
+        fail std.os.Errno { code: std.os.ECHILD }
+    }
     pid.value
 }
 
 priv fn wait_rust_tar(pid: i32) -> u8 needs { std.sys.ProcSys } fails { std.os.Errno } {
     let status = std.sys.SpawnStatus { value: 0 }
     loop {
-        let _ = try {
+        let got = try {
             std.sys.ProcSys.wait(pid, mut status, 0)?
         } catch {
             std.os.Errno { code } => {
@@ -440,6 +676,328 @@ priv fn wait_rust_tar(pid: i32) -> u8 needs { std.sys.ProcSys } fails { std.os.E
                 fail std.os.Errno { code }
             },
         }
+        if got != pid {
+            fail std.os.Errno { code: std.os.ECHILD }
+        }
         break exit_to_u8(std.sys.wait_exit(status.value))
     }
+}
+
+priv fn try_wait_rust_tar(pid: i32) -> TarWaitResult needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let got = try {
+            std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                fail std.os.Errno { code }
+            },
+        }
+        if got == 0 {
+            break TarWaitResult.StillRunning
+        }
+        if got != pid {
+            fail std.os.Errno { code: std.os.ECHILD }
+        }
+        break TarWaitResult.Exited { code: exit_to_u8(std.sys.wait_exit(status.value)) }
+    }
+}
+
+priv fn kill_rust_tar_group(pid: i32) needs { std.sys.ProcSys } {
+    if pid <= 0 {
+        return
+    }
+    let _ = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL)
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+}
+
+priv fn clamp_rust_tar_concurrency(requested: u64, task_count: u64) -> u64 {
+    let capped: u64 = if requested == 0u64 {
+        1u64
+    } else if requested > MAX_CONCURRENT_RUST_TAR {
+        MAX_CONCURRENT_RUST_TAR
+    } else {
+        requested
+    }
+    if task_count < capped {
+        task_count
+    } else {
+        capped
+    }
+}
+
+priv fn check_rust_tar_interrupt(watcher: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } fails { StoreError } {
+    if watcher is .Some(w) {
+        let sig_opt: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if sig_opt is .Some(sig) {
+            fail StoreError.Core {
+                detail: "Rust extraction interrupted by ${signal_name(sig)}",
+            }
+        }
+    }
+}
+
+priv fn wait_rust_tar_slice(watcher: Option<std.sys.SignalWatcher>) needs { std.sys.Clock, std.sys.Signals } fails { StoreError } {
+    if watcher is .Some(w) {
+        let sig_opt: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w, .Some(RUST_TAR_WAIT_SLICE_NS))?
+        } catch {
+            e => fail io_err(e),
+        }
+        if sig_opt is .Some(sig) {
+            fail StoreError.Core {
+                detail: "Rust extraction interrupted by ${signal_name(sig)}",
+            }
+        }
+        if std.sys.Signals.poll_fd(w).is_none() {
+            std.sys.Clock.sleep(std.time.nanos(RUST_TAR_WAIT_SLICE_NS))
+        }
+        return
+    }
+    std.sys.Clock.sleep(std.time.nanos(RUST_TAR_WAIT_SLICE_NS))
+}
+
+priv fn spawn_rust_tar_slot(
+    program: str,
+    task: RustTarTask,
+    task_idx: u64,
+    lock: std.os.Fd,
+    mut running: bool,
+) -> ActiveRustTar needs { std.sys.Fs, std.sys.ProcSys } fails { StoreError } {
+    let log = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(task.log_path), .ReadWriteCreateNew, 384u32)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if std.sys.Fs.native_fd(log).is_none() {
+        std.sys.Fs.close_quiet(move log)
+        fail StoreError.Core { detail: "Rust extraction requires native lock and log descriptors" }
+    }
+    let pid_res: Result<i32, std.os.Errno> = try {
+        spawn_rust_tar_program(program, task.args, lock, log)?
+    }
+    match pid_res {
+        .Ok(pid) => {
+            running = true
+            ActiveRustTar {
+                task_idx,
+                pid,
+                exited: .None,
+                log: move log,
+            }
+        },
+        .Err(std.os.Errno { code }) => {
+            std.sys.Fs.close_quiet(move log)
+            fail io_err(std.sys.io_of(code, program))
+        },
+    }
+}
+
+priv fn abort_and_reap_rust_tars(
+    move active: Vec<ActiveRustTar>,
+) -> bool needs { std.sys.Fs, std.sys.ProcSys } {
+    for i in 0u64..active.len() {
+        if active[i].exited.is_none() {
+            kill_rust_tar_group(active[i].pid)
+        }
+    }
+    let all_reaped: bool = true
+    while !active.is_empty() {
+        let last: u64 = active.len() - 1u64
+        let slot_opt: Option<ActiveRustTar> = try {
+            .Some(std.Vec.remove(mut active, last)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        if move slot_opt is .Some(slot) {
+            let ActiveRustTar { task_idx: _, pid, exited, log } = move slot
+            if exited.is_none() {
+                let wait_res: Result<u8, std.os.Errno> = try {
+                    wait_rust_tar(pid)?
+                }
+                if wait_res.is_err() {
+                    all_reaped = false
+                }
+            }
+            std.sys.Fs.close_quiet(move log)
+        }
+    }
+    std.Vec.drain_with(move active, |move slot: ActiveRustTar| {
+        let ActiveRustTar { task_idx: _, pid: _, exited: _, log } = move slot
+        std.sys.Fs.close_quiet(move log)
+    })
+    all_reaped
+}
+
+priv fn poll_and_pick_exited_rust_tar(
+    program: str,
+    mut active: Vec<ActiveRustTar>,
+    mut indeterminate: bool,
+) -> Option<u64> needs { std.sys.Fs, std.sys.ProcSys } fails { StoreError } {
+    let i: u64 = 0u64
+    while i < active.len() {
+        if active[i].exited.is_none() {
+            let wait_res: Result<TarWaitResult, std.os.Errno> = try {
+                try_wait_rust_tar(active[i].pid)?
+            }
+            match wait_res {
+                .Ok(.StillRunning) => {},
+                .Ok(.Exited { code }) => {
+                    active[i].exited = .Some(code)
+                },
+                .Err(std.os.Errno { code }) => {
+                    // Leave indeterminate set and drop only the ambiguous slot so
+                    // other known-live children are still killed and reaped cleanly.
+                    indeterminate = true
+                    let slot_opt: Option<ActiveRustTar> = try {
+                        .Some(std.Vec.remove(mut active, i)?)
+                    } catch {
+                        std.NotFound => .None,
+                    }
+                    if move slot_opt is .Some(slot) {
+                        let ActiveRustTar { task_idx: _, pid: _, exited: _, log } = move slot
+                        std.sys.Fs.close_quiet(move log)
+                    }
+                    fail io_err(std.sys.io_of(code, program))
+                },
+            }
+        }
+        i += 1u64
+    }
+    let best_pos: Option<u64> = .None
+    let best_task: u64 = 0u64
+    for j in 0u64..active.len() {
+        if active[j].exited.is_some() {
+            let tidx: u64 = active[j].task_idx
+            match best_pos {
+                .None => {
+                    best_pos = .Some(j)
+                    best_task = tidx
+                },
+                .Some(_) if tidx < best_task => {
+                    best_pos = .Some(j)
+                    best_task = tidx
+                },
+                _ => {},
+            }
+        }
+    }
+    best_pos
+}
+
+priv fn run_rust_tar_multiplexer(
+    program: str,
+    tasks: [RustTarTask],
+    lock: std.os.Fd,
+    limit: u64,
+    mut active: Vec<ActiveRustTar>,
+    watcher: Option<std.sys.SignalWatcher>,
+    mut running: bool,
+    mut indeterminate: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Signals } fails { StoreError } {
+    let next_task: u64 = 0u64
+    while next_task < tasks.len || !active.is_empty() {
+        check_rust_tar_interrupt(watcher)?
+
+        while active.len() < limit && next_task < tasks.len {
+            check_rust_tar_interrupt(watcher)?
+            let tidx: u64 = next_task
+            next_task += 1u64
+            let slot: ActiveRustTar = spawn_rust_tar_slot(program, tasks[tidx], tidx, lock, mut running)?
+            std.Vec.push_linear(mut active, move slot)
+        }
+
+        if active.is_empty() {
+            break
+        }
+
+        let ready_pos: Option<u64> = poll_and_pick_exited_rust_tar(program, mut active, mut indeterminate)?
+        if ready_pos.is_none() {
+            wait_rust_tar_slice(watcher)?
+            check_rust_tar_interrupt(watcher)?
+            ready_pos = poll_and_pick_exited_rust_tar(program, mut active, mut indeterminate)?
+        }
+
+        while ready_pos is .Some(pos) {
+            let slot_opt: Option<ActiveRustTar> = try {
+                .Some(std.Vec.remove(mut active, pos)?)
+            } catch {
+                std.NotFound => .None,
+            }
+            if move slot_opt is .Some(slot) {
+                let ActiveRustTar { task_idx, pid: _, exited, log } = move slot
+                defer std.sys.Fs.close_quiet(move log)
+                let code: u8 = exited ?? 1u8
+                if code != 0u8 {
+                    let stderr = read_rust_tar_log(log)?
+                    fail StoreError.ExtractFailed {
+                        archive: tasks[task_idx].archive_name.clone(),
+                        detail: "tar exited $code: $stderr",
+                    }
+                }
+            }
+            check_rust_tar_interrupt(watcher)?
+            ready_pos = poll_and_pick_exited_rust_tar(program, mut active, mut indeterminate)?
+        }
+    }
+}
+
+priv fn run_live_rust_tar_batch(
+    tasks: Vec<RustTarTask>,
+    lock: std.os.Fd,
+    max_concurrency: u64,
+    mut running: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals } fails { StoreError } {
+    run_live_rust_tar_batch_with_program("tar", tasks, lock, max_concurrency, mut running)?
+}
+
+priv fn run_live_rust_tar_batch_with_program(
+    program: str,
+    tasks: Vec<RustTarTask>,
+    lock: std.os.Fd,
+    max_concurrency: u64,
+    mut running: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals } fails { StoreError } {
+    if tasks.is_empty() {
+        return
+    }
+    if !is_unix_target() || !std.sys.allows_native_spawn() {
+        fail StoreError.Core { detail: "native Rust extraction unavailable" }
+    }
+    if std.sys.Fs.native_fd(lock).is_none() {
+        fail StoreError.Core { detail: "Rust extraction requires native lock and log descriptors" }
+    }
+    let limit: u64 = clamp_rust_tar_concurrency(max_concurrency, tasks.len())
+    let watcher: Option<std.sys.SignalWatcher> = open_interrupt_watcher()?
+    let active: Vec<ActiveRustTar> = std.Vec.new_linear<ActiveRustTar>()
+    let was_running: bool = running
+    let indeterminate: bool = false
+
+    let res: Result<(), StoreError> = try {
+        run_rust_tar_multiplexer(
+            program,
+            tasks.view_of(),
+            lock,
+            limit,
+            mut active,
+            watcher,
+            mut running,
+            mut indeterminate,
+        )?
+    }
+    let all_reaped: bool = abort_and_reap_rust_tars(move active)
+    close_interrupt_watcher(move watcher)
+    if !all_reaped || indeterminate || was_running {
+        running = true
+    } else {
+        running = false
+    }
+    res?
 }

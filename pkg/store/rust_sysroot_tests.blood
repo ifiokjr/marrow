@@ -369,3 +369,812 @@ test "rust_sysroot_locked_extractor_unpacks_verified_inputs_and_reports_tar_erro
         assert !running
     }
 }
+
+priv layer FakeRustTarBatchRunner(fake_tar_path: str): CommandRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals } {
+    fn run_rust_tar_batch(
+        tasks: Vec<RustTarTask>,
+        lock: std.os.Fd,
+        max_concurrency: u64,
+        mut running: bool,
+    ) -> bool fails { StoreError } {
+        run_live_rust_tar_batch_with_program(fake_tar_path, tasks, lock, max_concurrency, mut running)?
+        true
+    }
+
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
+        let cmd: std.sys.Command = std.sys.command(program)
+        for i in 0u64..args.len() {
+            std.sys.arg(mut cmd, args[i])
+        }
+        if !cwd.is_empty() {
+            std.sys.in_dir(mut cmd, cwd)
+        }
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
+        }
+        RunnerOutput { exit_code: exit_to_u8(out.status), stdout: out.stdout, stderr: out.stderr }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "unused in test runner" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        std.sys.Process.pid()
+    }
+}
+
+priv layer SerialOnlyRustTarRunner(log_file: str): CommandRunner needs { std.sys.Fs } {
+    fn run_rust_tar(args: Vec<str>, _lock: std.os.Fd, _log: std.os.Fd, mut running: bool) -> u8 fails { StoreError } {
+        let member: str = if args.is_empty() { "" } else { args[args.len() - 1u64] }
+        dl_test_append_log(log_file, "serial:$member")
+        running = false
+        0u8
+    }
+
+    fn run_capture(program: str, _args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "unused in serial runner" }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "unused in serial runner" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+}
+
+priv layer AmbiguousWaitBatchRunner(fifo_path: str, pid_file: str): CommandRunner needs { std.sys.Fs, std.sys.ProcSys } {
+    fn run_rust_tar_batch(
+        tasks: Vec<RustTarTask>,
+        lock: std.os.Fd,
+        _max_concurrency: u64,
+        mut running: bool,
+    ) -> bool fails { StoreError } {
+        if tasks.is_empty() {
+            return true
+        }
+        let log = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tasks[0].log_path), .ReadWriteCreateNew, 384u32)?
+        } catch {
+            e => fail io_err(e),
+        }
+        defer std.sys.Fs.close_quiet(move log)
+        let args: Vec<str> = ["-xpf", fifo_path.clone()]
+        let pid: i32 = try {
+            spawn_rust_tar(args, lock, log)?
+        } catch {
+            std.os.Errno { code } => fail io_err(std.sys.io_of(code, "tar")),
+        }
+        running = true
+        try {
+            std.sys.write_text(pid_file, "$pid\n")?
+        } catch {
+            e => fail io_err(e),
+        }
+        fail io_err(std.sys.io_of(std.os.EINVAL, "tar"))
+    }
+
+    fn run_capture(program: str, _args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "unused in ambiguous runner" }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "unused in ambiguous runner" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+}
+
+priv fn pack_rust_test_archive(
+    store_root: str,
+    src_base: str,
+    member: str,
+    archive_tmp: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("tar")
+    std.sys.arg(mut cmd, "-cf")
+    std.sys.arg(mut cmd, archive_tmp)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, src_base)
+    std.sys.arg(mut cmd, member)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    assert exit_to_u8(out.status) == 0u8
+    let hash: str = marrow.core.sha256_bytes(std.sys.Fs.read(archive_tmp)?.view_of())
+    std.sys.Fs.rename(archive_tmp, blob_path(store_root, hash))?
+    hash
+}
+
+priv fn make_six_rust_test_archives(
+    store_root: str,
+    work_dir: str,
+    dist: marrow.registry.ResolvedRustDist,
+) -> marrow.registry.ResolvedRustDist needs { std.sys.Fs, std.sys.Process } fails { StoreError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(blobs_dir(store_root))?
+    let host: str = dist.host_triple
+    let updated = dist.clone()
+    let comps: Vec<marrow.registry.RustDistComponent> = Vec.with_capacity<marrow.registry.RustDistComponent>(dist.components.len())
+    for i in 0u64..dist.components.len() {
+        let comp = dist.components[i].clone()
+        let root_name: str = comp.archive_name[0..comp.archive_name.len() - ".tar.xz".len()].clone()
+        let payload: str = if comp.name == "rust-std" { "rust-std-$host" } else { comp.name.clone() }
+        let member: str = "$root_name/$payload"
+        let src_base: str = "$work_dir/src-$i"
+        let base: str = "$src_base/$member"
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.write_text("$base/manifest.in", "excluded-$i\n")?
+        match comp.name {
+            "rustc" => {
+                std.sys.Fs.make_dir_all("$base/bin")?
+                write_executable_file("$base/bin/rustc", "rustc-bin")?
+                write_executable_file("$base/bin/rustdoc", "rustdoc-bin")?
+                std.sys.Fs.make_dir_all("$base/lib/rustlib/$host/bin")?
+                write_executable_file("$base/lib/rustlib/$host/bin/rust-lld", "lld-bin")?
+                std.sys.Fs.make_dir_all("$base/share/doc/rust")?
+                std.sys.write_text("$base/share/doc/rust/COPYRIGHT", "rust-copyright")?
+                std.sys.Fs.make_dir_all("$base/share/man/man1")?
+                std.sys.write_text("$base/share/man/man1/rustc.1", "rustc-man")?
+            },
+            "cargo" => {
+                std.sys.Fs.make_dir_all("$base/bin")?
+                write_executable_file("$base/bin/cargo", "cargo-bin")?
+                std.sys.Fs.make_dir_all("$base/share/doc/cargo")?
+                std.sys.write_text("$base/share/doc/cargo/LICENSE", "cargo-license")?
+                std.sys.Fs.make_dir_all("$base/share/man/man1")?
+                std.sys.write_text("$base/share/man/man1/cargo.1", "cargo-man")?
+            },
+            "rust-std" => {
+                std.sys.Fs.make_dir_all("$base/lib/rustlib/$host/lib")?
+                std.sys.write_text("$base/lib/rustlib/$host/lib/libstd-fixture.rlib", "std-rlib")?
+            },
+            "rust-docs" => {
+                std.sys.Fs.make_dir_all("$base/share/doc/rust/html/book")?
+                std.sys.write_text("$base/share/doc/rust/html/index.html", "docs-index")?
+                std.sys.write_text("$base/share/doc/rust/html/book/ch01.html", "docs-ch01")?
+            },
+            "rustfmt-preview" => {
+                std.sys.Fs.make_dir_all("$base/bin")?
+                write_executable_file("$base/bin/rustfmt", "rustfmt-bin")?
+                write_executable_file("$base/bin/cargo-fmt", "cargo-fmt-bin")?
+                std.sys.Fs.make_dir_all("$base/share/doc/rustfmt")?
+                std.sys.write_text("$base/share/doc/rustfmt/README", "rustfmt-readme")?
+            },
+            "clippy-preview" => {
+                std.sys.Fs.make_dir_all("$base/bin")?
+                write_executable_file("$base/bin/clippy-driver", "clippy-driver-bin")?
+                write_executable_file("$base/bin/cargo-clippy", "cargo-clippy-bin")?
+                std.sys.Fs.make_dir_all("$base/share/doc/clippy")?
+                std.sys.write_text("$base/share/doc/clippy/README", "clippy-readme")?
+            },
+            _ => {},
+        }
+        let hash: str = pack_rust_test_archive(store_root, src_base, member, "$work_dir/archive-$i.tar")?
+        comp.xz_hash = hash
+        comps.push(move comp)
+    }
+    updated.components = move comps
+    updated
+}
+
+test "rust_sysroot_launch_order_prioritizes_heavy_components" {
+    let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+    let order = rust_tar_launch_order(dist.components.view_of())
+    assert order.len() == 6u64
+    assert dist.components[order[0]].name == "rustc"
+    assert dist.components[order[1]].name == "rust-docs"
+    assert dist.components[order[2]].name == "rust-std"
+    assert dist.components[order[3]].name == "cargo"
+    assert dist.components[order[4]].name == "rustfmt-preview"
+    assert dist.components[order[5]].name == "clippy-preview"
+
+    // Reverse input order still launches rustc, rust-docs, rust-std first and
+    // preserves relative order among remaining components.
+    let reversed: Vec<marrow.registry.RustDistComponent> = Vec.new<marrow.registry.RustDistComponent>()
+    let idx: u64 = dist.components.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        reversed.push(dist.components[idx].clone())
+    }
+    let rev_order = rust_tar_launch_order(reversed.view_of())
+    assert reversed[rev_order[0]].name == "rustc"
+    assert reversed[rev_order[1]].name == "rust-docs"
+    assert reversed[rev_order[2]].name == "rust-std"
+    assert reversed[rev_order[3]].name == "clippy-preview"
+    assert reversed[rev_order[4]].name == "rustfmt-preview"
+    assert reversed[rev_order[5]].name == "cargo"
+}
+
+test "rust_sysroot_parallel_live_extracts_all_six_archives_and_keeps_warm_path" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-par6-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("store")?
+        let work = tmp.join("work")?
+        let base_dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let dist = make_six_rust_test_archives(root, work, base_dist)?
+
+        let dest = prepare_rust_sysroot(root, dist, true)?
+        let host = dist.host_triple
+        assert rust_sysroot_ready(dest, rust_sysroot_key(dist), host)?
+        assert std.sys.Fs.read_text("$dest/bin/rustc")? == "rustc-bin"
+        assert std.sys.Fs.read_text("$dest/bin/cargo")? == "cargo-bin"
+        assert std.sys.Fs.read_text("$dest/bin/rustdoc")? == "rustdoc-bin"
+        assert std.sys.Fs.read_text("$dest/bin/rustfmt")? == "rustfmt-bin"
+        assert std.sys.Fs.read_text("$dest/bin/cargo-fmt")? == "cargo-fmt-bin"
+        assert std.sys.Fs.read_text("$dest/bin/cargo-clippy")? == "cargo-clippy-bin"
+        assert std.sys.Fs.read_text("$dest/bin/clippy-driver")? == "clippy-driver-bin"
+        assert std.sys.Fs.read_text("$dest/lib/rustlib/$host/bin/rust-lld")? == "lld-bin"
+        assert std.sys.Fs.read_text("$dest/lib/rustlib/$host/lib/libstd-fixture.rlib")? == "std-rlib"
+        assert std.sys.Fs.read_text("$dest/share/doc/rust/COPYRIGHT")? == "rust-copyright"
+        assert std.sys.Fs.read_text("$dest/share/doc/rust/html/index.html")? == "docs-index"
+        assert std.sys.Fs.read_text("$dest/share/doc/rust/html/book/ch01.html")? == "docs-ch01"
+        assert std.sys.Fs.read_text("$dest/share/man/man1/rustc.1")? == "rustc-man"
+        assert std.sys.Fs.read_text("$dest/share/man/man1/cargo.1")? == "cargo-man"
+        assert std.sys.Fs.read_text("$dest/share/doc/cargo/LICENSE")? == "cargo-license"
+        assert std.sys.Fs.read_text("$dest/share/doc/rustfmt/README")? == "rustfmt-readme"
+        assert std.sys.Fs.read_text("$dest/share/doc/clippy/README")? == "clippy-readme"
+        assert !std.sys.Fs.exists("$dest/manifest.in")?
+        assert !std.sys.Fs.exists("$dest/.inputs")?
+
+        let parent = "$root/rust-sysroots"
+        assert std.sys.Fs.list(parent)?.len() == 1u64
+        let lock = lock_rust_stages(parent, .ExclusiveNonBlocking)?
+        std.sys.Fs.close_quiet(move lock)
+
+        // Warm path succeeds untouched without source blobs.
+        std.sys.Fs.remove_tree("$root/blobs")?
+        assert prepare_rust_sysroot(root, dist, true)? == dest
+    }
+}
+
+test "rust_sysroot_parallel_overlaps_caps_four_prioritizes_and_inherits_lock" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-overlap-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("store")?
+        let work = tmp.join("work")?
+        let state = tmp.join("state")?
+        let active_dir = "$state/active"
+        let started_dir = "$state/started"
+        let peaks_dir = "$state/peaks"
+        let lock_dir = "$state/lock-fd"
+        let barrier_fifo = "$state/barrier.fifo"
+        std.sys.Fs.make_dir_all(active_dir)?
+        std.sys.Fs.make_dir_all(started_dir)?
+        std.sys.Fs.make_dir_all(peaks_dir)?
+        std.sys.Fs.make_dir_all(lock_dir)?
+        dl_test_make_fifo(barrier_fifo)?
+
+        let base_dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let dist = make_six_rust_test_archives(root, work, base_dist)?
+
+        let fake_tar = tmp.join("fake-tar-overlap.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="$state"
+member=""
+for arg in "$$@"; do member="$$arg"; done
+comp="$${member#*/}"
+case "$$comp" in
+  rust-std-*) comp="rust-std" ;;
+esac
+# Confirm every child inherited the flock fd on 3 or 4.
+if (: <&3) 2>/dev/null || (: <&4) 2>/dev/null; then
+  : > "$$STATE/lock-fd/$$comp"
+else
+  printf 'missing inherited lock fd in %s\n' "$$comp" >&2
+  exit 77
+fi
+: > "$$STATE/active/$$$$"
+: > "$$STATE/started/$$comp"
+count=$$(ls -1 "$$STATE/active" | wc -l | tr -d ' ')
+printf '%s\n' "$$count" > "$$STATE/peaks/$$$$"
+case "$$comp" in
+  rustc|rust-docs|rust-std|cargo)
+    exec 7<>"$$STATE/barrier.fifo"
+    w1=0
+    for c in rustc rust-docs rust-std cargo; do
+      [[ -e "$$STATE/started/$$c" ]] && w1=$$((w1 + 1))
+    done
+    if [[ "$$w1" -ge 4 ]] && mkdir "$$STATE/wave1-released" 2>/dev/null; then
+      ls -1 "$$STATE/started" | sort > "$$STATE/wave1-started.txt"
+      c2=$$(ls -1 "$$STATE/active" | wc -l | tr -d ' ')
+      printf '%s\n' "$$c2" > "$$STATE/peaks/wave1-peak"
+      printf 'go\ngo\ngo\ngo\n' >&7
+    fi
+    read -t 10 _ <&7 || exit 91
+    ;;
+esac
+tar "$$@"
+rm -f "$$STATE/active/$$$$"
+"""
+        write_executable_file(fake_tar, script)?
+
+        provide { FakeRustTarBatchRunner(fake_tar) } {
+            let dest = prepare_rust_sysroot(root, dist, true)?
+            assert rust_sysroot_ready(dest, rust_sysroot_key(dist), dist.host_triple)?
+
+            // Peak concurrency reached 4 and NEVER exceeded 4.
+            let peaks = std.sys.Fs.list(peaks_dir)?
+            let max_seen: u64 = 0u64
+            for i in 0u64..peaks.len() {
+                let v = dl_test_parse_u64(std.sys.Fs.read_text("$peaks_dir/${peaks[i].name}")?)
+                if v > max_seen {
+                    max_seen = v
+                }
+            }
+            assert max_seen == 4u64
+
+            // Wave 1 started rustc, rust-docs, rust-std, cargo before Wave 2.
+            let wave1 = std.sys.Fs.read_text("$state/wave1-started.txt")?
+            assert wave1 == "cargo\nrust-docs\nrust-std\nrustc\n"
+
+            // Every single component child observed its inherited lock descriptor.
+            assert std.sys.Fs.list(lock_dir)?.len() == 6u64
+            assert std.sys.Fs.list("$root/rust-sysroots")?.len() == 1u64
+        }
+    }
+}
+
+test "rust_sysroot_parallel_lock_inheritance_blocks_gc_until_all_children_exit" {
+    provide { std.sys.Host, std.sys.ProcSys, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-parlock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let parent = "$root/rust-sysroots"
+        std.sys.Fs.make_dir_all(parent)?
+        let scratch = test_rust_stage(parent, rust_stage_name(22, 99u64))?
+        let stage = "$scratch/sysroot"
+        let fifo1 = "$stage/.inputs/one.fifo"
+        let fifo2 = "$stage/.inputs/two.fifo"
+        dl_test_make_fifo(fifo1)?
+        dl_test_make_fifo(fifo2)?
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let args1 = rust_tar_args(dist.components[0], dist.host_triple, fifo1, stage)
+        let args2 = rust_tar_args(dist.components[1], dist.host_triple, fifo2, stage)
+
+        let (pid1, pid2) = {
+            let lock = lock_rust_stages(parent, .Shared)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let log1 = std.sys.Fs.open("$stage/.inputs/tar-1.log", .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move log1)
+            let log2 = std.sys.Fs.open("$stage/.inputs/tar-2.log", .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move log2)
+            let p1 = spawn_rust_tar(args1, lock, log1)?
+            let p2 = spawn_rust_tar(args2, lock, log2)?
+            (p1, p2)
+        }
+        // Parent closed lock; both children hold inherited locks so GC must wait.
+        assert test_rust_gc(root) == 0u64
+        assert std.sys.ProcSys.kill(pid1, 9) == 0
+        assert wait_rust_tar(pid1)? == 137u8
+        // Child 2 still holds the inherited flock -> GC must STILL refuse.
+        assert test_rust_gc(root) == 0u64
+        assert std.sys.ProcSys.kill(pid2, 9) == 0
+        assert wait_rust_tar(pid2)? == 137u8
+        // Only after every child exits can exclusive GC collect the stage.
+        assert test_rust_gc(root) == 1u64
+        assert !std.sys.Fs.exists(scratch)?
+    }
+}
+
+test "rust_sysroot_parallel_failure_reaps_in_flight_children_and_isolates_logs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-parfail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("store")?
+        let work = tmp.join("work")?
+        let state = tmp.join("state")?
+        let pids_dir = "$state/pids"
+        let launched_dir = "$state/launched"
+        let hold_fifo = "$state/hold.fifo"
+        let ready_fifo = "$state/ready.fifo"
+        std.sys.Fs.make_dir_all(pids_dir)?
+        std.sys.Fs.make_dir_all(launched_dir)?
+        dl_test_make_fifo(hold_fifo)?
+        dl_test_make_fifo(ready_fifo)?
+
+        let base_dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let dist = make_six_rust_test_archives(root, work, base_dist)?
+
+        let fake_tar = tmp.join("fake-tar-fail.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="$state"
+member=""
+for arg in "$$@"; do member="$$arg"; done
+comp="$${member#*/}"
+case "$$comp" in
+  rust-std-*) comp="rust-std" ;;
+esac
+: > "$$STATE/launched/$$comp"
+case "$$comp" in
+  cargo)
+    exec 8<>"$$STATE/ready.fifo"
+    read -t 10 _ <&8 || exit 92
+    printf 'isolated-cargo-failure\n' >&2
+    exit 42
+    ;;
+  rustc|rust-docs|rust-std)
+    exec 7<>"$$STATE/hold.fifo"
+    exec 8<>"$$STATE/ready.fifo"
+    printf 'noisy-sibling-stderr-%s\n' "$$comp" >&2
+    printf '%s\n' "$$$$" > "$$STATE/pids/$$comp"
+    if [[ -e "$$STATE/pids/rustc" && -e "$$STATE/pids/rust-docs" && -e "$$STATE/pids/rust-std" ]] && mkdir "$$STATE/ready-sent" 2>/dev/null; then
+      printf 'ready\n' >&8
+    fi
+    read -t 15 _ <&7 || true
+    ;;
+  *)
+    tar "$$@"
+    ;;
+esac
+"""
+        write_executable_file(fake_tar, script)?
+
+        provide { FakeRustTarBatchRunner(fake_tar) } {
+            let res: Result<str, StoreError> = try prepare_rust_sysroot(root, dist, true)
+            let .Err(StoreError.ExtractFailed { archive, detail }) = res else { assert false; return }
+            assert archive.contains("cargo")
+            assert detail.starts_with("tar exited 42:")
+            assert detail.contains("isolated-cargo-failure")
+            assert !detail.contains("noisy-sibling-stderr")
+
+            // Every in-flight Wave-1 sibling was killed and reaped.
+            for comp in ["rustc", "rust-docs", "rust-std"] {
+                let pval = dl_test_parse_u64(std.sys.Fs.read_text("$pids_dir/$comp")?)
+                assert pval > 0u64
+                assert dl_test_pid_is_dead(pval)
+            }
+            // Wave-2 components were never started after Wave-1 failure.
+            assert !std.sys.Fs.exists("$launched_dir/rustfmt-preview")?
+            assert !std.sys.Fs.exists("$launched_dir/clippy-preview")?
+
+            // Stage cleaned and nothing published; lock is immediately acquirable.
+            let parent = "$root/rust-sysroots"
+            assert std.sys.Fs.list(parent)?.is_empty()
+            let lock = lock_rust_stages(parent, .ExclusiveNonBlocking)?
+            std.sys.Fs.close_quiet(move lock)
+        }
+    }
+}
+
+test "rust_sysroot_parallel_interrupt_aborts_reaps_cleans_and_closes_watcher" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-parsig-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("store")?
+        let work = tmp.join("work")?
+        let state = tmp.join("state")?
+        let active_dir = "$state/active"
+        let pids_dir = "$state/pids"
+        let hold_fifo = "$state/hold.fifo"
+        std.sys.Fs.make_dir_all(active_dir)?
+        std.sys.Fs.make_dir_all(pids_dir)?
+        dl_test_make_fifo(hold_fifo)?
+
+        let base_dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let dist = make_six_rust_test_archives(root, work, base_dist)?
+
+        let fake_tar = tmp.join("fake-tar-sig.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="$state"
+member=""
+for arg in "$$@"; do member="$$arg"; done
+comp="$${member#*/}"
+case "$$comp" in
+  rust-std-*) comp="rust-std" ;;
+esac
+exec 7<>"$$STATE/hold.fifo"
+printf '%s\n' "$$$$" > "$$STATE/pids/$$comp"
+: > "$$STATE/active/$$comp"
+read -t 15 _ <&7 || true
+"""
+        write_executable_file(fake_tar, script)?
+
+        let injected_flag = "$state/injected-term"
+        provide {
+            std.sys.Signals.Test,
+            InjectSignalWhenActive(active_dir, injected_flag, 3u64, std.sys.Signal.Term),
+            FakeRustTarBatchRunner(fake_tar),
+        } {
+            let res: Result<str, StoreError> = try prepare_rust_sysroot(root, dist, true)
+            let .Err(err) = res else { assert false; return }
+            assert err.message().contains("SIGTERM")
+            assert std.sys.Signals.Test.open_count() == 0u64
+
+            let pid_entries = std.sys.Fs.list(pids_dir)?
+            assert pid_entries.len() >= 3u64
+            assert pid_entries.len() <= 4u64
+            for i in 0u64..pid_entries.len() {
+                let pval = dl_test_parse_u64(std.sys.Fs.read_text("$pids_dir/${pid_entries[i].name}")?)
+                assert pval > 0u64
+                assert dl_test_pid_is_dead(pval)
+            }
+            assert !std.sys.Fs.exists("$pids_dir/rustfmt-preview")?
+            assert !std.sys.Fs.exists("$pids_dir/clippy-preview")?
+
+            let parent = "$root/rust-sysroots"
+            assert std.sys.Fs.list(parent)?.is_empty()
+            let lock = lock_rust_stages(parent, .ExclusiveNonBlocking)?
+            std.sys.Fs.close_quiet(move lock)
+        }
+    }
+}
+
+test "rust_sysroot_merge_refuses_file_symlink_kind_and_reserved_collisions" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-merge-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+
+        // 1. Shared real directories merge disjoint subtrees deterministically.
+        let dst = "$base/dst"
+        let p0 = "$base/p0"
+        let p1 = "$base/p1"
+        std.sys.Fs.make_dir_all(dst)?
+        std.sys.Fs.make_dir_all("$p0/bin")?
+        std.sys.Fs.make_dir_all("$p0/share/doc/rust")?
+        std.sys.write_text("$p0/bin/rustc", "a")?
+        std.sys.write_text("$p0/share/doc/rust/COPYRIGHT", "c")?
+        std.sys.Fs.make_dir_all("$p1/bin")?
+        std.sys.Fs.make_dir_all("$p1/share/doc/rust/html")?
+        std.sys.write_text("$p1/bin/cargo", "b")?
+        std.sys.write_text("$p1/share/doc/rust/html/index.html", "h")?
+        merge_rust_component_dir(p0, dst, "rustc")?
+        merge_rust_component_dir(p1, dst, "rust-docs")?
+        assert std.sys.Fs.read_text("$dst/bin/rustc")? == "a"
+        assert std.sys.Fs.read_text("$dst/bin/cargo")? == "b"
+        assert std.sys.Fs.read_text("$dst/share/doc/rust/COPYRIGHT")? == "c"
+        assert std.sys.Fs.read_text("$dst/share/doc/rust/html/index.html")? == "h"
+
+        // 2. Regular file vs regular file collision is refused.
+        let p_file = "$base/p-file"
+        std.sys.Fs.make_dir_all("$p_file/bin")?
+        std.sys.write_text("$p_file/bin/cargo", "dup")?
+        let r_file: Result<(), StoreError> = try merge_rust_component_dir(p_file, dst, "dup")
+        assert r_file.is_err()
+        assert std.sys.Fs.read_text("$dst/bin/cargo")? == "b"
+
+        // 3. Symlink vs file, dangling symlink vs symlink, and symlink-to-dir vs real dir are refused.
+        let outside = "$base/outside-dir"
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/keep", "untouched")?
+
+        let p_sym_over_file = "$base/p-sym-file"
+        std.sys.Fs.make_dir_all("$p_sym_over_file/bin")?
+        std.sys.Fs.symlink("$outside/keep", "$p_sym_over_file/bin/cargo")?
+        assert (try merge_rust_component_dir(p_sym_over_file, dst, "sym-file")).is_err()
+
+        let p_dangling = "$base/p-dangling"
+        std.sys.Fs.make_dir_all("$p_dangling/bin")?
+        std.sys.Fs.symlink("$base/missing-target", "$p_dangling/bin/dangling")?
+        merge_rust_component_dir(p_dangling, dst, "dangling-first")?
+        let p_dangling2 = "$base/p-dangling2"
+        std.sys.Fs.make_dir_all("$p_dangling2/bin")?
+        std.sys.write_text("$p_dangling2/bin/dangling", "clash")?
+        assert (try merge_rust_component_dir(p_dangling2, dst, "dangling-second")).is_err()
+
+        let dst_link_dir = "$base/dst-link-dir"
+        std.sys.Fs.make_dir_all(dst_link_dir)?
+        std.sys.Fs.symlink(outside, "$dst_link_dir/bin")?
+        let p_real_dir = "$base/p-real-dir"
+        std.sys.Fs.make_dir_all("$p_real_dir/bin")?
+        std.sys.write_text("$p_real_dir/bin/escape", "nope")?
+        assert (try merge_rust_component_dir(p_real_dir, dst_link_dir, "escape-check")).is_err()
+        assert !std.sys.Fs.exists("$outside/escape")?
+        assert std.sys.Fs.read_text("$outside/keep")? == "untouched"
+
+        let p_sym_dir = "$base/p-sym-dir"
+        std.sys.Fs.make_dir_all(p_sym_dir)?
+        std.sys.Fs.symlink(outside, "$p_sym_dir/bin")?
+        assert (try merge_rust_component_dir(p_sym_dir, dst, "sym-over-dir")).is_err()
+
+        // 4. Directory vs regular file collision is refused.
+        let p_dir_over_file = "$base/p-dir-file"
+        std.sys.Fs.make_dir_all("$p_dir_over_file/bin/cargo")?
+        assert (try merge_rust_component_dir(p_dir_over_file, dst, "dir-over-file")).is_err()
+
+        let p_file_over_dir = "$base/p-file-dir"
+        std.sys.Fs.make_dir_all(p_file_over_dir)?
+        std.sys.write_text("$p_file_over_dir/bin", "not-a-dir")?
+        assert (try merge_rust_component_dir(p_file_over_dir, dst, "file-over-dir")).is_err()
+
+        // 5. Reserved top-level stage entries are refused.
+        for reserved in [".inputs", ".marrow-complete", ".marrow-stage"] {
+            let p_res = "$base/p-res-$reserved"
+            std.sys.Fs.make_dir_all(p_res)?
+            std.sys.write_text("$p_res/$reserved", "bad")?
+            assert (try merge_rust_component_dir(p_res, dst, "reserved")).is_err()
+        }
+
+        // 6. End-to-end real two-archive collision fails cleanly and cleans stage.
+        let store = "$base/store"
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let c0 = dist.components[0].clone()
+        let c1 = dist.components[1].clone()
+        let m0 = "rustc-nightly-${dist.host_triple}/rustc"
+        let m1 = "cargo-nightly-${dist.host_triple}/cargo"
+        std.sys.Fs.make_dir_all("$base/t0/$m0/bin")?
+        std.sys.write_text("$base/t0/$m0/bin/shared", "one")?
+        std.sys.Fs.make_dir_all("$base/t1/$m1/bin")?
+        std.sys.write_text("$base/t1/$m1/bin/shared", "two")?
+        c0.xz_hash = pack_rust_test_archive(store, "$base/t0", m0, "$base/a0.tar")?
+        c1.xz_hash = pack_rust_test_archive(store, "$base/t1", m1, "$base/a1.tar")?
+        dist.components = [move c0, move c1]
+        let res: Result<str, StoreError> = try prepare_rust_sysroot(store, dist, true)
+        let .Err(err) = res else { assert false; return }
+        assert err.message().contains("collides")
+        assert err.message().contains("bin/shared")
+        assert std.sys.Fs.list("$store/rust-sysroots")?.is_empty()
+        let lock = lock_rust_stages("$store/rust-sysroots", .ExclusiveNonBlocking)?
+        std.sys.Fs.close_quiet(move lock)
+    }
+}
+
+test "rust_sysroot_ambiguous_wait_skips_stage_cleanup_until_child_exits_and_gc_runs" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-ambig-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Direct multiplexer poll test: an ambiguous waitpid error marks
+        //    indeterminate=true while still killing and reaping other live slots.
+        let pdir = tmp.join("direct")?
+        std.sys.Fs.make_dir_all(pdir)?
+        let fifo_live = "$pdir/live.fifo"
+        dl_test_make_fifo(fifo_live)?
+        let direct_lock = lock_rust_stages(pdir, .Shared)?
+        defer std.sys.Fs.close_quiet(move direct_lock)
+        let live_pid: i32 = {
+            let log_live = std.sys.Fs.open("$pdir/live.log", .ReadWriteCreateNew)?
+            let log_bad_res: Result<std.os.Fd, std.sys.IoError> = try {
+                std.sys.Fs.open("$pdir/bad.log", .ReadWriteCreateNew)?
+            }
+            let log_bad: std.os.Fd = match move log_bad_res {
+                .Ok(fd) => move fd,
+                .Err(e) => {
+                    std.sys.Fs.close_quiet(move log_live)
+                    fail e
+                },
+            }
+            let live_args: Vec<str> = ["-xpf", fifo_live.clone()]
+            let pid_res: Result<i32, std.os.Errno> = try {
+                spawn_rust_tar(live_args, direct_lock, log_live)?
+            }
+            let spawned: i32 = match pid_res {
+                .Ok(p) => p,
+                .Err(e) => {
+                    std.sys.Fs.close_quiet(move log_live)
+                    std.sys.Fs.close_quiet(move log_bad)
+                    fail e
+                },
+            }
+            let active: Vec<ActiveRustTar> = std.Vec.new_linear<ActiveRustTar>()
+            std.Vec.push_linear(mut active, ActiveRustTar {
+                task_idx: 0u64,
+                pid: spawned,
+                exited: .None,
+                log: move log_live,
+            })
+            std.Vec.push_linear(mut active, ActiveRustTar {
+                task_idx: 1u64,
+                pid: 2147483647,
+                exited: .None,
+                log: move log_bad,
+            })
+            let indeterminate: bool = false
+            let poll_res: Result<Option<u64>, StoreError> = try {
+                poll_and_pick_exited_rust_tar("tar", mut active, mut indeterminate)?
+            }
+            let remaining: u64 = active.len()
+            let reaped_all: bool = abort_and_reap_rust_tars(move active)
+            assert poll_res.is_err()
+            assert indeterminate
+            assert remaining == 1u64
+            assert reaped_all
+            spawned
+        }
+        assert dl_test_pid_is_dead(live_pid.to_u64())
+
+        // 2. End-to-end prepare_rust_sysroot: when running remains true on an
+        //    ambiguous wait, scratch is preserved and GC waits until the child exits.
+        let store = tmp.join("store")?
+        let work = tmp.join("work")?
+        let fifo_orphan = tmp.join("orphan.fifo")?
+        let pid_file = tmp.join("orphan.pid")?
+        dl_test_make_fifo(fifo_orphan)?
+        let base_dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let dist = make_six_rust_test_archives(store, work, base_dist)?
+        provide { AmbiguousWaitBatchRunner(fifo_orphan, pid_file) } {
+            let res: Result<str, StoreError> = try prepare_rust_sysroot(store, dist, true)
+            assert res.is_err()
+        }
+        let parent = "$store/rust-sysroots"
+        assert std.sys.Fs.list(parent)?.len() == 1u64
+        assert test_rust_gc(store) == 0u64
+
+        let orphan_pid: i32 = dl_test_parse_u64(std.sys.Fs.read_text(pid_file)?).to_i32()
+        assert orphan_pid > 0
+        assert std.sys.ProcSys.kill(orphan_pid, 9) == 0
+        assert wait_rust_tar(orphan_pid)? == 137u8
+        assert test_rust_gc(store) == 1u64
+        assert std.sys.Fs.list(parent)?.is_empty()
+    }
+}
+
+test "rust_sysroot_non_live_runner_uses_sequential_fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-serial-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store = tmp.join("store")?
+        let work = tmp.join("work")?
+        let log_file = tmp.join("serial.log")?
+        let base_dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let dist = make_six_rust_test_archives(store, work, base_dist)?
+        let parent = "$store/rust-sysroots"
+        std.sys.Fs.make_dir_all(parent)?
+        let lock = lock_rust_stages(parent, .Shared)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let stage = "$parent/stage-serial"
+        let running = false
+        provide { SerialOnlyRustTarRunner(log_file) } {
+            extract_rust_components(store, stage, dist, lock, mut running)?
+        }
+        assert !running
+        assert !std.sys.Fs.exists("$stage/.inputs")?
+        let lines = std.sys.Fs.read_text(log_file)?.lines()
+        assert lines.len() == 6u64
+        assert lines[0].contains("/rustc")
+        assert lines[1].contains("/cargo")
+        assert lines[2].contains("/rust-std-")
+        assert lines[3].contains("/rust-docs")
+        assert lines[4].contains("/rustfmt-preview")
+        assert lines[5].contains("/clippy-preview")
+    }
+}
