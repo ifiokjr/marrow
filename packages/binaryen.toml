@@ -1,0 +1,25 @@
+name = "binaryen"
+version = "134.a"
+tag = "version_134.a"
+description = "Optimizer and compiler/toolchain library for WebAssembly"
+homepage = "https://github.com/WebAssembly/binaryen"
+license = "Apache-2.0"
+repo = "WebAssembly/binaryen"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["wasm-opt", "wasm-as", "wasm-dis", "wasm2js", "wasm-metadce", "wasm-merge", "wasm-split", "wasm-ctor-eval", "wasm-emscripten-finalize", "wasm-reduce", "wasm-shell", "wasm-embed"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "binaryen-{tag}-arm64-macos.tar.gz"
+darwin-x86_64 = "binaryen-{tag}-x86_64-macos.tar.gz"
+linux-x86_64 = "binaryen-{tag}-x86_64-linux.tar.gz"
+linux-arm64 = "binaryen-{tag}-aarch64-linux.tar.gz"
+
+[sha256]
+darwin-arm64 = "59b85a599916ea2956cf2cd83d7daf26911b3aa695c2102bb1daf39b818d732c"
+darwin-x86_64 = "d79456af91d338282f04bce729445c84da569442b91fb1f0eab2c94175ed99ac"
+linux-x86_64 = "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+linux-arm64 = "9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df"
