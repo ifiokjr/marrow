@@ -1,0 +1,581 @@
+namespace marrow.store
+
+priv fn args_contain(args: Vec<str>, target: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn args_contain_substring(args: Vec<str>, needle: str) -> bool {
+    let lower_needle: str = std.text.ascii_lower_str(needle)
+    for i in 0u64..args.len() {
+        if std.text.ascii_lower_str(args[i]).contains(lower_needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn args_pair(args: Vec<str>, flag: str, value: str) -> bool {
+    if args.len() < 2u64 {
+        return false
+    }
+    for i in 0u64..(args.len() - 1u64) {
+        if args[i] == flag && args[i + 1u64] == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn args_has_auth_header(args: Vec<str>, expected_tok: str) -> bool {
+    args_pair(args, "-H", "Authorization: Bearer $expected_tok")
+}
+
+priv fn args_url_after_double_dash(args: Vec<str>) -> Option<str> {
+    if args.len() < 2u64 {
+        return .None
+    }
+    let last: u64 = args.len() - 1u64
+    if args[last - 1u64] == "--" {
+        return .Some(args[last].clone())
+    }
+    .None
+}
+
+priv fn serialize_args(args: Vec<str>) -> str {
+    let escaped: Vec<str> = Vec.new<str>()
+    for i in 0u64..args.len() {
+        escaped.push(args[i].replace("\n", "\\n"))
+    }
+    std.text.join(escaped, "\n")
+}
+
+// Records every curl invocation's arguments into MemFs at /trace/call-<n>
+layer RecordingCurlRunner(body: str): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        if program != "curl" {
+            return RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected program: $program" }
+        }
+        try {
+            std.sys.Fs.make_dir_all("/trace")?
+            std.sys.Fs.make_dir_all("/tmp")?
+            let idx: u64 = 0u64
+            while std.sys.Fs.exists("/trace/call-$idx")? {
+                idx += 1u64
+            }
+            std.sys.write_text("/trace/call-$idx", serialize_args(args))?
+            for i in 0u64..args.len() {
+                if args[i] == "-o" && i + 1u64 < args.len() {
+                    std.sys.write_text(args[i + 1u64], body)?
+                }
+            }
+        } catch {
+            e => fail io_err(e),
+        }
+        let has_write_out: bool = args_contain(args, "-w")
+        if has_write_out {
+            let sentinel: str = curl_meta_sentinel()
+            let is_download: bool = args_contain(args, "-o")
+            let out_body: str = if is_download { "" } else { body.clone() }
+            return RunnerOutput { exit_code: 0u8, stdout: "$out_body${sentinel}200\n", stderr: "" }
+        }
+        RunnerOutput { exit_code: 0u8, stdout: body.clone(), stderr: "" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        101u32
+    }
+}
+
+// Fails immediately if curl is ever invoked (used to verify pre-flight rejections)
+layer FailIfInvokedRunner: CommandRunner {
+    fn run_capture(program: str, _args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "command should not have been invoked",
+        }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        99u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        102u32
+    }
+}
+
+// Scripted redirect mock: records every call to /trace/call-<n> and redirects based on URL
+layer RedirectScriptRunner(hop1_redirect: str, hop2_redirect: str, final_body: str, fail_final_stderr: str): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        if program != "curl" {
+            return RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected program: $program" }
+        }
+        let call_idx: u64 = 0u64
+        try {
+            std.sys.Fs.make_dir_all("/trace")?
+            std.sys.Fs.make_dir_all("/tmp")?
+            while std.sys.Fs.exists("/trace/call-$call_idx")? {
+                call_idx += 1u64
+            }
+            std.sys.write_text("/trace/call-$call_idx", serialize_args(args))?
+        } catch {
+            e => fail io_err(e),
+        }
+
+        let sentinel: str = curl_meta_sentinel()
+        if call_idx == 0u64 && !hop1_redirect.is_empty() {
+            return RunnerOutput { exit_code: 0u8, stdout: "redirecting${sentinel}302\n$hop1_redirect", stderr: "" }
+        }
+        if call_idx == 1u64 && !hop2_redirect.is_empty() {
+            return RunnerOutput { exit_code: 0u8, stdout: "redirecting${sentinel}301\n$hop2_redirect", stderr: "" }
+        }
+        if !fail_final_stderr.is_empty() {
+            return RunnerOutput { exit_code: 22u8, stdout: "", stderr: fail_final_stderr.clone() }
+        }
+        for i in 0u64..args.len() {
+            if args[i] == "-o" && i + 1u64 < args.len() {
+                try {
+                    std.sys.write_text(args[i + 1u64], final_body)?
+                } catch {
+                    e => fail io_err(e),
+                }
+            }
+        }
+        if args_contain(args, "-w") {
+            let out_body: str = if args_contain(args, "-o") { "" } else { final_body.clone() }
+            return RunnerOutput { exit_code: 0u8, stdout: "$out_body${sentinel}200\n", stderr: "" }
+        }
+        RunnerOutput { exit_code: 0u8, stdout: final_body.clone(), stderr: "" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        103u32
+    }
+}
+
+// Always returns a 302 redirect back to github.com to verify redirect loop cap
+layer InfiniteGithubRedirectRunner: CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        if program != "curl" {
+            return RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected program" }
+        }
+        try {
+            std.sys.Fs.make_dir_all("/trace")?
+            let idx: u64 = 0u64
+            while std.sys.Fs.exists("/trace/call-$idx")? {
+                idx += 1u64
+            }
+            std.sys.write_text("/trace/call-$idx", serialize_args(args))?
+        } catch {
+            e => fail io_err(e),
+        }
+        let sentinel: str = curl_meta_sentinel()
+        RunnerOutput {
+            exit_code: 0u8,
+            stdout: "${sentinel}302\nhttps://github.com/owner/repo/releases/download/v1/loop",
+            stderr: "",
+        }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        104u32
+    }
+}
+
+priv fn read_trace_args(idx: u64) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let raw: str = try {
+        std.sys.Fs.read_text("/trace/call-$idx")?
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "invalid utf-8 at $at" },
+    }
+    raw.lines()
+}
+
+test "first_party_github_origins_receive_auth_for_fetch_text_and_download_file" {
+    let dummy_tok: str = "dummy-gh-token-0001"
+    let allowed_urls: [str; 5] = [
+        "https://github.com/owner/private-repo/releases/download/v1.0.0/tool.tar.gz",
+        "https://github.com:443/owner/private-repo/releases/download/v1.0.0/SHA256SUMS",
+        "HTTPS://GitHub.COM/owner/private-repo/releases/download/v1.0.0/tool.tar.gz",
+        "https://api.github.com/repos/owner/private-repo/releases/assets/42",
+        "https://api.github.com:443/repos/owner/private-repo/releases/assets/42",
+    ]
+
+    for i in 0u64..allowed_urls.len {
+        let u: str = allowed_urls[i]
+        provide { std.sys.MemFs, RecordingCurlRunner("first-party-payload") } {
+            let txt: str = fetch_text(u, .Some(dummy_tok.clone()))?
+            assert txt == "first-party-payload"
+            let fetch_args: Vec<str> = read_trace_args(0u64)?
+            assert fetch_args[0] == "-q"
+            assert args_contain(fetch_args, "-fsS")
+            assert !args_contain(fetch_args, "-fsSL")
+            assert !args_contain(fetch_args, "-L")
+            assert !args_contain(fetch_args, "--location-trusted")
+            assert !args_contain(fetch_args, "-v")
+            assert args_contain(fetch_args, "--globoff")
+            assert args_pair(fetch_args, "--proto", "=https")
+            assert args_has_auth_header(fetch_args, dummy_tok)
+            assert args_url_after_double_dash(fetch_args) == .Some(u.clone())
+
+            download_file(u, "/tmp/out.bin", .Some(dummy_tok.clone()))?
+            assert std.sys.Fs.read_text("/tmp/out.bin")? == "first-party-payload"
+            let dl_args: Vec<str> = read_trace_args(1u64)?
+            assert dl_args[0] == "-q"
+            assert args_contain(dl_args, "-fsS")
+            assert !args_contain(dl_args, "-fsSL")
+            assert !args_contain(dl_args, "--location-trusted")
+            assert args_contain(dl_args, "--globoff")
+            assert args_pair(dl_args, "--proto", "=https")
+            assert args_has_auth_header(dl_args, dummy_tok)
+            assert args_pair(dl_args, "-o", "/tmp/out.bin")
+            assert args_url_after_double_dash(dl_args) == .Some(u.clone())
+        }
+    }
+
+    // Empty / whitespace-only / None token never attaches Authorization header
+    let empty_tokens: [Option<str>; 3] = [.None, .Some(""), .Some("   ")]
+    for i in 0u64..empty_tokens.len {
+        provide { std.sys.MemFs, RecordingCurlRunner("public-payload") } {
+            let u: str = "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-macos-arm64"
+            let _ = fetch_text(u, empty_tokens[i].clone())?
+            download_file(u, "/tmp/jq", empty_tokens[i].clone())?
+            let a0: Vec<str> = read_trace_args(0u64)?
+            let a1: Vec<str> = read_trace_args(1u64)?
+            assert !args_contain_substring(a0, "authorization")
+            assert !args_contain_substring(a1, "authorization")
+        }
+    }
+}
+
+test "non_github_origins_mirrors_and_ambiguous_hosts_never_receive_credentials" {
+    let dummy_tok: str = "dummy-gh-token-0002"
+    let non_github_urls: [str; 20] = [
+        "https://mirror.example.org/ripgrep/14.1.1/ripgrep.tar.gz",
+        "https://mirror.example.org/https://github.com/owner/repo/releases/download/v1/a",
+        "https://mirror.example.org/asset?upstream=https://github.com/owner/repo",
+        "https://cdn.example.net/@scope/pkg-1.0.0.tgz",
+        "https://objects.githubusercontent.com/github-production-release-asset/123",
+        "https://release-assets.githubusercontent.com/github-production-release-asset/123",
+        "https://raw.githubusercontent.com/owner/repo/main/SHA256SUMS",
+        "https://user.github.io/releases/tool.tar.gz",
+        "https://github.com.evil.example/owner/repo/releases/download/v1/a",
+        "https://evil-github.com/owner/repo/releases/download/v1/a",
+        "https://evilgithub.com/owner/repo/releases/download/v1/a",
+        "https://sub.github.com/owner/repo/releases/download/v1/a",
+        "https://sub.api.github.com/repos/owner/repo/releases/assets/1",
+        "https://github.com:8443/owner/repo/releases/download/v1/a",
+        "https://github.com:80/owner/repo/releases/download/v1/a",
+        "https://140.82.121.4/owner/repo/releases/download/v1/a",
+        "https://[::1]/owner/repo/releases/download/v1/a",
+        "https://github.com?@evil.example",
+        "https://github.com#@evil.example",
+        "https://github.com/#@evil.example",
+    ]
+
+    for i in 0u64..non_github_urls.len {
+        let u: str = non_github_urls[i]
+        provide { std.sys.MemFs, RecordingCurlRunner("mirror-payload") } {
+            let txt: str = fetch_text(u, .Some(dummy_tok.clone()))?
+            assert txt == "mirror-payload"
+            let fetch_args: Vec<str> = read_trace_args(0u64)?
+            assert fetch_args[0] == "-q"
+            assert !args_contain_substring(fetch_args, "authorization")
+            assert !args_contain_substring(fetch_args, dummy_tok)
+            assert !args_contain_substring(fetch_args, "bearer")
+            assert !args_contain(fetch_args, "--location-trusted")
+            assert args_contain(fetch_args, "--globoff")
+            assert args_pair(fetch_args, "--proto", "=https")
+            assert args_pair(fetch_args, "--proto-redir", "=https")
+            assert args_url_after_double_dash(fetch_args) == .Some(u.clone())
+
+            download_file(u, "/tmp/mirror.bin", .Some(dummy_tok.clone()))?
+            let dl_args: Vec<str> = read_trace_args(1u64)?
+            assert dl_args[0] == "-q"
+            assert !args_contain_substring(dl_args, "authorization")
+            assert !args_contain_substring(dl_args, dummy_tok)
+            assert !args_contain_substring(dl_args, "bearer")
+            assert !args_contain(dl_args, "--location-trusted")
+            assert args_contain(dl_args, "--globoff")
+            assert args_pair(dl_args, "--proto", "=https")
+            assert args_pair(dl_args, "--proto-redir", "=https")
+            assert args_url_after_double_dash(dl_args) == .Some(u.clone())
+        }
+    }
+}
+
+test "unsafe_protocols_ambiguous_authorities_and_option_injection_rejected_without_running_curl" {
+    let dummy_tok: str = "dummy-gh-token-0003"
+    let bad_urls: [str; 33] = [
+        "",
+        "http://github.com/owner/repo/releases/download/v1/a",
+        "http://mirror.example.org/a",
+        "file:///etc/passwd",
+        "ftp://github.com/a",
+        "ftps://github.com/a",
+        "gopher://127.0.0.1/a",
+        "dict://127.0.0.1/a",
+        "javascript:alert(1)",
+        "data:text/plain,hello",
+        "//github.com/owner/repo/releases/download/v1/a",
+        "github.com/owner/repo/releases/download/v1/a",
+        "--config=/etc/passwd",
+        "-K",
+        "-o",
+        " https://github.com/owner/repo/releases/download/v1/a",
+        "https://github.com/owner/repo/releases/download/v1/a ",
+        "https://github.com/owner/repo\r\nX-Injected:1",
+        "https://github.com/owner/repo\nfoo",
+        "https://github.com@evil.example/a",
+        "https://github.com:443@evil.example/a",
+        "https://user:dummy-pass@github.com/a",
+        "https://@github.com/a",
+        "https://github.com%40evil.example/a",
+        "https://github%2ecom/a",
+        "https://github.com\\@evil.example/a",
+        "https://evil.example\\@github.com/a",
+        "https://github.com./owner/repo/releases/download/v1/a",
+        "https://github.com:0443/owner/repo/releases/download/v1/a",
+        "https://github.com:/owner/repo/releases/download/v1/a",
+        "https://github.com:443:443/a",
+        "https:///github.com/a",
+        "https://ɡithub.com/owner/repo/releases/download/v1/a",
+    ]
+
+    provide { FailIfInvokedRunner } {
+        for i in 0u64..bad_urls.len {
+            let u: str = bad_urls[i]
+            let r_fetch: Result<str, StoreError> = try fetch_text(u, .Some(dummy_tok.clone()))
+            assert r_fetch.is_err()
+            if r_fetch is .Err(e) {
+                assert !(e is StoreError.CommandFailed { .. })
+            }
+
+            let r_dl: Result<(), StoreError> = try download_file(u, "/tmp/out.bin", .Some(dummy_tok.clone()))
+            assert r_dl.is_err()
+            if r_dl is .Err(e) {
+                assert !(e is StoreError.CommandFailed { .. })
+            }
+        }
+
+        // Destination path option/control-char injection rejected before curl runs
+        let bad_dests: [str; 4] = ["", "-", "-o", "/tmp/bad\npath"]
+        for i in 0u64..bad_dests.len {
+            let r_dl: Result<(), StoreError> = try download_file(
+                "https://github.com/owner/repo/releases/download/v1/a",
+                bad_dests[i],
+                .Some(dummy_tok.clone()),
+            )
+            assert r_dl.is_err()
+            if r_dl is .Err(e) {
+                assert !(e is StoreError.CommandFailed { .. })
+            }
+        }
+
+        // Malformed bearer tokens (CRLF/space injection) rejected without running curl or leaking token
+        let bad_tokens: [str; 2] = [
+            "dummy-secret-crlf\r\nX-Injected: yes",
+            "dummy-secret with spaces",
+        ]
+        for i in 0u64..bad_tokens.len {
+            let r_fetch: Result<str, StoreError> = try fetch_text(
+                "https://github.com/owner/repo/releases/download/v1/a",
+                .Some(bad_tokens[i].clone()),
+            )
+            assert r_fetch.is_err()
+            if r_fetch is .Err(e) {
+                let msg: str = e.message()
+                assert !msg.contains("dummy-secret")
+                assert !msg.contains("X-Injected")
+                assert !(e is StoreError.CommandFailed { .. })
+            }
+        }
+    }
+}
+
+test "authenticated_redirects_strip_credentials_off_github_and_keep_for_first_party_github" {
+    let dummy_tok: str = "dummy-gh-token-0004"
+    let gh_url: str = "https://github.com/owner/private-repo/releases/download/v1.0.0/tool.tar.gz"
+    let signed_cdn: str = "https://objects.githubusercontent.com/github-production-release-asset/999?jwt=dummy-jwt-secret&sig=dummy-sig"
+
+    // 1. Standard GitHub release redirect: github.com -> objects.githubusercontent.com (download_file)
+    provide { std.sys.MemFs, RedirectScriptRunner(signed_cdn, "", "binary-bytes", "") } {
+        download_file(gh_url, "/tmp/tool.tar.gz", .Some(dummy_tok.clone()))?
+        assert std.sys.Fs.read_text("/tmp/tool.tar.gz")? == "binary-bytes"
+
+        let hop0: Vec<str> = read_trace_args(0u64)?
+        assert args_has_auth_header(hop0, dummy_tok)
+        assert !args_contain(hop0, "-L")
+        assert !args_contain(hop0, "--location-trusted")
+        assert args_url_after_double_dash(hop0) == .Some(gh_url.clone())
+
+        let hop1: Vec<str> = read_trace_args(1u64)?
+        assert !args_contain_substring(hop1, "authorization")
+        assert !args_contain_substring(hop1, dummy_tok)
+        assert !args_contain(hop1, "--location-trusted")
+        assert args_pair(hop1, "--proto", "=https")
+        assert args_pair(hop1, "--proto-redir", "=https")
+        assert args_pair(hop1, "--max-redirs", "9")
+        assert args_url_after_double_dash(hop1) == .Some(signed_cdn.clone())
+        assert !std.sys.Fs.exists("/trace/call-2")?
+    }
+
+    // 2. Same redirect behavior for fetch_text (e.g. checksum asset on private release)
+    provide { std.sys.MemFs, RedirectScriptRunner(signed_cdn, "", "sha256sum-body\n", "") } {
+        let body: str = fetch_text(gh_url, .Some(dummy_tok.clone()))?
+        assert body == "sha256sum-body\n"
+
+        let hop0: Vec<str> = read_trace_args(0u64)?
+        assert args_has_auth_header(hop0, dummy_tok)
+        let hop1: Vec<str> = read_trace_args(1u64)?
+        assert !args_contain_substring(hop1, "authorization")
+        assert !args_contain_substring(hop1, dummy_tok)
+        assert args_url_after_double_dash(hop1) == .Some(signed_cdn.clone())
+    }
+
+    // 3. Multi-hop: github.com (renamed repo) -> github.com -> release-assets.githubusercontent.com
+    let renamed_gh: str = "https://github.com/new-owner/private-repo/releases/download/v1.0.0/tool.tar.gz"
+    let third_party: str = "https://release-assets.githubusercontent.com/asset-123"
+    provide { std.sys.MemFs, RedirectScriptRunner(renamed_gh, third_party, "renamed-ok", "") } {
+        let body: str = fetch_text(gh_url, .Some(dummy_tok.clone()))?
+        assert body == "renamed-ok"
+
+        let hop0: Vec<str> = read_trace_args(0u64)?
+        assert args_has_auth_header(hop0, dummy_tok)
+        let hop1: Vec<str> = read_trace_args(1u64)?
+        assert args_has_auth_header(hop1, dummy_tok)
+        assert args_url_after_double_dash(hop1) == .Some(renamed_gh.clone())
+        let hop2: Vec<str> = read_trace_args(2u64)?
+        assert !args_contain_substring(hop2, "authorization")
+        assert !args_contain_substring(hop2, dummy_tok)
+        assert args_pair(hop2, "--max-redirs", "8")
+        assert args_url_after_double_dash(hop2) == .Some(third_party.clone())
+    }
+
+    // 4. Redirect to non-default port on github.com or unrelated third-party host MUST drop credentials
+    let off_origin_redirects: [str; 2] = [
+        "https://github.com:8443/owner/repo/releases/download/v1/alt-port",
+        "https://mirror-evil.example.org/steal",
+    ]
+    for i in 0u64..off_origin_redirects.len {
+        let target: str = off_origin_redirects[i]
+        provide { std.sys.MemFs, RedirectScriptRunner(target, "", "off-origin-ok", "") } {
+            let body: str = fetch_text(gh_url, .Some(dummy_tok.clone()))?
+            assert body == "off-origin-ok"
+            let hop1: Vec<str> = read_trace_args(1u64)?
+            assert !args_contain_substring(hop1, "authorization")
+            assert !args_contain_substring(hop1, dummy_tok)
+            assert args_url_after_double_dash(hop1) == .Some(target.clone())
+        }
+    }
+
+    // 5. Spoofed curl meta sentinel inside a 200 response body must not trigger a fake redirect
+    let spoofed_body: str = "real-data\n__MARROW_CURL_META__302\nhttps://evil.example/spoof"
+    provide { std.sys.MemFs, RecordingCurlRunner(spoofed_body) } {
+        let body: str = fetch_text(gh_url, .Some(dummy_tok.clone()))?
+        assert body == spoofed_body
+        assert !std.sys.Fs.exists("/trace/call-1")?
+    }
+
+    // 6. Unsafe redirect targets from github.com MUST be rejected before a second curl runs
+    let unsafe_redirects: [str; 5] = [
+        "http://github.com/owner/repo/releases/download/v1/downgrade",
+        "file:///etc/passwd",
+        "ftp://evil.example/a",
+        "https://github.com@evil.example/a",
+        "https://github.com\\@evil.example/a",
+    ]
+    for i in 0u64..unsafe_redirects.len {
+        provide { std.sys.MemFs, RedirectScriptRunner(unsafe_redirects[i], "", "nope", "") } {
+            let res: Result<str, StoreError> = try fetch_text(gh_url, .Some(dummy_tok.clone()))
+            assert res.is_err()
+            assert std.sys.Fs.exists("/trace/call-0")?
+            assert !std.sys.Fs.exists("/trace/call-1")?
+        }
+    }
+
+    // 7. Redirect loop on github.com is capped cleanly
+    provide { std.sys.MemFs, InfiniteGithubRedirectRunner } {
+        let res: Result<str, StoreError> = try fetch_text(gh_url, .Some(dummy_tok.clone()))
+        assert res.is_err()
+        if res is .Err(e) {
+            assert e.message().contains("exceeded maximum redirects")
+            assert !e.message().contains(dummy_tok)
+        }
+        assert std.sys.Fs.exists("/trace/call-10")?
+        assert !std.sys.Fs.exists("/trace/call-11")?
+    }
+}
+
+test "error_messages_redact_credentials_headers_userinfo_and_signed_queries" {
+    let dummy_tok: str = "dummy-secret-tok-9999"
+    let gh_url: str = "https://github.com/owner/private-repo/releases/download/v1/tool.tar.gz"
+    let signed_cdn: str = "https://objects.githubusercontent.com/asset?jwt=dummy-jwt-9999&X-Amz-Signature=dummy-amz-9999"
+
+    // 1. Curl failure after redirect must redact signed query string, bearer token, and Authorization header
+    let leaky_stderr: str = "curl: (22) failed on https://objects.githubusercontent.com/asset?jwt=dummy-jwt-9999\n> Authorization: Bearer dummy-secret-tok-9999\nBearer another-dummy-bearer-8888"
+    provide { std.sys.MemFs, RedirectScriptRunner(signed_cdn, "", "", leaky_stderr) } {
+        let res: Result<(), StoreError> = try download_file(gh_url, "/tmp/tool.bin", .Some(dummy_tok.clone()))
+        assert res.is_err()
+        if res is .Err(e) {
+            let msg: str = e.message()
+            assert msg.contains("[REDACTED]")
+            assert !msg.contains("dummy-secret-tok-9999")
+            assert !msg.contains("dummy-jwt-9999")
+            assert !msg.contains("dummy-amz-9999")
+            assert !msg.contains("another-dummy-bearer-8888")
+        }
+    }
+
+    // 2. Rejected URL containing embedded userinfo must redact user:pass in StoreError.DownloadFailed.url
+    provide { FailIfInvokedRunner } {
+        let res: Result<str, StoreError> = try fetch_text(
+            "https://dummy-user:dummy-pass-9999@github.com/owner/repo?token=dummy-query-9999",
+            .Some(dummy_tok.clone()),
+        )
+        assert res.is_err()
+        if res is .Err(e) {
+            let msg: str = e.message()
+            assert msg.contains("[REDACTED]")
+            assert !msg.contains("dummy-user")
+            assert !msg.contains("dummy-pass-9999")
+            assert !msg.contains("dummy-query-9999")
+            assert !msg.contains("dummy-secret-tok-9999")
+        }
+    }
+}

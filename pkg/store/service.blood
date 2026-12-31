@@ -111,42 +111,637 @@ priv fn exit_to_u8(status: std.sys.Exit) -> u8 {
 }
 
 pub fn download_file(url: str, dest_path: str, github_token: Option<str>) needs { CommandRunner } fails { StoreError } {
-    let args: Vec<str> = Vec.new<str>()
-    args.push("-fsSL")
-    args.push("--retry")
-    args.push("2")
-    args.push("--connect-timeout")
-    args.push("15")
-    if github_token is .Some(tok) {
-        if !tok.is_empty() {
-            args.push("-H")
-            args.push("Authorization: Bearer $tok")
-        }
-    }
-    args.push("-o")
-    args.push(dest_path.clone())
-    args.push(url.clone())
-    let out: RunnerOutput = CommandRunner.run_capture("curl", args, "")?
-    if out.exit_code != 0u8 {
-        fail StoreError.DownloadFailed { url: url.clone(), detail: out.stderr.trim() }
-    }
+    let _ = execute_http_request(url, .Some(dest_path.clone()), github_token)?
 }
 
 pub fn fetch_text(url: str, github_token: Option<str>) -> str needs { CommandRunner } fails { StoreError } {
+    execute_http_request(url, .None, github_token)?
+}
+
+priv struct ParsedHttpsUrl {
+    pub host: str,
+    pub port: Option<u64>,
+    pub has_path_slash: bool,
+    pub has_fragment: bool,
+}
+
+priv struct CurlMeta {
+    pub body: str,
+    pub status_code: Option<u64>,
+    pub redirect_url: str,
+}
+
+priv fn max_http_redirects() -> u64 {
+    10u64
+}
+
+priv fn curl_meta_sentinel() -> str {
+    "\n__MARROW_CURL_META__"
+}
+
+priv fn execute_http_request(
+    url: str,
+    dest_path: Option<str>,
+    github_token: Option<str>,
+) -> str needs { CommandRunner } fails { StoreError } {
+    if dest_path is .Some(dp) {
+        validate_dest_path(dp, url, github_token)?
+    }
+
+    let parsed: ParsedHttpsUrl = parse_https_url(url, github_token)?
+    let auth_token: Option<str> = if is_github_auth_origin(parsed) {
+        validate_github_token(github_token, url)?
+    } else {
+        .None
+    }
+
+    if auth_token is .None {
+        return run_curl_unauthenticated(url, dest_path, max_http_redirects(), github_token)?
+    }
+
+    let tok: str = match auth_token {
+        .Some(t) => t,
+        .None => "",
+    }
+    let current_url: str = url.clone()
+    let redirects_used: u64 = 0u64
+    let limit: u64 = max_http_redirects()
+
+    loop {
+        let out: RunnerOutput = run_curl_authenticated_hop(current_url, dest_path, tok)?
+        let meta: CurlMeta = split_curl_meta(out.stdout)
+        if meta.status_code is .None {
+            return meta.body
+        }
+        let code: u64 = match meta.status_code {
+            .Some(c) => c,
+            .None => 200u64,
+        }
+        if code == 301u64 || code == 302u64 || code == 303u64 || code == 307u64 || code == 308u64 {
+            if meta.redirect_url.is_empty() {
+                fail StoreError.DownloadFailed {
+                    url: sanitize_url_for_log(current_url, .Some(tok.clone())),
+                    detail: "redirect response ($code) missing Location target",
+                }
+            }
+            if redirects_used >= limit {
+                fail StoreError.DownloadFailed {
+                    url: sanitize_url_for_log(current_url, .Some(tok.clone())),
+                    detail: "exceeded maximum redirects ($limit)",
+                }
+            }
+            redirects_used += 1u64
+            let next_url: str = meta.redirect_url.clone()
+            let next_parsed: ParsedHttpsUrl = parse_https_url(next_url, .Some(tok.clone()))?
+            if is_github_auth_origin(next_parsed) {
+                current_url = move next_url
+                continue
+            }
+            // Permanently drop GitHub credentials once redirected off a first-party GitHub origin.
+            return run_curl_unauthenticated(next_url, dest_path, limit - redirects_used, .Some(tok.clone()))?
+        }
+        if code >= 300u64 && code < 400u64 {
+            fail StoreError.DownloadFailed {
+                url: sanitize_url_for_log(current_url, .Some(tok.clone())),
+                detail: "unexpected HTTP redirect status $code",
+            }
+        }
+        return meta.body
+    }
+}
+
+priv fn run_curl_unauthenticated(
+    url: str,
+    dest_path: Option<str>,
+    max_redirs: u64,
+    secret_to_redact: Option<str>,
+) -> str needs { CommandRunner } fails { StoreError } {
     let args: Vec<str> = Vec.new<str>()
+    args.push("-q")
     args.push("-fsSL")
+    args.push("--globoff")
+    args.push("--proto")
+    args.push("=https")
+    args.push("--proto-redir")
+    args.push("=https")
+    args.push("--max-redirs")
+    args.push("$max_redirs")
+    if dest_path is .Some(_) {
+        args.push("--retry")
+        args.push("2")
+    }
     args.push("--connect-timeout")
     args.push("15")
-    if github_token is .Some(tok) {
-        if !tok.is_empty() {
-            args.push("-H")
-            args.push("Authorization: Bearer $tok")
-        }
+    if dest_path is .Some(dp) {
+        args.push("-o")
+        args.push(dp.clone())
     }
+    args.push("--")
     args.push(url.clone())
     let out: RunnerOutput = CommandRunner.run_capture("curl", args, "")?
     if out.exit_code != 0u8 {
-        fail StoreError.DownloadFailed { url: url.clone(), detail: out.stderr.trim() }
+        fail StoreError.DownloadFailed {
+            url: sanitize_url_for_log(url, secret_to_redact),
+            detail: sanitize_error_detail(out.stderr.trim(), secret_to_redact),
+        }
     }
     out.stdout
+}
+
+priv fn run_curl_authenticated_hop(
+    url: str,
+    dest_path: Option<str>,
+    tok: str,
+) -> RunnerOutput needs { CommandRunner } fails { StoreError } {
+    let sentinel: str = curl_meta_sentinel()
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-q")
+    args.push("-fsS")
+    args.push("--globoff")
+    args.push("--proto")
+    args.push("=https")
+    if dest_path is .Some(_) {
+        args.push("--retry")
+        args.push("2")
+    }
+    args.push("--connect-timeout")
+    args.push("15")
+    args.push("-H")
+    args.push("Authorization: Bearer $tok")
+    args.push("-w")
+    args.push("$sentinel%{http_code}\n%{redirect_url}")
+    if dest_path is .Some(dp) {
+        args.push("-o")
+        args.push(dp.clone())
+    }
+    args.push("--")
+    args.push(url.clone())
+    let out: RunnerOutput = CommandRunner.run_capture("curl", args, "")?
+    if out.exit_code != 0u8 {
+        fail StoreError.DownloadFailed {
+            url: sanitize_url_for_log(url, .Some(tok.clone())),
+            detail: sanitize_error_detail(out.stderr.trim(), .Some(tok.clone())),
+        }
+    }
+    out
+}
+
+priv fn validate_dest_path(dest_path: str, url: str, secret: Option<str>) fails { StoreError } {
+    if dest_path.is_empty() || dest_path.starts_with("-") {
+        fail StoreError.DownloadFailed {
+            url: sanitize_url_for_log(url, secret),
+            detail: "invalid destination path",
+        }
+    }
+    for i in 0u64..dest_path.len() {
+        let b: u8 = dest_path.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail StoreError.DownloadFailed {
+                url: sanitize_url_for_log(url, secret),
+                detail: "invalid destination path",
+            }
+        }
+    }
+}
+
+priv fn validate_github_token(raw_opt: Option<str>, url: str) -> Option<str> fails { StoreError } {
+    if raw_opt is .None {
+        return .None
+    }
+    let raw: str = match raw_opt {
+        .Some(v) => v,
+        .None => "",
+    }
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail StoreError.DownloadFailed {
+                url: sanitize_url_for_log(url, raw_opt),
+                detail: "invalid GitHub credential format",
+            }
+        }
+    }
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < 33u8 || b > 126u8 {
+            fail StoreError.DownloadFailed {
+                url: sanitize_url_for_log(url, raw_opt),
+                detail: "invalid GitHub credential format",
+            }
+        }
+    }
+    .Some(trimmed)
+}
+
+priv fn parse_https_url(url: str, secret: Option<str>) -> ParsedHttpsUrl fails { StoreError } {
+    let safe_url: str = sanitize_url_for_log(url, secret)
+    if url.is_empty() {
+        fail StoreError.DownloadFailed { url: safe_url, detail: "URL must not be empty" }
+    }
+    if url.starts_with("-") {
+        fail StoreError.DownloadFailed { url: safe_url, detail: "URL must not start with '-'" }
+    }
+    for i in 0u64..url.len() {
+        let b: u8 = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail StoreError.DownloadFailed { url: safe_url, detail: "URL must not contain whitespace or control characters" }
+        }
+        if b == '\\' {
+            fail StoreError.DownloadFailed { url: safe_url, detail: "URL must not contain backslashes" }
+        }
+    }
+    if url.len() < 9u64 || !std.text.eq_ignore_ascii_case(url[0..8], "https://") {
+        fail StoreError.DownloadFailed { url: safe_url, detail: "unsupported or unsafe URL protocol (only https:// is allowed)" }
+    }
+
+    let auth_end: u64 = url.len()
+    for i in 8u64..url.len() {
+        let b: u8 = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority: str = url[8..auth_end].clone()
+    let rest: str = url[auth_end..url.len()].clone()
+    if authority.is_empty() {
+        fail StoreError.DownloadFailed { url: safe_url, detail: "URL is missing a host" }
+    }
+
+    for i in 0u64..authority.len() {
+        let b: u8 = authority.byte(i)
+        if b == '@' {
+            fail StoreError.DownloadFailed { url: safe_url, detail: "URL authority must not contain userinfo ('@')" }
+        }
+        if b == '%' {
+            fail StoreError.DownloadFailed { url: safe_url, detail: "URL authority must not contain percent-encoding" }
+        }
+        if b >= 128u8 {
+            fail StoreError.DownloadFailed { url: safe_url, detail: "URL authority must be ASCII" }
+        }
+    }
+
+    let host: str = ""
+    let port: Option<u64> = .None
+
+    if authority.starts_with("[") {
+        let close_opt: Option<u64> = find_byte_from(authority, ']', 1u64)
+        if close_opt is .None {
+            fail StoreError.DownloadFailed { url: safe_url, detail: "invalid IPv6 host in URL" }
+        }
+        let close_idx: u64 = match close_opt {
+            .Some(idx) => idx,
+            .None => 0u64,
+        }
+        if close_idx <= 1u64 {
+            fail StoreError.DownloadFailed { url: safe_url, detail: "empty IPv6 host in URL" }
+        }
+        for i in 1u64..close_idx {
+            let b: u8 = authority.byte(i)
+            let ok: bool = is_ascii_hex(b) || b == ':' || b == '.'
+            if !ok {
+                fail StoreError.DownloadFailed { url: safe_url, detail: "invalid IPv6 host in URL" }
+            }
+        }
+        host = std.text.ascii_lower_str(authority[0..(close_idx + 1u64)].clone())
+        let after: u64 = close_idx + 1u64
+        if after < authority.len() {
+            if authority.byte(after) != ':' {
+                fail StoreError.DownloadFailed { url: safe_url, detail: "invalid authority after IPv6 host" }
+            }
+            let port_str: str = authority[(after + 1u64)..authority.len()].clone()
+            port = .Some(parse_canonical_port(port_str, safe_url)?)
+        }
+    } else {
+        let host_raw: str = authority.clone()
+        if find_byte_from(authority, ':', 0u64) is .Some(colon_idx) {
+            host_raw = authority[0..colon_idx].clone()
+            let port_str: str = authority[(colon_idx + 1u64)..authority.len()].clone()
+            port = .Some(parse_canonical_port(port_str, safe_url)?)
+        }
+        validate_ascii_hostname(host_raw, safe_url)?
+        host = std.text.ascii_lower_str(host_raw)
+    }
+
+    ParsedHttpsUrl {
+        host,
+        port,
+        has_path_slash: rest.starts_with("/"),
+        has_fragment: rest.contains("#"),
+    }
+}
+
+priv fn validate_ascii_hostname(host: str, safe_url: str) fails { StoreError } {
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        fail StoreError.DownloadFailed { url: safe_url.clone(), detail: "invalid or ambiguous host in URL" }
+    }
+    let label_len: u64 = 0u64
+    let prev: u8 = 0u8
+    for i in 0u64..host.len() {
+        let b: u8 = host.byte(i)
+        if b == '.' {
+            if label_len == 0u64 || prev == '-' {
+                fail StoreError.DownloadFailed { url: safe_url.clone(), detail: "invalid host label in URL" }
+            }
+            label_len = 0u64
+            prev = b
+            continue
+        }
+        let is_alnum: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !is_alnum && b != '-' {
+            fail StoreError.DownloadFailed { url: safe_url.clone(), detail: "invalid character in URL host" }
+        }
+        if label_len == 0u64 && b == '-' {
+            fail StoreError.DownloadFailed { url: safe_url.clone(), detail: "invalid host label in URL" }
+        }
+        label_len += 1u64
+        prev = b
+    }
+    if label_len == 0u64 || prev == '-' {
+        fail StoreError.DownloadFailed { url: safe_url.clone(), detail: "invalid host label in URL" }
+    }
+}
+
+priv fn parse_canonical_port(port_str: str, safe_url: str) -> u64 fails { StoreError } {
+    if port_str.is_empty() || port_str.len() > 5u64 || port_str.byte(0u64) == '0' {
+        fail StoreError.DownloadFailed { url: safe_url.clone(), detail: "invalid or ambiguous port in URL" }
+    }
+    let value: u64 = 0u64
+    for i in 0u64..port_str.len() {
+        let b: u8 = port_str.byte(i)
+        if b < '0' || b > '9' {
+            fail StoreError.DownloadFailed { url: safe_url.clone(), detail: "invalid port in URL" }
+        }
+        let digit: u64 = (b - '0').to_u64()
+        value = value * 10u64 + digit
+    }
+    if value == 0u64 || value > 65535u64 {
+        fail StoreError.DownloadFailed { url: safe_url.clone(), detail: "port out of range in URL" }
+    }
+    value
+}
+
+priv fn is_github_auth_origin(parsed: ParsedHttpsUrl) -> bool {
+    let allowed_host: bool = parsed.host == "github.com" || parsed.host == "api.github.com"
+    if !allowed_host {
+        return false
+    }
+    let allowed_port: bool = match parsed.port {
+        .None => true,
+        .Some(p) => p == 443u64,
+    }
+    allowed_port && parsed.has_path_slash && !parsed.has_fragment
+}
+
+priv fn split_curl_meta(stdout: str) -> CurlMeta {
+    let sentinel: str = curl_meta_sentinel()
+    let pos_opt: Option<u64> = try {
+        .Some(std.text.rfind(stdout, sentinel)?)
+    } catch {
+        NotFound => .None,
+    }
+    if pos_opt is .None {
+        return CurlMeta { body: stdout.clone(), status_code: .None, redirect_url: "" }
+    }
+    let pos: u64 = match pos_opt {
+        .Some(p) => p,
+        .None => 0u64,
+    }
+    let meta_start: u64 = pos + sentinel.len()
+    let meta: str = stdout[meta_start..stdout.len()].clone()
+    let nl_opt: Option<u64> = find_byte_from(meta, '\n', 0u64)
+    if nl_opt is .None {
+        return CurlMeta { body: stdout.clone(), status_code: .None, redirect_url: "" }
+    }
+    let nl: u64 = match nl_opt {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    let code_str: str = meta[0..nl].trim()
+    let code_opt: Option<u64> = parse_http_status_code(code_str)
+    if code_opt is .None {
+        return CurlMeta { body: stdout.clone(), status_code: .None, redirect_url: "" }
+    }
+    let redir_raw: str = meta[(nl + 1u64)..meta.len()].clone()
+    let redir: str = redir_raw.trim()
+    CurlMeta {
+        body: stdout[0..pos].clone(),
+        status_code: code_opt,
+        redirect_url: redir,
+    }
+}
+
+priv fn parse_http_status_code(s: str) -> Option<u64> {
+    if s.len() != 3u64 {
+        return .None
+    }
+    let value: u64 = 0u64
+    for i in 0u64..3u64 {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10u64 + (b - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn sanitize_url_for_log(url: str, secret: Option<str>) -> str {
+    let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(url.len())
+    for i in 0u64..url.len() {
+        let b: u8 = url.byte(i)
+        if b < 32u8 || b == 127u8 {
+            clean.push_byte(' ')
+        } else {
+            clean.push_byte(b)
+        }
+    }
+    let s: str = clean.to_str() ?? ""
+
+    // Redact query/fragment first so signed query strings (jwt/sig/token) never leak.
+    let q_opt: Option<u64> = find_byte_from(s, '?', 0u64)
+    let h_opt: Option<u64> = find_byte_from(s, '#', 0u64)
+    match min_opt_u64(q_opt, h_opt) {
+        .Some(cut_idx) => {
+            if s.byte(cut_idx) == '?' {
+                s = "${s[0..cut_idx]}?[REDACTED]"
+            } else {
+                s = s[0..cut_idx].clone()
+            }
+        },
+        .None => {},
+    }
+
+    // Redact userinfo in authority if "://" and "@" appear before path/query/fragment.
+    if find_substr_from(s, "://", 0u64) is .Some(scheme_sep) {
+        let auth_start: u64 = scheme_sep + 3u64
+        let auth_end: u64 = s.len()
+        for i in auth_start..s.len() {
+            let b: u8 = s.byte(i)
+            if b == '/' || b == '?' || b == '#' || b == '\\' {
+                auth_end = i
+                break
+            }
+        }
+        let last_at: Option<u64> = .None
+        for i in auth_start..auth_end {
+            if s.byte(i) == '@' {
+                last_at = .Some(i)
+            }
+        }
+        if last_at is .Some(at_idx) {
+            s = "${s[0..auth_start]}[REDACTED]${s[at_idx..s.len()]}"
+        }
+    }
+
+    redact_secret_value(s, secret)
+}
+
+priv fn sanitize_error_detail(detail: str, secret: Option<str>) -> str {
+    let s: str = redact_secret_value(detail, secret)
+    s = redact_auth_headers_in_text(s)
+    s = redact_bearer_tokens_in_text(s)
+    sanitize_urls_in_text(s, secret)
+}
+
+priv fn redact_secret_value(text: str, secret: Option<str>) -> str {
+    if secret is .None {
+        return text.clone()
+    }
+    let raw: str = match secret {
+        .Some(v) => v,
+        .None => "",
+    }
+    let out: str = text.clone()
+    if !raw.is_empty() {
+        out = out.replace(raw, "[REDACTED]")
+    }
+    let trimmed: str = raw.trim()
+    if !trimmed.is_empty() {
+        out = out.replace(trimmed, "[REDACTED]")
+    }
+    out
+}
+
+priv fn redact_auth_headers_in_text(text: str) -> str {
+    let lines: Vec<str> = text.lines()
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let cleaned: Vec<str> = Vec.new<str>()
+    for i in 0u64..lines.len() {
+        let line: str = lines[i]
+        let lower: str = std.text.ascii_lower_str(line)
+        if find_substr_from(lower, "authorization:", 0u64) is .Some(idx) {
+            cleaned.push("${line[0..idx]}Authorization: [REDACTED]")
+        } else {
+            cleaned.push(line.clone())
+        }
+    }
+    std.text.join(cleaned, "\n")
+}
+
+priv fn redact_bearer_tokens_in_text(text: str) -> str {
+    let lower: str = std.text.ascii_lower_str(text)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0u64
+    let n: u64 = text.len()
+    while pos < n {
+        if find_substr_from(lower, "bearer ", pos) is .Some(hit) {
+            out.push_str(text[pos..(hit + 7u64)])
+            out.push_str("[REDACTED]")
+            let skip: u64 = hit + 7u64
+            while skip < n {
+                let b: u8 = text.byte(skip)
+                if b <= 32u8 || b == '"' || b == '\'' || b == ',' || b == ';' || b == ')' || b == '>' {
+                    break
+                }
+                skip += 1u64
+            }
+            pos = skip
+        } else {
+            out.push_str(text[pos..n])
+            break
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn sanitize_urls_in_text(text: str, secret: Option<str>) -> str {
+    let lower: str = std.text.ascii_lower_str(text)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0u64
+    let n: u64 = text.len()
+    while pos < n {
+        let https_pos: Option<u64> = find_substr_from(lower, "https://", pos)
+        let http_pos: Option<u64> = find_substr_from(lower, "http://", pos)
+        let next_pos: Option<u64> = min_opt_u64(https_pos, http_pos)
+        if next_pos is .Some(start) {
+            out.push_str(text[pos..start])
+            let end: u64 = start
+            while end < n {
+                let b: u8 = text.byte(end)
+                if b <= 32u8 || b == '"' || b == '\'' || b == ')' || b == '>' || b == ',' {
+                    break
+                }
+                end += 1u64
+            }
+            let raw_url: str = text[start..end].clone()
+            out.push_str(sanitize_url_for_log(raw_url, secret))
+            pos = end
+        } else {
+            out.push_str(text[pos..n])
+            break
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .None => b,
+        .Some(av) => match b {
+            .None => .Some(av),
+            .Some(bv) => if av <= bv { .Some(av) } else { .Some(bv) },
+        },
+    }
+}
+
+priv fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    for i in start..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_substr_from(haystack: str, needle: str, start: u64) -> Option<u64> {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 || start + nlen > hlen {
+        return .None
+    }
+    let last_start: u64 = hlen - nlen
+    for i in start..(last_start + 1u64) {
+        let matched: bool = for j in 0u64..nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
