@@ -1,0 +1,155 @@
+name: Prebuilt cargo-run-bin Proof
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/prebuilt-cargo-run-bin.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    name: Proof (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: macos-15
+            target: darwin-arm64
+    steps:
+      - name: Build, normalize, and verify cargo-run-bin
+        shell: bash
+        env:
+          CRATE_NAME: cargo-run-bin
+          CRATE_VERSION: "1.7.5"
+          CRATE_URL: https://static.crates.io/crates/cargo-run-bin/cargo-run-bin-1.7.5.crate
+          CRATE_SHA256: 1ba4ea665f68a2042470ec6e27a36755783ebd3367b90bec2fb100f9d5012fd8
+          CARGO_LOCK_SHA256: 98bfb22827e022f2255d3745ddd9ca3bf0579637da3f3eb20b02e1a9aa4c81f8
+          LICENSE_FILE: LICENSE
+          BIN_NAME: cargo-bin
+          RUST_TOOLCHAIN: "1.90.0"
+          TARGET: ${{ matrix.target }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          workdir="" uname_s="$(uname -s)" uname_r="$(uname -r)" uname_m="$(uname -m)"
+          crate_sha="" lock_sha="" license_sha="" rustc_ver="" cargo_ver="" rust_host=""
+          bin_sha="" archive_name="" archive_sha="" file_out="" version_out="" corruption_rejected="no"
+
+          finish() {
+            rc=$?
+            {
+              echo "### Prebuilt \`${CRATE_NAME} ${CRATE_VERSION}\` Proof (${TARGET})"
+              echo "CI-only proof; no claim of full reproducibility or license review."
+              echo "- Platform: \`${RUNNER_OS}\` / \`${RUNNER_ARCH:-unknown}\` (\`${uname_s} ${uname_r} ${uname_m}\`)"
+              echo "- Source SHA-256: \`${crate_sha:-not-run}\` (pin: \`${CRATE_SHA256}\`)"
+              echo "- Cargo.lock SHA-256: \`${lock_sha:-not-run}\` (pin: \`${CARGO_LOCK_SHA256}\`)"
+              echo "- License: \`${LICENSE_FILE}\` SHA-256 \`${license_sha:-not-run}\`"
+              echo "- Rust: \`${RUST_TOOLCHAIN}\` (\`${rustc_ver:-not-run}\`, \`${cargo_ver:-not-run}\`, host \`${rust_host:-not-run}\`)"
+              echo "- Binary SHA-256: \`${bin_sha:-not-run}\` (\`${file_out:-not-run}\`)"
+              echo "- Archive: \`${archive_name:-not-built}\` SHA-256 \`${archive_sha:-not-run}\`"
+              echo "- Version / corruption rejected: \`${version_out:-not-run}\` / \`${corruption_rejected}\`"
+              echo "- Workflow: \`${EVENT_NAME}\` \`${WORKFLOW_REF}\` \`${WORKFLOW_SHA}\`${PR_HEAD_SHA:+ (PR head \`${PR_HEAD_SHA}\`)}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            [[ -n "${workdir}" && -d "${workdir}" ]] && rm -rf "${workdir}"
+            exit "${rc}"
+          }
+          trap finish EXIT
+
+          case "${TARGET}" in
+            linux-x86_64) expected_os="Linux" expected_s="Linux" expected_m="x86_64" expected_host="x86_64-unknown-linux-gnu" ;;
+            darwin-arm64) expected_os="macOS" expected_s="Darwin" expected_m="arm64" expected_host="aarch64-apple-darwin" ;;
+            *) echo "::error::Unsupported target: ${TARGET}"; exit 1 ;;
+          esac
+          [[ "${RUNNER_OS}" == "${expected_os}" && "${uname_s}" == "${expected_s}" && "${uname_m}" == "${expected_m}" ]] || {
+            echo "::error::Platform mismatch: os=${RUNNER_OS} uname=${uname_s} ${uname_m}"; exit 1; }
+
+          workdir="$(mktemp -d "${RUNNER_TEMP}/prebuilt-cargo-run-bin.XXXXXX")"
+          mkdir -p "${workdir}"/{download,src,stage,out,extract,corrupt,cargo-home}
+          export CARGO_HOME="${workdir}/cargo-home" RUSTUP_TOOLCHAIN="${RUST_TOOLCHAIN}"
+
+          crate="${workdir}/download/${CRATE_NAME}-${CRATE_VERSION}.crate"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --max-time 120 -o "${crate}" "${CRATE_URL}"
+          crate_sha="$(shasum -a 256 "${crate}" | awk '{print $1}')"
+          [[ "${crate_sha}" == "${CRATE_SHA256}" ]] || { echo "::error::Crate SHA-256 mismatch: ${crate_sha}"; exit 1; }
+
+          tar -xzf "${crate}" -C "${workdir}/src"
+          src="${workdir}/src/${CRATE_NAME}-${CRATE_VERSION}"
+          [[ -f "${src}/Cargo.lock" && ! -L "${src}/Cargo.lock" ]] || { echo "::error::Missing regular Cargo.lock"; exit 1; }
+          lock_sha="$(shasum -a 256 "${src}/Cargo.lock" | awk '{print $1}')"
+          [[ "${lock_sha}" == "${CARGO_LOCK_SHA256}" ]] || { echo "::error::Cargo.lock SHA-256 mismatch: ${lock_sha}"; exit 1; }
+          [[ -f "${src}/${LICENSE_FILE}" && ! -L "${src}/${LICENSE_FILE}" && -s "${src}/${LICENSE_FILE}" ]] || {
+            echo "::error::Missing non-empty regular ${LICENSE_FILE}"; exit 1; }
+          license_sha="$(shasum -a 256 "${src}/${LICENSE_FILE}" | awk '{print $1}')"
+
+          command -v rustup >/dev/null 2>&1 || { echo "::error::Preinstalled rustup not found"; exit 1; }
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --no-self-update
+          rustc_ver="$(rustc --version)"; cargo_ver="$(cargo --version)"
+          rust_host="$(rustc -vV | awk '/^host:/ {print $2}')"
+          [[ "${rustc_ver}" == "rustc ${RUST_TOOLCHAIN} "* && "${cargo_ver}" == "cargo ${RUST_TOOLCHAIN} "* && "${rust_host}" == "${expected_host}" ]] || {
+            echo "::error::Toolchain mismatch: ${rustc_ver} / ${cargo_ver} / ${rust_host}"; exit 1; }
+
+          (cd "${src}" && cargo fetch --locked && cargo build --frozen --release --bin "${BIN_NAME}")
+          bin="${src}/target/release/${BIN_NAME}"
+          [[ -f "${bin}" && ! -L "${bin}" && -x "${bin}" ]] || { echo "::error::Missing executable ${BIN_NAME}"; exit 1; }
+          bin_sha="$(shasum -a 256 "${bin}" | awk '{print $1}')"
+
+          stage="${workdir}/stage" out="${workdir}/out" extract="${workdir}/extract" corrupt="${workdir}/corrupt"
+          cp "${src}/${LICENSE_FILE}" "${stage}/${LICENSE_FILE}"
+          cp "${bin}" "${stage}/${BIN_NAME}"
+          chmod 0644 "${stage}/${LICENSE_FILE}"; chmod 0755 "${stage}/${BIN_NAME}"
+          TZ=UTC touch -t 197001010000.00 "${stage}/${LICENSE_FILE}" "${stage}/${BIN_NAME}"
+
+          archive_name="${CRATE_NAME}-${CRATE_VERSION}-${TARGET}.tar.gz"
+          checksum_name="${archive_name}.sha256"
+          archive="${out}/${archive_name}"
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            LC_ALL=C TZ=UTC tar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+          elif command -v gtar >/dev/null 2>&1; then
+            LC_ALL=C TZ=UTC gtar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+          else
+            LC_ALL=C TZ=UTC COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs --no-acls --no-fflags --no-mac-metadata --uid=0 --gid=0 --uname='' --gname='' --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+          fi
+
+          archive_sha="$(shasum -a 256 "${archive}" | awk '{print $1}')"
+          printf '%s  %s\n' "${archive_sha}" "${archive_name}" > "${out}/${checksum_name}"
+          (cd "${out}" && shasum -a 256 -c "${checksum_name}")
+          [[ "$(tar -tzf "${archive}" | tr '\n' ' ' | sed 's/ $//')" == "${LICENSE_FILE} ${BIN_NAME}" ]] || { echo "::error::Unexpected archive entries"; exit 1; }
+          TZ=UTC tar -tvzf "${archive}"
+
+          tar -xzf "${archive}" -C "${extract}"
+          [[ "$(find "${extract}" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" == "${LICENSE_FILE} ${BIN_NAME}" ]] || {
+            echo "::error::Unexpected extracted entries"; exit 1; }
+          cmp -s "${src}/${LICENSE_FILE}" "${extract}/${LICENSE_FILE}"
+          [[ "$(shasum -a 256 "${extract}/${BIN_NAME}" | awk '{print $1}')" == "${bin_sha}" ]] || { echo "::error::Extracted binary hash mismatch"; exit 1; }
+          file_out="$(file "${extract}/${BIN_NAME}")"
+          case "${TARGET}" in
+            linux-x86_64) [[ "${file_out}" == *"ELF 64-bit"* && "${file_out}" == *"x86-64"* ]] || { echo "::error::Bad arch: ${file_out}"; exit 1; } ;;
+            darwin-arm64) [[ "${file_out}" == *"Mach-O 64-bit"* && "${file_out}" == *"arm64"* ]] || { echo "::error::Bad arch: ${file_out}"; exit 1; } ;;
+          esac
+          version_out="$("${extract}/${BIN_NAME}" --version)"
+          [[ "${version_out}" == "${CRATE_NAME} ${CRATE_VERSION}" ]] || { echo "::error::Unexpected version: ${version_out}"; exit 1; }
+
+          cp "${archive}" "${corrupt}/${archive_name}"
+          cp "${out}/${checksum_name}" "${corrupt}/${checksum_name}"
+          printf '\0' >> "${corrupt}/${archive_name}"
+          if (cd "${corrupt}" && shasum -a 256 -c "${checksum_name}") >/dev/null 2>&1; then
+            echo "::error::Intentional corruption was not rejected"; exit 1
+          fi
+          corruption_rejected="yes"
+          echo "Verified ${archive_name}: ${version_out} (${file_out}), corruption rejected"
