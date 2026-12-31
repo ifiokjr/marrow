@@ -122,7 +122,7 @@ dev = "pnpm run dev"
 | --- | --- |
 | `marrow init [--template rust\|deno\|pnpm\|minimal]` | Scaffold a starter `marrow.toml` |
 | `marrow lock [--offline]` | Resolve pinned versions and SHA-256 digests into `marrow.lock` |
-| `marrow sync [--from-source]` | Download, verify, extract, and materialize the isolated env |
+| `marrow sync [--offline] [--from-source]` | Download, verify, extract, and materialize the isolated env (`--offline` reconstructs strictly from verified local cache without network or source builds) |
 | `marrow deps [npm\|pnpm\|deno]` | Run frozen, script-disabled dependency install using the synced pinned manager |
 | `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json] [--synced-only]` | Emit activation or restore script (`--synced-only` restricts to synced local snapshots) |
 | `marrow hook <zsh\|bash\|fish\|nu>` | Print shell hook for automatic `cd` activation |
