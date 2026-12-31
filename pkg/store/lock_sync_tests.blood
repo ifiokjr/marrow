@@ -46,6 +46,10 @@ layer SourceAndDownloadRunner(payload: str, allowed_cmd: str, built_bin_name: st
         0u8
     }
 
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
     fn self_path() -> str {
         "/bin/marrow"
     }
@@ -779,6 +783,10 @@ layer ChecksumOnlyCurlRunner(
         0u8
     }
 
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
     fn self_path() -> str {
         "/bin/marrow"
     }
@@ -1280,6 +1288,10 @@ layer RecordingOfflineRunner(log_file: str, tar_bin_name: str, tar_bin_body: str
             code: 99u8,
             stderr: "forbidden inherit command in offline test: $program $joined",
         }
+    }
+
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
     }
 
     fn self_path() -> str {

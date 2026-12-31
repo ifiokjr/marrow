@@ -80,6 +80,8 @@ pub struct Manifest {
     pub registries: RegistriesConfig,
     pub packages: Vec<PackageSpec>,
     pub ecosystems: Vec<EcosystemConfig>,
+    /// Present only for an explicit, enabled [ecosystems.rust] toolchain.
+    pub rust_toolchain: Option<str> = .None,
     pub env: Vec<EnvVar>,
     pub scripts: Vec<ScriptSpec>,
     pub hooks: Vec<HookSpec>,
@@ -190,11 +192,26 @@ pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
     }
 
     let ecosystems: Vec<EcosystemConfig> = Vec.new<EcosystemConfig>()
+    let rust_toolchain: Option<str> = .None
     for i in 0u64..doc.sections.len() {
         let sname: str = doc.sections[i].name.clone()
+        if sname == "ecosystems.rust.toolchain" || sname.starts_with("ecosystems.rust.toolchain.") {
+            fail CoreError.InvalidManifest { message: "ecosystems.rust.toolchain must be the string 'rust-toolchain.toml'" }
+        }
         if sname.starts_with("ecosystems.") {
             let eco_name: str = sname[11..sname.len()].clone()
             let enabled: bool = entry_bool(doc.sections[i].entries.view_of(), "enabled") ?? false
+            if eco_name == "rust" && doc.sections[i].get("toolchain").is_some() {
+                check_unique_rust_section(text, doc.sections[i])?
+                if !enabled {
+                    fail CoreError.InvalidManifest { message: "ecosystems.rust.toolchain requires enabled = true" }
+                }
+                let file: str = entry_str(doc.sections[i].entries.view_of(), "toolchain") ?? ""
+                if file != "rust-toolchain.toml" {
+                    fail CoreError.InvalidManifest { message: "ecosystems.rust.toolchain must be the string 'rust-toolchain.toml'" }
+                }
+                rust_toolchain = .Some(file)
+            }
             let default_expose: bool = eco_name == "pnpm" || eco_name == "npm"
             let expose_bins: bool = entry_bool(doc.sections[i].entries.view_of(), "expose_bins") ?? default_expose
             ecosystems.push(EcosystemConfig { name: eco_name, enabled, expose_bins })
@@ -253,6 +270,7 @@ pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
         registries: RegistriesConfig { default: reg_default, mirrors: move reg_mirrors },
         packages: move packages,
         ecosystems: move ecosystems,
+        rust_toolchain,
         env: move env_vars,
         scripts: move scripts,
         hooks: move hooks,

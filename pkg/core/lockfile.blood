@@ -19,6 +19,7 @@ pub struct Lockfile {
     pub version: u64 = 1u64,
     pub target: str = "",
     pub packages: Vec<LockPackage> = Vec.new<LockPackage>(),
+    pub rust: Option<RustLock> = .None,
 }
 
 pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
@@ -34,6 +35,7 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
         }
     }
 
+    let rust: Option<RustLock> = parse_rust_lock(text, doc)?
     let pkgs: Vec<LockPackage> = Vec.new<LockPackage>()
     for i in 0u64..doc.sections.len() {
         let sname: str = doc.sections[i].name.clone()
@@ -107,7 +109,7 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
         }
     }
 
-    Lockfile { version: version_i.to_u64(), target: lock_target, packages: move pkgs }
+    Lockfile { version: version_i.to_u64(), target: lock_target, packages: move pkgs, rust: move rust }
 }
 
 pub fn serialize_lockfile(lock: Lockfile) -> str {
@@ -128,6 +130,10 @@ pub fn serialize_lockfile(lock: Lockfile) -> str {
     out.push_str("\ntarget = \"")
     out.push_str(toml_escape_str(lock.target))
     out.push_str("\"\n")
+
+    if lock.rust is .Some(pin) {
+        write_rust_lock(mut out, pin)
+    }
 
     for i in 0u64..sorted.len() {
         let p: LockPackage = sorted[i].clone()
@@ -230,6 +236,11 @@ pub fn lockfile_matches_manifest(
     cli_from_source: bool,
 ) -> bool {
     if lock.target != target.as_str() {
+        return false
+    }
+    // Presence only. The store must compare the full pin against a fresh
+    // resolution of the exact toolchain input before using any artifact.
+    if lock.rust.is_some() != manifest.rust_toolchain.is_some() {
         return false
     }
     if lock.packages.len() != manifest.packages.len() {

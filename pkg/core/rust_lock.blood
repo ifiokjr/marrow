@@ -1,0 +1,263 @@
+namespace marrow.core
+
+@derive(Eq, Show)
+pub struct RustLockComponent {
+    pub name: str,
+    pub url: str,
+    pub sha256: str,
+}
+
+/// A record of a resolution. Even a well-formed lock is untrusted until the
+/// store compares it with the current input and reviewed registry resolution.
+@derive(Eq, Show)
+pub struct RustLock {
+    pub channel: str,
+    pub profile: str,
+    pub host_triple: str,
+    pub input_sha256: str,
+    pub manifest_sha256: str,
+    priv components: Vec<RustLockComponent>,
+}
+
+/// The six named components in canonical lockfile order.
+pub fn RustLock.components(pin: RustLock) -> [RustLockComponent] {
+    pin.components.view_of()
+}
+
+priv fn rust_lock_names() -> [str; 6] {
+    ["rustc", "cargo", "rust-std", "rust-docs", "rustfmt-preview", "clippy-preview"]
+}
+
+/// Pass the unmodified UTF-8 file contents, including comments and line endings.
+pub fn RustLock.from_input(
+    input: str,
+    host_triple: str,
+    manifest_sha256: str,
+    components: [RustLockComponent],
+) -> RustLock fails { CoreError } {
+    let request: RustToolchainRequest = parse_rust_toolchain(input)?
+    checked_rust_lock(request, host_triple, sha256_str(input), manifest_sha256, components)?
+}
+
+priv fn valid_rust_host(host: str) -> bool {
+    let parts: Vec<str> = host.split("-")
+    if parts.len() < 3u64 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        for i in 0u64..part.len() {
+            let b: u8 = part.byte(i)
+            if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '_' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn valid_archive_dns_name(host: str) -> bool {
+    if host.is_empty() || host.len() > 253u64 {
+        return false
+    }
+    let labels = std.text.split_views(host, ".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63u64 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for i in 0u64..label.len() {
+            let b: u8 = label.byte(i)
+            if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' {
+                return false
+            }
+        }
+    }
+    // A dotted name with a letter-led final label excludes numeric IP forms.
+    labels.len() >= 2u64 && labels[labels.len() - 1u64].byte(0u64) >= 'a'
+}
+
+// Check the literal ASCII spelling without URL normalization. The store still
+// has to compare the entire URL with the reviewed resolver output.
+priv fn valid_rust_archive_url(raw: str) -> bool {
+    let scheme: str = "https://"
+    let suffix: str = ".tar.xz"
+    if !raw.starts_with(scheme) || !raw.ends_with(suffix) {
+        return false
+    }
+    let rest: view str = raw[scheme.len()..raw.len() - suffix.len()]
+    let slash: u64 = rest.find("/") ?? rest.len()
+    if slash == rest.len() || !valid_archive_dns_name(rest[0..slash]) {
+        return false
+    }
+    let start: u64 = slash + 1u64
+    for i in start..=rest.len() {
+        if i == rest.len() || rest.byte(i) == '/' {
+            let segment: view str = rest[start..i]
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return false
+            }
+            start = i + 1u64
+            continue
+        }
+        let b: u8 = rest.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9')
+            && b != '-' && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn checked_rust_lock(
+    request: RustToolchainRequest,
+    host: str,
+    input_sha256: str,
+    manifest_sha256: str,
+    components: [RustLockComponent],
+) -> RustLock fails { CoreError } {
+    if !valid_rust_host(host) {
+        fail CoreError.InvalidLockfile { message: "invalid [toolchain.rust] host_triple" }
+    }
+    if !is_valid_sha256_hex(input_sha256) || !is_valid_sha256_hex(manifest_sha256) {
+        fail CoreError.InvalidLockfile { message: "invalid [toolchain.rust] input_sha256 or manifest_sha256" }
+    }
+    let names: [str; 6] = rust_lock_names()
+    if components.len != names.len {
+        fail CoreError.InvalidLockfile { message: "expected six [toolchain.rust] components" }
+    }
+    let ordered: Vec<RustLockComponent> = Vec.new<RustLockComponent>()
+    for name in names {
+        let component: RustLockComponent = for c in components {
+            if c.name == name {
+                break c.clone()
+            }
+        } else {
+            fail CoreError.InvalidLockfile { message: "missing [toolchain.rust] component '$name'" }
+        }
+        if !valid_rust_archive_url(component.url) || !is_valid_sha256_hex(component.sha256) {
+            fail CoreError.InvalidLockfile { message: "invalid [toolchain.rust] URL or sha256 for '$name'" }
+        }
+        ordered.push(move component)
+    }
+    RustLock {
+        channel: request.channel.clone(),
+        profile: request.profile.clone(),
+        host_triple: host.clone(),
+        input_sha256: input_sha256.clone(),
+        manifest_sha256: manifest_sha256.clone(),
+        components: move ordered,
+    }
+}
+
+priv fn rust_lock_string(entries: [TomlEntry], key: str) -> str fails { CoreError } {
+    let .Some(value) = entry_str(entries, key) else {
+        fail CoreError.InvalidLockfile { message: "[toolchain.rust] requires string '$key'" }
+    }
+    value
+}
+
+priv fn parse_rust_lock(text: str, doc: TomlDoc) -> Option<RustLock> fails { CoreError } {
+    if doc.get_root("toolchain") is .Some(value) {
+        if value is .Table(fields) && find_entry_view(fields.view_of(), "rust").is_some() {
+            fail CoreError.InvalidLockfile { message: "expected a single [toolchain.rust] table" }
+        }
+    }
+    for section in doc.sections {
+        if section.name.starts_with("toolchain.rust.") || (section.name == "toolchain" && section.get("rust").is_some()) {
+            fail CoreError.InvalidLockfile { message: "expected a single [toolchain.rust] table" }
+        }
+    }
+    let .Some(section) = doc.get_section("toolchain.rust") else { return .None }
+    check_unique_rust_section(text, section)?
+    let entries: [TomlEntry] = section.entries.view_of()
+    let names: [str; 6] = rust_lock_names()
+    if entries.len != 5u64 + 2u64 * names.len {
+        fail CoreError.InvalidLockfile { message: "incomplete or unexpected fields in [toolchain.rust]" }
+    }
+    let channel: str = rust_lock_string(entries, "channel")?
+    let profile: str = rust_lock_string(entries, "profile")?
+    try {
+        validate_dated_nightly(channel, 1u64)?
+    } catch {
+        CoreError.Toml { message, .. } => fail CoreError.InvalidLockfile { message },
+        other => fail other,
+    }
+    if profile != "default" {
+        fail CoreError.InvalidLockfile { message: "expected [toolchain.rust] profile 'default'" }
+    }
+    let components: Vec<RustLockComponent> = Vec.new<RustLockComponent>()
+    for name in names {
+        components.push(RustLockComponent {
+            name: name.clone(),
+            url: rust_lock_string(entries, "${name}_url")?,
+            sha256: rust_lock_string(entries, "${name}_sha256")?,
+        })
+    }
+    .Some(checked_rust_lock(
+        RustToolchainRequest { channel, profile },
+        rust_lock_string(entries, "host_triple")?,
+        rust_lock_string(entries, "input_sha256")?,
+        rust_lock_string(entries, "manifest_sha256")?,
+        components.view_of(),
+    )?)
+}
+
+priv fn write_rust_lock(mut out: std.bytes.Bytes, pin: RustLock) {
+    out.push_str("\n[toolchain.rust]\n")
+    out.push_str("channel = \"${toml_escape_str(pin.channel)}\"\n")
+    out.push_str("profile = \"${toml_escape_str(pin.profile)}\"\n")
+    out.push_str("host_triple = \"${toml_escape_str(pin.host_triple)}\"\n")
+    out.push_str("input_sha256 = \"${toml_escape_str(pin.input_sha256)}\"\n")
+    out.push_str("manifest_sha256 = \"${toml_escape_str(pin.manifest_sha256)}\"\n")
+    for c in pin.components() {
+        out.push_str("${c.name}_url = \"${toml_escape_str(c.url)}\"\n")
+        out.push_str("${c.name}_sha256 = \"${toml_escape_str(c.sha256)}\"\n")
+    }
+}
+
+// parse_toml merges repeated tables and keys. Only for an explicit Rust
+// declaration, use its token readers to check the original occurrence counts.
+// Consuming whole values keeps header-like lines in multiline scripts inert.
+priv fn check_unique_rust_section(text: str, section: TomlSection) fails { CoreError } {
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
+    let active: bool = false
+    let seen: bool = false
+    let count: u64 = 0u64
+    while pos < text.len() {
+        skip_ws_and_comments(text, mut pos, mut line)
+        if pos == text.len() { break }
+        if text.byte(pos) == '[' {
+            pos += 1u64
+            let array: bool = text.byte(pos) == '['
+            if array { pos += 1u64 }
+            let start: u64 = pos
+            let name: str = parse_dotted_key(text, mut pos, line)?
+            active = name == section.name
+            if active {
+                let first: u64 = start
+                let key: str = parse_key(text, mut first, line)?
+                if seen || array || key == name {
+                    fail CoreError.Toml { line, message: "expected one [$name] table" }
+                }
+                seen = true
+            }
+            pos += if array { 2u64 } else { 1u64 }
+        } else {
+            let _ = parse_key(text, mut pos, line)?
+            skip_inline_ws(text, mut pos)
+            pos += 1u64
+            skip_inline_ws(text, mut pos)
+            let _ = parse_value(text, mut pos, mut line)?
+            if active {
+                count += 1u64
+            }
+        }
+        expect_eol(text, mut pos, mut line)?
+    }
+    if count != section.entries.len() {
+        fail CoreError.Toml { line, message: "duplicate key in [${section.name}]" }
+    }
+}
