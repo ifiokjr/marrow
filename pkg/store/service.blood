@@ -13,6 +13,18 @@ pub service CommandRunner default CommandRunner.Live {
     fn run_rust_tar(_args: Vec<str>, _lock: std.os.Fd, _log: std.os.Fd, mut _running: bool) -> u8 fails { StoreError } {
         fail StoreError.Core { detail: "Rust extraction requires a lock-inheriting runner" }
     }
+    // Extract multiple Rust component archives concurrently while keeping the
+    // stage lock in every child tar process. Returns false when the active
+    // runner only supports sequential `run_rust_tar`. Leave `running` set if
+    // any child was started and could not be confirmed reaped.
+    fn run_rust_tar_batch(
+        _tasks: Vec<RustTarTask>,
+        _lock: std.os.Fd,
+        _max_concurrency: u64,
+        mut _running: bool,
+    ) -> bool fails { StoreError } {
+        false
+    }
     fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError }
     fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError }
     fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError }
@@ -21,7 +33,7 @@ pub service CommandRunner default CommandRunner.Live {
     fn pid() -> u32
 }
 
-pub layer CommandRunner.Live: CommandRunner needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals } {
+pub layer CommandRunner.Live: CommandRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals } {
     fn run_rust_tar(args: Vec<str>, lock: std.os.Fd, log: std.os.Fd, mut running: bool) -> u8 fails { StoreError } {
         if !is_unix_target() || !std.sys.allows_native_spawn() {
             fail StoreError.Core { detail: "native Rust extraction unavailable" }
@@ -35,6 +47,16 @@ pub layer CommandRunner.Live: CommandRunner needs { std.sys.Fs, std.sys.Process,
         } catch {
             std.os.Errno { code } => fail io_err(std.sys.io_of(code, "tar")),
         }
+    }
+
+    fn run_rust_tar_batch(
+        tasks: Vec<RustTarTask>,
+        lock: std.os.Fd,
+        max_concurrency: u64,
+        mut running: bool,
+    ) -> bool fails { StoreError } {
+        run_live_rust_tar_batch(tasks, lock, max_concurrency, mut running)?
+        true
     }
 
     fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
