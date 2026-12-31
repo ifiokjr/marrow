@@ -305,6 +305,7 @@ priv fn resolve_project_lock(
     target: marrow.core.Target,
     opts: LockOptions,
 ) -> (marrow.core.Lockfile, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let rust = resolve_project_rust_lock(project_root, manifest, target)?
     let store_root: str = resolve_store_root()
     let exe_path: str = CommandRunner.self_path()
     let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
@@ -410,6 +411,7 @@ priv fn resolve_project_lock(
         version: 1u64,
         target: target.as_str(),
         packages: move locked_pkgs,
+        rust: move rust,
     }
     let serialized: str = marrow.core.serialize_lockfile(lock)
     (move lock, serialized)
@@ -805,6 +807,10 @@ priv fn sync_project_with_mode(
     let github_token: Option<str> = if offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    if resolve_project_rust_lock(project_root, manifest, target)? is .Some(pin) {
+        verify_rust_lock(maybe_lock, target, pin)?
+        fail StoreError.Core { detail: "sync for explicit Rust toolchains is not supported yet" }
+    }
     if offline {
         for i in 0u64..manifest.packages.len() {
             if manifest.packages[i].from_source {
