@@ -121,8 +121,17 @@
     /* 2. Surface test grid */
     .surface-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 12px;
+    }
+
+    @media (max-width: 560px) {
+      .surface-grid {
+        grid-template-columns: 1fr;
+      }
+      .tile-card {
+        grid-column: span 1 !important;
+      }
     }
 
     .tile {
@@ -151,6 +160,7 @@
     .tile-card {
       background: var(--card);
       color: var(--foreground);
+      grid-column: span 2;
     }
 
     .tile-head {
@@ -199,7 +209,9 @@
     .avatar-row {
       display: flex;
       align-items: flex-end;
+      justify-content: space-between;
       gap: 14px;
+      padding: 4px 12px 2px;
     }
 
     .avatar-preview {
@@ -320,44 +332,52 @@
     /* 5. Palette & Geometry */
     .palette-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 10px;
+    }
+
+    @media (max-width: 600px) {
+      .palette-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
     }
 
     .swatch {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 16px;
+      padding: 12px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
+      min-width: 0;
     }
 
     .swatch-chip {
-      height: 44px;
+      height: 40px;
       border-radius: 8px;
       border: 1px solid rgba(100, 116, 139, 0.28);
     }
 
     .swatch-name {
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 600;
       margin: 0;
+      line-height: 1.25;
     }
 
     .swatch-meta {
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 10.5px;
       color: var(--muted-foreground);
       margin: 2px 0 0 0;
     }
 
     .swatch-role {
-      font-size: 11.5px;
+      font-size: 10.5px;
       color: var(--muted-foreground);
       margin: 4px 0 0 0;
-      line-height: 1.4;
+      line-height: 1.38;
     }
 
     .spec-box {
@@ -680,15 +700,15 @@
           <span>darwin-arm64 &middot; cache warm</span>
         </div>
         <pre class="terminal-body"><span class="t-prompt">$</span> <span class="t-cmd">cd my-app</span>
-<span class="t-amber">marrow:</span> activated env in <span class="t-amber">2.4ms</span> <span class="t-dim">(4 pinned tools &middot; isolated store)</span>
+<span class="t-amber">marrow:</span> activated env in <span class="t-amber">0.04ms</span> <span class="t-dim">(4 pinned tools &middot; isolated store)</span>
 
 <span class="t-prompt">$</span> <span class="t-cmd">lint:format</span>
-<span class="t-muted">&#x2713; formatted 18 files in 31ms</span> <span class="t-dim">[biome@2.1.4]</span>
+<span class="t-muted">&#x2713; formatted 18 files in 31ms</span> <span class="t-dim">[biome@2.6.12]</span>
 
 <span class="t-prompt">$</span> <span class="t-cmd">marrow status</span>
 <span class="t-amber">env</span>      my-app <span class="t-dim">(marrow.lock #9c4a1f)</span>
-<span class="t-amber">runtime</span>  blood 0.0.28  &middot;  biome 2.1.4  &middot;  ripgrep 14.1.1  &middot;  just 1.40.0
-<span class="t-amber">cache</span>    ~/.marrow/store <span class="t-dim">(4/4 prebuilt artifacts verified)</span></pre>
+<span class="t-amber">runtime</span>  blood 0.0.28  &middot;  biome 2.6.12  &middot;  ripgrep 16.0.0  &middot;  jq 1.8.2
+<span class="t-amber">cache</span>    ~/.cache/marrow/store <span class="t-dim">(4/4 prebuilt artifacts verified)</span></pre>
       </div>
     </section>
 
