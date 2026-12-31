@@ -326,14 +326,352 @@ test "profile_plan_rejects_missing_version_target_and_sha" {
 
         let a_sub: Vec<str> = Vec.new<str>()
         a_sub.push("profile")
-        a_sub.push("switch")
+        a_sub.push("activate")
         assert dispatch(a_sub) == 2u8
+
+        let a_sw_target: Vec<str> = Vec.new<str>()
+        a_sw_target.push("profile")
+        a_sw_target.push("switch")
+        a_sw_target.push("--target")
+        a_sw_target.push("linux-x86_64")
+        assert dispatch(a_sw_target) == 2u8
+
+        let a_rb_extra: Vec<str> = Vec.new<str>()
+        a_rb_extra.push("profile")
+        a_rb_extra.push("rollback")
+        a_rb_extra.push("extra")
+        assert dispatch(a_rb_extra) == 2u8
 
         let a_help: Vec<str> = Vec.new<str>()
         a_help.push("--help")
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(a_help) == 0u8
         let h: str = std.sys.Stdio.Capture.stdout_text()?
-        assert h.contains("profile plan [path]")
+        assert h.contains("profile <plan|switch|rollback> [path]")
+    }
+}
+
+priv fn host_recipe_toml(name: str, version: str, bins_toml: str, sha: str) -> str needs { std.sys.Env } {
+    let t: str = marrow.core.Target.detect().as_str()
+    """
+name = "$name"
+version = "$version"
+tag = "v$version"
+repo = "example/$name"
+source_kind = "github-release"
+attestation = "checksum"
+bins = $bins_toml
+
+[assets]
+$t = "$name-{version}.tar.gz"
+
+[sha256]
+$t = "$sha"
+"""
+}
+
+priv fn seed_store_pkg(
+    store_root: str,
+    name: str,
+    version: str,
+    sha: str,
+    bin_name: str,
+    content: str,
+) -> (str, str) needs { std.sys.Fs, std.sys.Env } fails { marrow.store.StoreError } {
+    let t: str = marrow.core.Target.detect().as_str()
+    let skey: str = marrow.core.store_key(name, version, t, sha)
+    let pdir: str = std.path.join(marrow.store.store_packages_dir(store_root), "$name-$version-$t-$skey")
+    let bin_dir: str = std.path.join(pdir, "bin")
+    marrow.store.ensure_dir(bin_dir)?
+    let bin_path: str = std.path.join(bin_dir, bin_name)
+    marrow.store.write_executable_file(bin_path, content)?
+    (pdir, bin_path)
+}
+
+test "profile_resolve_state_dir_precedence" {
+    provide { std.sys.Env.Test } {
+        assert resolve_profile_state_dir().is_err()
+
+        std.sys.Env.Test.set("HOME", "relative-home")
+        assert resolve_profile_state_dir().is_err()
+
+        std.sys.Env.Test.set("HOME", "/tmp/fake-home")
+        assert resolve_profile_state_dir() == .Ok("/tmp/fake-home/.local/state/marrow/profile")
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", "relative-state")
+        assert resolve_profile_state_dir().is_err()
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/tmp/fake-state")
+        assert resolve_profile_state_dir() == .Ok("/tmp/fake-state/marrow/profile")
+    }
+}
+
+test "profile_switch_and_rollback_lifecycle" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-gen-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let home: str = tmp.join("home")?
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let current_link: str = std.path.join(state_dir, "current")
+
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        let sha_a: str = "1111111111111111111111111111111111111111111111111111111111111111"
+        let sha_b: str = "2222222222222222222222222222222222222222222222222222222222222222"
+        let sha_c: str = "3333333333333333333333333333333333333333333333333333333333333333"
+        let host: marrow.core.Target = marrow.core.Target.detect()
+
+        std.sys.write_text(std.path.join(reg_dir, "tool-a.toml"), host_recipe_toml("tool-a", "1.0.0", "[\"tool-a\"]", sha_a))?
+        std.sys.write_text(std.path.join(reg_dir, "tool-b.toml"), host_recipe_toml("tool-b", "2.0.0", "[\"tool-b\"]", sha_b))?
+        std.sys.write_text(std.path.join(reg_dir, "tool-c.toml"), host_recipe_toml("tool-c", "3.0.0", "[\"tool-c\"]", sha_c))?
+
+        // Cold missing case (even with blob cached for tool-c) must fail before creating state_dir
+        std.sys.Fs.make_dir_all(marrow.store.blobs_dir(store_root))?
+        std.sys.write_text(marrow.store.blob_path(store_root, sha_c), "cached-blob")?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ntool-c = \"3.0.0\"\n")?
+        let r_cold: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_cold.is_err()
+        if r_cold is .Err(m) {
+            assert m.contains("tool-c")
+            assert m.contains("3.0.0")
+            assert m.contains("blob cached")
+        }
+        assert !std.sys.Fs.exists(state_dir)?
+
+        // Seed tool-a and tool-b in local store
+        let (_, _) = seed_store_pkg(store_root, "tool-a", "1.0.0", sha_a, "tool-a", "#!/bin/sh\necho A\n")?
+        let (_, _) = seed_store_pkg(store_root, "tool-b", "2.0.0", sha_b, "tool-b", "#!/bin/sh\necho B\n")?
+
+        // 1. Switch A -> gen-1
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ntool-a = \"1.0.0\"\n")?
+        let sw_a: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected sw_a error: $m")
+                assert false
+                return
+            },
+        }
+        assert sw_a.changed
+        assert sw_a.generation == "gen-1"
+        assert sw_a.bin_count == 1u64
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert std.sys.Fs.exists(std.path.join(current_link, "bin/tool-a"))?
+
+        // 2. Repeat switch A -> no-op
+        let sw_a2: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected sw_a2 error: $m")
+                assert false
+                return
+            },
+        }
+        assert !sw_a2.changed
+        assert sw_a2.generation == "gen-1"
+        assert !std.sys.Fs.exists(std.path.join(state_dir, "gen-2"))?
+
+        // 3. Switch B -> gen-2
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ntool-b = \"2.0.0\"\n")?
+        let sw_b: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected sw_b error: $m")
+                assert false
+                return
+            },
+        }
+        assert sw_b.changed
+        assert sw_b.generation == "gen-2"
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        assert std.sys.Fs.exists(std.path.join(current_link, "bin/tool-b"))?
+        assert !std.sys.Fs.exists(std.path.join(current_link, "bin/tool-a"))?
+
+        // 4. Failed switch C (missing from store) -> still gen-2, no gen-3, no leftover tmp stage
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ntool-c = \"3.0.0\"\n")?
+        let sw_c: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert sw_c.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        assert !std.sys.Fs.exists(std.path.join(state_dir, "gen-3"))?
+
+        // 5. Rollback WITHOUT reading source manifest (corrupt/remove manifest first)
+        std.sys.Fs.remove(manifest_path)?
+        let rb: ProfileSwitchResult = match rollback_profile(host) {
+            .Ok(r) => r,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("unexpected rollback error: $m")
+                assert false
+                return
+            },
+        }
+        assert rb.changed
+        assert rb.generation == "gen-1"
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        assert std.sys.Fs.exists(std.path.join(current_link, "bin/tool-a"))?
+
+        // 6. Second rollback from gen-1 fails cleanly and keeps gen-1
+        let rb2: Result<ProfileSwitchResult, str> = rollback_profile(host)
+        assert rb2.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        }
+    }
+}
+
+test "profile_switch_rejects_unsafe_bins_collisions_and_dangling" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-val-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let current_link: str = std.path.join(state_dir, "current")
+        let host: marrow.core.Target = marrow.core.Target.detect()
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        let sha1: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sha2: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let sha3: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+        // Establish valid gen-1 first
+        std.sys.write_text(std.path.join(reg_dir, "good.toml"), host_recipe_toml("good", "1.0.0", "[\"good\"]", sha1))?
+        let (_, _) = seed_store_pkg(store_root, "good", "1.0.0", sha1, "good", "#!/bin/sh\necho good\n")?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ngood = \"1.0.0\"\n")?
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+        // Unsafe bin name
+        std.sys.write_text(std.path.join(reg_dir, "badname.toml"), host_recipe_toml("badname", "1.0.0", "[\"../escape\"]", sha2))?
+        let (_, _) = seed_store_pkg(store_root, "badname", "1.0.0", sha2, "placeholder", "#!/bin/sh\necho x\n")?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nbadname = \"1.0.0\"\n")?
+        let r_unsafe: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_unsafe.is_err()
+        if r_unsafe is .Err(m) {
+            assert m.contains("invalid binary name")
+        }
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+        // Case-insensitive collision across packages
+        std.sys.write_text(std.path.join(reg_dir, "upper.toml"), host_recipe_toml("upper", "1.0.0", "[\"Good\"]", sha2))?
+        let (_, _) = seed_store_pkg(store_root, "upper", "1.0.0", sha2, "Good", "#!/bin/sh\necho G\n")?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ngood = \"1.0.0\"\nupper = \"1.0.0\"\n")?
+        let r_col: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_col.is_err()
+        if r_col is .Err(m) {
+            assert m.contains("colliding") || m.contains("duplicate")
+        }
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+        // Missing declared binary
+        std.sys.write_text(std.path.join(reg_dir, "missingbin.toml"), host_recipe_toml("missingbin", "1.0.0", "[\"nope\"]", sha3))?
+        let (mb_pdir, _) = seed_store_pkg(store_root, "missingbin", "1.0.0", sha3, "other", "#!/bin/sh\necho o\n")?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nmissingbin = \"1.0.0\"\n")?
+        let r_miss: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_miss.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+        // Dangling symlink declared binary
+        std.sys.Fs.symlink("/nonexistent/marrow-target", std.path.join(mb_pdir, "bin/nope"))?
+        let r_dang: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_dang.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+        // Escaping symlink declared binary
+        let outside: str = tmp.join("outside-bin")?
+        marrow.store.write_executable_file(outside, "#!/bin/sh\necho outside\n")?
+        std.sys.Fs.remove(std.path.join(mb_pdir, "bin/nope"))?
+        std.sys.Fs.symlink(outside, std.path.join(mb_pdir, "bin/nope"))?
+        let r_esc: Result<ProfileSwitchResult, str> = switch_profile(manifest_path, host)
+        assert r_esc.is_err()
+        if r_esc is .Err(m) {
+            assert m.contains("escapes")
+        }
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        }
+    }
+}
+
+test "profile_rejects_foreign_current_and_tampered_rollback" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-for-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let current_link: str = std.path.join(state_dir, "current")
+        let foreign_dir: str = tmp.join("foreign-dir")?
+        let host: marrow.core.Target = marrow.core.Target.detect()
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(foreign_dir)?
+
+        let sha_a: str = "4444444444444444444444444444444444444444444444444444444444444444"
+        let sha_b: str = "5555555555555555555555555555555555555555555555555555555555555555"
+        std.sys.write_text(std.path.join(reg_dir, "alpha.toml"), host_recipe_toml("alpha", "1.0.0", "[\"alpha\"]", sha_a))?
+        std.sys.write_text(std.path.join(reg_dir, "beta.toml"), host_recipe_toml("beta", "1.0.0", "[\"beta\"]", sha_b))?
+        let (_, alpha_bin) = seed_store_pkg(store_root, "alpha", "1.0.0", sha_a, "alpha", "#!/bin/sh\necho a\n")?
+        let (_, _) = seed_store_pkg(store_root, "beta", "1.0.0", sha_b, "beta", "#!/bin/sh\necho b\n")?
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nalpha = \"1.0.0\"\n")?
+
+        // Foreign regular file at current
+        std.sys.write_text(current_link, "not-a-symlink")?
+        assert switch_profile(manifest_path, host).is_err()
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_text(current_link)? == "not-a-symlink"
+        std.sys.Fs.remove(current_link)?
+
+        // Foreign symlink at current
+        std.sys.Fs.symlink(foreign_dir, current_link)?
+        assert switch_profile(manifest_path, host).is_err()
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(current_link)? == foreign_dir
+        std.sys.Fs.remove(current_link)?
+
+        // Valid gen-1 -> gen-2
+        assert switch_profile(manifest_path, host).is_ok()
+        std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nbeta = \"1.0.0\"\n")?
+        assert switch_profile(manifest_path, host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+
+        // Tamper with gen-1 by removing its store binary; rollback must fail and leave current on gen-2
+        std.sys.Fs.remove(alpha_bin)?
+        let r_rb_missing: Result<ProfileSwitchResult, str> = rollback_profile(host)
+        assert r_rb_missing.is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+
+        // Restore store binary, add extra foreign file in gen-1/bin; rollback must fail
+        marrow.store.write_executable_file(alpha_bin, "#!/bin/sh\necho a\n")?
+        let extra_file: str = std.path.join(state_dir, "gen-1/bin/extra")
+        std.sys.write_text(extra_file, "foreign")?
+        assert rollback_profile(host).is_err()
+        assert std.sys.Fs.read_link(current_link)? == "gen-2"
+        std.sys.Fs.remove(extra_file)?
+
+        // Now rollback succeeds
+        assert rollback_profile(host).is_ok()
+        assert std.sys.Fs.read_link(current_link)? == "gen-1"
+        }
     }
 }

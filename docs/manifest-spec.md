@@ -250,7 +250,7 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 
 ## 4. `marrow.profile.toml` (Tier 2 — User Profile, Partial)
 
-Lives at `$XDG_CONFIG_HOME/marrow/marrow.profile.toml`, falling back to `~/.config/marrow/marrow.profile.toml` (or an explicit path passed to `marrow profile plan [path]`). Currently, only read-only tool planning is implemented; declarative shell and dotfile management are planned, so this is not yet a full Home Manager replacement.
+Lives at `$XDG_CONFIG_HOME/marrow/marrow.profile.toml`, falling back to `~/.config/marrow/marrow.profile.toml` (or an explicit path passed to `marrow profile plan [path]` / `marrow profile switch [path]`). Currently, read-only tool planning and reversible package-only bin generations are implemented for the host target; declarative shell, environment, and dotfile management are planned, so this is not yet a full Home Manager replacement.
 
 ### Supported Example
 
@@ -278,7 +278,18 @@ gh = "2.108.0"
 2. `[registries].default` resolved relative to the profile manifest directory (or verbatim when absolute).
 3. A bundled `packages/` directory next to the `marrow` executable (`<exe_dir>/../packages` and `<exe_dir>/packages`).
 
-User profile planning never consults an implicit current project directory or falls back to `./packages` relative to the current working directory. It verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. It performs no network requests, writes no files, and executes no hooks or shell init.
+User profile planning and switching never consult an implicit current project directory or fall back to `./packages` relative to the current working directory. `plan` verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. It performs no network requests, writes no files, and executes no hooks or shell init.
+
+`marrow profile switch [path]` activates an immutable package-only bin generation for already-installed pinned packages on the host target only:
+
+- Uses the same scoped recipe discovery as `profile plan`, performs no network requests, executes no recipes, and makes no shell/dotfile/service changes.
+- Fails before creating or changing `current` if any pinned package is absent from the store (reporting what is missing), if any declared binary name is unsafe or collides (exact or case-insensitive), if any declared binary is missing/dangling/escapes its store directory, or if `current` is a foreign or corrupt entry.
+- Stages immutable generations under `$XDG_STATE_HOME/marrow/profile/gen-<N>` (falling back to `$HOME/.local/state/marrow/profile/gen-<N>`; the selected base variable must be an absolute path) and atomically replaces the relative `current` symlink only after every declared binary passes validation.
+- Repeat `switch` calls on the same valid inputs are a no-op (no new generation is created and `current` is untouched).
+
+`marrow profile rollback` restores the previous generation recorded in the active generation's immutable metadata without reading the current source manifest:
+
+- Validates that `current` is a managed symlink to a real `gen-<N>` directory (never following foreign links), revalidates the previous generation's `bin/` entries and canonical store targets, and atomically flips `current` back to `gen-<M>`.
 
 ### Planned (Not Yet Supported)
 
@@ -301,7 +312,7 @@ eval "$(atuin init zsh)"
 """
 ```
 
-`marrow profile switch` (planned) will build a new immutable generation under `~/.local/state/marrow/profile/gen-<N>`, verify all packages and file targets, and flip the `current` symlink atomically. `marrow profile rollback` (planned) will restore `gen-<N-1>` in a single rename.
+Managing `[env]`, `[files]`, and `[shell.init]` in profile generations remains planned.
 
 ---
 
