@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - pkg/core/rust_toolchain.blood
+      - pkg/core/rust_toolchain_pins.blood
       - pkg/registry/rust_dist*.blood
       - scripts/verify-rust-dist.sh
       - scripts/test-verify-rust-dist.sh
