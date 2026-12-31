@@ -29,3 +29,11 @@ schema_version = 1
 "monosecret" = { version = "0.5.5", manifest = "monosecret.toml" }
 "monostyle" = { version = "0.3.29", manifest = "monostyle.toml" }
 "blood" = { version = "0.0.28", manifest = "blood.toml" }
+"cargo-binstall" = { version = "1.31.0", manifest = "cargo-binstall.toml" }
+"cargo-deny" = { version = "0.22.3", manifest = "cargo-deny.toml" }
+"cargo-llvm-cov" = { version = "0.9.4", manifest = "cargo-llvm-cov.toml" }
+"cargo-insta" = { version = "1.49.0", manifest = "cargo-insta.toml" }
+"mdbook" = { version = "0.5.4", manifest = "mdbook.toml" }
+"shellcheck" = { version = "0.12.0", manifest = "shellcheck.toml" }
+"mbx" = { version = "2.7.1", manifest = "mbx.toml" }
+"monochange" = { version = "0.27.1", manifest = "monochange.toml" }
