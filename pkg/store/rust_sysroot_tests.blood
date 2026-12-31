@@ -636,7 +636,7 @@ test "rust_sysroot_parallel_live_extracts_all_six_archives_and_keeps_warm_path" 
 
         let dest = prepare_rust_sysroot(root, dist, true)?
         let host = dist.host_triple
-        assert rust_sysroot_ready(dest, rust_sysroot_key(dist), host)?
+        assert rust_sysroot_ready(dest, rust_sysroot_key(dist), dist)?
         assert std.sys.Fs.read_text("$dest/bin/rustc")? == "rustc-bin"
         assert std.sys.Fs.read_text("$dest/bin/cargo")? == "cargo-bin"
         assert std.sys.Fs.read_text("$dest/bin/rustdoc")? == "rustdoc-bin"
@@ -734,7 +734,7 @@ rm -f "$$STATE/active/$$$$"
 
         provide { FakeRustTarBatchRunner(fake_tar) } {
             let dest = prepare_rust_sysroot(root, dist, true)?
-            assert rust_sysroot_ready(dest, rust_sysroot_key(dist), dist.host_triple)?
+            assert rust_sysroot_ready(dest, rust_sysroot_key(dist), dist)?
 
             // Peak concurrency reached 4 and NEVER exceeded 4.
             let peaks = std.sys.Fs.list(peaks_dir)?
@@ -1176,5 +1176,94 @@ test "rust_sysroot_non_live_runner_uses_sequential_fallback" {
         assert lines[3].contains("/rust-docs")
         assert lines[4].contains("/rustfmt-preview")
         assert lines[5].contains("/clippy-preview")
+    }
+}
+
+test "rust_selection_keys_bind_effective_archives_and_keep_legacy_defaults" {
+    let host = marrow.core.Target.DarwinArm64
+    for channel in ["1.98.0", "nightly-2023-10-22"] {
+        let dist = marrow.registry.resolve_rust_dist(channel, "default", host)?
+        assert rust_sysroot_key(dist) == "v1-$channel-default-darwin-arm64-${dist.manifest_sha256}"
+    }
+    let input = RUST_MINIMAL_SELECTION.replace("\"clippy\", \"rustfmt\"", "\"rustfmt\", \"clippy\", \"cargo\"")
+    let dist = marrow.registry.resolve_rust_request(marrow.core.parse_rust_toolchain(RUST_MINIMAL_SELECTION)?, host)?
+    let key = rust_sysroot_key(dist)
+    assert key.starts_with("v2-")
+    let equivalent = marrow.core.parse_rust_toolchain("# review\n$input")?
+    assert key == rust_sysroot_key(marrow.registry.resolve_rust_request(equivalent, host)?)
+    assert key != rust_sysroot_key(marrow.registry.resolve_rust_request(equivalent, .LinuxArm64)?)
+    let other = marrow.core.parse_rust_toolchain(input.replace("wasm32-unknown-unknown", "wasm32-wasip1"))?
+    assert key != rust_sysroot_key(marrow.registry.resolve_rust_request(other, host)?)
+    let changed = dist.clone()
+    changed.components[5].xz_hash = marrow.core.sha256_str("changed")
+    assert key != rust_sysroot_key(changed)
+    changed.components[5].xz_hash = dist.components[5].xz_hash.clone()
+    changed.components[5].name = "rust-src"
+    assert key != rust_sysroot_key(changed)
+    dist.manifest_sha256 = marrow.core.sha256_str("other manifest")
+    assert key != rust_sysroot_key(dist)
+}
+
+priv fn make_full_rust_layout(dir: str, host: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    make_rust_layout(dir, host)?
+    write_executable_file("$dir/bin/rust-analyzer", "analyzer")?
+    let lib = "$dir/lib/rustlib"
+    std.sys.Fs.make_dir_all("$lib/$host/bin")?
+    write_executable_file("$lib/$host/bin/llvm-profdata", "llvm")?
+    write_executable_file("$lib/$host/bin/llvm-cov", "llvm")?
+    std.sys.Fs.make_dir_all("$lib/src/rust/library/core/src")?
+    std.sys.write_text("$lib/src/rust/library/core/src/lib.rs", "core")?
+    std.sys.Fs.make_dir_all("$lib/wasm32-unknown-unknown/lib")?
+    std.sys.write_text("$lib/wasm32-unknown-unknown/lib/libstd-acdd03ff9e5ac310.rlib", "std")?
+    std.sys.Fs.make_dir_all("$lib/wasm32-wasip1/lib/self-contained")?
+    std.sys.write_text("$lib/wasm32-wasip1/lib/libstd-73c61ddb1c879c88.rlib", "std")?
+    std.sys.write_text("$lib/wasm32-wasip1/lib/self-contained/libc.a", "libc")?
+}
+
+test "rust_selection_checks_stages_winners_and_replaced_sentinels" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-selected-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let dist = marrow.registry.resolve_rust_request(marrow.core.parse_rust_toolchain(RUST_FULL_SELECTION)?, .DarwinArm64)?
+        let host = dist.host_triple
+        let parent = "$root/rust-sysroots"
+        let dest = "$parent/${rust_sysroot_key(dist)}"
+        let stage = "$parent/stage"
+        make_full_rust_layout(stage, host)?
+        let libc = "lib/rustlib/wasm32-wasip1/lib/self-contained/libc.a"
+        std.sys.write_text("$stage/$libc", "")?
+        let bad = try publish_rust_sysroot(stage, dest, dist)
+        assert bad.is_err()
+        assert !std.sys.Fs.exists("$stage/.marrow-complete")?
+        assert !std.sys.Fs.exists(dest)?
+        std.sys.write_text("$stage/$libc", "libc")?
+        assert publish_rust_sysroot(stage, dest, dist)?
+        make_full_rust_layout(stage, host)?
+        assert !publish_rust_sysroot(stage, dest, dist)?
+        for rel in [
+            "bin/rust-analyzer", "lib/rustlib/$host/bin", "lib/rustlib/$host/bin/llvm-cov",
+            "lib/rustlib/$host/bin/llvm-profdata", "lib/rustlib/src/rust/library",
+            "lib/rustlib/src/rust/library/core/src/lib.rs", "lib/rustlib/wasm32-unknown-unknown/lib",
+            "lib/rustlib/wasm32-unknown-unknown/lib/libstd-acdd03ff9e5ac310.rlib",
+            "lib/rustlib/wasm32-wasip1/lib/libstd-73c61ddb1c879c88.rlib",
+            "lib/rustlib/wasm32-wasip1/lib/self-contained", libc,
+        ] {
+            std.sys.Fs.rename("$dest/$rel", "$root/saved")?
+            let missing = try prepare_rust_sysroot(root, dist, true)
+            assert missing.is_err()
+            std.sys.Fs.symlink("$root/saved", "$dest/$rel")?
+            let redirected = try publish_rust_sysroot(stage, dest, dist)
+            assert redirected.is_err()
+            std.sys.Fs.remove("$dest/$rel")?
+            std.sys.Fs.rename("$root/saved", "$dest/$rel")?
+        }
+        assert prepare_rust_sysroot(root, dist, true)? == dest
+        let bin = "$dest/lib/rustlib/$host/bin"
+        std.sys.Fs.rename("$bin/llvm-cov", "$root/saved")?
+        std.sys.Fs.rename("$bin/llvm-profdata", "$bin/llvm-cov")?
+        std.sys.Fs.rename("$root/saved", "$bin/llvm-profdata")?
+        let swapped = try prepare_rust_sysroot(root, dist, true)
+        assert swapped.is_err()
     }
 }

@@ -67,12 +67,6 @@ priv fn verify_rust_lock(
     resolved: marrow.core.RustLock,
 ) fails { StoreError } {
     if existing is .Some(lock) && lock.target == target.as_str() && lock.rust is .Some(pin) && pin == resolved {
-        // Sync and read-only activation both pass here before consulting the
-        // cache. The v1 sysroot key cannot distinguish additions to default.
-        let defaults = marrow.core.rust_default_components()
-        if resolved.profile != "default" || resolved.components().len != defaults.len {
-            fail StoreError.Core { detail: "this Rust selection supports locking only; installation and activation are unavailable" }
-        }
         return
     }
     fail StoreError.Core {

@@ -635,6 +635,30 @@ priv fn materialize_prepared_env(
     }
 }
 
+// Activation checks this same set against the published bin directory.
+priv fn claim_env_bins(
+    tools: [str],
+    manifest: marrow.core.Manifest,
+    lock: marrow.core.Lockfile,
+) -> Vec<ClaimedBin> fails { StoreError } {
+    let claimed = Vec.new<ClaimedBin>()
+    for tool in tools {
+        claim_bin_name(mut claimed, tool, "Rust toolchain")?
+    }
+    for pkg in lock.packages {
+        let owner = "package '${pkg.name}'"
+        for name in pkg.bins {
+            validate_bin_name(owner, name)?
+            claim_bin_name(mut claimed, name, owner)?
+        }
+    }
+    for spec in manifest.scripts {
+        validate_script_name(spec.name)?
+        claim_bin_name(mut claimed, spec.name, "script '${spec.name}'")?
+    }
+    claimed
+}
+
 priv fn build_materialize_plan(
     store_root: str,
     env_key: str,
@@ -644,15 +668,19 @@ priv fn build_materialize_plan(
     home_dir: str,
     prepared: Option<PreparedRust>,
 ) -> MaterializePlan needs { std.sys.Fs } fails { StoreError } {
-    let claimed: Vec<ClaimedBin> = Vec.new<ClaimedBin>()
+    let empty = Vec.new<str>()
+    let tools = match prepared {
+        .Some(rust) => rust.tools.view_of(),
+        .None => empty.view_of(),
+    }
+    let _ = claim_env_bins(tools, manifest, lock)?
     let planned_links: Vec<PlannedLink> = Vec.new<PlannedLink>()
     let planned_scripts: Vec<PlannedScript> = Vec.new<PlannedScript>()
 
     let cargo_shim_target: Option<str> = .None
     if prepared is .Some(rust) {
         let owner = "Rust toolchain"
-        for tool in rust_environment_tools() {
-            claim_bin_name(mut claimed, tool, owner)?
+        for tool in rust.tools {
             if tool == "cargo" && rust.mbx_dir is .Some(dir) {
                 cargo_shim_target = .Some(require_mbx_binary(store_root, dir)?)
                 planned_scripts.push(PlannedScript {
@@ -675,8 +703,6 @@ priv fn build_materialize_plan(
         let owner: str = "package '${pkg.name}'"
         for j in 0u64..pkg.bins.len() {
             let bin_name: str = pkg.bins[j].clone()
-            validate_bin_name(owner, bin_name)?
-            claim_bin_name(mut claimed, bin_name, owner)?
             match find_binary_in_dir(pdir, bin_name) {
                 .Some(target_path) => {
                     planned_links.push(PlannedLink {
@@ -696,9 +722,6 @@ priv fn build_materialize_plan(
 
     for i in 0u64..manifest.scripts.len() {
         let spec: marrow.core.ScriptSpec = manifest.scripts[i].clone()
-        validate_script_name(spec.name)?
-        let owner: str = "script '${spec.name}'"
-        claim_bin_name(mut claimed, spec.name, owner)?
         let wrapper: str = render_script_wrapper(spec)
         planned_scripts.push(PlannedScript {
             name: spec.name.clone(),
