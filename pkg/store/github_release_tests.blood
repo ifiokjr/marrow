@@ -1,0 +1,137 @@
+namespace marrow.store
+
+priv const RELEASE_API: str = "https://api.github.com/repos/org/tool/releases/tags/tool-2.0"
+priv const RELEASE_URL: str = "https://github.com/org/tool/releases/download/tool-2.0/tool-2.0-mac"
+priv const RELEASE_RECIPE: str = """
+name = "tool"
+version = "1.0"
+tag = "tool-1.0"
+repo = "org/tool"
+source_kind = "github-release"
+bins = ["tool"]
+[assets]
+darwin-arm64 = "tool-{version}-mac"
+[sha256]
+darwin-arm64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[source_build]
+kind = "cargo"
+cmd = "cargo install tool"
+"""
+
+priv fn release_body(sha: str) -> str {
+    """
+{"tag_name":"tool-2.0","draft":false,"html_url":"https://github.com/org/tool/releases/tag/tool-2.0",
+"assets":[{"name":"other","digest":null},{"name":"tool-2.0-mac","state":"uploaded",
+"browser_download_url":"$RELEASE_URL","digest":"sha256:$sha"}]}
+"""
+}
+
+test "github_release_digest_rejects_inconsistent_or_ambiguous_metadata" {
+    let recipe = marrow.registry.parse_recipe(RELEASE_RECIPE, "tool")?
+    let resolved = marrow.registry.resolve_artifact(recipe, marrow.core.Target.DarwinArm64, "2.0", [], false)?
+    let sha = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    let body = release_body(sha)
+    assert release_digest(body, "org/tool", "tool-2.0", resolved) == .Some(std.text.ascii_lower_str(sha))
+    let duplicate = "{\"name\":\"tool-2.0-mac\",\"state\":\"uploaded\",\"browser_download_url\":\"$RELEASE_URL\",\"digest\":\"sha256:$sha\"}"
+    for bad in [
+        "{", "$body{}", "{}", body.replace("false", "true"), body.replace("false", "null"),
+        body.replace("false", "false,\"dr\\u0061ft\":true"),
+        body.replace("\"tool-2.0\"", "\"tool-1.0\""),
+        body.replace("org/tool/releases/tag", "other/tool/releases/tag"),
+        body.replace("tool-2.0-mac", "tool-1.0-mac"),
+        body.replace("other", "tool-2.0-mac"),
+        body.replace("]}", ",$duplicate]}"),
+        body.replace("uploaded", "new"),
+        body.replace(RELEASE_URL, "$RELEASE_URL?query"),
+        body.replace("download/tool-2.0", "download/tool-1.0"),
+        body.replace("org/tool/releases/download", "other/tool/releases/download"),
+        body.replace("sha256:", "sha512:"), body.replace("digest", "missing"),
+        body.replace(sha, "abc"), body.replace(sha, "$sha "), body.replace(sha, sha.replace("B", "z")),
+        body.replace("\"sha256:$sha\"", "null"),
+        body.replace("\"sha256:$sha\"", "\"sha256:$sha\",\"digest\":null"),
+    ] {
+        assert release_digest(bad, "org/tool", "tool-2.0", resolved) == .None
+    }
+}
+
+test "github_release_override_locks_metadata_only_and_verifies_before_materializing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-release-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = tmp.join("store")?
+        let log = tmp.join("commands")?
+        let manifest = tmp.join("marrow.toml")?
+        let lock_path = tmp.join("marrow.lock")?
+        let recipe_path = tmp.join("packages/tool.toml")?
+        let target = marrow.core.Target.DarwinArm64
+        let payload = "#!/bin/sh\necho tool-2.0\n"
+        let sha = marrow.core.sha256_str(payload)
+        std.sys.Fs.make_dir_all(tmp.join("packages")?)?
+        std.sys.write_text(recipe_path, RELEASE_RECIPE)?
+        std.sys.write_text(manifest, "[packages]\ntool = \"1.0\"\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("HOME", root)
+            provide { RecordingOfflineRunner(log, "", "") } {
+                let pinned = lock_project(root, false, target)?
+                assert pinned.packages[0].sha256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                std.sys.write_text(manifest, "[packages]\ntool = \"2.0\"\n")?
+                let cold: Result<SyncReport, StoreError> = try sync_project_offline(root, target)
+                assert cold == .Err(StoreError.MissingChecksum { pkg: "tool" })
+                for bad in ["org/../tool", "org/tool#fragment", "org/%2ftool", "/tool", "org/", "org/.."] {
+                    std.sys.write_text(recipe_path, RELEASE_RECIPE.replace("org/tool", bad))?
+                    let unsafe_result: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, target)
+                    assert unsafe_result == .Err(StoreError.Core { detail: "unsafe GitHub release path for 'tool'" })
+                }
+                for bad in ["{asset}", "../tool-2.0-mac", "$RELEASE_URL?download=1"] {
+                    std.sys.write_text(recipe_path, "checksum_asset = \"$bad\"\n$RELEASE_RECIPE")?
+                    let unsafe_result: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, target)
+                    assert unsafe_result == .Err(StoreError.Core { detail: "unsafe GitHub checksum path for 'tool'" })
+                }
+                assert read_cmd_log(log).is_empty()
+            }
+            std.sys.write_text(recipe_path, RELEASE_RECIPE)?
+            let old_lock = std.sys.Fs.read_text(lock_path)?
+            provide { ChecksumOnlyCurlRunner(RELEASE_API, 22u8, "", true, payload) } {
+                let missing: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+                assert missing == .Err(StoreError.DownloadFailed { url: RELEASE_API, detail: "curl failed (exit 22)" })
+            }
+            provide { ChecksumOnlyCurlRunner(RELEASE_API, 0u8, "{}", true, payload) } {
+                let bad: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+                assert bad == .Err(StoreError.Core { detail: "no unique valid GitHub release SHA-256 for 'tool' at tag 'tool-2.0'" })
+            }
+            assert std.sys.Fs.read_text(lock_path)? == old_lock
+            assert !std.sys.Fs.exists(blobs_dir(store))?
+            // The runner refuses the checksum URL, so only the exact tag API can supply the pin.
+            std.sys.write_text(recipe_path, "checksum_asset = \"SHA256SUMS\"\n$RELEASE_RECIPE")?
+            provide { ChecksumOnlyCurlRunner(RELEASE_API, 0u8, release_body(sha), false, "") } {
+                let locked = lock_project(root, false, target)?
+                assert locked.packages[0].url == RELEASE_URL
+                assert locked.packages[0].sha256 == sha
+                assert locked.packages[0].source_kind == "github-release"
+                assert !std.sys.Fs.exists(blobs_dir(store))?
+            }
+            provide { RecordingOfflineRunner(log, "", "") } {
+                assert lock_project(root, false, target)?.packages[0].sha256 == sha
+                assert lock_project(root, true, target)?.packages[0].sha256 == sha
+                assert read_cmd_log(log).is_empty()
+            }
+            provide { FakeDownloadRunner("tampered") } {
+                let wrong: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+                assert wrong == .Err(StoreError.ChecksumMismatch { pkg: "tool", expected: sha.clone(), actual: marrow.core.sha256_str("tampered") })
+                assert !std.sys.Fs.exists(blob_path(store, sha))?
+            }
+            std.sys.write_text(blob_path(store, sha), payload)?
+            provide { RecordingOfflineRunner(log, "", "") } {
+                let synced = sync_project_offline(root, target)?
+                assert synced.source_built == 0u64 && synced.linked_bins == 1u64
+                assert !read_cmd_log(log).contains("curl")
+                clear_cmd_log(log)
+                assert sync_project_offline(root, target)?.cache_hits == 1u64
+                assert sync_project(root, false, target)?.cache_hits == 1u64
+                assert read_cmd_log(log).is_empty()
+            }
+        }
+    }
+}
