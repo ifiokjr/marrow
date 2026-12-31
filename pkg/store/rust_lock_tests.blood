@@ -85,9 +85,11 @@ priv fn assert_rust_sync_refused(
     expected: str,
 ) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { std.sys.IoError, std.Malformed } {
     std.sys.write_text("$root/marrow.lock", text)?
-    let result: Result<SyncReport, StoreError> = try sync_project_offline(root, .DarwinArm64)
-    let .Err(e) = result else { assert false; return }
-    assert e.message().contains(expected)
+    for mode in [SyncMode.Offline, SyncMode.Online, SyncMode.OnlineFromSource] {
+        let result: Result<SyncReport, StoreError> = try sync_project_with_mode(root, mode, .DarwinArm64)
+        let .Err(e) = result else { assert false; return }
+        assert e.message().contains(expected)
+    }
     assert std.sys.Fs.read_text("$root/marrow.lock")? == text
     assert !std.sys.Fs.exists("$root/store")?
 }
@@ -103,9 +105,11 @@ test "rust_lock_sync_rejects_missing_stale_and_forged_pins_before_package_work" 
         std.sys.write_text(file, RUST_INPUT)?
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("MARROW_HOME", "$root/store")
-            let missing: Result<SyncReport, StoreError> = try sync_project_offline(root, .DarwinArm64)
-            let .Err(err) = missing else { assert false; return }
-            assert err.message().contains(relock)
+            for mode in [SyncMode.Offline, SyncMode.Online, SyncMode.OnlineFromSource] {
+                let missing: Result<SyncReport, StoreError> = try sync_project_with_mode(root, mode, .DarwinArm64)
+                let .Err(err) = missing else { assert false; return }
+                assert err.message().contains(relock)
+            }
             assert !std.sys.Fs.exists("$root/marrow.lock")?
             assert_rust_sync_refused(root, "version = 1\ntarget = 'darwin-arm64'\n", relock)?
 
@@ -132,12 +136,13 @@ test "rust_lock_sync_rejects_missing_stale_and_forged_pins_before_package_work" 
             }
 
             std.sys.write_text(file, RUST_INPUT)?
-            assert_rust_sync_refused(root, text, "missing offline Rust directory")?
+            std.sys.write_text("$root/marrow.lock", text)?
+            assert_rust_sync_unpublished(root, "missing offline Rust directory")?
             std.sys.write_text("$root/marrow.toml", "${RUST_PROJECT}[packages]\nmissing = '1'\n")?
             for source in [false, true] {
                 let online: Result<SyncReport, StoreError> = try sync_project(root, source, .DarwinArm64)
                 let .Err(e) = online else { assert false; return }
-                assert e.message().contains("online sync for explicit Rust toolchains is not supported yet")
+                assert e.message().contains(relock)
             }
             assert std.sys.Fs.read_text("$root/marrow.lock")? == text
             assert !std.sys.Fs.exists("$root/store")?

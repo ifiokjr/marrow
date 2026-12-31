@@ -892,6 +892,28 @@ priv fn download_single_blob_task(
     fail last_err
 }
 
+priv fn run_blob_download_tasks(
+    bdir: str,
+    mut tasks: Vec<BlobDownloadTask>,
+    github_token: Option<str>,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    if tasks.is_empty() {
+        return
+    }
+    let stage = create_exclusive_download_dir(bdir)?
+    defer cleanup_exclusive_download_dir(stage)
+    for i in 0u64..tasks.len() {
+        let short_sha = tasks[i].expected_lower[0..16].clone()
+        tasks[i].tmp_file = std.path.join(stage, "blob-$i-$short_sha")
+    }
+    if tasks.len() > 1u64 && CommandRunner.download_blobs_batch(tasks, github_token, MAX_CONCURRENT_DOWNLOADS)? {
+        return
+    }
+    for i in 0u64..tasks.len() {
+        download_single_blob_task(tasks[i], github_token)?
+    }
+}
+
 priv fn sync_project_with_mode(
     project_root: str,
     mode: SyncMode,
@@ -901,14 +923,14 @@ priv fn sync_project_with_mode(
     let from_source: bool = mode == .OnlineFromSource
     let store_root: str = resolve_store_root()
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
-    let github_token: Option<str> = if offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
-    let rust = resolve_project_rust_lock(project_root, manifest, target)?
-    if rust is .Some(pin) {
+    let resolved = resolve_project_rust_lock_and_dist(project_root, manifest, target)?
+    let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
+    if resolved is .Some((pin, _)) {
         verify_rust_lock(maybe_lock, target, pin)?
-        if !offline {
-            fail StoreError.Core { detail: "online sync for explicit Rust toolchains is not supported yet; use `marrow sync --offline`" }
+        if !offline && !matches {
+            fail StoreError.Core { detail: "stale marrow.lock for Rust project; run `marrow lock --target ${target.as_str()}` to re-lock" }
         }
         if !store_root.starts_with("/") {
             fail StoreError.Core { detail: "explicit Rust toolchains require an absolute store path; set MARROW_HOME" }
@@ -925,13 +947,13 @@ priv fn sync_project_with_mode(
     }
 
     // Use the same verified input for preparation and any package-only lock refresh.
-    let sysroot: Option<str> = match rust {
-        .Some(pin) => .Some(prepare_rust_sysroot_offline(store_root, pin.channel, pin.profile, target)?),
-        .None => .None,
+    let (rust, sysroot): (Option<marrow.core.RustLock>, Option<str>) = match resolved {
+        .Some((pin, dist)) => (.Some(move pin), .Some(prepare_rust_sysroot(store_root, dist, offline)?)),
+        .None => (.None, .None),
     }
     let need_write_lock: bool = false
     let (lock, final_lock_text) = match maybe_lock {
-        .Some(existing) if marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source) => {
+        .Some(existing) if matches => {
             (move existing, lock_text)
         },
         other_lock => {
@@ -1060,29 +1082,7 @@ priv fn sync_project_with_mode(
             }
 
             if !download_tasks.is_empty() {
-                let dl_stage_dir: str = create_exclusive_download_dir(bdir)?
-                for t_idx in 0u64..download_tasks.len() {
-                    let short_sha: str = download_tasks[t_idx].expected_lower[0..16].clone()
-                    download_tasks[t_idx].tmp_file = std.path.join(dl_stage_dir, "blob-$t_idx-$short_sha")
-                }
-                let dl_res: Result<(), StoreError> = try {
-                    if download_tasks.len() == 1u64 {
-                        download_single_blob_task(download_tasks[0], github_token)?
-                    } else {
-                        let handled: bool = CommandRunner.download_blobs_batch(
-                            download_tasks,
-                            github_token,
-                            MAX_CONCURRENT_DOWNLOADS,
-                        )?
-                        if !handled {
-                            for t_idx in 0u64..download_tasks.len() {
-                                download_single_blob_task(download_tasks[t_idx], github_token)?
-                            }
-                        }
-                    }
-                }
-                cleanup_exclusive_download_dir(dl_stage_dir)
-                dl_res?
+                run_blob_download_tasks(bdir, mut download_tasks, std.sys.Env.var("GITHUB_TOKEN"))?
             }
 
             for s_idx in 0u64..plan_steps.len() {

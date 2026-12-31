@@ -189,15 +189,36 @@ pub fn prepare_rust_sysroot_offline(
     } catch {
         e => fail StoreError.Registry { detail: e.message() },
     }
+    prepare_rust_sysroot(store_root, dist, true)?
+}
+
+priv fn prepare_rust_cache_dir(path: str, offline: bool) needs { std.sys.Fs } fails { StoreError } {
+    if !offline {
+        if check_store_pkg_dir_hit(path, "rust")? {
+            return
+        }
+        ensure_dir(path)?
+    }
+    rust_require_dir(path)?
+}
+
+priv fn prepare_rust_sysroot(
+    store_root: str,
+    dist: marrow.registry.ResolvedRustDist,
+    offline: bool,
+) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let key: str = rust_sysroot_key(dist)
     let parent: str = std.path.join(store_root, "rust-sysroots")
     let dest: str = std.path.join(parent, key)
-    rust_require_dir(store_root)?
+    prepare_rust_cache_dir(store_root, offline)?
     if check_store_pkg_dir_hit(parent, "rust")? && rust_sysroot_ready(dest, key, dist.host_triple)? {
         return dest
     }
-    rust_require_dir(std.path.join(store_root, "blobs"))?
-    rust_require_dir(blobs_dir(store_root))?
+    prepare_rust_cache_dir(std.path.join(store_root, "blobs"), offline)?
+    prepare_rust_cache_dir(blobs_dir(store_root), offline)?
+    if !offline {
+        download_missing_rust_archives(store_root, dist.components.view_of())?
+    }
     ensure_dir(parent)?
     let lock = try {
         lock_rust_stages(parent, .Shared)?
