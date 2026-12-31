@@ -1,6 +1,19 @@
 namespace marrow.registry
 
 pub fn discover_registry_dirs(project_root: str, manifest_default: str, exe_path: str) -> Vec<str> needs { std.sys.Env } {
+    discover_registry_dirs_inner(project_root, manifest_default, exe_path, true)
+}
+
+pub fn discover_profile_registry_dirs(manifest_dir: str, manifest_default: str, exe_path: str) -> Vec<str> needs { std.sys.Env } {
+    discover_registry_dirs_inner(manifest_dir, manifest_default, exe_path, false)
+}
+
+priv fn discover_registry_dirs_inner(
+    manifest_root: str,
+    manifest_default: str,
+    exe_path: str,
+    include_cwd_fallback: bool,
+) -> Vec<str> needs { std.sys.Env } {
     let dirs: Vec<str> = Vec.new<str>()
 
     // 1. Explicit MARROW_REGISTRY env var
@@ -11,18 +24,18 @@ pub fn discover_registry_dirs(project_root: str, manifest_default: str, exe_path
         }
     }
 
-    // 2. <project_root>/<manifest_default> (default "packages")
+    // 2. <manifest_root>/<manifest_default> (default "packages")
     let def_rel: str = if manifest_default.is_empty() { "packages" } else { manifest_default.clone() }
-    if !project_root.is_empty() {
+    if !manifest_root.is_empty() {
         let proj_reg: str = if def_rel.starts_with("/") {
             def_rel.clone()
         } else {
-            std.path.join(project_root, def_rel)
+            std.path.join(manifest_root, def_rel)
         }
         push_unique(mut dirs, std.path.normalize(proj_reg))
     }
 
-    // 3. <marrow_exe_dir>/../packages
+    // 3. <marrow_exe_dir>/../packages and <marrow_exe_dir>/packages
     if !exe_path.is_empty() {
         let exe_dir: Option<str> = try {
             .Some(std.path.parent(exe_path)?)
@@ -36,14 +49,22 @@ pub fn discover_registry_dirs(project_root: str, manifest_default: str, exe_path
                 NotFound => .None,
             }
             if parent_dir is .Some(pd) {
-                push_unique(mut dirs, std.path.normalize(std.path.join(pd, "packages")))
+                let candidate: str = std.path.normalize(std.path.join(pd, "packages"))
+                if include_cwd_fallback || candidate.starts_with("/") {
+                    push_unique(mut dirs, candidate)
+                }
             }
-            push_unique(mut dirs, std.path.normalize(std.path.join(ed, "packages")))
+            let ed_candidate: str = std.path.normalize(std.path.join(ed, "packages"))
+            if include_cwd_fallback || ed_candidate.starts_with("/") {
+                push_unique(mut dirs, ed_candidate)
+            }
         }
     }
 
-    // 4. ./packages
-    push_unique(mut dirs, "packages")
+    // 4. ./packages (project discovery only)
+    if include_cwd_fallback {
+        push_unique(mut dirs, "packages")
+    }
 
     dirs
 }

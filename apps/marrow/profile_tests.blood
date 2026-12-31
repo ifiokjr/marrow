@@ -102,11 +102,13 @@ alpha = "3.0.0"
         assert out1.contains("shell:      zsh")
         assert out1.contains("target:     linux-x86_64")
         assert out1.contains("packages:   3 (cached: 2, download: 1)")
-        assert out1.contains("alpha  3.0.0  cached (store)  sha256:$sha_c  asset:alpha-3.0.0.tar.gz")
-        assert out1.contains("beta  2.1.0  cached (blob)  sha256:$sha_b_lower  asset:https://example.com/beta-2.1.0.tar.gz")
-        assert out1.contains("zeta  1.0.0  download  sha256:$sha_a  asset:zeta-1.0.0.tar.gz")
+        assert out1.contains("alpha  3.0.0  cached (store)  sha256:$sha_c")
+        assert out1.contains("beta  2.1.0  cached (blob)  sha256:$sha_b_lower")
+        assert out1.contains("zeta  1.0.0  download  sha256:$sha_a")
+        assert !out1.contains("asset:")
         assert !out1.contains("supersecret")
         assert !out1.contains("tok123")
+        assert !out1.contains("example.com")
 
         // Verify sorted order: alpha before beta before zeta
         let lines: Vec<str> = out1.lines()
@@ -154,6 +156,54 @@ test "profile_plan_default_path_via_xdg" {
         let out: str = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("profile:    user (/tmp/xdg-cfg/marrow/marrow.profile.toml)")
         assert out.contains("tool  1.2.3  download")
+    }
+}
+
+test "profile_plan_ignores_cwd_packages_fallback" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/iso-xdg")
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/iso-cache")
+
+        let sha: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        // Simulate an unrelated ./packages/alt-jq.toml relative to cwd
+        std.sys.Fs.make_dir_all("packages")?
+        std.sys.write_text("packages/alt-jq.toml", test_recipe_toml("alt-jq", "1.0.0", "alt-jq-{version}.tar.gz", sha))?
+
+        // Verify project discovery keeps cwd fallback, while profile discovery excludes it
+        let proj_dirs: Vec<str> = marrow.registry.discover_registry_dirs("/work/proj", "packages", "/opt/marrow/bin/marrow")
+        let prof_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs("/tmp/iso-xdg/marrow", "packages", "/opt/marrow/bin/marrow")
+        assert proj_dirs.contains("packages")
+        assert !prof_dirs.contains("packages")
+        assert prof_dirs.contains("/tmp/iso-xdg/marrow/packages")
+        assert prof_dirs.contains("/opt/marrow/packages")
+        assert prof_dirs.contains("/opt/marrow/bin/packages")
+
+        // Relative exe_path must not leak a cwd-relative "packages" entry for profiles
+        let rel_exe_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs("/tmp/iso-xdg/marrow", "packages", "target/marrow")
+        assert !rel_exe_dirs.contains("packages")
+        assert !rel_exe_dirs.contains("target/packages")
+
+        // Explicit MARROW_REGISTRY override is preserved
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/override-reg")
+        let ov_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs("/tmp/iso-xdg/marrow", "packages", "/opt/marrow/bin/marrow")
+        assert ov_dirs[0] == "/override-reg"
+        std.sys.Env.Test.set("MARROW_REGISTRY", "")
+
+        // Default user profile must fail to resolve alt-jq even though ./packages/alt-jq.toml exists
+        std.sys.Fs.make_dir_all("/tmp/iso-xdg/marrow")?
+        std.sys.write_text(
+            "/tmp/iso-xdg/marrow/marrow.profile.toml",
+            "[profile]\nname = \"isolated\"\n\n[packages]\nalt-jq = \"1.0.0\"\n",
+        )?
+        let args: Vec<str> = Vec.new<str>()
+        args.push("profile")
+        args.push("plan")
+        args.push("--target")
+        args.push("linux-x86_64")
+        assert dispatch(args) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("alt-jq")
+        assert err.contains("not found")
     }
 }
 

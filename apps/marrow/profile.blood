@@ -36,7 +36,6 @@ pub struct ProfilePlanEntry {
     pub version: str,
     pub state: ProfilePackageState,
     pub sha256: str,
-    pub asset: str,
 }
 
 @derive(Eq, Show)
@@ -284,7 +283,7 @@ pub fn build_profile_plan(
     }
 
     let manifest_dir: str = manifest_parent_dir(profile_path)
-    let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(
+    let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
         manifest_dir,
         profile.registries_default,
         marrow.store.CommandRunner.self_path(),
@@ -378,7 +377,6 @@ pub fn build_profile_plan(
             version: pin.version,
             state,
             sha256: sha,
-            asset: sanitize_asset_label(resolved.asset_name),
         })
     }
 
@@ -411,7 +409,7 @@ pub fn format_profile_plan(plan: ProfilePlan) -> str {
     b.push_str("packages:   ${plan.packages.len()} (cached: ${plan.cached_count}, download: ${plan.download_count})\n")
     for i in 0u64..plan.packages.len() {
         let e: ProfilePlanEntry = plan.packages[i].clone()
-        b.push_str("  ${e.name}  ${e.version}  ${e.state.as_str()}  sha256:${e.sha256}  asset:${e.asset}\n")
+        b.push_str("  ${e.name}  ${e.version}  ${e.state.as_str()}  sha256:${e.sha256}\n")
     }
     b.to_str() ?? ""
 }
@@ -473,45 +471,4 @@ priv fn is_valid_exact_version(ver: str) -> bool {
         }
     }
     true
-}
-
-priv fn sanitize_asset_label(raw: str) -> str {
-    if !raw.contains("://") {
-        return raw.clone()
-    }
-    let n: u64 = raw.len()
-    let scheme_end: u64 = 0u64
-    for i in 0u64..(n - 2u64) {
-        if raw.byte(i) == ':' && raw.byte(i + 1u64) == '/' && raw.byte(i + 2u64) == '/' {
-            scheme_end = i + 3u64
-            break
-        }
-    }
-    let path_start: u64 = n
-    let at_pos: Option<u64> = .None
-    for i in scheme_end..n {
-        let c: u8 = raw.byte(i)
-        if c == '/' || c == '?' || c == '#' {
-            path_start = i
-            break
-        }
-        if c == '@' {
-            at_pos = .Some(i)
-        }
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str(raw[0..scheme_end])
-    if at_pos is .Some(ap) {
-        out.push_str(raw[(ap + 1u64)..path_start])
-    } else {
-        out.push_str(raw[scheme_end..path_start])
-    }
-    for i in path_start..n {
-        let c: u8 = raw.byte(i)
-        if c == '?' || c == '#' {
-            break
-        }
-        out.push_byte(c)
-    }
-    out.to_str() ?? ""
 }
