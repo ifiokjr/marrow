@@ -14,12 +14,14 @@ mirrors = []
 
 [assets]
 darwin-arm64 = "biome-darwin-arm64"
+darwin-x86_64 = "biome-darwin-x64"
 linux-x86_64 = "biome-linux-x64-musl"
 linux-arm64 = "biome-linux-arm64-musl"
 windows-x86_64 = "biome-win32-x64.exe"
 
 [sha256]
 darwin-arm64 = "5cbf5433d99a00f836d6082067acd1d39a973a12fb726617e4e28756ad0d93ff"
+darwin-x86_64 = "1212a6891e8437f231862df52036447e2e91315cfa2adc8e6f8905205bdd7c5d"
 linux-x86_64 = "dea43130fb7ac4e1e9621b1d351b24eaf3edd2d93ead8ed0f979a829495404aa"
 linux-arm64 = "2007083abcbb83453f8c3c9c9e31441741863b1f5167588e542b92425a9f1af7"
 windows-x86_64 = "4079a3bdc2b0eac898ac626831b779bd8547236a10cbbbe2138a005b2e9f3ecd"

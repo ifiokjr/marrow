@@ -14,12 +14,14 @@ mirrors = []
 
 [assets]
 darwin-arm64 = "atuin-aarch64-apple-darwin.tar.gz"
+darwin-x86_64 = "atuin-x86_64-apple-darwin.tar.gz"
 linux-x86_64 = "atuin-x86_64-unknown-linux-musl.tar.gz"
 linux-arm64 = "atuin-aarch64-unknown-linux-musl.tar.gz"
 windows-x86_64 = "atuin-x86_64-pc-windows-msvc.zip"
 
 [sha256]
 darwin-arm64 = "b551aa79827cde6935feebc3b55d57a9b71dabd472f128685d8065899f7a5088"
+darwin-x86_64 = "0cd0e8d1723c36d359fba3580867cc215f387a5f7bd9bb34ef91231d7d4b808c"
 linux-x86_64 = "1862036655b3aa6d36089a007972654a07033546036a7e9a3f8f2eabf9b6fce8"
 linux-arm64 = "b209c8802e187537c062417b4c6c6b7dd7a58b9542e605835379df687b4c4600"
 windows-x86_64 = "a6726ef0737d9275f02ff1f210f0f0a8a95d2a9609e16aaf98a47bc899a1783e"

@@ -14,12 +14,14 @@ mirrors = []
 
 [assets]
 darwin-arm64 = "mdt-aarch64-apple-darwin-v{version}.tar.gz"
+darwin-x86_64 = "mdt-x86_64-apple-darwin-v{version}.tar.gz"
 linux-x86_64 = "mdt-x86_64-unknown-linux-musl-v{version}.tar.gz"
 linux-arm64 = "mdt-aarch64-unknown-linux-musl-v{version}.tar.gz"
 windows-x86_64 = "mdt-x86_64-pc-windows-msvc-v{version}.zip"
 
 [sha256]
 darwin-arm64 = "8e88cf804f3105701538ee3b0fbaeabd63343ad38de04490ad542acd2cdf4abf"
+darwin-x86_64 = "1a22cbd81eed9f5bc70d307a828d67a151dd351ae1bb4e4288e0454d45119d33"
 linux-x86_64 = "0f1807335a4ba3b3d6233c9c0f43a5a45eea54f26afb59ad855650c1ac6b4643"
 linux-arm64 = "a248b61a42263411628aad3dc8e77a18d46dbd36e99ed64c57c4683cf2c6074b"
 windows-x86_64 = "a470ac1098ca90c0e6de13ae00ebdde1827a00b6a20db44aae9f4f89c3dcfb13"
