@@ -1,0 +1,124 @@
+namespace marrow.registry
+
+test "intel_build_recipes_resolve_darwin_x86_64_and_existing_targets" {
+    provide { std.sys.Host } {
+        let empty_mirrors: Vec<str> = Vec.new<str>()
+        let names: [str; 16] = [
+            "cargo-binstall",
+            "cargo-insta",
+            "cargo-llvm-cov",
+            "cargo-nextest",
+            "wasm-pack",
+            "uv",
+            "ast-grep",
+            "bat",
+            "biome",
+            "pnpm",
+            "starship",
+            "atuin",
+            "mdt",
+            "monostyle",
+            "monochange",
+            "monosecret",
+        ]
+        let expected_urls: [str; 16] = [
+            "https://github.com/cargo-bins/cargo-binstall/releases/download/v1.31.0/cargo-binstall-x86_64-apple-darwin.zip",
+            "https://github.com/mitsuhiko/insta/releases/download/1.49.0/cargo-insta-x86_64-apple-darwin.tar.xz",
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-apple-darwin.tar.gz",
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-universal-apple-darwin.tar.gz",
+            "https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.15.2/wasm-pack-v0.15.2-x86_64-apple-darwin.tar.gz",
+            "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-apple-darwin.tar.gz",
+            "https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-apple-darwin.zip",
+            "https://github.com/sharkdp/bat/releases/download/v0.27.0/bat-v0.27.0-x86_64-apple-darwin.tar.gz",
+            "https://github.com/biomejs/biome/releases/download/@biomejs/biome@2.6.12/biome-darwin-x64",
+            "https://github.com/pnpm/pnpm/releases/download/v12.31.0/pnpm-darwin-x64.tar.gz",
+            "https://github.com/starship/starship/releases/download/v1.28.1/starship-x86_64-apple-darwin.tar.gz",
+            "https://github.com/atuinsh/atuin/releases/download/v18.30.1/atuin-x86_64-apple-darwin.tar.gz",
+            "https://github.com/ifiokjr/mdt/releases/download/v0.9.11/mdt-x86_64-apple-darwin-v0.9.11.tar.gz",
+            "https://github.com/ifiokjr/monostyle/releases/download/v0.3.29/monostyle-x86_64-apple-darwin",
+            "https://github.com/monochange/monochange/releases/download/v0.27.1/monochange-x86_64-apple-darwin-v0.27.1.tar.gz",
+            "https://github.com/ifiokjr/monosecret/releases/download/v0.5.5/monosecret-x86_64-apple-darwin-v0.5.5.tar.gz",
+        ]
+        let expected_shas: [str; 16] = [
+            "77012bc83ef535d485dc505f1f944aedd08773377fb1ff228c3a5658aae5154c",
+            "e47d3d529de4eaf85c074b718af38be49a04578ff07ef0aa5765f22688095273",
+            "00bd9128d1212c7643f7a9251313999f38d4ffa0dc1de309b8a83e92b7c54683",
+            "af610191a52cf5a939385b49f5bdb2eea2800235a19ec71ea2a0e4e34fe0fec2",
+            "f04cf7e055c6aba1b25ceca082db4469d553e8a58adb1491b3c7b86394dcc721",
+            "07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45",
+            "ac58607739258f84bcfa3ca1dac5cfff91f264135a9ade70893f4d2bae826ff3",
+            "29029a4aaecef1ec873aa319047bf70803026bd3eaff664011fff650f73355f9",
+            "1212a6891e8437f231862df52036447e2e91315cfa2adc8e6f8905205bdd7c5d",
+            "5d79d902e4c188b9ad5aec43287bb732681180c3c2a12ef962ca98d1a9d99698",
+            "d889ede64e6adfc030c3c096ba876f36ac2f9ccbf65e77a97541720ebb300f7e",
+            "0cd0e8d1723c36d359fba3580867cc215f387a5f7bd9bb34ef91231d7d4b808c",
+            "1a22cbd81eed9f5bc70d307a828d67a151dd351ae1bb4e4288e0454d45119d33",
+            "47c612adca6e674c068bf2b425cd70c23986d7108d3dc35b4e7f079f7bea74af",
+            "e7bbaa3585ba28c73ee999550cf6b51c1e3df890e271c9353bd6a16d97ea7a87",
+            "065176ff81c6175f59fbf2ba768b5b70d6cfa59746fc356f978385aa9c12d1d5",
+        ]
+        let other_targets: [marrow.core.Target; 3] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        for i in 0u64..16u64 {
+            let pkg_name: str = names[i]
+            let text: str = std.sys.Fs.read_text("packages/${pkg_name}.toml")?
+            let r: Recipe = parse_recipe(text, pkg_name)?
+            let ver: str = r.version.clone()
+
+            let x64: ResolvedArtifact = resolve_artifact(
+                r,
+                marrow.core.Target.DarwinX86_64,
+                ver,
+                empty_mirrors.view_of(),
+                false,
+            )?
+            assert x64.kind == ArtifactKind.Prebuilt
+            assert x64.urls.len() == 1u64
+            assert x64.urls[0] == expected_urls[i]
+            assert x64.pinned_sha256 == .Some(expected_shas[i].clone())
+            if x64.pinned_sha256 is .Some(hex) {
+                assert marrow.core.is_valid_sha256_hex(hex)
+            }
+
+            for j in 0u64..3u64 {
+                let res: ResolvedArtifact = resolve_artifact(
+                    r,
+                    other_targets[j],
+                    ver,
+                    empty_mirrors.view_of(),
+                    false,
+                )?
+                assert res.kind == ArtifactKind.Prebuilt
+                assert res.urls.len() == 1u64
+                assert res.pinned_sha256.is_some()
+                if res.pinned_sha256 is .Some(hex) {
+                    assert marrow.core.is_valid_sha256_hex(hex)
+                }
+            }
+        }
+    }
+}
+
+test "intel_build_recipe_gaps_fail_closed_on_darwin_x86_64" {
+    provide { std.sys.Host } {
+        let empty_mirrors: Vec<str> = Vec.new<str>()
+        let gaps: [str; 3] = ["cargo-deny", "mbx", "blood"]
+        for i in 0u64..3u64 {
+            let pkg_name: str = gaps[i]
+            let text: str = std.sys.Fs.read_text("packages/${pkg_name}.toml")?
+            let r: Recipe = parse_recipe(text, pkg_name)?
+            let ver: str = r.version.clone()
+            let refused: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+                r,
+                marrow.core.Target.DarwinX86_64,
+                ver,
+                empty_mirrors.view_of(),
+                false,
+            )
+            assert refused.is_err()
+        }
+    }
+}
