@@ -323,7 +323,7 @@ test "migrate_devenv_reports_unavailable_and_invalid_tokens" {
     assert res.unresolved[5].raw == "--oops"
     assert res.unresolved[5].kind == UnresolvedKind.InvalidToken
 
-    assert res.manifest.contains("# WARNING: Incomplete migration; 6 package token(s) require manual resolution.")
+    assert res.manifest.contains("# WARNING: Incomplete migration; 6 unresolved item(s) require manual resolution.")
     assert res.manifest.contains("# UNRESOLVED: pkgs.yq-go - package 'pkgs.yq-go' (mapped to 'yq') is not available in the local registry")
     assert res.manifest.contains("# UNRESOLVED: unknown-tool - package 'unknown-tool' is not available in the local registry")
     assert res.manifest.contains("# UNRESOLVED: pkgs. - invalid package token 'pkgs.' (manual resolution required)")
@@ -393,7 +393,8 @@ test "migrate_devenv_ignores_comment_script_env_and_unrelated_packages_attrs" {
     pins.push(PackagePin { name: "mbx", version: "0.1.0" })
 
     let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
-    assert res.unresolved.is_empty()
+    assert res.unresolved.len() == 1u64
+    assert res.unresolved[0].raw == "env-duplicate:18"
     assert res.resolved.len() == 3u64
     let m: Manifest = parse_manifest(res.manifest)?
     assert m.packages.len() == 3u64

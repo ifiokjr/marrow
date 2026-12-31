@@ -49,6 +49,64 @@ priv fn push_script_note(mut diagnostics: Vec<str>, sname: str, body: str) {
     diagnostics.push(out.to_str() ?? "")
 }
 
+priv struct EnvSlot {
+    key: str,
+    value: str,
+    valid: bool,
+}
+
+@derive(Copy, Eq)
+priv enum EnvIssueKind {
+    Binding,
+    Value,
+    Interpolation,
+    Key,
+    Duplicate,
+    Inherit,
+    Trailing,
+}
+
+priv fn EnvIssueKind.raw_prefix(k: EnvIssueKind) -> str {
+    match k {
+        .Binding => "env-binding:",
+        .Value => "env-value:",
+        .Interpolation => "env-interpolation:",
+        .Key => "env-key:",
+        .Duplicate => "env-duplicate:",
+        .Inherit => "env-inherit:",
+        .Trailing => "env-trailing:",
+    }
+}
+
+priv fn format_env_issue_msg(raw: str) -> Option<str> {
+    let kinds: [EnvIssueKind; 7] = [
+        .Binding,
+        .Value,
+        .Interpolation,
+        .Key,
+        .Duplicate,
+        .Inherit,
+        .Trailing,
+    ]
+    let labels: [str; 7] = [
+        "unsupported env binding",
+        "unsupported or unrepresentable env value",
+        "dynamic interpolation in env value",
+        "unsafe or unsupported env key",
+        "duplicate or conflicting env declaration",
+        "unsupported inherit inside env",
+        "unsupported trailing expression after env block",
+    ]
+    for i in 0u64..7u64 {
+        let pfx: str = kinds[i].raw_prefix()
+        if raw.starts_with(pfx) {
+            let line: str = raw[pfx.len()..raw.len()].clone()
+            return .Some("${labels[i]} at line ${line} was not imported (manual resolution required)")
+        }
+    }
+    .None
+}
+
 priv fn format_profile_issue_msg(raw: str) -> Option<str> {
     let kinds: [ProfileIssueKind; 4] = [.Packages, .Env, .Scripts, .EnterShell]
     let attrs: [str; 4] = ["packages", "env", "scripts", "enterShell"]
@@ -98,7 +156,10 @@ pub fn MigrationIssue.message(issue: MigrationIssue) -> str {
             } else {
                 match format_profile_issue_msg(issue.raw) {
                     .Some(msg) => msg,
-                    .None => "unsupported packages binding was not evaluated (manual resolution required)",
+                    .None => match format_env_issue_msg(issue.raw) {
+                        .Some(msg) => msg,
+                        .None => "unsupported packages binding was not evaluated (manual resolution required)",
+                    },
                 }
             }
         },
@@ -208,7 +269,7 @@ priv fn migrate_devenv_with_pins_opt(
     let pkg_tokens: Vec<ExtractedPkgToken> = Vec.new<ExtractedPkgToken>()
     let scripts: Vec<MigratedScript> = Vec.new<MigratedScript>()
     let diagnostics: Vec<str> = Vec.new<str>()
-    let envs: Vec<(str, str)> = Vec.new<(str, str)>()
+    let envs: Vec<EnvSlot> = Vec.new<EnvSlot>()
     let enter_shell: Option<str> = .None
     scan_nix_module(nix_text, target, mut conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell)
     let resolved: Vec<PackagePin> = Vec.new<PackagePin>()
@@ -270,7 +331,7 @@ priv fn migrate_devenv_with_pins_opt(
         }
     }
     if !unresolved.is_empty() {
-        out.push_str("# WARNING: Incomplete migration; ${unresolved.len()} package token(s) require manual resolution.\n")
+        out.push_str("# WARNING: Incomplete migration; ${unresolved.len()} unresolved item(s) require manual resolution.\n")
     }
     out.push_str("[project]\nname = \"migrated-project\"\ndescription = \"Migrated from devenv.nix\"\n\n[isolation]\nmode = \"overlay\"\nrestore = true\n\n[registries]\ndefault = \"packages\"\nmirrors = []\n\n[packages]\n")
     if has_cond {
@@ -327,11 +388,20 @@ priv fn migrate_devenv_with_pins_opt(
         out.push_str("[ecosystems.rust]\nenabled = true\n\n")
     }
 
-    if !envs.is_empty() {
+    let has_valid_env: bool = for i in 0u64..envs.len() {
+        if envs[i].valid {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_valid_env {
         out.push_str("[env]\n")
         for i in 0u64..envs.len() {
-            push3(mut out, toml_format_key(envs[i].0), " = \"", toml_escape_str(envs[i].1))
-            out.push_str("\"\n")
+            if envs[i].valid {
+                push3(mut out, toml_format_key(envs[i].key), " = \"", toml_escape_str(envs[i].value))
+                out.push_str("\"\n")
+            }
         }
         out.push_str("\n")
     }
@@ -463,7 +533,7 @@ priv fn scan_nix_module(
     mut out: Vec<ExtractedPkgToken>,
     mut scripts: Vec<MigratedScript>,
     mut diagnostics: Vec<str>,
-    mut envs: Vec<(str, str)>,
+    mut envs: Vec<EnvSlot>,
     mut enter_shell: Option<str>,
 ) {
     let n: u64 = nix_text.len()
@@ -573,7 +643,7 @@ priv fn scan_nix_module(
             }
 
             if ident == "env" && can_be_binding && is_profile_top_level {
-                if parse_nix_env_binding(nix_text, mut pos, mut envs) {
+                if parse_nix_env_binding(nix_text, mut pos, ident_start, mut line_cursor, mut envs, mut out) {
                     prev_sig = ';'
                     config_prefix = false
                     continue
@@ -903,50 +973,248 @@ priv fn parse_profile_rhs(
     skip_nix_binding_rhs(s, mut pos)
 }
 
-priv fn parse_nix_env_binding(s: str, mut pos: u64, mut envs: Vec<(str, str)>) -> bool {
+priv fn push_env_issue(mut out: Vec<ExtractedPkgToken>, kind: EnvIssueKind, line: u64) {
+    let pfx: str = kind.raw_prefix()
+    out.push(ExtractedPkgToken {
+        raw: "${pfx}${line}",
+        mapped: "",
+        kind: .UnsupportedBinding,
+        cond: .Always,
+    })
+}
+
+priv fn is_safe_env_key(k: str) -> bool {
+    if k.is_empty() {
+        return false
+    }
+    let first: u8 = k.byte(0u64)
+    let ok0: bool = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !ok0 {
+        return false
+    }
+    for i in 1u64..k.len() {
+        let b: u8 = k.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    match k {
+        "PATH"
+        | "PWD"
+        | "OLDPWD"
+        | "MARROW_ACTIVE_ENV"
+        | "MARROW_PROJECT_ROOT"
+        | "MARROW_ISOLATION_MODE"
+        | "MARROW_PREV_PATH"
+        | "MARROW_PREV_PATH_SET"
+        | "MARROW_MANAGED_VARS"
+        | "MARROW_PREV_VARS" => false,
+        _ => !k.starts_with("MARROW_PREV_SET_") && !k.starts_with("MARROW_PREV_VAR_"),
+    }
+}
+
+priv fn is_representable_env_value(v: str) -> bool {
+    for i in 0u64..v.len() {
+        let b: u8 = v.byte(i)
+        if b == 0x7fu8 || (b < 0x20u8 && b != '\t' && b != '\n' && b != '\r') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn poison_env_slot(mut envs: Vec<EnvSlot>, key: str) {
+    for i in 0u64..envs.len() {
+        if envs[i].key == key {
+            let dead: EnvSlot = EnvSlot { key: key.clone(), value: "", valid: false }
+            let _ = try {
+                let _ = std.Vec.replace(mut envs, i, move dead)?
+                true
+            } catch {
+                NotFound => false,
+            }
+            return
+        }
+    }
+    envs.push(EnvSlot { key: key.clone(), value: "", valid: false })
+}
+
+priv fn insert_env_slot(mut envs: Vec<EnvSlot>, key: str, value: str) -> bool {
+    for i in 0u64..envs.len() {
+        if envs[i].key == key {
+            let dead: EnvSlot = EnvSlot { key: key.clone(), value: "", valid: false }
+            let _ = try {
+                let _ = std.Vec.replace(mut envs, i, move dead)?
+                true
+            } catch {
+                NotFound => false,
+            }
+            return false
+        }
+    }
+    envs.push(EnvSlot { key: key.clone(), value: value.clone(), valid: true })
+    true
+}
+
+priv fn parse_nix_env_binding(
+    s: str,
+    mut pos: u64,
+    env_offset: u64,
+    mut line_cursor: LineCursor,
+    mut envs: Vec<EnvSlot>,
+    mut out: Vec<ExtractedPkgToken>,
+) -> bool {
     let n: u64 = s.len()
     let saved: u64 = pos
     skip_nix_ws_and_comments(s, mut pos)
-    if pos >= n || s.byte(pos) != '.' {
+    if pos >= n {
         pos = saved
         return false
+    }
+    if consume_nix_assign(s, mut pos) {
+        let env_line: u64 = line_cursor.line_at(s, env_offset)
+        parse_nix_env_grouped(s, mut pos, env_line, mut line_cursor, mut envs, mut out)
+        return true
+    }
+    if s.byte(pos) == '.' {
+        pos += 1u64
+        skip_nix_ws_and_comments(s, mut pos)
+        let key_offset: u64 = pos
+        let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
+        if (segs.is_empty() && dyn_hint is .None) || !consume_nix_assign(s, mut pos) {
+            pos = saved
+            return false
+        }
+        let key_line: u64 = line_cursor.line_at(s, key_offset)
+        apply_env_binding(s, mut pos, segs, dyn_hint, key_line, mut envs, mut out)
+        return true
+    }
+    pos = saved
+    false
+}
+
+priv fn parse_nix_env_grouped(
+    s: str,
+    mut pos: u64,
+    env_line: u64,
+    mut line_cursor: LineCursor,
+    mut envs: Vec<EnvSlot>,
+    mut out: Vec<ExtractedPkgToken>,
+) {
+    let n: u64 = s.len()
+    skip_nix_ws_and_comments(s, mut pos)
+    if is_keyword_at(s, pos, "rec") {
+        let before_rec: u64 = pos
+        pos += 3u64
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || s.byte(pos) != '{' {
+            pos = before_rec
+        }
+    }
+    if pos >= n || s.byte(pos) != '{' {
+        push_env_issue(mut out, .Binding, env_line)
+        skip_nix_binding_rhs(s, mut pos)
+        return
     }
     pos += 1u64
-    let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
-    if segs.is_empty() || dyn_hint is .Some(_) || !consume_nix_assign(s, mut pos) {
-        pos = saved
-        return false
-    }
-    let key: str = if segs.len() == 1u64 { segs[0].clone() } else { std.text.join(segs, ".") }
-    skip_nix_ws_and_comments(s, mut pos)
-    let rhs_start: u64 = pos
-    let val: str = ""
-    if is_nix_string_start(s, pos) {
-        match parse_nix_string(s, mut pos, true) {
-            .Literal(v) => {
-                skip_nix_ws_and_comments(s, mut pos)
-                if pos >= n || s.byte(pos) == '}' {
-                    val = v
-                } else if s.byte(pos) == ';' {
-                    pos += 1u64
-                    val = v
-                } else {
-                    pos = rhs_start
-                    val = skip_nix_span(s, mut pos, false).trim()
-                }
-            },
-            _ => {
-                pos = rhs_start
-                val = skip_nix_span(s, mut pos, false).trim()
-            },
+    let closed: bool = false
+    while pos < n {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n {
+            break
         }
-    } else {
-        val = skip_nix_span(s, mut pos, false).trim()
+        let b: u8 = s.byte(pos)
+        if b == '}' {
+            pos += 1u64
+            closed = true
+            break
+        }
+        if b == ';' {
+            pos += 1u64
+            continue
+        }
+        if is_keyword_at(s, pos, "inherit") {
+            push_env_issue(mut out, .Inherit, line_cursor.line_at(s, pos))
+            skip_nix_binding_rhs(s, mut pos)
+            continue
+        }
+        let before: u64 = pos
+        let entry_line: u64 = line_cursor.line_at(s, pos)
+        let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
+        if (segs.is_empty() && dyn_hint is .None) || !consume_nix_assign(s, mut pos) {
+            push_env_issue(mut out, .Key, entry_line)
+            skip_nix_binding_rhs(s, mut pos)
+            if pos == before && pos < n {
+                pos += 1u64
+                while pos < n && is_utf8_cont(s.byte(pos)) {
+                    pos += 1u64
+                }
+            }
+            continue
+        }
+        apply_env_binding(s, mut pos, segs, dyn_hint, entry_line, mut envs, mut out)
     }
-    if !key.is_empty() && !val.is_empty() {
-        envs.push((key, val))
+    if !closed {
+        push_env_issue(mut out, .Binding, env_line)
+        return
     }
-    true
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos < n && s.byte(pos) == ';' {
+        pos += 1u64
+    } else if pos < n && s.byte(pos) != '}' {
+        push_env_issue(mut out, .Trailing, line_cursor.line_at(s, pos))
+        skip_nix_binding_rhs(s, mut pos)
+    }
+}
+
+priv fn apply_env_binding(
+    s: str,
+    mut pos: u64,
+    segs: Vec<str>,
+    dyn_hint: Option<str>,
+    entry_line: u64,
+    mut envs: Vec<EnvSlot>,
+    mut out: Vec<ExtractedPkgToken>,
+) {
+    if dyn_hint is .Some(_) || segs.len() != 1u64 {
+        push_env_issue(mut out, .Key, entry_line)
+        skip_nix_binding_rhs(s, mut pos)
+        return
+    }
+    let key: str = segs[0].clone()
+    if !is_safe_env_key(key) {
+        push_env_issue(mut out, .Key, entry_line)
+        skip_nix_binding_rhs(s, mut pos)
+        return
+    }
+    skip_nix_ws_and_comments(s, mut pos)
+    if !is_nix_string_start(s, pos) {
+        poison_env_slot(mut envs, key)
+        push_env_issue(mut out, .Value, entry_line)
+        skip_nix_binding_rhs(s, mut pos)
+        return
+    }
+    match parse_nix_string_stmt(s, mut pos) {
+        .Literal(val) => {
+            if !is_representable_env_value(val) {
+                poison_env_slot(mut envs, key)
+                push_env_issue(mut out, .Value, entry_line)
+                return
+            }
+            if !insert_env_slot(mut envs, key, val) {
+                push_env_issue(mut out, .Duplicate, entry_line)
+            }
+        },
+        .Interpolated(_) => {
+            poison_env_slot(mut envs, key)
+            push_env_issue(mut out, .Interpolation, entry_line)
+        },
+        .Expr(_) => {
+            poison_env_slot(mut envs, key)
+            push_env_issue(mut out, .Value, entry_line)
+        },
+    }
 }
 
 priv fn parse_packages_binding_rhs(
