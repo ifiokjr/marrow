@@ -1,0 +1,133 @@
+namespace marrow.registry
+
+priv fn sample_ripgrep_toml() -> str {
+    """
+name = "ripgrep"
+version = "14.1.1"
+tag = "14.1.1"
+description = "Fast line-oriented search tool"
+homepage = "https://github.com/BurntSushi/ripgrep"
+license = "MIT"
+repo = "BurntSushi/ripgrep"
+source_kind = "github-release"
+attestation = "none"
+checksum_asset = "ripgrep-{version}-SHA256SUMS"
+bins = ["rg"]
+strip_components = 1
+mirrors = ["https://mirror1.example.org/{name}/{version}/{asset}"]
+
+[assets]
+darwin-arm64 = "ripgrep-{version}-aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "ripgrep-{version}-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "ripgrep-{version}-aarch64-unknown-linux-gnu.tar.gz"
+windows-x86_64 = "ripgrep-{version}-x86_64-pc-windows-msvc.zip"
+
+[sha256]
+darwin-arm64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+linux-x86_64 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag {tag}"
+"""
+}
+
+test "recipe_parse_and_template_expansion" {
+    let r: Recipe = parse_recipe(sample_ripgrep_toml(), "ripgrep")?
+    assert r.name == "ripgrep"
+    assert r.version == "14.1.1"
+    assert r.repo == "BurntSushi/ripgrep"
+    assert r.strip_components == 1u64
+    assert r.bins.len() == 1u64
+    assert r.bins[0] == "rg"
+
+    let global_mirrors: [str; 1] = ["https://global.example.net/cache"]
+    let res: ResolvedArtifact = resolve_artifact(r, marrow.core.Target.DarwinArm64, "14.1.1", global_mirrors, false)?
+    assert res.kind == ArtifactKind.Prebuilt
+    assert res.asset_name == "ripgrep-14.1.1-aarch64-apple-darwin.tar.gz"
+
+    // Ordered URLs: (1) upstream GitHub Release, (2) recipe mirror, (3) global mirror
+    assert res.urls.len() == 3u64
+    assert res.urls[0] == "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz"
+    assert res.urls[1] == "https://mirror1.example.org/ripgrep/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz"
+    assert res.urls[2] == "https://global.example.net/cache/ripgrep/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz"
+
+    assert res.checksum_url == .Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-SHA256SUMS")
+    assert res.pinned_sha256 == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}
+
+test "recipe_from_source_gating" {
+    let linux_only: str = """
+name = "linuxtool"
+version = "1.0.0"
+tag = "v1.0.0"
+repo = "org/linuxtool"
+bins = ["linuxtool"]
+
+[assets]
+linux-x86_64 = "linuxtool-{version}-{os}-{arch}.tar.gz"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --git https://github.com/org/linuxtool --tag {tag}"
+"""
+    let r: Recipe = parse_recipe(linux_only, "linuxtool")?
+    let empty_mirrors: Vec<str> = Vec.new<str>()
+
+    // Missing prebuilt on darwin-arm64 MUST fail when from_source == false
+    let refused: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+        r,
+        marrow.core.Target.DarwinArm64,
+        "1.0.0",
+        empty_mirrors.view_of(),
+        false,
+    )
+    assert refused.is_err()
+
+    // Allowed ONLY when from_source == true
+    let allowed: ResolvedArtifact = resolve_artifact(
+        r,
+        marrow.core.Target.DarwinArm64,
+        "1.0.0",
+        empty_mirrors.view_of(),
+        true,
+    )?
+    assert allowed.kind == ArtifactKind.SourceBuild
+    assert allowed.source_build_kind == "cargo"
+    assert allowed.source_build_cmd == "cargo install --git https://github.com/org/linuxtool --tag v1.0.0"
+}
+
+test "registry_discovery_list_and_search_memfs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/override-reg")
+        let dirs: Vec<str> = discover_registry_dirs("/work/proj", "packages", "/opt/marrow/bin/marrow")
+        assert dirs[0] == "/override-reg"
+        assert dirs[1] == "/work/proj/packages"
+
+        std.sys.Fs.make_dir_all("/override-reg")?
+        std.sys.write_text("/override-reg/ripgrep.toml", sample_ripgrep_toml())?
+        std.sys.write_text("/override-reg/jq.toml", """
+name = "jq"
+version = "1.7.1"
+tag = "jq-1.7.1"
+description = "Lightweight command-line JSON processor"
+repo = "jqlang/jq"
+bins = ["jq"]
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+""")?
+
+        let all: Vec<Recipe> = list_recipes(dirs.view_of())?
+        assert all.len() == 2u64
+        assert all[0].name == "jq"
+        assert all[1].name == "ripgrep"
+
+        let hits: Vec<Recipe> = search_recipes(dirs.view_of(), "JSON")?
+        assert hits.len() == 1u64
+        assert hits[0].name == "jq"
+
+        let by_bin: Vec<Recipe> = search_recipes(dirs.view_of(), "rg")?
+        assert by_bin.len() == 1u64
+        assert by_bin[0].name == "ripgrep"
+    }
+}

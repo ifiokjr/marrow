@@ -1,0 +1,152 @@
+namespace marrow.store
+
+@derive(Eq, Show)
+pub struct RunnerOutput {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub service CommandRunner default CommandRunner.Live {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError }
+    fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError }
+    fn self_path() -> str
+    fn pid() -> u32
+}
+
+pub layer CommandRunner.Live: CommandRunner needs { std.sys.Process } {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
+        let cmd: std.sys.Command = std.sys.command(program)
+        for i in 0u64..args.len() {
+            std.sys.arg(mut cmd, args[i])
+        }
+        if !cwd.is_empty() {
+            std.sys.in_dir(mut cmd, cwd)
+        }
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
+        }
+        let code: u8 = exit_to_u8(out.status)
+        RunnerOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+    }
+
+    fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        let argv: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+        let pbytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(program.len())
+        pbytes.push_str(program)
+        argv.push(move pbytes)
+        for i in 0u64..args.len() {
+            let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(args[i].len())
+            ab.push_str(args[i])
+            argv.push(move ab)
+        }
+        let raw: std.sys.RawCommand = std.sys.RawCommand {
+            argv: move argv,
+            cwd: cwd.clone(),
+            env: env.clone(),
+            raw_win_args: .None,
+        }
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let status: std.sys.Exit = try {
+            std.sys.run_raw_inherit(raw, opts)?
+        } catch {
+            e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
+        }
+        exit_to_u8(status)
+    }
+
+    fn self_path() -> str {
+        let p: Option<str> = try {
+            .Some(std.sys.Process.self_path()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        p ?? ""
+    }
+
+    fn pid() -> u32 {
+        std.sys.Process.pid()
+    }
+}
+
+pub layer CommandRunner.Noop: CommandRunner {
+    fn run_capture(program: str, _args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "disabled in noop runner" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/usr/local/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+}
+
+priv fn exit_to_u8(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => {
+            if number < 128u8 {
+                128u8 + number
+            } else {
+                1u8
+            }
+        },
+        .Unknown => 1u8,
+    }
+}
+
+pub fn download_file(url: str, dest_path: str, github_token: Option<str>) needs { CommandRunner } fails { StoreError } {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-fsSL")
+    args.push("--retry")
+    args.push("2")
+    args.push("--connect-timeout")
+    args.push("15")
+    if github_token is .Some(tok) {
+        if !tok.is_empty() {
+            args.push("-H")
+            args.push("Authorization: Bearer $tok")
+        }
+    }
+    args.push("-o")
+    args.push(dest_path.clone())
+    args.push(url.clone())
+    let out: RunnerOutput = CommandRunner.run_capture("curl", args, "")?
+    if out.exit_code != 0u8 {
+        fail StoreError.DownloadFailed { url: url.clone(), detail: out.stderr.trim() }
+    }
+}
+
+pub fn fetch_text(url: str, github_token: Option<str>) -> str needs { CommandRunner } fails { StoreError } {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-fsSL")
+    args.push("--connect-timeout")
+    args.push("15")
+    if github_token is .Some(tok) {
+        if !tok.is_empty() {
+            args.push("-H")
+            args.push("Authorization: Bearer $tok")
+        }
+    }
+    args.push(url.clone())
+    let out: RunnerOutput = CommandRunner.run_capture("curl", args, "")?
+    if out.exit_code != 0u8 {
+        fail StoreError.DownloadFailed { url: url.clone(), detail: out.stderr.trim() }
+    }
+    out.stdout
+}

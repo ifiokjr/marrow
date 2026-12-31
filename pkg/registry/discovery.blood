@@ -1,0 +1,161 @@
+namespace marrow.registry
+
+pub fn discover_registry_dirs(project_root: str, manifest_default: str, exe_path: str) -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = Vec.new<str>()
+
+    // 1. Explicit MARROW_REGISTRY env var
+    if std.sys.Env.var("MARROW_REGISTRY") is .Some(env_dir) {
+        let trimmed: str = env_dir.trim()
+        if !trimmed.is_empty() {
+            push_unique(mut dirs, trimmed)
+        }
+    }
+
+    // 2. <project_root>/<manifest_default> (default "packages")
+    let def_rel: str = if manifest_default.is_empty() { "packages" } else { manifest_default.clone() }
+    if !project_root.is_empty() {
+        let proj_reg: str = if def_rel.starts_with("/") {
+            def_rel.clone()
+        } else {
+            std.path.join(project_root, def_rel)
+        }
+        push_unique(mut dirs, std.path.normalize(proj_reg))
+    }
+
+    // 3. <marrow_exe_dir>/../packages
+    if !exe_path.is_empty() {
+        let exe_dir: Option<str> = try {
+            .Some(std.path.parent(exe_path)?)
+        } catch {
+            NotFound => .None,
+        }
+        if exe_dir is .Some(ed) {
+            let parent_dir: Option<str> = try {
+                .Some(std.path.parent(ed)?)
+            } catch {
+                NotFound => .None,
+            }
+            if parent_dir is .Some(pd) {
+                push_unique(mut dirs, std.path.normalize(std.path.join(pd, "packages")))
+            }
+            push_unique(mut dirs, std.path.normalize(std.path.join(ed, "packages")))
+        }
+    }
+
+    // 4. ./packages
+    push_unique(mut dirs, "packages")
+
+    dirs
+}
+
+priv fn push_unique(mut list: Vec<str>, item: str) {
+    for i in 0u64..list.len() {
+        if list[i] == item {
+            return
+        }
+    }
+    list.push(item.clone())
+}
+
+pub fn load_recipe(dirs: [str], pkg_name: str) -> Recipe needs { std.sys.Fs } fails { RegistryError } {
+    for i in 0u64..dirs.len {
+        let path: str = std.path.join(dirs[i], "$pkg_name.toml")
+        let exists: bool = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            let text: str = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { path: p, kind } => fail RegistryError.Io { path: p, message: kind.message() },
+                std.Malformed { at } => fail RegistryError.Parse { name: pkg_name.clone(), message: "invalid UTF-8 at byte $at" },
+            }
+            return parse_recipe(text, pkg_name)?
+        }
+    }
+    fail RegistryError.NotFound { name: pkg_name.clone(), searched: dirs.to_vec() }
+}
+
+pub fn list_recipes(dirs: [str]) -> Vec<Recipe> needs { std.sys.Fs } fails { RegistryError } {
+    let recipes: Vec<Recipe> = Vec.new<Recipe>()
+    let seen: Vec<str> = Vec.new<str>()
+
+    for i in 0u64..dirs.len {
+        let dir: str = dirs[i]
+        let exists: bool = try {
+            std.sys.Fs.exists(dir)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            continue
+        }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for j in 0u64..entries.len() {
+            let fname: str = entries[j].name.clone()
+            if !fname.ends_with(".toml") {
+                continue
+            }
+            let stem: str = fname[0..(fname.len() - 5u64)].clone()
+            if contains_str(seen.view_of(), stem) {
+                continue
+            }
+            let path: str = std.path.join(dir, fname)
+            let text: str = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { path: p, kind } => fail RegistryError.Io { path: p, message: kind.message() },
+                std.Malformed { at } => fail RegistryError.Parse { name: stem, message: "invalid UTF-8 at byte $at" },
+            }
+            let recipe: Recipe = parse_recipe(text, stem)?
+            seen.push(recipe.name.clone())
+            recipes.push(move recipe)
+        }
+    }
+
+    recipes.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    recipes
+}
+
+pub fn search_recipes(dirs: [str], query: str) -> Vec<Recipe> needs { std.sys.Fs } fails { RegistryError } {
+    let all: Vec<Recipe> = list_recipes(dirs)?
+    let q: str = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return all
+    }
+    let matched: Vec<Recipe> = Vec.new<Recipe>()
+    for i in 0u64..all.len() {
+        let r: Recipe = all[i].clone()
+        let hit: bool = std.text.ascii_lower_str(r.name).contains(q)
+            || std.text.ascii_lower_str(r.description).contains(q)
+            || bins_match(r.bins.view_of(), q)
+        if hit {
+            matched.push(move r)
+        }
+    }
+    matched
+}
+
+priv fn bins_match(bins: [str], q_lower: str) -> bool {
+    for i in 0u64..bins.len {
+        if std.text.ascii_lower_str(bins[i]).contains(q_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_str(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,1158 @@
+namespace marrow.store
+
+@derive(Eq, Show)
+pub struct SyncReport {
+    pub env_key: str,
+    pub env_dir: str,
+    pub total_packages: u64,
+    pub downloaded: u64,
+    pub cache_hits: u64,
+    pub source_built: u64,
+    pub linked_bins: u64,
+    pub script_wrappers: u64,
+}
+
+@derive(Eq, Show)
+pub struct ProjectStatus {
+    pub found: bool,
+    pub project_root: str,
+    pub project_name: str,
+    pub target: str,
+    pub isolation_mode: str,
+    pub env_key: str,
+    pub env_ready: bool,
+    pub has_lockfile: bool,
+    pub package_count: u64,
+    pub script_count: u64,
+    pub hook_count: u64,
+    pub store_root: str,
+}
+
+@derive(Eq, Show)
+pub struct CacheStatus {
+    pub store_root: str,
+    pub blob_count: u64,
+    pub blob_bytes: u64,
+    pub package_count: u64,
+    pub env_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct CacheVerifyReport {
+    pub store_root: str,
+    pub checked: u64,
+    pub valid: u64,
+    pub corrupted: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct CacheGcReport {
+    pub store_root: str,
+    pub removed_temps: u64,
+    pub removed_envs: u64,
+    pub removed_blobs: u64,
+}
+
+@derive(Eq, Show)
+pub struct BenchReport {
+    pub iterations: u64,
+    pub warm_env_hit: bool,
+    pub env_key: str,
+    pub min_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
+    pub total_us: u64,
+}
+
+@derive(Eq, Show)
+pub struct DoctorCheck {
+    pub name: str,
+    pub ok: bool,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct DoctorReport {
+    pub ok: bool,
+    pub target: str,
+    pub store_root: str,
+    pub checks: Vec<DoctorCheck>,
+}
+
+pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
+    let manifest_path: str = std.path.join(project_root, "marrow.toml")
+    let manifest_text: str = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
+    }
+    let manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest(manifest_text)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+
+    let lock_path: str = std.path.join(project_root, "marrow.lock")
+    let lock_exists: bool = try {
+        std.sys.Fs.exists(lock_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !lock_exists {
+        return (manifest_text, move manifest, "", .None)
+    }
+
+    let lock_text: str = try {
+        std.sys.Fs.read_text(lock_path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "marrow.lock is not valid UTF-8 at byte $at" },
+    }
+    let lock: marrow.core.Lockfile = try {
+        marrow.core.parse_lockfile(lock_text)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+    (manifest_text, move manifest, lock_text, .Some(move lock))
+}
+
+pub fn parse_checksum_file(text: str, asset_name: str) -> Option<str> {
+    let lines: Vec<str> = text.lines()
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        // Single bare hash
+        if marrow.core.is_valid_sha256_hex(line) {
+            return .Some(std.text.ascii_lower_str(line))
+        }
+        // Format: "<sha256>  <filename>" or "<sha256> *<filename>" or "SHA256 (<filename>) = <sha256>"
+        if line.len() >= 65u64 {
+            let prefix: str = line[0..64].clone()
+            if marrow.core.is_valid_sha256_hex(prefix) {
+                let rest: str = line[64..line.len()].trim()
+                if rest.starts_with("*") {
+                    rest = rest[1..rest.len()].clone()
+                }
+                if rest == asset_name || rest.ends_with("/$asset_name") || rest.ends_with("\\$asset_name") {
+                    return .Some(std.text.ascii_lower_str(prefix))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn lock_project(
+    project_root: str,
+    offline: bool,
+    target: marrow.core.Target,
+) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let (_, manifest, _, _) = load_project_files(project_root)?
+    let store_root: str = resolve_store_root()
+    let exe_path: str = CommandRunner.self_path()
+    let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
+    let github_token: Option<str> = std.sys.Env.var("GITHUB_TOKEN")
+
+    let locked_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+    for i in 0u64..manifest.packages.len() {
+        let spec: marrow.core.PackageSpec = manifest.packages[i].clone()
+        let recipe: marrow.registry.Recipe = try {
+            marrow.registry.load_recipe(reg_dirs.view_of(), spec.name)?
+        } catch {
+            e => fail StoreError.Registry { detail: e.message() },
+        }
+
+        let resolved: marrow.registry.ResolvedArtifact = try {
+            marrow.registry.resolve_artifact(
+                recipe,
+                target,
+                spec.version,
+                manifest.registries.mirrors.view_of(),
+                spec.from_source,
+            )?
+        } catch {
+            e => fail StoreError.Registry { detail: e.message() },
+        }
+
+        let effective_version: str = if spec.version == "latest" || spec.version.is_empty() {
+            recipe.version.clone()
+        } else {
+            spec.version.clone()
+        }
+
+        match resolved.kind {
+            .SourceBuild => {
+                let sha: str = marrow.core.sha256_str("source-build:${recipe.name}:$effective_version:${resolved.source_build_cmd}")
+                let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), sha)
+                locked_pkgs.push(marrow.core.LockPackage {
+                    name: recipe.name.clone(),
+                    version: effective_version,
+                    target: target.as_str(),
+                    url: resolved.source_build_cmd,
+                    sha256: sha,
+                    source_kind: "source-build",
+                    attestation: "none",
+                    bins: recipe.bins.clone(),
+                    strip_components: recipe.strip_components,
+                    store_key: skey,
+                })
+            },
+            .Prebuilt => {
+                let primary_url: str = if !resolved.urls.is_empty() {
+                    resolved.urls[0].clone()
+                } else {
+                    ""
+                }
+                let digest: str = resolve_package_sha256(
+                    recipe.name,
+                    resolved,
+                    offline,
+                    store_root,
+                    github_token,
+                )?
+                let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), digest)
+                locked_pkgs.push(marrow.core.LockPackage {
+                    name: recipe.name.clone(),
+                    version: effective_version,
+                    target: target.as_str(),
+                    url: primary_url,
+                    sha256: digest,
+                    source_kind: recipe.source_kind.clone(),
+                    attestation: recipe.attestation.clone(),
+                    bins: recipe.bins.clone(),
+                    strip_components: recipe.strip_components,
+                    store_key: skey,
+                })
+            },
+        }
+    }
+
+    let lock: marrow.core.Lockfile = marrow.core.Lockfile {
+        version: 1u64,
+        target: target.as_str(),
+        packages: move locked_pkgs,
+    }
+    let serialized: str = marrow.core.serialize_lockfile(lock)
+    let lock_path: str = std.path.join(project_root, "marrow.lock")
+    try {
+        std.sys.write_text(lock_path, serialized)?
+    } catch {
+        e => fail io_err(e),
+    }
+    lock
+}
+
+priv fn resolve_package_sha256(
+    pkg_name: str,
+    resolved: marrow.registry.ResolvedArtifact,
+    offline: bool,
+    store_root: str,
+    github_token: Option<str>,
+) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    if resolved.pinned_sha256 is .Some(pinned) {
+        if marrow.core.is_valid_sha256_hex(pinned) {
+            return std.text.ascii_lower_str(pinned)
+        }
+    }
+    if offline {
+        fail StoreError.MissingChecksum { pkg: pkg_name.clone() }
+    }
+    // Try checksum_asset first if available
+    if resolved.checksum_url is .Some(cs_url) {
+        let cs_text: Option<str> = try {
+            .Some(fetch_text(cs_url, github_token)?)
+        } catch {
+            StoreError.DownloadFailed { .. } | StoreError.CommandFailed { .. } | StoreError.Io { .. } => .None,
+            other => fail other,
+        }
+        if cs_text is .Some(txt) {
+            if parse_checksum_file(txt, resolved.asset_name) is .Some(hex) {
+                return hex
+            }
+        }
+    }
+    // Fallback: download artifact to temp file, compute SHA-256, and store in blobs/sha256
+    ensure_dir(blobs_dir(store_root))?
+    let pid: u32 = CommandRunner.pid()
+    let tmp_file: str = std.path.join(blobs_dir(store_root), ".tmp-lock-$pkg_name-$pid")
+    remove_file_if_exists(tmp_file)
+
+    download_from_ordered_urls(resolved.urls.view_of(), tmp_file, github_token)?
+
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(tmp_file)?
+    } catch {
+        e => {
+            remove_file_if_exists(tmp_file)
+            fail io_err(e)
+        },
+    }
+    let hex: str = marrow.core.sha256_bytes(bytes.view_of())
+    let dest_blob: str = blob_path(store_root, hex)
+    let blob_exists: bool = try {
+        std.sys.Fs.exists(dest_blob)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if blob_exists {
+        remove_file_if_exists(tmp_file)
+    } else {
+        try {
+            std.sys.Fs.rename(tmp_file, dest_blob)?
+        } catch {
+            e => {
+                remove_file_if_exists(tmp_file)
+                fail io_err(e)
+            },
+        }
+    }
+    hex
+}
+
+priv fn download_from_ordered_urls(urls: [str], dest: str, github_token: Option<str>) needs { CommandRunner } fails { StoreError } {
+    if urls.len == 0u64 {
+        fail StoreError.DownloadFailed { url: "", detail: "no artifact URLs configured" }
+    }
+    let last_err: StoreError = StoreError.DownloadFailed { url: urls[0].clone(), detail: "download failed" }
+    for i in 0u64..urls.len {
+        let u: str = urls[i]
+        let res: Result<(), StoreError> = try {
+            download_file(u, dest, github_token)?
+        }
+        if res is .Ok(_) {
+            return
+        }
+        if res is .Err(e) {
+            last_err = move e
+        }
+    }
+    fail last_err
+}
+
+pub fn fetch_and_verify_blob(
+    store_root: str,
+    pkg_name: str,
+    urls: [str],
+    expected_sha256: str,
+    github_token: Option<str>,
+) -> (str, bool) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let dest: str = blob_path(store_root, expected_sha256)
+    let exists: bool = try {
+        std.sys.Fs.exists(dest)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        // Warm cache hit — zero network!
+        return (dest, true)
+    }
+
+    ensure_dir(blobs_dir(store_root))?
+    let pid: u32 = CommandRunner.pid()
+    let tmp_file: str = std.path.join(blobs_dir(store_root), ".tmp-$pkg_name-$pid")
+    remove_file_if_exists(tmp_file)
+
+    let dl_res: Result<(), StoreError> = try {
+        download_from_ordered_urls(urls, tmp_file, github_token)?
+    }
+    if dl_res is .Err(e) {
+        remove_file_if_exists(tmp_file)
+        fail e
+    }
+
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(tmp_file)?
+    } catch {
+        e => {
+            remove_file_if_exists(tmp_file)
+            fail io_err(e)
+        },
+    }
+    let actual: str = marrow.core.sha256_bytes(bytes.view_of())
+    if !marrow.core.verify_sha256(bytes.view_of(), expected_sha256) {
+        remove_file_if_exists(tmp_file)
+        fail StoreError.ChecksumMismatch {
+            pkg: pkg_name.clone(),
+            expected: expected_sha256.clone(),
+            actual,
+        }
+    }
+
+    try {
+        std.sys.Fs.rename(tmp_file, dest)?
+    } catch {
+        e => {
+            remove_file_if_exists(tmp_file)
+            fail io_err(e)
+        },
+    }
+    (dest, false)
+}
+
+pub fn sync_project(
+    project_root: str,
+    from_source: bool,
+    target: marrow.core.Target,
+) -> SyncReport needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let store_root: str = resolve_store_root()
+    let home_dir: str = std.sys.Env.var("HOME") ?? ""
+    let github_token: Option<str> = std.sys.Env.var("GITHUB_TOKEN")
+
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    let lock: marrow.core.Lockfile = match maybe_lock {
+        .Some(l) if l.target == target.as_str() => l,
+        _ => lock_project(project_root, false, target)?,
+    }
+    let final_lock_text: str = if lock_text.is_empty() {
+        marrow.core.serialize_lockfile(lock)
+    } else {
+        lock_text
+    }
+
+    let exe_path: str = CommandRunner.self_path()
+    let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
+
+    let downloaded: u64 = 0u64
+    let cache_hits: u64 = 0u64
+    let source_built: u64 = 0u64
+
+    for i in 0u64..lock.packages.len() {
+        let pkg: marrow.core.LockPackage = lock.packages[i].clone()
+        let pdir: str = pkg_store_dir(store_root, pkg)
+        let store_hit: bool = try {
+            std.sys.Fs.exists(pdir)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if store_hit {
+            cache_hits += 1u64
+            continue
+        }
+
+        if pkg.source_kind == "source-build" || from_source {
+            if pkg.source_kind == "source-build" {
+                run_source_build(pkg, pdir)?
+                source_built += 1u64
+                continue
+            }
+        }
+
+        let urls: Vec<str> = Vec.new<str>()
+        if !pkg.url.is_empty() {
+            urls.push(pkg.url.clone())
+        }
+        // Append mirrors from recipe/manifest if available
+        let maybe_recipe: Option<marrow.registry.Recipe> = try {
+            .Some(marrow.registry.load_recipe(reg_dirs.view_of(), pkg.name)?)
+        } catch {
+            marrow.registry.RegistryError.Parse { .. }
+            | marrow.registry.RegistryError.NotFound { .. }
+            | marrow.registry.RegistryError.UnsupportedTarget { .. }
+            | marrow.registry.RegistryError.Io { .. } => .None,
+        }
+        if maybe_recipe is .Some(recipe) {
+            let resolved_opt: Option<marrow.registry.ResolvedArtifact> = try {
+                .Some(marrow.registry.resolve_artifact(
+                    recipe,
+                    target,
+                    pkg.version,
+                    manifest.registries.mirrors.view_of(),
+                    false,
+                )?)
+            } catch {
+                marrow.registry.RegistryError.Parse { .. }
+                | marrow.registry.RegistryError.NotFound { .. }
+                | marrow.registry.RegistryError.UnsupportedTarget { .. }
+                | marrow.registry.RegistryError.Io { .. } => .None,
+            }
+            if resolved_opt is .Some(res) {
+                for u_idx in 0u64..res.urls.len() {
+                    let cand: str = res.urls[u_idx].clone()
+                    if !urls.contains(cand) {
+                        urls.push(move cand)
+                    }
+                }
+            }
+        }
+
+        let (bpath, was_hit) = fetch_and_verify_blob(
+            store_root,
+            pkg.name,
+            urls.view_of(),
+            pkg.sha256,
+            github_token,
+        )?
+        if was_hit {
+            cache_hits += 1u64
+        } else {
+            downloaded += 1u64
+        }
+
+        let _ = extract_blob_to_store(bpath, pkg, store_root)?
+    }
+
+    let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
+    let mat: MaterializedEnv = materialize_env(store_root, ekey, project_root, manifest, lock, home_dir)?
+
+    SyncReport {
+        env_key: mat.env_key,
+        env_dir: mat.env_dir,
+        total_packages: lock.packages.len(),
+        downloaded,
+        cache_hits,
+        source_built,
+        linked_bins: mat.linked_bins.len(),
+        script_wrappers: mat.script_bins.len(),
+    }
+}
+
+priv fn run_source_build(pkg: marrow.core.LockPackage, dest_dir: str) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    ensure_dir(dest_dir)?
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-c")
+    args.push(pkg.url.clone())
+    let out: RunnerOutput = CommandRunner.run_capture("sh", args, dest_dir)?
+    if out.exit_code != 0u8 {
+        fail StoreError.CommandFailed { program: "sh", code: out.exit_code, stderr: out.stderr.trim() }
+    }
+}
+
+pub fn activate_env(
+    cwd: str,
+    shell: str,
+    target: marrow.core.Target,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    if !is_supported_shell(shell) {
+        fail StoreError.UnsupportedShell { shell: shell.clone() }
+    }
+
+    let proj_opt: Option<str> = find_project_root(cwd)
+    let .Some(project_root) = proj_opt else {
+        // Outside any marrow project: deactivate if currently active
+        if std.sys.Env.var("MARROW_ACTIVE_ENV") is .Some(active) {
+            if !active.is_empty() {
+                return render_deactivate_script(shell)?
+            }
+        }
+        if shell == "json" {
+            return "{\"active\":false}\n"
+        }
+        return ""
+    }
+
+    let store_root: str = resolve_store_root()
+    let manifest_path: str = std.path.join(project_root, "marrow.toml")
+    let manifest_text: str = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
+    }
+    let lock_path: str = std.path.join(project_root, "marrow.lock")
+    let lock_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(lock_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let lock_text: str = lock_opt ?? ""
+
+    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let ready_file: str = env_ready_path(store_root, ekey)
+    let is_ready: bool = try {
+        std.sys.Fs.exists(ready_file)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if is_ready {
+        // FAST WARM PATH: direct read of pre-rendered activation script
+        let script_path: str = env_script_path(store_root, ekey, shell)
+        let pre: Option<str> = try {
+            .Some(std.sys.Fs.read_text(script_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if pre is .Some(content) {
+            return content
+        }
+    }
+
+    // Cold fallback: parse manifest and render activation script directly
+    let manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest(manifest_text)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+    let home_dir: str = std.sys.Env.var("HOME") ?? ""
+    let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, project_root, manifest, home_dir)
+    render_activate_script(
+        shell,
+        ekey,
+        project_root,
+        bin_dirs.view_of(),
+        manifest.isolation,
+        manifest.env.view_of(),
+    )?
+}
+
+pub fn build_child_env(
+    project_root: str,
+    env_key: str,
+    manifest: marrow.core.Manifest,
+    store_root: str,
+) -> std.sys.EnvMap needs { std.sys.Env } fails { StoreError } {
+    let home_dir: str = std.sys.Env.var("HOME") ?? ""
+    let bin_dirs: Vec<str> = compute_bin_dirs(store_root, env_key, project_root, manifest, home_dir)
+    let cur_path: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+
+    let joined_bins: str = std.text.join(bin_dirs, ":")
+    let new_path: str = match manifest.isolation.mode {
+        .Overlay => "$joined_bins:$cur_path",
+        .Strict => "$joined_bins:/usr/bin:/bin",
+    }
+
+    let env_map: std.sys.EnvMap = std.sys.Env.snapshot()
+    env_map = set_env_var(move env_map, "PATH", new_path)?
+    env_map = set_env_var(move env_map, "MARROW_ACTIVE_ENV", env_key)?
+    env_map = set_env_var(move env_map, "MARROW_PROJECT_ROOT", project_root)?
+    env_map = set_env_var(move env_map, "MARROW_ISOLATION_MODE", manifest.isolation.mode.as_str())?
+
+    for i in 0u64..manifest.env.len() {
+        env_map = set_env_var(move env_map, manifest.env[i].key, manifest.env[i].value)?
+    }
+    env_map
+}
+
+priv fn set_env_var(move m: std.sys.EnvMap, key: str, value: str) -> std.sys.EnvMap fails { StoreError } {
+    try {
+        m.set(key, value)?
+    } catch {
+        std.Malformed { .. } => fail StoreError.Core { detail: "invalid environment variable '$key'" },
+    }
+}
+
+pub fn exec_in_env(
+    cwd: str,
+    target: marrow.core.Target,
+    program: str,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let .Some(project_root) = find_project_root(cwd) else {
+        fail StoreError.NoProject { start_dir: cwd.clone() }
+    }
+    let (manifest_text, manifest, lock_text, _) = load_project_files(project_root)?
+    let store_root: str = resolve_store_root()
+    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
+
+    // Resolve program in materialized bin dirs first so exec works even if PATH lookup differs
+    let home_dir: str = std.sys.Env.var("HOME") ?? ""
+    let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, project_root, manifest, home_dir)
+    let resolved_prog: str = resolve_prog_in_dirs(program, bin_dirs.view_of()) ?? program.clone()
+    CommandRunner.run_inherit(resolved_prog, args, cwd, .Some(move env_map))?
+}
+
+pub fn run_script(
+    cwd: str,
+    target: marrow.core.Target,
+    script_name: str,
+    extra_args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let .Some(project_root) = find_project_root(cwd) else {
+        fail StoreError.NoProject { start_dir: cwd.clone() }
+    }
+    let (manifest_text, manifest, lock_text, _) = load_project_files(project_root)?
+    let .Some(spec) = manifest.find_script(script_name) else {
+        fail StoreError.ScriptNotFound { name: script_name.clone() }
+    }
+    let store_root: str = resolve_store_root()
+    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
+
+    let sh: str = if spec.shell.is_empty() { "sh" } else { spec.shell.clone() }
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("-c")
+    argv.push(spec.cmd)
+    argv.push(spec.name)
+    for i in 0u64..extra_args.len() {
+        argv.push(extra_args[i].clone())
+    }
+    CommandRunner.run_inherit(sh, argv, project_root, .Some(move env_map))?
+}
+
+pub fn which_tool(
+    cwd: str,
+    target: marrow.core.Target,
+    tool_name: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let store_root: str = resolve_store_root()
+    let home_dir: str = std.sys.Env.var("HOME") ?? ""
+
+    if find_project_root(cwd) is .Some(project_root) {
+        let (manifest_text, manifest, lock_text, _) = load_project_files(project_root)?
+        let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+        let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, project_root, manifest, home_dir)
+        if resolve_prog_in_dirs(tool_name, bin_dirs.view_of()) is .Some(p) {
+            return .Some(p)
+        }
+        if manifest.isolation.mode == marrow.core.IsolationMode.Strict {
+            let strict_base: [str; 2] = ["/usr/bin", "/bin"]
+            return resolve_prog_in_dirs(tool_name, strict_base)
+        }
+    }
+
+    std.sys.which(tool_name, std.sys.WhichMode.AllowScripts)
+}
+
+priv fn resolve_prog_in_dirs(prog: str, dirs: [str]) -> Option<str> needs { std.sys.Fs } {
+    if prog.contains("/") {
+        return .None
+    }
+    for i in 0u64..dirs.len {
+        let cand: str = std.path.join(dirs[i], prog)
+        let exists: bool = try {
+            std.sys.Fs.exists(cand)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let store_root: str = resolve_store_root()
+    let .Some(project_root) = find_project_root(cwd) else {
+        return ProjectStatus {
+            found: false,
+            project_root: "",
+            project_name: "",
+            target: target.as_str(),
+            isolation_mode: "none",
+            env_key: "",
+            env_ready: false,
+            has_lockfile: false,
+            package_count: 0u64,
+            script_count: 0u64,
+            hook_count: 0u64,
+            store_root,
+        }
+    }
+
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let ready: bool = try {
+        std.sys.Fs.exists(env_ready_path(store_root, ekey))?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ProjectStatus {
+        found: true,
+        project_root,
+        project_name: manifest.project.name,
+        target: target.as_str(),
+        isolation_mode: manifest.isolation.mode.as_str(),
+        env_key: ekey,
+        env_ready: ready,
+        has_lockfile: maybe_lock.is_some(),
+        package_count: manifest.packages.len(),
+        script_count: manifest.scripts.len(),
+        hook_count: manifest.hooks.len(),
+        store_root,
+    }
+}
+
+pub fn install_git_hooks(cwd: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(project_root) = find_project_root(cwd) else {
+        fail StoreError.NoProject { start_dir: cwd.clone() }
+    }
+    let (_, manifest, _, _) = load_project_files(project_root)?
+    let git_dir: str = std.path.join(project_root, ".git")
+    let git_exists: bool = try {
+        std.sys.Fs.exists(git_dir)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !git_exists {
+        fail StoreError.NotGitRepo { root: project_root }
+    }
+    let hooks_dir: str = std.path.join(git_dir, "hooks")
+    ensure_dir(hooks_dir)?
+
+    let installed: Vec<str> = Vec.new<str>()
+    for i in 0u64..manifest.hooks.len() {
+        let h: marrow.core.HookSpec = manifest.hooks[i].clone()
+        if h.name.is_empty() || h.name.contains("/") || h.name.contains("..") {
+            continue
+        }
+        let hook_path: str = std.path.join(hooks_dir, h.name)
+        let is_script: bool = manifest.find_script(h.target).is_some()
+        let body: str = if is_script {
+            "#!/bin/sh\n# Managed by marrow\nset -e\nexec marrow run ${sh_single_quote(h.target)} \"$$@\"\n"
+        } else {
+            "#!/bin/sh\n# Managed by marrow\nset -e\nexec marrow exec -- sh -c ${sh_single_quote(h.target)} \"$$@\"\n"
+        }
+        write_executable_file(hook_path, body)?
+        installed.push(h.name)
+    }
+    installed
+}
+
+pub fn cache_status() -> CacheStatus needs { std.sys.Fs, std.sys.Env } {
+    let root: str = resolve_store_root()
+    let (blob_count, blob_bytes) = count_files_and_bytes(blobs_dir(root))
+    let package_count: u64 = count_non_temp_entries(store_packages_dir(root))
+    let env_count: u64 = count_non_temp_entries(envs_dir(root))
+    CacheStatus {
+        store_root: root,
+        blob_count,
+        blob_bytes,
+        package_count,
+        env_count,
+    }
+}
+
+pub fn cache_verify() -> CacheVerifyReport needs { std.sys.Fs, std.sys.Env } {
+    let root: str = resolve_store_root()
+    let bdir: str = blobs_dir(root)
+    let checked: u64 = 0u64
+    let valid: u64 = 0u64
+    let corrupted: Vec<str> = Vec.new<str>()
+
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(bdir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name.clone()
+        if name.starts_with(".") {
+            continue
+        }
+        checked += 1u64
+        let path: str = std.path.join(bdir, name)
+        let bytes_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match bytes_opt {
+            .Some(bytes) => {
+                if marrow.core.verify_sha256(bytes.view_of(), name) {
+                    valid += 1u64
+                } else {
+                    corrupted.push(name)
+                }
+            },
+            .None => corrupted.push(name),
+        }
+    }
+
+    CacheVerifyReport {
+        store_root: root,
+        checked,
+        valid,
+        corrupted: move corrupted,
+    }
+}
+
+pub fn cache_gc() -> CacheGcReport needs { std.sys.Fs, std.sys.Env } {
+    let root: str = resolve_store_root()
+    let removed_temps: u64 = 0u64
+    let removed_envs: u64 = 0u64
+    let removed_blobs: u64 = 0u64
+
+    // Remove .tmp-* staging files/dirs in blobs, store, and envs
+    removed_temps += remove_temp_entries(blobs_dir(root))
+    removed_temps += remove_temp_entries(store_packages_dir(root))
+    removed_temps += remove_temp_entries(envs_dir(root))
+
+    // Remove incomplete envs missing a ready stamp
+    let env_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(envs_dir(root))?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    for i in 0u64..env_entries.len() {
+        let name: str = env_entries[i].name.clone()
+        if name.starts_with(".") {
+            continue
+        }
+        let dir: str = std.path.join(envs_dir(root), name)
+        let ready: str = std.path.join(dir, "ready")
+        let is_ready: bool = try {
+            std.sys.Fs.exists(ready)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !is_ready {
+            remove_if_exists(dir)
+            removed_envs += 1u64
+        }
+    }
+
+    // Remove corrupted blobs
+    let ver: CacheVerifyReport = cache_verify()
+    for i in 0u64..ver.corrupted.len() {
+        let path: str = std.path.join(blobs_dir(root), ver.corrupted[i])
+        remove_file_if_exists(path)
+        removed_blobs += 1u64
+    }
+
+    CacheGcReport {
+        store_root: root,
+        removed_temps,
+        removed_envs,
+        removed_blobs,
+    }
+}
+
+priv fn count_files_and_bytes(dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return (0u64, 0u64),
+    }
+    let count: u64 = 0u64
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].name.starts_with(".") {
+            continue
+        }
+        count += 1u64
+        let p: str = std.path.join(dir, entries[i].name)
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(p)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if st is .Some(s) {
+            total += s.len
+        }
+    }
+    (count, total)
+}
+
+priv fn count_non_temp_entries(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let count: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if !entries[i].name.starts_with(".") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn remove_temp_entries(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let removed: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].name.starts_with(".tmp-") {
+            let p: str = std.path.join(dir, entries[i].name)
+            remove_if_exists(p)
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+pub fn run_bench(cwd: str, iterations: u64, target: marrow.core.Target) -> BenchReport needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let iters: u64 = if iterations == 0u64 { 20u64 } else { iterations }
+    let store_root: str = resolve_store_root()
+    let proj_opt: Option<str> = find_project_root(cwd)
+
+    let sample_manifest: str = """
+[project]
+name = "bench"
+[isolation]
+mode = "overlay"
+restore = true
+[packages]
+jq = "1.7.1"
+ripgrep = "14.1.1"
+[env]
+APP_ENV = "bench"
+[scripts]
+"lint:format" = "dprint check"
+"""
+    let sample_lock: str = "version = 1\ntarget = \"${target.as_str()}\"\n"
+
+    let warm_hit: bool = false
+    let last_key: str = ""
+    let samples_us: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let total_ns: u64 = 0u64
+
+    for _i in 0u64..iters {
+        let t0: u64 = std.perf.now_ns()
+        match proj_opt {
+            .Some(ref_root) => {
+                let mpath: str = std.path.join(ref_root, "marrow.toml")
+                let m_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(mpath)?)
+                } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None,
+                }
+                let lpath: str = std.path.join(ref_root, "marrow.lock")
+                let l_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(lpath)?)
+                } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None,
+                }
+                let ltext: str = l_opt ?? ""
+                let ekey: str = match m_opt {
+                    .Some(mtext) => {
+                        let _ = try {
+                            let _ = marrow.core.parse_manifest(mtext)?
+                            true
+                        } catch {
+                            marrow.core.CoreError.Toml { .. }
+                            | marrow.core.CoreError.InvalidManifest { .. }
+                            | marrow.core.CoreError.InvalidLockfile { .. }
+                            | marrow.core.CoreError.UnsupportedTarget { .. }
+                            | marrow.core.CoreError.UnknownTemplate { .. } => false,
+                        }
+                        marrow.core.env_key(mtext, ltext, target.as_str(), ref_root)
+                    },
+                    .None => marrow.core.env_key(sample_manifest, ltext, target.as_str(), ref_root),
+                }
+                last_key = ekey.clone()
+                let ready: bool = try {
+                    std.sys.Fs.exists(env_ready_path(store_root, ekey))?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ready {
+                    warm_hit = true
+                    let _ = try {
+                        let _ = std.sys.Fs.read_text(env_script_path(store_root, ekey, "sh"))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } | std.Malformed { .. } => false,
+                    }
+                }
+            },
+            .None => {
+                let m: marrow.core.Manifest = try {
+                    marrow.core.parse_manifest(sample_manifest)?
+                } catch {
+                    e => fail StoreError.Core { detail: e.message() },
+                }
+                let _ = try {
+                    let _ = marrow.core.parse_lockfile(sample_lock)?
+                    true
+                } catch {
+                    marrow.core.CoreError.Toml { .. }
+                    | marrow.core.CoreError.InvalidManifest { .. }
+                    | marrow.core.CoreError.InvalidLockfile { .. }
+                    | marrow.core.CoreError.UnsupportedTarget { .. }
+                    | marrow.core.CoreError.UnknownTemplate { .. } => false,
+                }
+                let ekey: str = marrow.core.env_key(sample_manifest, sample_lock, target.as_str(), cwd)
+                last_key = ekey.clone()
+                let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, cwd, m, "")
+                let _ = render_activate_script("sh", ekey, cwd, bin_dirs.view_of(), m.isolation, m.env.view_of())?
+            },
+        }
+        let t1: u64 = std.perf.now_ns()
+        let delta_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        total_ns += delta_ns
+        samples_us.push(delta_ns / 1000u64)
+    }
+
+    samples_us.sort()
+    let len: u64 = samples_us.len()
+    let min_us: u64 = samples_us[0u64]
+    let max_us: u64 = samples_us[len - 1u64]
+    let p50_us: u64 = samples_us[(len - 1u64) / 2u64]
+    let p95_idx: u64 = ((len - 1u64) * 95u64) / 100u64
+    let p95_us: u64 = samples_us[p95_idx]
+
+    BenchReport {
+        iterations: iters,
+        warm_env_hit: warm_hit,
+        env_key: last_key,
+        min_us,
+        p50_us,
+        p95_us,
+        max_us,
+        total_us: total_ns / 1000u64,
+    }
+}
+
+pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { std.sys.Fs, std.sys.Env } {
+    let store_root: str = resolve_store_root()
+    let checks: Vec<DoctorCheck> = Vec.new<DoctorCheck>()
+    let all_ok: bool = true
+
+    checks.push(DoctorCheck { name: "target", ok: true, detail: target.as_str() })
+    checks.push(DoctorCheck { name: "store_root", ok: !store_root.is_empty(), detail: store_root.clone() })
+
+    let tools: [str; 4] = ["curl", "tar", "unzip", "git"]
+    for i in 0u64..4u64 {
+        let tool: str = tools[i]
+        let found: Option<str> = std.sys.which(tool, std.sys.WhichMode.AllowScripts)
+        match found {
+            .Some(path) => checks.push(DoctorCheck { name: "tool:$tool", ok: true, detail: path }),
+            .None => {
+                let required: bool = tool == "curl" || tool == "tar"
+                if required {
+                    all_ok = false
+                }
+                checks.push(DoctorCheck { name: "tool:$tool", ok: !required, detail: "not found on PATH" })
+            },
+        }
+    }
+
+    match find_project_root(cwd) {
+        .Some(root) => {
+            checks.push(DoctorCheck { name: "marrow.toml", ok: true, detail: std.path.join(root, "marrow.toml") })
+            let lock_path: str = std.path.join(root, "marrow.lock")
+            let has_lock: bool = try {
+                std.sys.Fs.exists(lock_path)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            checks.push(DoctorCheck {
+                name: "marrow.lock",
+                ok: true,
+                detail: if has_lock { lock_path } else { "not generated yet (run `marrow lock`)" },
+            })
+        },
+        .None => {
+            checks.push(DoctorCheck { name: "marrow.toml", ok: true, detail: "none in current directory tree" })
+        },
+    }
+
+    let ver: CacheVerifyReport = cache_verify()
+    let cache_ok: bool = ver.corrupted.is_empty()
+    if !cache_ok {
+        all_ok = false
+    }
+    checks.push(DoctorCheck {
+        name: "cache_integrity",
+        ok: cache_ok,
+        detail: "${ver.valid}/${ver.checked} blobs verified",
+    })
+
+    DoctorReport {
+        ok: all_ok,
+        target: target.as_str(),
+        store_root,
+        checks: move checks,
+    }
+}

@@ -1,0 +1,51 @@
+namespace marrow.core
+
+pub fn sha256_bytes(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha256_str(s: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    sha256_bytes(bytes.view_of())
+}
+
+pub fn short_hash(hex: str) -> str {
+    if hex.len() <= 16u64 {
+        return hex.clone()
+    }
+    hex[0..16].clone()
+}
+
+pub fn store_key(name: str, version: str, target: str, sha256: str) -> str {
+    let input: str = "marrow:store:v1\n$name\n$version\n$target\n$sha256"
+    short_hash(sha256_str(input))
+}
+
+pub fn env_key(manifest_text: str, lock_text: str, target: str, project_root: str) -> str {
+    let input: str = "marrow:env:v1\ntarget=$target\nroot=$project_root\n---manifest---\n$manifest_text\n---lock---\n$lock_text"
+    short_hash(sha256_str(input))
+}
+
+pub fn is_valid_sha256_hex(hex: str) -> bool {
+    if hex.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b: u8 = hex.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn verify_sha256(data: [u8], expected_hex: str) -> bool {
+    let trimmed: str = expected_hex.trim()
+    if !is_valid_sha256_hex(trimmed) {
+        return false
+    }
+    let actual: str = sha256_bytes(data)
+    std.text.eq_ignore_ascii_case(actual, trimmed)
+}

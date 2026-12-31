@@ -1,0 +1,27 @@
+namespace marrow.registry
+
+@derive(Eq, Show)
+pub enum RegistryError {
+    Parse { name: str, message: str },
+    NotFound { name: str, searched: Vec<str> },
+    UnsupportedTarget { name: str, target: str, has_source_build: bool },
+    Io { path: str, message: str },
+}
+
+pub fn RegistryError.message(e: RegistryError) -> str {
+    match e {
+        .Parse { name, message } => "failed to parse recipe '$name': $message",
+        .NotFound { name, searched } => {
+            let dirs: str = std.text.join(searched, ", ")
+            "package '$name' not found in registries ($dirs)"
+        },
+        .UnsupportedTarget { name, target, has_source_build } => {
+            if has_source_build {
+                "package '$name' has no prebuilt binary for target '$target'; re-run with --from-source or set from_source = true in marrow.toml"
+            } else {
+                "package '$name' has no prebuilt binary or source_build for target '$target'"
+            }
+        },
+        .Io { path, message } => "registry I/O error at '$path': $message",
+    }
+}

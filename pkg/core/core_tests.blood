@@ -1,0 +1,268 @@
+namespace marrow.core
+
+test "target_roundtrip_and_helpers" {
+    let t1: Target = Target.parse("darwin-arm64")?
+    assert t1 == Target.DarwinArm64
+    assert t1.as_str() == "darwin-arm64"
+    assert t1.os() == "darwin"
+    assert t1.arch() == "arm64"
+    assert t1.exe_suffix() == ""
+    assert t1.path_sep() == ":"
+
+    let t2: Target = Target.parse("linux-x86_64")?
+    assert t2 == Target.LinuxX86_64
+    assert t2.os() == "linux"
+    assert t2.arch() == "x86_64"
+
+    let t3: Target = Target.parse("linux-arm64")?
+    assert t3 == Target.LinuxArm64
+    assert t3.os() == "linux"
+    assert t3.arch() == "arm64"
+
+    let t4: Target = Target.parse("windows-x86_64")?
+    assert t4 == Target.WindowsX86_64
+    assert t4.exe_suffix() == ".exe"
+    assert t4.path_sep() == ";"
+
+    let bad: Result<Target, CoreError> = try Target.parse("plan9-mips")
+    assert bad.is_err()
+}
+
+test "manifest_full_schema_parsing" {
+    let toml: str = """
+# Comment at top
+[project]
+name = "example"
+description = "Full contract test"
+
+[isolation]
+mode = "strict" # strict isolation
+restore = true
+
+[registries]
+default = "packages"
+mirrors = ["https://mirror.example.com/marrow"]
+
+[packages]
+jq = "1.7.1"
+ripgrep = "14.1.1"
+custom = { version = "1.2.3", from_source = true }
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[ecosystems.npm]
+enabled = false
+expose_bins = true
+
+[ecosystems.deno]
+enabled = true
+expose_bins = false
+
+[ecosystems.rust]
+enabled = true
+
+[env]
+MY_VAR = "hello world"
+PORT = 8080
+
+[scripts]
+"lint:format" = "dprint check"
+dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+"""
+    let m: Manifest = parse_manifest(toml)?
+    assert m.project.name == "example"
+    assert m.project.description == "Full contract test"
+    assert m.isolation.mode == IsolationMode.Strict
+    assert m.isolation.restore == true
+    assert m.registries.default == "packages"
+    assert m.registries.mirrors.len() == 1u64
+    assert m.registries.mirrors[0] == "https://mirror.example.com/marrow"
+
+    assert m.packages.len() == 3u64
+    assert m.packages[0].name == "jq"
+    assert m.packages[0].version == "1.7.1"
+    assert m.packages[0].from_source == false
+    assert m.packages[2].name == "custom"
+    assert m.packages[2].version == "1.2.3"
+    assert m.packages[2].from_source == true
+
+    let .Some(pnpm) = m.ecosystem("pnpm") else { assert false; return }
+    assert pnpm.enabled == true
+    assert pnpm.expose_bins == true
+    let .Some(deno) = m.ecosystem("deno") else { assert false; return }
+    assert deno.enabled == true
+    assert deno.expose_bins == false
+    let .Some(rust) = m.ecosystem("rust") else { assert false; return }
+    assert rust.enabled == true
+
+    assert m.env.len() == 2u64
+    assert m.env[0].key == "MY_VAR"
+    assert m.env[0].value == "hello world"
+    assert m.env[1].key == "PORT"
+    assert m.env[1].value == "8080"
+
+    assert m.scripts.len() == 2u64
+    let .Some(lint_fmt) = m.find_script("lint:format") else { assert false; return }
+    assert lint_fmt.cmd == "dprint check"
+    assert lint_fmt.shell == "sh"
+    let .Some(dev) = m.find_script("dev") else { assert false; return }
+    assert dev.cmd == "deno task dev"
+    assert dev.shell == "sh"
+    assert dev.description == "Run dev server"
+
+    assert m.hooks.len() == 2u64
+    assert m.hooks[0].name == "pre-commit"
+    assert m.hooks[0].target == "lint:format"
+    assert m.hooks[1].name == "pre-push"
+    assert m.hooks[1].target == "test"
+}
+
+test "manifest_templates_parse_cleanly" {
+    let names: [str; 4] = ["minimal", "rust", "deno", "pnpm"]
+    for i in 0u64..4u64 {
+        let text: str = render_template(names[i], "demo-app")?
+        let m: Manifest = parse_manifest(text)?
+        assert m.project.name == "demo-app"
+        assert !m.packages.is_empty()
+    }
+    let bad: Result<str, CoreError> = try render_template("cobol", "demo")
+    assert bad.is_err()
+}
+
+test "lockfile_deterministic_canonical_roundtrip" {
+    let bins_rg: Vec<str> = Vec.new<str>()
+    bins_rg.push("rg")
+    let bins_jq: Vec<str> = Vec.new<str>()
+    bins_jq.push("jq")
+
+    let sha_rg: str = sha256_str("rg-payload")
+    let sha_jq: str = sha256_str("jq-payload")
+
+    // Intentionally insert in reverse order (ripgrep before jq)
+    let pkgs: Vec<LockPackage> = Vec.new<LockPackage>()
+    pkgs.push(LockPackage {
+        name: "ripgrep",
+        version: "14.1.1",
+        target: "darwin-arm64",
+        url: "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz",
+        sha256: sha_rg.clone(),
+        source_kind: "github-release",
+        attestation: "none",
+        bins: move bins_rg,
+        strip_components: 1u64,
+        store_key: store_key("ripgrep", "14.1.1", "darwin-arm64", sha_rg),
+    })
+    pkgs.push(LockPackage {
+        name: "jq",
+        version: "1.7.1",
+        target: "darwin-arm64",
+        url: "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-macos-arm64",
+        sha256: sha_jq.clone(),
+        source_kind: "github-release",
+        attestation: "checksum",
+        bins: move bins_jq,
+        strip_components: 0u64,
+        store_key: store_key("jq", "1.7.1", "darwin-arm64", sha_jq),
+    })
+
+    let lock: Lockfile = Lockfile { version: 1u64, target: "darwin-arm64", packages: move pkgs }
+    let text1: str = serialize_lockfile(lock)
+    let parsed: Lockfile = parse_lockfile(text1)?
+
+    // Canonical output must sort jq before ripgrep
+    assert parsed.packages.len() == 2u64
+    assert parsed.packages[0].name == "jq"
+    assert parsed.packages[1].name == "ripgrep"
+    assert parsed.packages[1].strip_components == 1u64
+
+    // Second serialization must be byte-for-byte identical
+    let text2: str = serialize_lockfile(parsed)
+    assert text1 == text2
+}
+
+test "hash_determinism_and_env_key_invalidation" {
+    let h1: str = sha256_str("abc")
+    assert h1 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert is_valid_sha256_hex(h1)
+    assert !is_valid_sha256_hex("not-a-hash")
+
+    let data: Vec<u8> = std.bytes.of_str("abc")
+    assert verify_sha256(data.view_of(), h1)
+    assert verify_sha256(data.view_of(), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+    assert !verify_sha256(data.view_of(), "0000000000000000000000000000000000000000000000000000000000000000")
+
+    let k_base: str = env_key("m1", "l1", "darwin-arm64", "/proj")
+    let k_same: str = env_key("m1", "l1", "darwin-arm64", "/proj")
+    let k_manifest: str = env_key("m2", "l1", "darwin-arm64", "/proj")
+    let k_lock: str = env_key("m1", "l2", "darwin-arm64", "/proj")
+    let k_target: str = env_key("m1", "l1", "linux-x86_64", "/proj")
+    let k_root: str = env_key("m1", "l1", "darwin-arm64", "/other")
+
+    assert k_base == k_same
+    assert k_base.len() == 16u64
+    assert k_base != k_manifest
+    assert k_base != k_lock
+    assert k_base != k_target
+    assert k_base != k_root
+}
+
+test "migrate_devenv_realistic_snippet" {
+    let nix: str = """
+{ pkgs, ... }: {
+  env.RUST_LOG = "info";
+  languages.rust.enable = true;
+  languages.javascript.pnpm.enable = true;
+
+  packages = with pkgs; [
+    ripgrep # fast search
+    jq
+    pkgs.dprint
+  ];
+
+  scripts.check.exec = ''
+    cargo test
+    dprint check
+  '';
+
+  scripts."lint:format".exec = "dprint check";
+
+  enterShell = ''
+    echo "welcome to dev shell"
+  '';
+}
+"""
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+    assert m.packages.len() == 3u64
+    assert m.packages[0].name == "ripgrep"
+    assert m.packages[1].name == "jq"
+    assert m.packages[2].name == "dprint"
+
+    let .Some(rust) = m.ecosystem("rust") else { assert false; return }
+    assert rust.enabled == true
+    let .Some(pnpm) = m.ecosystem("pnpm") else { assert false; return }
+    assert pnpm.enabled == true
+    assert pnpm.expose_bins == true
+
+    assert m.env.len() == 1u64
+    assert m.env[0].key == "RUST_LOG"
+    assert m.env[0].value == "info"
+
+    let .Some(s_check) = m.find_script("check") else { assert false; return }
+    assert s_check.cmd == "cargo test && dprint check"
+    let .Some(s_lint) = m.find_script("lint:format") else { assert false; return }
+    assert s_lint.cmd == "dprint check"
+    assert migrated.contains("welcome to dev shell")
+}
+
+test "json_escaping_handles_quotes_slashes_and_controls" {
+    let escaped: str = json_escape("a\"b\\c\nd\te")
+    assert escaped == "a\\\"b\\\\c\\nd\\te"
+    assert json_str("ok") == "\"ok\""
+}

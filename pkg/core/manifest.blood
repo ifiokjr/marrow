@@ -1,0 +1,359 @@
+namespace marrow.core
+
+@derive(Copy, Eq, Show)
+pub enum IsolationMode {
+    Overlay,
+    Strict,
+}
+
+pub fn IsolationMode.as_str(m: IsolationMode) -> str {
+    match m {
+        .Overlay => "overlay",
+        .Strict => "strict",
+    }
+}
+
+pub fn IsolationMode.parse(raw: str) -> IsolationMode fails { CoreError } {
+    match raw.trim() {
+        "overlay" => .Overlay,
+        "strict" => .Strict,
+        other => fail CoreError.InvalidManifest { message: "unknown isolation mode '$other' (expected 'overlay' or 'strict')" },
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProjectMeta {
+    pub name: str = "",
+    pub description: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub struct IsolationConfig {
+    pub mode: IsolationMode = .Overlay,
+    pub restore: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct RegistriesConfig {
+    pub default: str = "packages",
+    pub mirrors: Vec<str> = Vec.new<str>(),
+}
+
+@derive(Eq, Show)
+pub struct PackageSpec {
+    pub name: str,
+    pub version: str,
+    pub from_source: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct EcosystemConfig {
+    pub name: str,
+    pub enabled: bool = false,
+    pub expose_bins: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct EnvVar {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct ScriptSpec {
+    pub name: str,
+    pub cmd: str,
+    pub shell: str = "sh",
+    pub description: str = "",
+}
+
+@derive(Eq, Show)
+pub struct HookSpec {
+    pub name: str,
+    pub target: str,
+}
+
+@derive(Eq, Show)
+pub struct Manifest {
+    pub project: ProjectMeta,
+    pub isolation: IsolationConfig,
+    pub registries: RegistriesConfig,
+    pub packages: Vec<PackageSpec>,
+    pub ecosystems: Vec<EcosystemConfig>,
+    pub env: Vec<EnvVar>,
+    pub scripts: Vec<ScriptSpec>,
+    pub hooks: Vec<HookSpec>,
+}
+
+pub fn Manifest.ecosystem(m: Manifest, name: str) -> Option<EcosystemConfig> {
+    for i in 0u64..m.ecosystems.len() {
+        if m.ecosystems[i].name == name {
+            return .Some(m.ecosystems[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn Manifest.find_script(m: Manifest, name: str) -> Option<ScriptSpec> {
+    for i in 0u64..m.scripts.len() {
+        if m.scripts[i].name == name {
+            return .Some(m.scripts[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
+    let doc: TomlDoc = parse_toml(text)?
+
+    let project_name: str = ""
+    let project_desc: str = ""
+    if doc.get_section("project") is .Some(sec) {
+        project_name = entry_str(sec.entries.view_of(), "name") ?? ""
+        project_desc = entry_str(sec.entries.view_of(), "description") ?? ""
+    }
+
+    let iso_mode: IsolationMode = .Overlay
+    let iso_restore: bool = true
+    if doc.get_section("isolation") is .Some(sec) {
+        if entry_str(sec.entries.view_of(), "mode") is .Some(ms) {
+            iso_mode = IsolationMode.parse(ms)?
+        }
+        if entry_bool(sec.entries.view_of(), "restore") is .Some(rb) {
+            iso_restore = rb
+        }
+    }
+
+    let reg_default: str = "packages"
+    let reg_mirrors: Vec<str> = Vec.new<str>()
+    if doc.get_section("registries") is .Some(sec) {
+        if entry_str(sec.entries.view_of(), "default") is .Some(d) {
+            reg_default = d
+        }
+        if entry_str_array(sec.entries.view_of(), "mirrors") is .Some(ms) {
+            reg_mirrors = move ms
+        }
+    }
+
+    let packages: Vec<PackageSpec> = Vec.new<PackageSpec>()
+    if doc.get_section("packages") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let k: str = sec.entries[i].key.clone()
+            match sec.entries[i].value {
+                .Str(ver) => {
+                    packages.push(PackageSpec { name: k, version: ver.clone(), from_source: false })
+                },
+                .Table(tbl) => {
+                    let ver: str = entry_str(tbl.view_of(), "version") ?? ""
+                    if ver.is_empty() {
+                        fail CoreError.InvalidManifest { message: "package '$k' inline table is missing 'version'" }
+                    }
+                    let fs: bool = entry_bool(tbl.view_of(), "from_source") ?? false
+                    packages.push(PackageSpec { name: k, version: ver, from_source: fs })
+                },
+                _ => fail CoreError.InvalidManifest { message: "package '$k' must be a version string or inline table" },
+            }
+        }
+    }
+
+    let ecosystems: Vec<EcosystemConfig> = Vec.new<EcosystemConfig>()
+    for i in 0u64..doc.sections.len() {
+        let sname: str = doc.sections[i].name.clone()
+        if sname.starts_with("ecosystems.") {
+            let eco_name: str = sname[11..sname.len()].clone()
+            let enabled: bool = entry_bool(doc.sections[i].entries.view_of(), "enabled") ?? false
+            let default_expose: bool = eco_name == "pnpm" || eco_name == "npm"
+            let expose_bins: bool = entry_bool(doc.sections[i].entries.view_of(), "expose_bins") ?? default_expose
+            ecosystems.push(EcosystemConfig { name: eco_name, enabled, expose_bins })
+        }
+    }
+
+    let env_vars: Vec<EnvVar> = Vec.new<EnvVar>()
+    if doc.get_section("env") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let k: str = sec.entries[i].key.clone()
+            match sec.entries[i].value {
+                .Str(v) => env_vars.push(EnvVar { key: k, value: v.clone() }),
+                .Int(n) => env_vars.push(EnvVar { key: k, value: "$n" }),
+                .Bool(b) => env_vars.push(EnvVar { key: k, value: if b { "true" } else { "false" } }),
+                _ => fail CoreError.InvalidManifest { message: "[env] entry '$k' must be a scalar value" },
+            }
+        }
+    }
+
+    let scripts: Vec<ScriptSpec> = Vec.new<ScriptSpec>()
+    if doc.get_section("scripts") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let k: str = sec.entries[i].key.clone()
+            match sec.entries[i].value {
+                .Str(cmd) => {
+                    scripts.push(ScriptSpec { name: k, cmd: cmd.clone(), shell: "sh", description: "" })
+                },
+                .Table(tbl) => {
+                    let cmd: str = entry_str(tbl.view_of(), "cmd") ?? ""
+                    if cmd.is_empty() {
+                        fail CoreError.InvalidManifest { message: "script '$k' inline table is missing 'cmd'" }
+                    }
+                    let sh: str = entry_str(tbl.view_of(), "shell") ?? "sh"
+                    let desc: str = entry_str(tbl.view_of(), "description") ?? ""
+                    scripts.push(ScriptSpec { name: k, cmd, shell: sh, description: desc })
+                },
+                _ => fail CoreError.InvalidManifest { message: "script '$k' must be a command string or inline table" },
+            }
+        }
+    }
+
+    let hooks: Vec<HookSpec> = Vec.new<HookSpec>()
+    if doc.get_section("hooks") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let k: str = sec.entries[i].key.clone()
+            match sec.entries[i].value {
+                .Str(target) => hooks.push(HookSpec { name: k, target: target.clone() }),
+                _ => fail CoreError.InvalidManifest { message: "hook '$k' must be a string script or command" },
+            }
+        }
+    }
+
+    Manifest {
+        project: ProjectMeta { name: project_name, description: project_desc },
+        isolation: IsolationConfig { mode: iso_mode, restore: iso_restore },
+        registries: RegistriesConfig { default: reg_default, mirrors: move reg_mirrors },
+        packages: move packages,
+        ecosystems: move ecosystems,
+        env: move env_vars,
+        scripts: move scripts,
+        hooks: move hooks,
+    }
+}
+
+pub fn render_template(template_name: str, project_name: str) -> str fails { CoreError } {
+    let pname: str = if project_name.is_empty() { "app" } else { project_name.clone() }
+    match template_name {
+        "minimal" => """
+[project]
+name = "$pname"
+description = "Isolated marrow development environment"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+jq = "1.7.1"
+ripgrep = "14.1.1"
+
+[env]
+APP_ENV = "development"
+
+[scripts]
+check = "echo ok"
+""",
+        "rust" => """
+[project]
+name = "$pname"
+description = "Rust workspace managed by marrow"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+ripgrep = "14.1.1"
+jq = "1.7.1"
+just = "1.39.0"
+
+[ecosystems.rust]
+enabled = true
+
+[env]
+RUST_BACKTRACE = "1"
+
+[scripts]
+build = "cargo build"
+test = "cargo test"
+"lint:clippy" = "cargo clippy --all-targets -- -D warnings"
+"lint:format" = "cargo fmt --check"
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+""",
+        "deno" => """
+[project]
+name = "$pname"
+description = "Deno project managed by marrow"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+deno = "2.2.4"
+dprint = "0.49.1"
+jq = "1.7.1"
+
+[ecosystems.deno]
+enabled = true
+expose_bins = true
+
+[env]
+DENO_NO_UPDATE_CHECK = "1"
+
+[scripts]
+dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
+test = "deno test"
+"lint:format" = "dprint check"
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+""",
+        "pnpm" => """
+[project]
+name = "$pname"
+description = "Node/pnpm project managed by marrow"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+jq = "1.7.1"
+ripgrep = "14.1.1"
+dprint = "0.49.1"
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[env]
+NODE_ENV = "development"
+
+[scripts]
+dev = { cmd = "pnpm dev", shell = "sh", description = "Start development server" }
+test = "pnpm test"
+"lint:format" = "dprint check"
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+""",
+        other => fail CoreError.UnknownTemplate { name: other.clone() },
+    }
+}
