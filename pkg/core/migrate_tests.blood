@@ -2031,19 +2031,79 @@ test "migrate_scoped_ecosystems_rejects_dynamic_non_bool_and_malformed_without_l
         assert rm.ecosystem("rust") is .None
     }
 
-    // Trailing expression after grouped block emits ecosystem-trailing while preserving valid flag
+    // Trailing expression after grouped block poisons its scope (including Root) and suppresses flags/inference
     let trail: MigrationResult = migrate_devenv_with_pins(
-        "languages = { deno.enable = true; } // secretExtra;\n",
+        "languages = { deno.enable = true; } // secretExtra;\npackages = [ pkgs.nodePackages.pnpm ];\nscripts.check.exec = \"echo ok\";\n",
         pins.view_of(),
     )
     assert trail.unresolved.len() == 1u64
     assert trail.unresolved[0].raw == "ecosystem-trailing:1"
     assert !trail.manifest.contains("secretExtra")
     let tm: Manifest = parse_manifest(trail.manifest)?
-    let .Some(td) = tm.ecosystem("deno") else { assert false; return }
-    assert td.enabled == true
+    assert tm.ecosystem("deno") is .None
+    assert tm.ecosystem("rust") is .None
+    assert tm.ecosystem("pnpm") is .None
+    assert tm.ecosystem("npm") is .None
+    assert tm.packages.len() == 1u64 && tm.packages[0].name == "pnpm"
+    assert tm.scripts.len() == 1u64 && tm.scripts[0].name == "check"
 
-    // Unclosed grouped block emits ecosystem-binding and poisons scope
+    // Root override, JavaScript override, leaf override, dynamic whole-group RHS, and unclosed groups
+    let root_override: MigrationResult = migrate_devenv_with_pins(
+        "{ languages = { deno.enable = true; } // { deno.enable = false; }; packages = [ pkgs.jq pkgs.nodePackages.pnpm ]; scripts.ok.exec = \"echo ok\"; }",
+        pins.view_of(),
+    )
+    assert root_override.unresolved.len() == 1u64
+    assert root_override.unresolved[0].raw == "ecosystem-trailing:1"
+    let rom: Manifest = parse_manifest(root_override.manifest)?
+    assert rom.ecosystem("deno") is .None
+    assert rom.ecosystem("pnpm") is .None
+    assert rom.packages.len() == 2u64
+    assert rom.scripts.len() == 1u64 && rom.scripts[0].name == "ok"
+
+    let js_override: MigrationResult = migrate_devenv_with_pins(
+        "{\n  languages.rust.enable = true;\n  languages.javascript = { pnpm.enable = true; npm.enable = true; } // secretSettings;\n  packages = [ pkgs.nodePackages.pnpm ];\n  scripts.after.exec = \"echo after\";\n}\n",
+        pins.view_of(),
+    )
+    assert js_override.unresolved.len() == 1u64
+    assert js_override.unresolved[0].raw == "ecosystem-trailing:3"
+    assert !js_override.manifest.contains("secretSettings")
+    let jom: Manifest = parse_manifest(js_override.manifest)?
+    let .Some(jor) = jom.ecosystem("rust") else { assert false; return }
+    assert jor.enabled == true
+    assert jom.ecosystem("pnpm") is .None
+    assert jom.ecosystem("npm") is .None
+    assert jom.packages.len() == 1u64 && jom.packages[0].name == "pnpm"
+    assert jom.scripts.len() == 1u64 && jom.scripts[0].name == "after"
+
+    let leaf_override: MigrationResult = migrate_devenv_with_pins(
+        "{\n  languages.rust.enable = true;\n  languages.javascript.npm.enable = true;\n  languages.javascript.pnpm = { enable = true; } // secretLeaf;\n  packages = [ pkgs.nodePackages.pnpm ];\n}\n",
+        pins.view_of(),
+    )
+    assert leaf_override.unresolved.len() == 1u64
+    assert leaf_override.unresolved[0].raw == "ecosystem-trailing:4"
+    assert !leaf_override.manifest.contains("secretLeaf")
+    let lom: Manifest = parse_manifest(leaf_override.manifest)?
+    assert lom.ecosystem("rust").is_some()
+    assert lom.ecosystem("npm").is_some()
+    assert lom.ecosystem("pnpm") is .None
+    assert lom.packages.len() == 1u64 && lom.packages[0].name == "pnpm"
+
+    let root_dyn: MigrationResult = migrate_devenv_with_pins(
+        "languages = mkSecretLangs;\npackages = [ pkgs.nodePackages.pnpm ];\nscripts.keep.exec = \"echo keep\";\n",
+        pins.view_of(),
+    )
+    assert root_dyn.unresolved.len() == 1u64
+    assert root_dyn.unresolved[0].raw == "ecosystem-binding:1"
+    assert !root_dyn.manifest.contains("mkSecretLangs")
+    let rdm: Manifest = parse_manifest(root_dyn.manifest)?
+    assert rdm.ecosystem("rust") is .None
+    assert rdm.ecosystem("deno") is .None
+    assert rdm.ecosystem("pnpm") is .None
+    assert rdm.ecosystem("npm") is .None
+    assert rdm.packages.len() == 1u64 && rdm.packages[0].name == "pnpm"
+    assert rdm.scripts.len() == 1u64 && rdm.scripts[0].name == "keep"
+
+    // Unclosed grouped blocks poison their scope (Root, JavaScript, leaf) without affecting outside siblings
     let unclosed: MigrationResult = migrate_devenv_with_pins(
         "languages.rust = {\n  enable = true;\n",
         pins.view_of(),
@@ -2052,4 +2112,42 @@ test "migrate_scoped_ecosystems_rejects_dynamic_non_bool_and_malformed_without_l
     assert unclosed.unresolved[0].raw == "ecosystem-binding:1"
     let um: Manifest = parse_manifest(unclosed.manifest)?
     assert um.ecosystem("rust") is .None
+
+    let unclosed_root: MigrationResult = migrate_devenv_with_pins(
+        "packages = [ pkgs.nodePackages.pnpm ];\nlanguages = {\n  deno.enable = true;\n  javascript = { pnpm.enable = true; }\n",
+        pins.view_of(),
+    )
+    assert unclosed_root.unresolved.len() == 1u64
+    assert unclosed_root.unresolved[0].raw == "ecosystem-binding:2"
+    let urm: Manifest = parse_manifest(unclosed_root.manifest)?
+    assert urm.ecosystem("deno") is .None
+    assert urm.ecosystem("pnpm") is .None
+    assert urm.ecosystem("npm") is .None
+    assert urm.ecosystem("rust") is .None
+    assert urm.packages.len() == 1u64 && urm.packages[0].name == "pnpm"
+
+    let unclosed_js: MigrationResult = migrate_devenv_with_pins(
+        "languages.deno.enable = true;\npackages = [ pkgs.nodePackages.pnpm ];\nlanguages.javascript = {\n  pnpm.enable = true;\n  npm.enable = true;\n",
+        pins.view_of(),
+    )
+    assert unclosed_js.unresolved.len() == 1u64
+    assert unclosed_js.unresolved[0].raw == "ecosystem-binding:3"
+    let ujm: Manifest = parse_manifest(unclosed_js.manifest)?
+    assert ujm.ecosystem("deno").is_some()
+    assert ujm.ecosystem("pnpm") is .None
+    assert ujm.ecosystem("npm") is .None
+    assert ujm.packages.len() == 1u64 && ujm.packages[0].name == "pnpm"
+
+    // Malformed entry inside a tracked group poisons only that scope
+    let malformed_js: MigrationResult = migrate_devenv_with_pins(
+        "languages.rust.enable = true;\nlanguages.javascript = {\n  pnpm.enable = true;\n  bad_entry;\n};\npackages = [ pkgs.nodePackages.pnpm ];\n",
+        pins.view_of(),
+    )
+    assert malformed_js.unresolved.len() == 1u64
+    assert malformed_js.unresolved[0].raw == "ecosystem-binding:4"
+    let mjm: Manifest = parse_manifest(malformed_js.manifest)?
+    assert mjm.ecosystem("rust").is_some()
+    assert mjm.ecosystem("pnpm") is .None
+    assert mjm.ecosystem("npm") is .None
+    assert mjm.packages.len() == 1u64 && mjm.packages[0].name == "pnpm"
 }

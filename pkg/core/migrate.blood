@@ -300,6 +300,12 @@ priv fn EcosystemState.poison(mut st: EcosystemState, k: EcoKind) {
 
 priv fn EcosystemState.poison_scope(mut st: EcosystemState, scope: EcoScope) {
     match scope {
+        .Root => {
+            st.poison(.Rust)
+            st.poison(.Deno)
+            st.poison(.Pnpm)
+            st.poison(.Npm)
+        },
         .Rust => st.poison(.Rust),
         .Deno => st.poison(.Deno),
         .JavaScript => {
@@ -308,7 +314,7 @@ priv fn EcosystemState.poison_scope(mut st: EcosystemState, scope: EcoScope) {
         },
         .Pnpm => st.poison(.Pnpm),
         .Npm => st.poison(.Npm),
-        .Root | .Ignored => {},
+        .Ignored => {},
     }
 }
 
@@ -1621,6 +1627,7 @@ priv fn parse_eco_grouped(
     if pos < n && s.byte(pos) == ';' {
         pos += 1u64
     } else if pos < n && s.byte(pos) != '}' {
+        eco.poison_scope(scope)
         push_eco_issue(mut out, .Trailing, line_cursor.line_at(s, pos))
         skip_nix_binding_rhs(s, mut pos)
     }
