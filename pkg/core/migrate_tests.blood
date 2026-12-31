@@ -1,0 +1,329 @@
+namespace marrow.core
+
+test "migrate_grouped_scripts_with_metadata_and_unquoted_names" {
+    let nix: str = r#"
+{ pkgs, ... }: {
+  packages = with pkgs; [
+    ripgrep
+    jq
+  ];
+
+  scripts = {
+    "lint:code" = {
+      exec = ''
+        set -euo pipefail
+        rg --version
+      '';
+      description = "Run code lint checks";
+      binary = "bash";
+    };
+
+    test = {
+      exec = "cargo test \"$@\"";
+      description = "Run unit tests with forwarded args";
+    };
+
+    check-all = {
+      binary = "bash";
+      exec = ''
+        echo "running checks"
+      '';
+    };
+
+    "fmt:check" = {
+      exec = "dprint check";
+    };
+  };
+}
+"#
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+
+    assert m.scripts.len() == 4u64
+
+    let .Some(s_lint) = m.find_script("lint:code") else { assert false; return }
+    assert s_lint.shell == "bash"
+    assert s_lint.description == "Run code lint checks"
+    assert s_lint.cmd == "set -euo pipefail\nrg --version"
+
+    let .Some(s_test) = m.find_script("test") else { assert false; return }
+    assert s_test.shell == "sh"
+    assert s_test.description == "Run unit tests with forwarded args"
+    assert s_test.cmd == r#"cargo test "$@""#
+
+    let .Some(s_check) = m.find_script("check-all") else { assert false; return }
+    assert s_check.shell == "bash"
+    assert s_check.description == ""
+    assert s_check.cmd == r#"echo "running checks""#
+
+    let .Some(s_fmt) = m.find_script("fmt:check") else { assert false; return }
+    assert s_fmt.shell == "sh"
+    assert s_fmt.description == ""
+    assert s_fmt.cmd == "dprint check"
+}
+
+test "migrate_grouped_scripts_nested_braces_comments_args_and_escaped_interp" {
+    let nix: str = r#"
+{ pkgs, ... }: {
+  # Top-level comment before scripts
+  scripts = {
+    # Comment before script entry
+    "lint:shell" /* block comment */ = {
+      description = "Check shell scripts
+        with normalized description"; # trailing Nix comment
+      binary = "bash";
+      exec = ''
+        set -euo pipefail
+        # Shell comment with closing brace } inside string
+        helper() {
+          local target="''${1:-.}"
+          if [ -n "''${VERBOSE:-}" ]; then
+            echo "target=$target argc=$# args=$@"
+          fi
+        }
+        helper "$@"
+      '';
+    };
+
+    "quote:args" = {
+      exec = "printf '%s\\n' \"\${GREETING:-hello}\" \"\$1\" \"$@\"";
+      binary = "bash";
+      description = "Quoted exec with escaped shell interpolation";
+    };
+
+    "json:brace" = {
+      exec = ''
+        printf '%s\n' '{"nested": {"ok": true}}'
+        echo '''literal-double-single-quotes'''
+      '';
+      binary = "bash";
+    };
+  };
+}
+"#
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+
+    assert m.scripts.len() == 3u64
+
+    let .Some(s_lint) = m.find_script("lint:shell") else { assert false; return }
+    assert s_lint.shell == "bash"
+    assert s_lint.description == "Check shell scripts with normalized description"
+    assert s_lint.cmd.contains("# Shell comment with closing brace } inside string")
+    assert s_lint.cmd.contains(r#"local target="${1:-.}""#)
+    assert s_lint.cmd.contains(r#"if [ -n "${VERBOSE:-}" ]; then"#)
+    assert s_lint.cmd.contains(r#"helper "$@""#)
+    assert !s_lint.cmd.contains("''$")
+
+    let .Some(s_quote) = m.find_script("quote:args") else { assert false; return }
+    assert s_quote.shell == "bash"
+    assert s_quote.cmd == r#"printf '%s\n' "${GREETING:-hello}" "$1" "$@""#
+
+    let .Some(s_json) = m.find_script("json:brace") else { assert false; return }
+    assert s_json.shell == "bash"
+    assert s_json.cmd.contains(r#"{"nested": {"ok": true}}"#)
+    assert s_json.cmd.contains("echo ''literal-double-single-quotes''")
+}
+
+test "migrate_preserves_dotted_mixed_and_rec_script_forms" {
+    let nix: str = r#"
+{ pkgs, ... }: {
+  scripts.check.exec = ''
+    cargo test
+    dprint check
+  '';
+
+  scripts."lint:format".exec = "dprint check";
+  scripts."lint:format".description = "Format verification";
+  scripts."lint:format".binary = "bash";
+
+  scripts."build:bin" = {
+    exec = "cargo build --release";
+    binary = "bash";
+    description = "Build release binary";
+  };
+
+  scripts = rec {
+    "test:unit".exec = "cargo nextest run";
+    dev.exec = "echo dev";
+    dev.binary = "bash";
+    dev.description = "Start dev mode";
+  };
+}
+"#
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+
+    assert m.scripts.len() == 5u64
+
+    let .Some(s_check) = m.find_script("check") else { assert false; return }
+    assert s_check.cmd == "cargo test && dprint check"
+    assert s_check.shell == "sh"
+
+    let .Some(s_fmt) = m.find_script("lint:format") else { assert false; return }
+    assert s_fmt.cmd == "dprint check"
+    assert s_fmt.shell == "bash"
+    assert s_fmt.description == "Format verification"
+
+    let .Some(s_build) = m.find_script("build:bin") else { assert false; return }
+    assert s_build.cmd == "cargo build --release"
+    assert s_build.shell == "bash"
+    assert s_build.description == "Build release binary"
+
+    let .Some(s_unit) = m.find_script("test:unit") else { assert false; return }
+    assert s_unit.cmd == "cargo nextest run"
+    assert s_unit.shell == "sh"
+
+    let .Some(s_dev) = m.find_script("dev") else { assert false; return }
+    assert s_dev.cmd == "echo dev"
+    assert s_dev.shell == "bash"
+    assert s_dev.description == "Start dev mode"
+}
+
+test "migrate_emits_visible_diagnostics_for_unsupported_expressions_and_variables" {
+    let nix: str = r#"
+{ pkgs, config, ... }:
+let
+  sharedCmd = "echo shared";
+in
+{
+  scripts = {
+    inherit importedScript;
+
+    "ok:script" = {
+      exec = "echo ok";
+      binary = "bash";
+      description = "Valid script";
+    };
+
+    "nix:interp-indented" = {
+      exec = ''
+        ${pkgs.jq}/bin/jq .
+      '';
+      binary = "bash";
+    };
+
+    "nix:interp-quoted" = {
+      exec = "${config.env.DEVENV_ROOT}/bin/tool";
+    };
+
+    "nix:var-exec" = {
+      exec = sharedCmd;
+    };
+
+    "nix:concat-exec" = {
+      exec = "echo " + sharedCmd;
+    };
+
+    "nix:readfile" = {
+      exec = builtins.readFile ./scripts/check.sh;
+    };
+
+    "nix:fn-entry" = mkHelper "arg";
+
+    "nix:let-entry" = let x = "hi"; in {
+      exec = x;
+    };
+
+    "nix:if-entry" = if pkgs.stdenv.isDarwin then {
+      exec = "echo mac";
+    } else {
+      exec = "echo linux";
+    };
+
+    "bad:binary" = {
+      exec = "print('hi')";
+      binary = "python3";
+    };
+
+    "nix:binary-interp" = {
+      exec = "echo hi";
+      binary = "${pkgs.bash}/bin/bash";
+    };
+
+    "missing:exec" = {
+      description = "No exec provided";
+    };
+
+    "dyn:desc" = {
+      exec = "echo still-valid";
+      description = "Tool in ${config.env.ROOT}";
+      binary = "bash";
+    };
+
+    ${dynamicName} = {
+      exec = "echo dynamic";
+    };
+  } // extraScripts;
+
+  scripts.fromVar.exec = sharedCmd;
+}
+"#
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+
+    // Only the two genuinely runnable scripts should be emitted as executable entries
+    assert m.scripts.len() == 2u64
+    let .Some(s_ok) = m.find_script("ok:script") else { assert false; return }
+    assert s_ok.cmd == "echo ok"
+    assert s_ok.shell == "bash"
+
+    let .Some(s_dyn_desc) = m.find_script("dyn:desc") else { assert false; return }
+    assert s_dyn_desc.cmd == "echo still-valid"
+    assert s_dyn_desc.shell == "bash"
+    assert s_dyn_desc.description == ""
+
+    // Unsupported scripts must NOT be emitted as runnable commands
+    assert m.find_script("nix:interp-indented") is .None
+    assert m.find_script("nix:interp-quoted") is .None
+    assert m.find_script("nix:var-exec") is .None
+    assert m.find_script("nix:concat-exec") is .None
+    assert m.find_script("nix:readfile") is .None
+    assert m.find_script("nix:fn-entry") is .None
+    assert m.find_script("nix:let-entry") is .None
+    assert m.find_script("nix:if-entry") is .None
+    assert m.find_script("bad:binary") is .None
+    assert m.find_script("nix:binary-interp") is .None
+    assert m.find_script("missing:exec") is .None
+    assert m.find_script("fromVar") is .None
+
+    // Every unsupported construct must produce a visible TOML comment diagnostic
+    assert migrated.contains("# Skipped unsupported Nix 'inherit' inside scripts")
+    assert migrated.contains("# Skipped script 'nix:interp-indented': exec contains unsupported Nix interpolation")
+    assert migrated.contains("# Skipped script 'nix:interp-quoted': exec contains unsupported Nix interpolation")
+    assert migrated.contains("# Skipped script 'nix:var-exec': exec uses unsupported Nix expression (sharedCmd)")
+    assert migrated.contains("# Skipped script 'nix:concat-exec': exec uses unsupported Nix expression")
+    assert migrated.contains("# Skipped script 'nix:readfile': exec uses unsupported Nix expression (builtins.readFile ./scripts/check.sh)")
+    assert migrated.contains("# Skipped script 'nix:fn-entry': unsupported Nix expression")
+    assert migrated.contains("# Skipped script 'nix:let-entry': unsupported Nix expression")
+    assert migrated.contains("# Skipped script 'nix:if-entry': unsupported Nix expression")
+    assert migrated.contains("# Skipped script 'bad:binary': unsupported binary 'python3'")
+    assert migrated.contains("# Skipped script 'nix:binary-interp': binary contains unsupported Nix interpolation")
+    assert migrated.contains("# Skipped script 'missing:exec': missing 'exec' attribute")
+    assert migrated.contains("# Note: script 'dyn:desc' description uses unsupported Nix interpolation")
+    assert migrated.contains("# Skipped script with dynamic Nix attribute name")
+    assert migrated.contains("# Unsupported trailing Nix expression after scripts block")
+    assert migrated.contains("# Skipped script 'fromVar': exec uses unsupported Nix expression (sharedCmd)")
+}
+
+test "migrate_ignores_scripts_inside_comments_and_strings_and_diagnoses_all_unsupported" {
+    let nix: str = r#"
+{ pkgs, ... }: {
+  # scripts = { fake1 = { exec = "echo bad"; }; };
+  /* scripts.fake2.exec = "echo bad"; */
+  enterShell = ''
+    echo 'scripts = { fake3 = { exec = "echo bad"; }; };'
+  '';
+
+  scripts = myExternalScripts;
+}
+"#
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+
+    assert m.scripts.is_empty()
+    assert m.find_script("fake1") is .None
+    assert m.find_script("fake2") is .None
+    assert m.find_script("fake3") is .None
+    assert migrated.contains("[scripts]\n# Skipped unsupported Nix expression for scripts (myExternalScripts)")
+}
