@@ -1,0 +1,26 @@
+name = "blood"
+version = "0.0.28"
+tag = "v0.0.28"
+description = "Blood compiler toolchain and standard library store"
+homepage = "https://blood-lang.org"
+license = "MIT"
+repo = "anomalyco/blood"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "SHA256SUMS.txt"
+bins = ["blood", "blood-dev"]
+strip_components = 0
+mirrors = []
+
+# windows-x86_64 is omitted because blood-0.0.28-windows-x86_64.zip ships
+# bin/blood.exe, bin/bdev.exe, and share/blood/std-store rather than the flat
+# Unix layout (blood, blood-dev, std-store/, share/).
+[assets]
+darwin-arm64 = "blood-{version}-macos-arm64.tar.gz"
+linux-x86_64 = "blood-{version}-linux-x86_64.tar.gz"
+linux-arm64 = "blood-{version}-linux-arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+linux-x86_64 = "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+linux-arm64 = "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"

@@ -36,14 +36,27 @@ Built in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`), marrow compile
 
 ### Build from source (Blood `v0.0.28`)
 
-```sh
-curl -fsSL https://blood-lang.org/install.sh | sh
-export PATH="$HOME/.blood/bin:$PATH"
+Bootstrap the initial `marrow` binary using a verified Blood `v0.0.28` release archive (matching the SHA-256 digests in [`packages/blood.toml`](packages/blood.toml)), or an already-installed Blood `0.0.28`:
 
-blood check
-blood lint
-blood test
-blood build marrow.main -o target/marrow
+```sh
+# Bootstrap once with a verified Blood 0.0.28 toolchain (example: macOS arm64)
+mkdir -p .blood/bootstrap target && \
+  curl -fsSL -o .blood/bootstrap/blood-0.0.28-macos-arm64.tar.gz \
+    https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz && \
+  echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  .blood/bootstrap/blood-0.0.28-macos-arm64.tar.gz" | shasum -a 256 -c - && \
+  tar -xzf .blood/bootstrap/blood-0.0.28-macos-arm64.tar.gz -C .blood/bootstrap && \
+  .blood/bootstrap/blood build marrow.main -o target/marrow
+```
+
+Once a `marrow` binary exists, Marrow provisions its own pinned Blood `0.0.28` (with `std-store/` and `share/`) alongside the rest of `[packages]`:
+
+```sh
+./target/marrow lock --offline
+./target/marrow sync
+./target/marrow run check
+./target/marrow run lint
+./target/marrow run test
+./target/marrow run build
 ```
 
 ### Use in a project
@@ -125,7 +138,7 @@ dev = "pnpm run dev"
 
 ## Package catalog
 
-`packages/` ships with **24 live-verified GitHub Release manifests** (96 pinned SHA-256 digests across `darwin-arm64`, `linux-x86_64`, `linux-arm64`, and `windows-x86_64`), covering core developer tools (`ripgrep`, `fd`, `bat`, `jq`, `ast-grep`, `hyperfine`, `dprint`, `gitleaks`, `shfmt`, `taplo`, `actionlint`, `zizmor`, `gh`, `biome`, `deno`, `bun`, `pnpm`, `uv`, `starship`, `atuin`, `cargo-nextest`, `mdt`, `monosecret`, `monostyle`).
+`packages/` ships with live-verified GitHub Release manifests indexed in [`packages/index.toml`](packages/index.toml), covering the Blood compiler (`blood`, `0.0.28` across `darwin-arm64`, `linux-x86_64`, and `linux-arm64`) and core developer tools (`ripgrep`, `fd`, `bat`, `jq`, `ast-grep`, `hyperfine`, `dprint`, `gitleaks`, `shfmt`, `taplo`, `actionlint`, `zizmor`, `gh`, `biome`, `deno`, `bun`, `pnpm`, `uv`, `starship`, `atuin`, `cargo-nextest`, `mdt`, `monosecret`, `monostyle`).
 
 ## Docs & identity
 
