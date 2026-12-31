@@ -123,6 +123,7 @@ dev = "pnpm run dev"
 | `marrow init [--template rust\|deno\|pnpm\|minimal]` | Scaffold a starter `marrow.toml` |
 | `marrow lock [--offline]` | Resolve pinned versions and SHA-256 digests into `marrow.lock` |
 | `marrow sync [--from-source]` | Download, verify, extract, and materialize the isolated env |
+| `marrow deps [npm\|pnpm\|deno]` | Run frozen, script-disabled dependency install using the synced pinned manager |
 | `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json] [--synced-only]` | Emit activation or restore script (`--synced-only` restricts to synced local snapshots) |
 | `marrow hook <zsh\|bash\|fish\|nu>` | Print shell hook for automatic `cd` activation |
 | `marrow exec -- <cmd...>` | Execute a command inside the isolated environment |
@@ -147,7 +148,7 @@ dev = "pnpm run dev"
 - [Performance & Prior Art](docs/performance-and-prior-art.md)
 - [Migration from DevEnv](docs/migration-from-devenv.md)
 - [Brand Identity Sheet](docs/branding/identity.html) (`assets/icon.svg`, `assets/mark*.svg`, `assets/lockup*.svg`)
-- Example drop-in configs: [`examples/rust-project`](examples/rust-project/marrow.toml), [`examples/deno-project`](examples/deno-project/marrow.toml), [`examples/pnpm-project`](examples/pnpm-project/marrow.toml)
+- Example drop-in configs: [`examples/rust-project`](examples/rust-project/marrow.toml), [`examples/deno-project`](examples/deno-project/marrow.toml), [`examples/pnpm-project`](examples/pnpm-project/marrow.toml), [`examples/npm-project`](examples/npm-project/marrow.toml)
 
 ## License
 

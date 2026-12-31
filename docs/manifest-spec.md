@@ -104,6 +104,18 @@ Controls language-ecosystem binary exposure and integration inside the materiali
 | `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
 | `[ecosystems.rust]` | `enabled: bool` | Configures Cargo/Rust environment integration (`CARGO_HOME` / workspace target ergonomics without overriding `mbx` if active). |
 
+`marrow deps [npm|pnpm|deno]` runs frozen dependency installation explicitly from the project root using only a locked, verified manager binary from the synced environment (no ambient fallback, no automatic install on `cd` or `sync`). When no manager argument is given, exactly one of `npm`, `pnpm`, or `deno` must be enabled. It requires:
+
+- `marrow.lock` matching the host target, with a unique lock entry declared in `[packages]` (valid SHA-256 and matching `store_key`) providing the manager binary (and `node` for `npm`).
+- The resolved package binary present inside that package's immutable store directory, and `<env-key>/bin/<name>` pointing to it via symlink (same-name `[scripts]` wrappers and untracked files are rejected).
+- A frozen project lockfile at the project root.
+
+For `npm`, `marrow deps` executes the pinned `node` interpreter directly with the pinned `npm` binary and sets child `PATH` to the pinned store bin directory plus `/usr/bin:/bin`, preventing `PATH` overrides from project `[env]`, `node_modules/.bin`, or ambient `PATH`. It applies the same restricted `PATH` for `pnpm` and `deno`. It executes:
+
+- `<pinned node> <pinned npm> ci --ignore-scripts --no-audit --no-fund` (requires `package-lock.json` or `npm-shrinkwrap.json`)
+- `<pinned pnpm> install --frozen-lockfile --ignore-scripts` (requires `pnpm-lock.yaml`)
+- `<pinned deno> install --frozen` (requires `deno.lock`, without granting scripts)
+
 #### `[env]`
 Flat map of `KEY = "value"` string pairs exported when the environment is active and restored/unset on exit when `isolation.restore = true`.
 

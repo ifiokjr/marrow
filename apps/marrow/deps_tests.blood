@@ -1,0 +1,748 @@
+namespace marrow
+
+// Mock runner that validates exact program, args, cwd, child PATH, and returns a configured exit status
+layer RecordingDepsRunner(
+    expected_program: str,
+    expected_args: str,
+    expected_cwd: str,
+    expected_path: str,
+    expected_env_key: str,
+    expected_env_val: str,
+    exit_code: u8,
+): marrow.store.CommandRunner {
+    fn run_capture(program: str, _args: Vec<str>, _cwd: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "unexpected capture" }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "unexpected capture stdin" }
+    }
+
+    fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
+        if program != expected_program {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "expected program '$expected_program', got '$program'",
+            }
+        }
+        let joined: str = std.text.join(args, " ")
+        if joined != expected_args {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "expected args '$expected_args', got '$joined'",
+            }
+        }
+        if cwd != expected_cwd {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "expected cwd '$expected_cwd', got '$cwd'",
+            }
+        }
+        let .Some(env_map) = env else {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "expected child env map",
+            }
+        }
+        if !expected_path.is_empty() {
+            let actual_path: str = env_map.get("PATH") ?? ""
+            if actual_path != expected_path {
+                fail marrow.store.StoreError.CommandFailed {
+                    program: program.clone(),
+                    code: 99u8,
+                    stderr: "expected PATH '$expected_path', got '$actual_path'",
+                }
+            }
+        }
+        if !expected_env_key.is_empty() {
+            let actual_val: str = env_map.get(expected_env_key) ?? ""
+            if actual_val != expected_env_val {
+                fail marrow.store.StoreError.CommandFailed {
+                    program: program.clone(),
+                    code: 99u8,
+                    stderr: "expected $expected_env_key='$expected_env_val', got '$actual_val'",
+                }
+            }
+        }
+        exit_code
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        7u32
+    }
+}
+
+priv fn make_lock_pkg(
+    name: str,
+    version: str,
+    target: marrow.core.Target,
+    bins: Vec<str>,
+    strip_components: u64,
+) -> marrow.core.LockPackage {
+    let sha: str = marrow.core.sha256_str("fixture:$name:$version:${target.as_str()}")
+    let skey: str = marrow.core.store_key(name, version, target.as_str(), sha)
+    marrow.core.LockPackage {
+        name: name.clone(),
+        version: version.clone(),
+        target: target.as_str(),
+        url: "https://example.invalid/$name-$version.tar.gz",
+        sha256: sha,
+        source_kind: "official-dist",
+        attestation: "checksum",
+        bins: bins.clone(),
+        strip_components,
+        store_key: skey,
+    }
+}
+
+priv fn make_node_pkg(target: marrow.core.Target) -> marrow.core.LockPackage {
+    let bins: Vec<str> = Vec.new<str>()
+    bins.push("node")
+    bins.push("npm")
+    bins.push("npx")
+    make_lock_pkg("node", "26.15.1", target, bins, 1u64)
+}
+
+priv fn make_single_bin_pkg(name: str, version: str, target: marrow.core.Target) -> marrow.core.LockPackage {
+    let bins: Vec<str> = Vec.new<str>()
+    bins.push(name.clone())
+    make_lock_pkg(name, version, target, bins, 0u64)
+}
+
+priv fn populate_node_store(store_root: str, pkg: marrow.core.LockPackage) -> (str, str) needs { std.sys.Fs } fails { marrow.store.StoreError } {
+    let pdir: str = marrow.store.pkg_store_dir(store_root, pkg)
+    let pbin: str = std.path.join(pdir, "bin")
+    let npm_cli_dir: str = std.path.join(std.path.join(std.path.join(std.path.join(pdir, "lib"), "node_modules"), "npm"), "bin")
+    try {
+        std.sys.Fs.make_dir_all(pbin)?
+        std.sys.Fs.make_dir_all(npm_cli_dir)?
+    } catch {
+        e => fail marrow.store.StoreError.Io { path: pdir, detail: e.kind.message() },
+    }
+    let node_bin: str = std.path.join(pbin, "node")
+    let npm_link: str = std.path.join(pbin, "npm")
+    let npx_link: str = std.path.join(pbin, "npx")
+    marrow.store.write_executable_file(node_bin, "#!/bin/sh\n")?
+    marrow.store.write_executable_file(std.path.join(npm_cli_dir, "npm-cli.js"), "#!/usr/bin/env node\n")?
+    marrow.store.write_executable_file(std.path.join(npm_cli_dir, "npx-cli.js"), "#!/usr/bin/env node\n")?
+    try {
+        std.sys.Fs.symlink("../lib/node_modules/npm/bin/npm-cli.js", npm_link)?
+        std.sys.Fs.symlink("../lib/node_modules/npm/bin/npx-cli.js", npx_link)?
+    } catch {
+        e => fail marrow.store.StoreError.Io { path: pbin, detail: e.kind.message() },
+    }
+    (node_bin, npm_link)
+}
+
+priv fn populate_single_bin_store(store_root: str, pkg: marrow.core.LockPackage, bin_name: str) -> str needs { std.sys.Fs } fails { marrow.store.StoreError } {
+    let pdir: str = marrow.store.pkg_store_dir(store_root, pkg)
+    try {
+        std.sys.Fs.make_dir_all(pdir)?
+    } catch {
+        e => fail marrow.store.StoreError.Io { path: pdir, detail: e.kind.message() },
+    }
+    let bin_path: str = std.path.join(pdir, bin_name)
+    marrow.store.write_executable_file(bin_path, "#!/bin/sh\n")?
+    bin_path
+}
+
+priv fn write_project_and_materialize(
+    store_root: str,
+    project_root: str,
+    manifest_text: str,
+    lock: marrow.core.Lockfile,
+    target: marrow.core.Target,
+    lockfile_name: str,
+) -> (str, str) needs { std.sys.Fs, marrow.store.CommandRunner } fails { marrow.store.StoreError } {
+    try {
+        std.sys.Fs.make_dir_all(project_root)?
+        std.sys.write_text(std.path.join(project_root, "marrow.toml"), manifest_text)?
+        if !lockfile_name.is_empty() {
+            std.sys.write_text(std.path.join(project_root, lockfile_name), "{}")?
+        }
+    } catch {
+        e => fail marrow.store.StoreError.Io { path: project_root.clone(), detail: e.kind.message() },
+    }
+    let lock_text: str = marrow.core.serialize_lockfile(lock)
+    try {
+        std.sys.write_text(std.path.join(project_root, "marrow.lock"), lock_text)?
+    } catch {
+        e => fail marrow.store.StoreError.Io { path: project_root.clone(), detail: e.kind.message() },
+    }
+    let manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest(manifest_text)?
+    } catch {
+        e => fail marrow.store.StoreError.Core { detail: e.message() },
+    }
+    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let mat: marrow.store.MaterializedEnv = marrow.store.materialize_env(store_root, ekey, project_root, manifest, lock, "")?
+    (ekey, mat.bin_dir)
+}
+
+test "deps_command_selection_and_usage_errors" {
+    let none_manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest("""
+[project]
+name = "none"
+
+[ecosystems.rust]
+enabled = true
+""")?
+    } catch {
+        e => fail marrow.store.StoreError.Core { detail: e.message() },
+    }
+    assert select_deps_manager(none_manifest, .None).is_err()
+    assert select_deps_manager(none_manifest, .Some(.Npm)).is_err()
+
+    let multi_manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest("""
+[project]
+name = "multi"
+
+[ecosystems.npm]
+enabled = true
+
+[ecosystems.pnpm]
+enabled = true
+
+[ecosystems.deno]
+enabled = false
+""")?
+    } catch {
+        e => fail marrow.store.StoreError.Core { detail: e.message() },
+    }
+    let multi_err: Result<DepsManager, str> = select_deps_manager(multi_manifest, .None)
+    assert multi_err.is_err()
+    match multi_err {
+        .Err(msg) => {
+            assert msg.contains("npm, pnpm")
+        },
+        .Ok(_) => assert false,
+    }
+    assert select_deps_manager(multi_manifest, .Some(.Npm)) == .Ok(.Npm)
+    assert select_deps_manager(multi_manifest, .Some(.Pnpm)) == .Ok(.Pnpm)
+    assert select_deps_manager(multi_manifest, .Some(.Deno)).is_err()
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        let a_help: Vec<str> = Vec.new<str>()
+        a_help.push("deps")
+        a_help.push("--help")
+        assert dispatch(a_help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm|pnpm|deno]")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_bad: Vec<str> = Vec.new<str>()
+        a_bad.push("deps")
+        a_bad.push("yarn")
+        assert dispatch(a_bad) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown dependency manager 'yarn'")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_extra: Vec<str> = Vec.new<str>()
+        a_extra.push("deps")
+        a_extra.push("npm")
+        a_extra.push("--allow-scripts")
+        assert dispatch(a_extra) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: marrow deps [npm|pnpm|deno]")
+    }
+}
+
+test "deps_command_uses_pinned_store_bins_and_blocks_path_overrides" {
+    let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+
+    provide { std.sys.Host, marrow.store.CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-deps-ok-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let ambient_bin: str = tmp.join("ambient-bin")?
+        std.sys.Fs.make_dir_all(ambient_bin)?
+        marrow.store.write_executable_file(std.path.join(ambient_bin, "node"), "#!/bin/sh\n")?
+        marrow.store.write_executable_file(std.path.join(ambient_bin, "npm"), "#!/bin/sh\n")?
+
+        // 1. npm from subdirectory invokes pinned node + pinned npm without PATH override from [env] or node_modules/.bin
+        let npm_root: str = tmp.join("npm-app")?
+        let npm_sub: str = std.path.join(std.path.join(npm_root, "packages"), "web")
+        let local_bin: str = std.path.join(std.path.join(npm_root, "node_modules"), ".bin")
+        std.sys.Fs.make_dir_all(npm_sub)?
+        std.sys.Fs.make_dir_all(local_bin)?
+        marrow.store.write_executable_file(std.path.join(local_bin, "node"), "#!/bin/sh\n")?
+
+        let node_pkg: marrow.core.LockPackage = make_node_pkg(target)
+        let (store_node_bin, store_npm_bin) = populate_node_store(store_root, node_pkg)?
+        let npm_lock_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        npm_lock_pkgs.push(move node_pkg)
+        let npm_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: move npm_lock_pkgs,
+        }
+        let npm_manifest: str = """
+[project]
+name = "npm-app"
+
+[packages]
+node = "26.15.1"
+
+[ecosystems.npm]
+enabled = true
+expose_bins = true
+
+[env]
+PATH = "/evil/override/bin"
+NPM_CONFIG_UPDATE_NOTIFIER = "false"
+"""
+        let _ = write_project_and_materialize(store_root, npm_root, npm_manifest, npm_lock, target, "package-lock.json")?
+        let node_bin_dir: str = std.path.parent(store_node_bin)?
+        let expected_npm_path: str = "$node_bin_dir:/usr/bin:/bin"
+        let expected_npm_args: str = "$store_npm_bin ci --ignore-scripts --no-audit --no-fund"
+
+        provide {
+            std.sys.Env.Test,
+            std.sys.Stdio.Capture,
+            RecordingDepsRunner(
+                store_node_bin,
+                expected_npm_args,
+                npm_root,
+                expected_npm_path,
+                "NPM_CONFIG_UPDATE_NOTIFIER",
+                "false",
+                42u8,
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
+            assert run_deps(npm_sub, target, .None) == 42u8
+        }
+
+        // 2. pnpm explicit selection when multiple enabled
+        let pnpm_root: str = tmp.join("pnpm-app")?
+        let pnpm_sub: str = std.path.join(std.path.join(pnpm_root, "apps"), "api")
+        std.sys.Fs.make_dir_all(pnpm_sub)?
+        let pnpm_pkg: marrow.core.LockPackage = make_single_bin_pkg("pnpm", "12.31.0", target)
+        let store_pnpm_bin: str = populate_single_bin_store(store_root, pnpm_pkg, "pnpm")?
+        let pnpm_lock_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        pnpm_lock_pkgs.push(move pnpm_pkg)
+        let pnpm_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: move pnpm_lock_pkgs,
+        }
+        let pnpm_manifest: str = """
+[project]
+name = "pnpm-app"
+
+[packages]
+pnpm = "12.31.0"
+
+[ecosystems.npm]
+enabled = true
+
+[ecosystems.pnpm]
+enabled = true
+
+[env]
+PATH = "/evil/override/bin"
+"""
+        let _ = write_project_and_materialize(store_root, pnpm_root, pnpm_manifest, pnpm_lock, target, "pnpm-lock.yaml")?
+        let pnpm_bin_dir: str = std.path.parent(store_pnpm_bin)?
+        provide {
+            std.sys.Env.Test,
+            std.sys.Stdio.Capture,
+            RecordingDepsRunner(
+                store_pnpm_bin,
+                "install --frozen-lockfile --ignore-scripts",
+                pnpm_root,
+                "$pnpm_bin_dir:/usr/bin:/bin",
+                "",
+                "",
+                0u8,
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
+            assert run_deps(pnpm_sub, target, .Some(.Pnpm)) == 0u8
+        }
+
+        // 3. deno auto-selected, frozen without --allow-scripts
+        let deno_root: str = tmp.join("deno-app")?
+        let deno_pkg: marrow.core.LockPackage = make_single_bin_pkg("deno", "2.9.10", target)
+        let store_deno_bin: str = populate_single_bin_store(store_root, deno_pkg, "deno")?
+        let deno_lock_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        deno_lock_pkgs.push(move deno_pkg)
+        let deno_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: move deno_lock_pkgs,
+        }
+        let deno_manifest: str = """
+[project]
+name = "deno-app"
+
+[packages]
+deno = "2.9.10"
+
+[ecosystems.deno]
+enabled = true
+"""
+        let _ = write_project_and_materialize(store_root, deno_root, deno_manifest, deno_lock, target, "deno.lock")?
+        let deno_bin_dir: str = std.path.parent(store_deno_bin)?
+        provide {
+            std.sys.Env.Test,
+            std.sys.Stdio.Capture,
+            RecordingDepsRunner(
+                store_deno_bin,
+                "install --frozen",
+                deno_root,
+                "$deno_bin_dir:/usr/bin:/bin",
+                "",
+                "",
+                7u8,
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(deno_root, target, .None) == 7u8
+        }
+    }
+}
+
+test "deps_rejects_unpinned_scripts_tampered_links_and_missing_node" {
+    let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+    let npm_manifest: str = """
+[project]
+name = "check"
+
+[packages]
+node = "26.15.1"
+
+[ecosystems.npm]
+enabled = true
+"""
+
+    provide { std.sys.Host, marrow.store.CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-deps-neg-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let ambient_bin: str = tmp.join("ambient-bin")?
+        std.sys.Fs.make_dir_all(ambient_bin)?
+        let ambient_npm: str = std.path.join(ambient_bin, "npm")
+        marrow.store.write_executable_file(ambient_npm, "#!/bin/sh\n")?
+
+        let node_pkg: marrow.core.LockPackage = make_node_pkg(target)
+        let (store_node_bin, store_npm_bin) = populate_node_store(store_root, node_pkg)?
+
+        // 1. Missing marrow.lock rejected even if env/bin/npm exists
+        let r_nolock: str = tmp.join("nolock")?
+        std.sys.Fs.make_dir_all(r_nolock)?
+        std.sys.write_text(std.path.join(r_nolock, "marrow.toml"), npm_manifest)?
+        std.sys.write_text(std.path.join(r_nolock, "package-lock.json"), "{}")?
+        let ekey_nolock: str = marrow.core.env_key(npm_manifest, "", target.as_str(), r_nolock)
+        let bdir_nolock: str = marrow.store.env_bin_dir(store_root, ekey_nolock)
+        std.sys.Fs.make_dir_all(bdir_nolock)?
+        std.sys.write_text(marrow.store.env_ready_path(store_root, ekey_nolock), "ready\n")?
+        marrow.store.write_executable_file(std.path.join(bdir_nolock, "npm"), "#!/bin/sh\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
+            assert run_deps(r_nolock, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.lock")
+        }
+
+        // 2. Unsynced environment rejected
+        let r_unsynced: str = tmp.join("unsynced")?
+        std.sys.Fs.make_dir_all(r_unsynced)?
+        std.sys.write_text(std.path.join(r_unsynced, "marrow.toml"), npm_manifest)?
+        std.sys.write_text(std.path.join(r_unsynced, "package-lock.json"), "{}")?
+        let lp1: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        lp1.push(node_pkg.clone())
+        let lock_ok: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: move lp1,
+        }
+        std.sys.write_text(std.path.join(r_unsynced, "marrow.lock"), marrow.core.serialize_lockfile(lock_ok))?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_unsynced, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("not synced")
+        }
+
+        // 3. Target mismatch in marrow.lock rejected
+        let r_target: str = tmp.join("bad-target")?
+        let wrong_pkg: marrow.core.LockPackage = make_node_pkg(marrow.core.Target.LinuxX86_64)
+        let lp_wrong: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        lp_wrong.push(move wrong_pkg)
+        let lock_wrong_target: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: marrow.core.Target.LinuxX86_64.as_str(),
+            packages: move lp_wrong,
+        }
+        let _ = write_project_and_materialize(store_root, r_target, npm_manifest, lock_wrong_target, target, "package-lock.json")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_target, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("does not match host target")
+        }
+
+        // 4. Same-name project script without pinned package rejected
+        let r_script_only: str = tmp.join("script-only")?
+        let script_only_manifest: str = """
+[project]
+name = "script-only"
+
+[ecosystems.npm]
+enabled = true
+
+[scripts]
+npm = "echo fake-npm"
+"""
+        let empty_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: Vec.new<marrow.core.LockPackage>(),
+        }
+        let _ = write_project_and_materialize(store_root, r_script_only, script_only_manifest, empty_lock, target, "package-lock.json")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
+            assert run_deps(r_script_only, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("shadows pinned executable 'npm'")
+        }
+
+        // 5. Same-name project script shadowing pinned node rejected
+        let r_shadow_node: str = tmp.join("shadow-node")?
+        let shadow_node_manifest: str = """
+[project]
+name = "shadow-node"
+
+[packages]
+node = "26.15.1"
+
+[ecosystems.npm]
+enabled = true
+
+[scripts]
+node = "echo fake-node"
+"""
+        let _ = write_project_and_materialize(store_root, r_shadow_node, shadow_node_manifest, lock_ok, target, "package-lock.json")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_shadow_node, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("shadows pinned executable 'node'")
+        }
+
+        // 6. Absent manager package with ambient npm on PATH rejected
+        let r_absent: str = tmp.join("absent")?
+        let absent_manifest: str = """
+[project]
+name = "absent"
+
+[ecosystems.npm]
+enabled = true
+"""
+        let _ = write_project_and_materialize(store_root, r_absent, absent_manifest, empty_lock, target, "package-lock.json")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
+            assert run_deps(r_absent, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.lock entry provides pinned 'npm'")
+        }
+
+        // 7. npm locked without node rejected
+        let r_no_node: str = tmp.join("no-node")?
+        let npm_only_pkg: marrow.core.LockPackage = make_single_bin_pkg("npm", "11.0.0", target)
+        let _ = populate_single_bin_store(store_root, npm_only_pkg, "npm")?
+        let lp_nonode: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        lp_nonode.push(move npm_only_pkg)
+        let lock_nonode: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: move lp_nonode,
+        }
+        let npm_only_manifest: str = """
+[project]
+name = "no-node"
+
+[packages]
+npm = "11.0.0"
+
+[ecosystems.npm]
+enabled = true
+"""
+        let _ = write_project_and_materialize(store_root, r_no_node, npm_only_manifest, lock_nonode, target, "package-lock.json")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_no_node, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.lock entry provides pinned 'node'")
+        }
+
+        // 8. Tampered env/bin/npm (regular file instead of symlink) rejected
+        let r_tamper_file: str = tmp.join("tamper-file")?
+        let (_, bdir_tf) = write_project_and_materialize(store_root, r_tamper_file, npm_manifest, lock_ok, target, "package-lock.json")?
+        let env_npm_tf: str = std.path.join(bdir_tf, "npm")
+        std.sys.Fs.remove(env_npm_tf)?
+        marrow.store.write_executable_file(env_npm_tf, "#!/bin/sh\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_tamper_file, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("not a symlink")
+        }
+
+        // 9. Tampered env/bin/npm (symlink to ambient binary) rejected
+        let r_tamper_link: str = tmp.join("tamper-link")?
+        let (_, bdir_tl) = write_project_and_materialize(store_root, r_tamper_link, npm_manifest, lock_ok, target, "package-lock.json")?
+        let env_npm_tl: str = std.path.join(bdir_tl, "npm")
+        std.sys.Fs.remove(env_npm_tl)?
+        std.sys.Fs.symlink(ambient_npm, env_npm_tl)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_tamper_link, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("does not point to pinned store binary")
+        }
+
+        // 10. Tampered store_key in marrow.lock rejected
+        let r_bad_skey: str = tmp.join("bad-skey")?
+        let bad_pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: node_pkg.name.clone(),
+            version: node_pkg.version.clone(),
+            target: node_pkg.target.clone(),
+            url: node_pkg.url.clone(),
+            sha256: node_pkg.sha256.clone(),
+            source_kind: node_pkg.source_kind.clone(),
+            attestation: node_pkg.attestation.clone(),
+            bins: node_pkg.bins.clone(),
+            strip_components: node_pkg.strip_components,
+            store_key: "0000000000000000",
+        }
+        let lp_badskey: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        lp_badskey.push(move bad_pkg)
+        let lock_badskey: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: move lp_badskey,
+        }
+        let _ = write_project_and_materialize(store_root, r_bad_skey, npm_manifest, lock_badskey, target, "package-lock.json")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_bad_skey, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("mismatched store_key")
+        }
+
+        // 11. Duplicate lock providers for npm rejected
+        let r_dup: str = tmp.join("dup")?
+        let alt_npm_pkg: marrow.core.LockPackage = make_single_bin_pkg("npm", "11.0.0", target)
+        let lp_dup: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        lp_dup.push(node_pkg.clone())
+        lp_dup.push(move alt_npm_pkg)
+        let lock_dup: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: move lp_dup,
+        }
+        let dup_manifest: str = """
+[project]
+name = "dup"
+
+[packages]
+node = "26.15.1"
+npm = "11.0.0"
+
+[ecosystems.npm]
+enabled = true
+"""
+        let _ = write_project_and_materialize(store_root, r_dup, dup_manifest, lock_dup, target, "package-lock.json")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_dup, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("multiple marrow.lock packages provide 'npm'")
+        }
+
+        // 12. Missing frozen project lockfile rejected
+        let r_no_proj_lock: str = tmp.join("no-proj-lock")?
+        let _ = write_project_and_materialize(store_root, r_no_proj_lock, npm_manifest, lock_ok, target, "")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_no_proj_lock, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("package-lock.json")
+        }
+
+        // 13. Store binary symlink escaping package store dir rejected
+        let r_escape: str = tmp.join("escape")?
+        let esc_pkg: marrow.core.LockPackage = make_single_bin_pkg("deno", "2.9.10", target)
+        let esc_pdir: str = marrow.store.pkg_store_dir(store_root, esc_pkg)
+        std.sys.Fs.make_dir_all(esc_pdir)?
+        std.sys.Fs.symlink(ambient_npm, std.path.join(esc_pdir, "deno"))?
+        let lp_esc: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        lp_esc.push(move esc_pkg)
+        let lock_esc: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: move lp_esc,
+        }
+        let esc_manifest: str = """
+[project]
+name = "escape"
+
+[packages]
+deno = "2.9.10"
+
+[ecosystems.deno]
+enabled = true
+"""
+        let _ = write_project_and_materialize(store_root, r_escape, esc_manifest, lock_esc, target, "deno.lock")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_escape, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("escapes store directory")
+        }
+
+        // 14. Manifest/lock drift rejected
+        let r_drift: str = tmp.join("drift")?
+        let drift_manifest: str = """
+[project]
+name = "drift"
+
+[packages]
+node = "22.0.0"
+
+[ecosystems.npm]
+enabled = true
+"""
+        let _ = write_project_and_materialize(store_root, r_drift, drift_manifest, lock_ok, target, "package-lock.json")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_drift, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("does not match marrow.toml")
+        }
+
+        // 15. npm-shrinkwrap.json accepted as frozen lockfile
+        let r_shrink: str = tmp.join("shrinkwrap")?
+        let _ = write_project_and_materialize(store_root, r_shrink, npm_manifest, lock_ok, target, "npm-shrinkwrap.json")?
+        let node_bin_dir: str = std.path.parent(store_node_bin)?
+        provide {
+            std.sys.Env.Test,
+            std.sys.Stdio.Capture,
+            RecordingDepsRunner(
+                store_node_bin,
+                "$store_npm_bin ci --ignore-scripts --no-audit --no-fund",
+                r_shrink,
+                "$node_bin_dir:/usr/bin:/bin",
+                "",
+                "",
+                0u8,
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(r_shrink, target, .None) == 0u8
+        }
+    }
+}
