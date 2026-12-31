@@ -440,3 +440,224 @@ test "migrate_selects_bash_for_default_process_substitution_and_preserves_explic
     let .Some(s_plain) = m.find_script("plain:posix") else { assert false; return }
     assert s_plain.shell == "sh"
 }
+
+test "migrate_platform_lists_resolves_darwin_linux_and_windows_targets" {
+    let nix: str = r#"
+{ pkgs, lib, ... }: {
+  packages = with pkgs; [
+    jq
+  ] ++ [
+    dprint
+  ] ++ lib.optionals stdenv.isDarwin [
+    fd
+  ] ++ lib.optionals pkgs.stdenv.isLinux [
+    mbx
+  ] ++ pkgs.lib.optionals (pkgs.stdenv.isDarwin) ([
+    ripgrep
+  ]);
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+    pins.push(PackagePin { name: "fd", version: "10.5.2" })
+    pins.push(PackagePin { name: "mbx", version: "0.1.0" })
+    pins.push(PackagePin { name: "ripgrep", version: "16.0.0" })
+
+    let darwin_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert darwin_res.unresolved.is_empty()
+    let dm: Manifest = parse_manifest(darwin_res.manifest)?
+    assert dm.packages.len() == 4u64
+    assert dm.packages[0].name == "jq"
+    assert dm.packages[1].name == "dprint"
+    assert dm.packages[2].name == "fd"
+    assert dm.packages[3].name == "ripgrep"
+    assert darwin_res.manifest.contains("# NOTE: Platform-conditional packages resolved for target darwin-arm64;")
+    assert darwin_res.manifest.contains("# - stdenv.isDarwin: included")
+    assert darwin_res.manifest.contains("# - stdenv.isLinux: skipped")
+    assert darwin_res.manifest.contains("fd = \"10.5.2\" # from stdenv.isDarwin")
+    assert darwin_res.manifest.contains("ripgrep = \"16.0.0\" # from stdenv.isDarwin")
+    assert !darwin_res.manifest.contains("mbx =")
+
+    let linux_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.LinuxX86_64)
+    assert linux_res.unresolved.is_empty()
+    let lm: Manifest = parse_manifest(linux_res.manifest)?
+    assert lm.packages.len() == 3u64
+    assert lm.packages[0].name == "jq"
+    assert lm.packages[1].name == "dprint"
+    assert lm.packages[2].name == "mbx"
+    assert linux_res.manifest.contains("# NOTE: Platform-conditional packages resolved for target linux-x86_64;")
+    assert linux_res.manifest.contains("# - stdenv.isDarwin: skipped")
+    assert linux_res.manifest.contains("# - stdenv.isLinux: included")
+    assert linux_res.manifest.contains("mbx = \"0.1.0\" # from stdenv.isLinux")
+    assert !linux_res.manifest.contains("fd =")
+    assert !linux_res.manifest.contains("ripgrep =")
+
+    let win_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.WindowsX86_64)
+    assert win_res.unresolved.is_empty()
+    let wm: Manifest = parse_manifest(win_res.manifest)?
+    assert wm.packages.len() == 2u64
+    assert wm.packages[0].name == "jq"
+    assert wm.packages[1].name == "dprint"
+    assert win_res.manifest.contains("# - stdenv.isDarwin: skipped")
+    assert win_res.manifest.contains("# - stdenv.isLinux: skipped")
+
+    // Duplicate package appearing conditionally first and unconditionally second stays unconditional
+    let dup_nix: str = r#"
+{ pkgs, ... }: {
+  packages = with pkgs; lib.optionals stdenv.isDarwin [ jq ] ++ [ jq ];
+}
+"#
+    let dup_res: MigrationResult = migrate_devenv_with_pins_for_target(dup_nix, pins.view_of(), Target.DarwinX86_64)
+    assert dup_res.unresolved.is_empty()
+    assert dup_res.resolved.len() == 1u64
+    assert dup_res.manifest.contains("jq = \"1.8.2\"\n")
+    assert !dup_res.manifest.contains("jq = \"1.8.2\" # from stdenv.isDarwin")
+}
+
+test "migrate_platform_lists_handles_comments_whitespace_parens_and_only_skipped" {
+    let nix: str = r#"
+{ pkgs, ... }: {
+  packages =
+    # leading comment
+    with pkgs;
+    ([
+      jq # common
+    ])
+    /* darwin concat */ ++ /* opt */ lib /* dot */ . optionals /* pred */ stdenv.isDarwin (
+      [
+        dprint
+      ] ++ [
+        fd
+      ]
+    )
+    ++ (pkgs.lib.optionals (pkgs.stdenv.isLinux) [
+      mbx
+      missing-linux-only
+    ]);
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+    pins.push(PackagePin { name: "fd", version: "10.5.2" })
+    pins.push(PackagePin { name: "mbx", version: "0.1.0" })
+
+    let darwin_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert darwin_res.unresolved.is_empty()
+    let dm: Manifest = parse_manifest(darwin_res.manifest)?
+    assert dm.packages.len() == 3u64
+    assert !darwin_res.manifest.contains("missing-linux-only")
+
+    let linux_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.LinuxArm64)
+    assert linux_res.resolved.len() == 2u64
+    assert linux_res.unresolved.len() == 1u64
+    assert linux_res.unresolved[0].raw == "missing-linux-only"
+    assert linux_res.manifest.contains("(from stdenv.isLinux)")
+
+    // Only skipped conditional still parses cleanly and annotates target instead of "No Nix packages detected"
+    let skipped_only: str = "packages = lib.optionals stdenv.isLinux [ linux-only-tool ];"
+    let sk_res: MigrationResult = migrate_devenv_with_pins_for_target(skipped_only, pins.view_of(), Target.DarwinArm64)
+    assert sk_res.resolved.is_empty()
+    assert sk_res.unresolved.is_empty()
+    let _ = parse_manifest(sk_res.manifest)?
+    assert sk_res.manifest.contains("# - stdenv.isLinux: skipped")
+    assert !sk_res.manifest.contains("No Nix packages detected")
+    assert !sk_res.manifest.contains("linux-only-tool")
+}
+
+test "migrate_platform_lists_rejects_unknown_predicates_and_malformed_without_leaking" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+
+    let cases: [str; 13] = [
+        "packages = with pkgs; [ jq ] ++ lib.optionals stdenv.isAarch64 [ secret-arch ];",
+        "packages = with pkgs; [ jq ] ++ lib.optionals true [ secret-bool ];",
+        "packages = with pkgs; [ jq ] ++ lib.optionals (!stdenv.isDarwin) [ secret-neg ];",
+        "packages = with pkgs; [ jq ] ++ lib.optionals (stdenv.isDarwin && stdenv.isAarch64) [ secret-compound ];",
+        "packages = with pkgs; [ jq ] ++ lib.optional stdenv.isDarwin secret-singular;",
+        "packages = with pkgs; [ jq ] ++ lib.optionals stdenv.isDarwin secret-var;",
+        "packages = with pkgs; [ jq ] lib.optionals stdenv.isDarwin [ secret-noconcat ];",
+        "packages = with pkgs; [ jq ] ++ ;",
+        "packages = with pkgs; [ jq ] +++ [ secret-triple ];",
+        "packages = with pkgs; [ jq ] ++ ([ dprint ];",
+        "packages = with pkgs; [ jq ] ++ lib.optionals stdenv.isDarwin [ dprint",
+        "packages = with pkgs; [ jq ] ++ lib.optionals stdenv.isLinux [ (pkgs.writeShellScriptBin \"x\" ''secret-body'') ];",
+        "packages = with pkgs; [ jq ] ++ lib.optionals stdenv.isLinux [ secret/bad ];",
+    ]
+
+    for i in 0u64..13u64 {
+        let res: MigrationResult = migrate_devenv_with_pins_for_target(cases[i], pins.view_of(), Target.DarwinArm64)
+        assert !res.unresolved.is_empty()
+        assert res.manifest.contains("# WARNING: Incomplete migration;")
+        assert res.manifest.contains("# UNRESOLVED:")
+        assert !res.manifest.contains("secret-")
+        assert !res.manifest.contains("secret/")
+        let saw_unsupported: bool = false
+        for j in 0u64..res.unresolved.len() {
+            if res.unresolved[j].kind == UnresolvedKind.UnsupportedBinding {
+                saw_unsupported = true
+            }
+            let msg: str = res.unresolved[j].message()
+            assert !msg.contains("secret-")
+            assert !msg.contains("secret/")
+        }
+        assert saw_unsupported
+        let _ = parse_manifest(res.manifest)?
+    }
+
+    // Pure API without a target must not import platform conditionals unconditionally
+    let no_target: MigrationResult = migrate_devenv_with_pins(
+        "packages = with pkgs; [ jq ] ++ lib.optionals stdenv.isDarwin [ secret-notarget ];",
+        pins.view_of(),
+    )
+    assert no_target.resolved.len() == 1u64
+    assert !no_target.unresolved.is_empty()
+    assert no_target.unresolved[0].kind == UnresolvedKind.UnsupportedBinding
+    assert !no_target.manifest.contains("secret-notarget")
+}
+
+test "migrate_platform_lists_ignores_nested_and_quoted_decoys" {
+    let nix: str = r#"
+{ pkgs, ... }:
+let
+  packages = [ fake-let ] ++ lib.optionals stdenv.isDarwin [ fake-let-darwin ];
+in
+{
+  # packages = [ fake-comment ] ++ lib.optionals stdenv.isDarwin [ fake-comment-darwin ];
+  /* packages = [ fake-block ] ++ lib.optionals stdenv.isLinux [ fake-block-linux ]; */
+  env.NOTE = "packages = [ fake-env ] ++ lib.optionals stdenv.isDarwin [ fake-env-darwin ];";
+  scripts.check.exec = "echo 'packages = [ fake-script ] ++ lib.optionals stdenv.isLinux [ fake-script-linux ];'";
+  other.packages = [ fake-other ] ++ lib.optionals stdenv.isDarwin [ fake-other-darwin ];
+  packages = with pkgs; [
+    jq
+  ] # ++ lib.optionals stdenv.isDarwin [ fake-trailing-comment ]
+  ++ [
+    (lib.optionals stdenv.isDarwin [ fake-nested ])
+  ];
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert res.resolved.len() == 1u64
+    assert res.resolved[0].name == "jq"
+    assert res.unresolved.len() == 1u64
+    assert res.unresolved[0].kind == UnresolvedKind.UnsupportedBinding
+    assert !res.manifest.contains("fake-let")
+    assert !res.manifest.contains("fake-comment")
+    assert !res.manifest.contains("fake-block")
+    assert !res.manifest.contains("fake-other")
+    assert !res.manifest.contains("fake-trailing-comment")
+    assert !res.manifest.contains("fake-nested")
+    let pkgs_start: u64 = res.manifest.find("[packages]")?
+    let pkgs_tail: str = res.manifest[pkgs_start..res.manifest.len()]
+    let next_sec: u64 = pkgs_tail.find_from("\n[", 1u64)?
+    let pkgs_section: str = pkgs_tail[0..next_sec]
+    assert !pkgs_section.contains("fake-")
+    assert !res.manifest.contains("stdenv.isDarwin: included")
+    assert !res.manifest.contains("stdenv.isLinux: skipped")
+    let _ = parse_manifest(res.manifest)?
+}

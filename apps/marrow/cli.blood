@@ -36,7 +36,7 @@ COMMANDS:
   cache <status|path|verify|gc> [--json]     Inspect, verify, or clean the content-addressed store
   profile plan [path] [--target <triple>]    Plan pinned user profile packages (read-only)
   hooks install                              Install executable .git/hooks from [hooks]
-  migrate devenv [path]                      Convert a devenv.nix file into starter marrow.toml
+  migrate devenv [path] [--target <triple>]  Convert a devenv.nix file into starter marrow.toml
   bench [--iterations N] [--json]            Benchmark manifest/lock parse + env activation
   doctor [--json]                            Check host target, tools, project, and cache health
 
@@ -828,11 +828,11 @@ priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
 
 priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
-        write_stderr("usage: marrow migrate devenv [path] [--write]")
+        write_stderr("usage: marrow migrate devenv [path] [--write] [--target <triple>]")
         return 2u8
     }
     if args[0] == "-h" || args[0] == "--help" {
-        write_stdout("usage: marrow migrate devenv [path] [--write]\n")
+        write_stdout("usage: marrow migrate devenv [path] [--write] [--target <triple>]\n")
         return 0u8
     }
     if args[0] != "devenv" {
@@ -842,16 +842,41 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
 
     let src_path: str = "devenv.nix"
     let write_out: bool = false
-    for i in 1u64..args.len {
+    let target_override: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len {
         let a: str = args[i]
         if a == "--write" || a == "-w" {
             write_out = true
+            i += 1u64
+        } else if a == "--target" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --target requires a value")
+                return 2u8
+            }
+            target_override = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--target=") {
+            target_override = .Some(a[9..a.len()].clone())
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow migrate devenv [path] [--write] [--target <triple>]\n")
+            return 0u8
         } else if !a.starts_with("-") {
             src_path = a.clone()
+            i += 1u64
         } else {
             write_stderr("error: unexpected flag '$a' for `marrow migrate devenv`")
             return 2u8
         }
+    }
+
+    let target: marrow.core.Target = match resolve_target_arg(target_override) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
     }
 
     let nix_text: str = try {
@@ -885,7 +910,7 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         pins.push(marrow.core.PackagePin { name: r.name, version: r.version })
     }
 
-    let result: marrow.core.MigrationResult = marrow.core.migrate_devenv_with_pins(nix_text, pins.view_of())
+    let result: marrow.core.MigrationResult = marrow.core.migrate_devenv_with_pins_for_target(nix_text, pins.view_of(), target)
     let incomplete: bool = !result.unresolved.is_empty()
 
     if write_out {

@@ -342,13 +342,19 @@ Generate a starter `marrow.toml` from an existing `devenv.nix` without network a
 marrow migrate devenv ./devenv.nix > marrow.toml
 # or write directly to ./marrow.toml:
 marrow migrate devenv ./devenv.nix --write
+# or resolve platform-conditional package lists for a specific target:
+marrow migrate devenv ./devenv.nix --target linux-x86_64
 ```
 
 ### Package Pinning from Local Registry
 
-`packages` bindings are matched lexically—comments, strings, environment values, and unrelated dotted or nested attributes are skipped. Versions are pinned exclusively from recipes discovered in your local registry (`MARROW_REGISTRY`, `<project_root>/<registries.default>`, `<marrow_exe_dir>/../packages`, or `./packages`). Only exact recipe names and established aliases (`pkgs.<name>`, `rg` -> `ripgrep`, `fdfind` -> `fd`, `yq-go` -> `yq`, `nodePackages.pnpm` -> `pnpm`) resolve automatically.
+`packages` bindings are matched lexically—comments, strings, environment values, and unrelated dotted or nested attributes are skipped. Top-level `packages` (and `config.packages`) support literal lists, `++` list concatenation, parenthesized list operands, and static platform conditionals using `lib.optionals` or `pkgs.lib.optionals` with `stdenv.isDarwin`, `pkgs.stdenv.isDarwin`, `stdenv.isLinux`, or `pkgs.stdenv.isLinux` (resolved for `--target <triple>`, or the host target when omitted).
 
-Unavailable packages, invalid tokens, and unsupported `packages` bindings are never silently dropped, mapped to `"latest"`, or given guessed versions. Unsupported expressions are not evaluated and arbitrary string or shell contents are not echoed as package names or diagnostics. Instead, the importer:
+When platform conditionals are used, the generated `marrow.toml` includes explicit header and `[packages]` comments naming the selected target and which conditional branches were included or skipped, and marks conditional-only packages inline (`# from stdenv.isDarwin` / `# from stdenv.isLinux`) so cross-target reuse is never silently wrong.
+
+Versions are pinned exclusively from recipes discovered in your local registry (`MARROW_REGISTRY`, `<project_root>/<registries.default>`, `<marrow_exe_dir>/../packages`, or `./packages`). Only exact recipe names and established aliases (`pkgs.<name>`, `rg` -> `ripgrep`, `fdfind` -> `fd`, `yq-go` -> `yq`, `nodePackages.pnpm` -> `pnpm`) resolve automatically.
+
+Unknown predicates, unsupported expressions, unavailable packages, invalid tokens, and unsupported `packages` bindings are never silently dropped, imported unconditionally, mapped to `"latest"`, or given guessed versions. Unsupported expressions are not evaluated and arbitrary string or shell contents are not echoed as package names or diagnostics. Instead, the importer:
 
 1. Keeps all resolved entries in a valid partial `marrow.toml`.
 2. Adds a `# WARNING: Incomplete migration` header and `# UNRESOLVED:` comments under `[packages]`.
