@@ -1,0 +1,151 @@
+namespace marrow.store
+
+priv fn source_fixture(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cache = "$root/cache 'with spaces' & $$dollars"
+    std.sys.Fs.make_dir_all(cache)?
+    std.sys.Fs.make_dir_all("$root/packages")?
+    std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "source-test"
+[registries]
+default = "packages"
+[packages]
+widget = { version = "1.0.0", from_source = true }
+""")?
+    std.sys.write_text("$root/packages/widget.toml", """
+name = "widget"
+version = "1.0.0"
+tag = "v1.0.0"
+repo = "test/widget"
+source_kind = "github-release"
+bins = ["widget"]
+[source_build]
+kind = "cargo"
+cmd = "sh ../../install.sh"
+""")?
+    cache
+}
+
+test "source_build_discards_partial_executable_and_retries_in_private_cargo_root" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-source-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let cache = source_fixture(root)?
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", cache)
+            std.sys.Env.Test.set("HOME", root)
+            std.sys.write_text("$cache/install.sh", """
+set -eu
+mkdir bin
+echo partial > bin/widget
+chmod +x bin/widget
+exit 23
+""")?
+            let failed: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+            assert failed is .Err(StoreError.CommandFailed { code: 23u8, .. })
+            assert std.sys.Fs.list("$cache/store")?.is_empty()
+
+            std.sys.write_text("$cache/install.sh", """
+set -eu
+test "$$CARGO_INSTALL_ROOT" = "$$PWD"
+case "$$PWD" in /*) ;; *) exit 1 ;; esac
+test "$$CARGO_HOME" = "$$PWD/.marrow-cargo-home"
+mkdir "$$CARGO_HOME"
+echo scratch > "$$CARGO_HOME/cache"
+mkdir "$$CARGO_INSTALL_ROOT/bin"
+echo complete > "$$CARGO_INSTALL_ROOT/bin/widget"
+chmod +x "$$CARGO_INSTALL_ROOT/bin/widget"
+""")?
+            let cold = sync_project(root, false, target)?
+            assert cold.source_built == 1u64
+            assert std.sys.Fs.read_text("${cold.env_dir}/bin/widget")? == "complete\n"
+            assert std.sys.Fs.list("$cache/store")?.len() == 1u64
+            let installed = std.sys.Fs.read_link("${cold.env_dir}/bin/widget")?
+            let bin = std.path.parent(installed)?
+            assert !std.sys.Fs.exists("$bin/../.marrow-cargo-home")?
+            std.sys.write_text("$cache/install.sh", "exit 99\n")?
+            assert sync_project(root, false, target)?.cache_hits == 1u64
+            assert sync_project_offline(root, target)?.cache_hits == 1u64
+        }
+    }
+}
+
+test "source_build_accepts_only_a_complete_concurrent_winner" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-winner-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let cache = source_fixture(root)?
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", cache)
+            std.sys.Env.Test.set("HOME", root)
+            let lock = lock_project(root, true, target)?
+            let dest = pkg_store_dir(cache, lock.packages[0])
+            // A legacy failed install can look executable without having succeeded.
+            std.sys.Fs.make_dir_all(dest)?
+            write_executable_file("$dest/widget", "partial\n")?
+            std.sys.write_text("$cache/install.sh", "echo winner > widget && chmod +x widget")?
+            let offline: Result<SyncReport, StoreError> = try sync_project_offline(root, target)
+            assert offline.is_err()
+            assert sync_project(root, false, target)?.source_built == 1u64
+            // Move a prior installation into place during the next build.
+            std.sys.write_text("$cache/install.sh", """
+set -eu
+echo candidate > widget
+chmod +x widget
+mv ../../winner ${sh_single_quote(dest)}
+""")?
+            std.sys.Fs.rename(dest, "$cache/winner")?
+            assert sync_project(root, false, target)?.cache_hits == 1u64
+            assert std.sys.Fs.read_text("$dest/widget")? == "winner\n"
+            std.sys.Fs.rename(dest, "$cache/winner")?
+            std.sys.Fs.remove("$cache/winner/widget")?
+            assert sync_project(root, false, target)?.source_built == 1u64
+            assert std.sys.Fs.read_text("$dest/widget")? == "candidate\n"
+            assert std.sys.Fs.list("$cache/store")?.len() == 1u64
+        }
+    }
+}
+
+test "source_build_rejects_invalid_exports_before_publication_and_on_reuse" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-exports-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let cache = source_fixture(root)?
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", cache)
+            std.sys.Env.Test.set("HOME", root)
+            write_executable_file("$cache/widget", "outside\n")?
+            let invalid = ["exit 0", "echo data > widget", "ln -s ../../widget widget", "ln -s ../.. bin"]
+            for cmd in invalid {
+                std.sys.write_text("$cache/install.sh", cmd)?
+                let result: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+                assert result.is_err()
+                assert std.sys.Fs.list("$cache/store")?.is_empty()
+            }
+
+            std.sys.write_text("$cache/install.sh", "echo valid > widget && chmod +x widget")?
+            let cold = sync_project(root, false, target)?
+            let path = std.sys.Fs.read_link("${cold.env_dir}/bin/widget")?
+            for i in 0u64..3u64 {
+                std.sys.Fs.remove(path)?
+                if i == 1u64 {
+                    std.sys.write_text(path, "not executable")?
+                }
+                if i == 2u64 {
+                    std.sys.Fs.symlink("$cache/widget", path)?
+                }
+                let offline: Result<SyncReport, StoreError> = try sync_project_offline(root, target)
+                assert offline.is_err()
+                assert sync_project(root, false, target)?.source_built == 1u64
+                assert std.sys.Fs.read_text(path)? == "valid\n"
+                assert std.sys.Fs.read_text("$cache/widget")? == "outside\n"
+            }
+        }
+    }
+}

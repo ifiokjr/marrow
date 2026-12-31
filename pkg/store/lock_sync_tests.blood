@@ -18,7 +18,7 @@ layer SourceAndDownloadRunner(payload: str, allowed_cmd: str, built_bin_name: st
         }
         if program == "sh" && args.len() == 2u64 && args[0] == "-c" {
             let cmd: str = args[1]
-            if cmd != allowed_cmd {
+            if cmd != "$SOURCE_BUILD_ENV$allowed_cmd" {
                 fail StoreError.CommandFailed {
                     program: "sh",
                     code: 99u8,

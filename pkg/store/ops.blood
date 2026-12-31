@@ -810,7 +810,7 @@ priv enum MissedSyncStep {
     BlobReady { pkg_idx: u64, blob_path: str },
     DownloadedOwner { pkg_idx: u64, task_idx: u64 },
     SharedDownload { pkg_idx: u64, task_idx: u64 },
-    SourceBuild { pkg_idx: u64, pdir: str },
+    SourceBuild { pkg_idx: u64 },
 }
 
 priv fn find_download_task_by_hash(tasks: [BlobDownloadTask], expected_lower: str) -> Option<u64> {
@@ -945,15 +945,6 @@ priv fn sync_project_with_mode(
             fail StoreError.Core { detail: "explicit Rust toolchains require an absolute store path; set MARROW_HOME" }
         }
     }
-    if offline {
-        for i in 0u64..manifest.packages.len() {
-            if manifest.packages[i].from_source {
-                fail StoreError.Core {
-                    detail: "offline sync cannot build package '${manifest.packages[i].name}' from source (manifest sets from_source = true; remove from_source or run `marrow sync` online)",
-                }
-            }
-        }
-    }
 
     // Use the same verified input for preparation and any package-only lock refresh.
     let (rust, prepared): (Option<marrow.core.RustLock>, Option<PreparedRust>) = match resolved {
@@ -995,36 +986,39 @@ priv fn sync_project_with_mode(
     let cache_hits: u64 = 0u64
     let source_built: u64 = 0u64
 
-    if offline {
-        for i in 0u64..lock.packages.len() {
-            let pkg: marrow.core.LockPackage = lock.packages[i].clone()
-            if pkg.source_kind == "source-build" {
+    let missed_indices: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..lock.packages.len() {
+        let pkg = lock.packages[i]
+        let pdir = pkg_store_dir(store_root, pkg)
+        if pkg.source_kind == "source-build" {
+            if !source_build_requested_for(manifest, pkg.name, from_source) {
                 fail StoreError.Core {
-                    detail: "offline sync cannot build package '${pkg.name}' from source",
+                    detail: "refusing to run source-build command for '${pkg.name}' without explicit from_source opt-in",
                 }
             }
-
-            let pdir: str = pkg_store_dir(store_root, pkg)
-            if check_store_pkg_dir_hit(pdir, pkg.name)? {
+            let reg_dirs = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
+            verify_source_build_cmd(reg_dirs.view_of(), manifest, target, pkg)?
+            if check_store_pkg_dir_hit(store_packages_dir(store_root), pkg.name)? && source_build_ready(pkg, pdir)? {
                 cache_hits += 1u64
-                continue
-            }
-
-            let no_urls: Vec<str> = Vec.new<str>()
-            let _ = prepare_prebuilt_package(store_root, pkg, no_urls.view_of(), true, .None)?
-            cache_hits += 1u64
-        }
-    } else {
-        let missed_indices: Vec<u64> = Vec.new<u64>()
-        for i in 0u64..lock.packages.len() {
-            let pdir: str = pkg_store_dir(store_root, lock.packages[i])
-            if check_store_pkg_dir_hit(pdir, lock.packages[i].name)? {
-                cache_hits += 1u64
+            } else if offline {
+                fail StoreError.Core {
+                    detail: "offline sync cannot build package '${pkg.name}' from source; no valid installation at '$pdir'",
+                }
             } else {
                 missed_indices.push(i)
             }
+        } else if check_store_pkg_dir_hit(pdir, pkg.name)? {
+            cache_hits += 1u64
+        } else if offline {
+            let no_urls: Vec<str> = Vec.new<str>()
+            let _ = prepare_prebuilt_package(store_root, pkg, no_urls.view_of(), true, .None)?
+            cache_hits += 1u64
+        } else {
+            missed_indices.push(i)
         }
+    }
 
+    if !offline {
         if !missed_indices.is_empty() {
             let plan_steps: Vec<MissedSyncStep> = Vec.with_capacity<MissedSyncStep>(missed_indices.len())
             let verified_hashes: Vec<str> = Vec.new<str>()
@@ -1036,17 +1030,7 @@ priv fn sync_project_with_mode(
                 let pkg: marrow.core.LockPackage = lock.packages[pkg_idx].clone()
 
                 if pkg.source_kind == "source-build" {
-                    if !source_build_requested_for(manifest, pkg.name, from_source) {
-                        fail StoreError.Core {
-                            detail: "refusing to run source-build command for '${pkg.name}' without explicit from_source opt-in",
-                        }
-                    }
-                    let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
-                    verify_source_build_cmd(reg_dirs.view_of(), manifest, target, pkg)?
-                    plan_steps.push(MissedSyncStep.SourceBuild {
-                        pkg_idx,
-                        pdir: pkg_store_dir(store_root, pkg),
-                    })
+                    plan_steps.push(MissedSyncStep.SourceBuild { pkg_idx })
                     continue
                 }
 
@@ -1115,9 +1099,12 @@ priv fn sync_project_with_mode(
                         let _ = extract_blob_to_store(download_tasks[task_idx].dest_blob, lock.packages[pkg_idx], store_root)?
                         cache_hits += 1u64
                     },
-                    .SourceBuild { pkg_idx, pdir } => {
-                        run_source_build(lock.packages[pkg_idx], pdir)?
-                        source_built += 1u64
+                    .SourceBuild { pkg_idx } => {
+                        if run_source_build(lock.packages[pkg_idx], store_root)? {
+                            source_built += 1u64
+                        } else {
+                            cache_hits += 1u64
+                        }
                     },
                 }
             }
@@ -1187,17 +1174,98 @@ priv fn verify_source_build_cmd(
             detail: "refusing to run source-build command for '${pkg.name}': lockfile command does not match recipe",
         }
     }
+    if pkg.bins.is_empty() || pkg.bins != recipe.bins {
+        fail StoreError.Core { detail: "missing or mismatched source-build exports for '${pkg.name}'" }
+    }
+    for name in pkg.bins {
+        validate_bin_name(pkg.name, name)?
+    }
 }
 
-priv fn run_source_build(pkg: marrow.core.LockPackage, dest_dir: str) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
-    ensure_dir(dest_dir)?
+priv fn source_build_ready(pkg: marrow.core.LockPackage, dir: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if !check_store_pkg_dir_hit(dir, pkg.name)? {
+        return false
+    }
+    // Older builders wrote directly into the destination. Even a full set
+    // of executable files there does not prove the command exited successfully.
+    if verify_regular_file_exact("$dir/.marrow-complete", "${pkg.store_key}\n", .EnvPrivate).is_none() {
+        return false
+    }
+    try {
+        let root = std.sys.Fs.resolve(dir)?
+        for name in pkg.bins {
+            // Check the same candidate materialization will link. Redirected
+            // paths can escape the store or break when the stage is renamed.
+            let .Some(path) = find_binary_in_dir(root, name) else { return false }
+            let st = std.sys.Fs.lstat(path)?
+            if st.kind != .File || st.nlink != 1u64 || st.len == 0u64
+                || (st.mode & 64u16) == 0u16 || std.sys.Fs.resolve(path)? != path {
+                return false
+            }
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail io_err(e),
+    }
+    true
+}
+
+// The shell initializes PWD from its working directory. No store path is parsed as shell code.
+priv const SOURCE_BUILD_ENV: str = "export CARGO_INSTALL_ROOT=\"$$PWD\" CARGO_HOME=\"$$PWD/.marrow-cargo-home\"\n"
+
+priv fn run_source_build(pkg: marrow.core.LockPackage, store_root: str) -> bool needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let parent = store_packages_dir(store_root)
+    let dest_dir = pkg_store_dir(store_root, pkg)
+    let stage = create_exclusive_download_dir(parent)?
+    defer cleanup_exclusive_download_dir(stage)
     let args: Vec<str> = Vec.new<str>()
     args.push("-c")
-    args.push(pkg.url.clone())
-    let out: RunnerOutput = CommandRunner.run_capture("sh", args, dest_dir)?
+    args.push("$SOURCE_BUILD_ENV${pkg.url}")
+    let out = CommandRunner.run_capture("sh", args, stage)?
     if out.exit_code != 0u8 {
         fail StoreError.CommandFailed { program: "sh", code: out.exit_code, stderr: out.stderr.trim() }
     }
+    if !check_store_pkg_dir_hit(stage, pkg.name)? {
+        fail StoreError.Core { detail: "source build for '${pkg.name}' removed its staging directory" }
+    }
+    try {
+        std.sys.Fs.remove_tree("$stage/.marrow-cargo-home")?
+        std.sys.write_text("$stage/.marrow-complete", "${pkg.store_key}\n")?
+    } catch {
+        e => fail io_err(e),
+    }
+    if !source_build_ready(pkg, stage)? {
+        fail StoreError.Core { detail: "source build for '${pkg.name}' did not produce all declared executables inside '$stage'" }
+    }
+
+    // Serialize only publication so two repairs cannot remove each other's winner.
+    let lock = try {
+        lock_rust_stages(parent, .Exclusive)?
+    } catch {
+        e => fail io_err(e),
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    if source_build_ready(pkg, dest_dir)? {
+        return false
+    }
+    if check_store_pkg_dir_hit(dest_dir, pkg.name)? {
+        try {
+            std.sys.Fs.remove_tree(dest_dir)?
+        } catch {
+            e => fail io_err(e),
+        }
+    }
+    try {
+        std.sys.Fs.rename(stage, dest_dir)?
+    } catch {
+        e => {
+            if source_build_ready(pkg, dest_dir)? {
+                return false
+            }
+            fail io_err(e)
+        },
+    }
+    true
 }
 
 priv struct SnapshotTarget {
