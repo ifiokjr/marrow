@@ -156,3 +156,129 @@ test "cli_env_synced_only_and_manual_cold_fallback" {
         assert !deact_out.contains("COLD_KEY")
     }
 }
+
+test "cli_migrate_devenv_uses_local_registry_and_signals_incomplete" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
+        std.sys.Fs.make_dir_all("/reg")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/reg/dprint.toml", """
+name = "dprint"
+version = "0.67.2"
+""")?
+        std.sys.write_text("/reg/jq.toml", """
+name = "jq"
+version = "1.8.2"
+""")?
+        std.sys.write_text("/work/complete.nix", """
+{ pkgs, ... }: {
+  packages = with pkgs; [
+    dprint
+    pkgs.jq
+  ];
+}
+""")?
+        std.sys.write_text("/work/partial.nix", """
+{ pkgs, ... }: {
+  packages = with pkgs; [
+    dprint
+    missing-pkg
+    bad/token
+  ];
+}
+""")?
+
+        let a_ok: Vec<str> = Vec.new<str>()
+        a_ok.push("migrate")
+        a_ok.push("devenv")
+        a_ok.push("/work/complete.nix")
+        let rc_ok: u8 = dispatch(a_ok)
+        assert rc_ok == 0u8
+        let out_ok: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_ok.contains("dprint = \"0.67.2\"")
+        assert out_ok.contains("jq = \"1.8.2\"")
+        assert !out_ok.contains("UNRESOLVED:")
+        assert !out_ok.contains("latest")
+        let err_ok: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_ok.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_partial: Vec<str> = Vec.new<str>()
+        a_partial.push("migrate")
+        a_partial.push("devenv")
+        a_partial.push("/work/partial.nix")
+        let rc_partial: u8 = dispatch(a_partial)
+        assert rc_partial == 1u8
+        let out_partial: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_partial.contains("# WARNING: Incomplete migration; 2 package token(s) require manual resolution.")
+        assert out_partial.contains("dprint = \"0.67.2\"")
+        assert out_partial.contains("# UNRESOLVED: missing-pkg")
+        assert out_partial.contains("# UNRESOLVED: bad/token")
+        let err_partial: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_partial.contains("warning: incomplete migration (2 unresolved package token(s)")
+        assert err_partial.contains("missing-pkg")
+        assert err_partial.contains("bad/token")
+    }
+}
+
+test "cli_migrate_devenv_repro_and_unsupported_packages_binding" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
+        std.sys.Fs.make_dir_all("/reg")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/reg/jq.toml", """
+name = "jq"
+version = "1.8.2"
+""")?
+        std.sys.write_text("/reg/dprint.toml", """
+name = "dprint"
+version = "0.67.2"
+""")?
+        std.sys.write_text("/reg/mbx.toml", """
+name = "mbx"
+version = "0.1.0"
+""")?
+        std.sys.write_text("/work/repro.nix", """
+{ pkgs, ... }: {
+  # packages
+  scripts.check.exec = "echo [ not-a-dependency ]";
+  packages = with pkgs; [ jq dprint mbx ];
+}
+""")?
+        std.sys.write_text("/work/unsupported.nix", """
+{ pkgs, ... }: {
+  packages = [ (pkgs.writeShellScriptBin "x" ''echo secret-shell-content'') ];
+}
+""")?
+
+        let a_repro: Vec<str> = Vec.new<str>()
+        a_repro.push("migrate")
+        a_repro.push("devenv")
+        a_repro.push("/work/repro.nix")
+        assert dispatch(a_repro) == 0u8
+        let out_repro: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_repro.contains("jq = \"1.8.2\"")
+        assert out_repro.contains("dprint = \"0.67.2\"")
+        assert out_repro.contains("mbx = \"0.1.0\"")
+        assert !out_repro.contains("UNRESOLVED:")
+        let repro_manifest: marrow.core.Manifest = marrow.core.parse_manifest(out_repro)?
+        assert repro_manifest.packages.len() == 3u64
+        let .Some(s_check) = repro_manifest.find_script("check") else { assert false; return }
+        assert s_check.cmd == "echo [ not-a-dependency ]"
+        assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_unsup: Vec<str> = Vec.new<str>()
+        a_unsup.push("migrate")
+        a_unsup.push("devenv")
+        a_unsup.push("/work/unsupported.nix")
+        assert dispatch(a_unsup) == 1u8
+        let out_unsup: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_unsup.contains("# WARNING: Incomplete migration; 1 package token(s) require manual resolution.")
+        assert out_unsup.contains("# UNRESOLVED: packages-expr")
+        assert !out_unsup.contains("secret-shell-content")
+        let err_unsup: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_unsup.contains("warning: incomplete migration (1 unresolved package token(s)")
+        assert !err_unsup.contains("secret-shell-content")
+    }
+}

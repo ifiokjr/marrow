@@ -229,6 +229,8 @@ test "migrate_devenv_realistic_snippet" {
     ripgrep # fast search
     jq
     pkgs.dprint
+    rg
+    nodePackages.pnpm
   ];
 
   scripts.check.exec = ''
@@ -245,12 +247,25 @@ test "migrate_devenv_realistic_snippet" {
   '';
 }
 """
-    let migrated: str = migrate_devenv(nix)
-    let m: Manifest = parse_manifest(migrated)?
-    assert m.packages.len() == 3u64
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "ripgrep", version: "16.0.0" })
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+    pins.push(PackagePin { name: "pnpm", version: "12.31.0" })
+
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+    assert res.unresolved.is_empty()
+    assert res.resolved.len() == 4u64
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 4u64
     assert m.packages[0].name == "ripgrep"
+    assert m.packages[0].version == "16.0.0"
     assert m.packages[1].name == "jq"
+    assert m.packages[1].version == "1.8.2"
     assert m.packages[2].name == "dprint"
+    assert m.packages[2].version == "0.67.2"
+    assert m.packages[3].name == "pnpm"
+    assert m.packages[3].version == "12.31.0"
 
     let .Some(rust) = m.ecosystem("rust") else { assert false; return }
     assert rust.enabled == true
@@ -266,7 +281,213 @@ test "migrate_devenv_realistic_snippet" {
     assert s_check.cmd == "cargo test && dprint check"
     let .Some(s_lint) = m.find_script("lint:format") else { assert false; return }
     assert s_lint.cmd == "dprint check"
-    assert migrated.contains("welcome to dev shell")
+    assert res.manifest.contains("welcome to dev shell")
+    assert !res.manifest.contains("latest")
+}
+
+test "migrate_devenv_reports_unavailable_and_invalid_tokens" {
+    let nix: str = """
+{ pkgs, ... }: {
+  packages = with pkgs; [
+    dprint
+    pkgs.yq-go
+    unknown-tool
+    pkgs.
+    $${dynamicPkg}
+    bad/path
+    --oops
+  ];
+}
+"""
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+    pins.push(PackagePin { name: "bad-latest", version: "latest" })
+
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+    assert res.resolved.len() == 1u64
+    assert res.resolved[0].name == "dprint"
+    assert res.resolved[0].version == "0.67.2"
+    assert res.unresolved.len() == 6u64
+
+    assert res.unresolved[0].raw == "pkgs.yq-go"
+    assert res.unresolved[0].mapped == "yq"
+    assert res.unresolved[0].kind == UnresolvedKind.Unavailable
+    assert res.unresolved[1].raw == "unknown-tool"
+    assert res.unresolved[1].kind == UnresolvedKind.Unavailable
+    assert res.unresolved[2].raw == "pkgs."
+    assert res.unresolved[2].kind == UnresolvedKind.InvalidToken
+    assert res.unresolved[3].raw == "$${dynamicPkg}"
+    assert res.unresolved[3].kind == UnresolvedKind.InvalidToken
+    assert res.unresolved[4].raw == "bad/path"
+    assert res.unresolved[4].kind == UnresolvedKind.InvalidToken
+    assert res.unresolved[5].raw == "--oops"
+    assert res.unresolved[5].kind == UnresolvedKind.InvalidToken
+
+    assert res.manifest.contains("# WARNING: Incomplete migration; 6 package token(s) require manual resolution.")
+    assert res.manifest.contains("# UNRESOLVED: pkgs.yq-go - package 'pkgs.yq-go' (mapped to 'yq') is not available in the local registry")
+    assert res.manifest.contains("# UNRESOLVED: unknown-tool - package 'unknown-tool' is not available in the local registry")
+    assert res.manifest.contains("# UNRESOLVED: pkgs. - invalid package token 'pkgs.' (manual resolution required)")
+    assert res.manifest.contains("# UNRESOLVED: $${dynamicPkg} - invalid package token '$${dynamicPkg}' (manual resolution required)")
+    assert !res.manifest.contains("= \"latest\"")
+
+    // Partial output remains valid TOML containing resolved pins
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 1u64
+    assert m.packages[0].name == "dprint"
+    assert m.packages[0].version == "0.67.2"
+
+    // Pin with empty or "latest" version must never be emitted
+    let latest_nix: str = "packages = [ bad-latest ];"
+    let latest_res: MigrationResult = migrate_devenv_with_pins(latest_nix, pins.view_of())
+    assert latest_res.resolved.is_empty()
+    assert latest_res.unresolved.len() == 1u64
+    assert latest_res.unresolved[0].kind == UnresolvedKind.Unavailable
+
+    // Wrapper without pins must not invent hardcoded versions or "latest"
+    let no_pins: str = migrate_devenv("packages = [ ripgrep jq ];")
+    assert !no_pins.contains("14.1.1")
+    assert !no_pins.contains("1.7.1")
+    assert !no_pins.contains("= \"latest\"")
+    assert no_pins.contains("# UNRESOLVED: ripgrep")
+    assert no_pins.contains("# UNRESOLVED: jq")
+}
+
+test "migrate_devenv_ignores_comment_script_env_and_unrelated_packages_attrs" {
+    let nix: str = r#"
+{ pkgs, ... }: {
+  # packages = with pkgs; [ fake-comment ];
+  /* packages = [ fake-block-comment ]; */
+  scripts.check.exec = "echo [ not-a-dependency ]";
+  scripts.other.exec = ''
+    # packages = [ fake-script-comment ];
+    echo "packages = [ fake-script-str ]"
+  '';
+  scripts = {
+    packages = {
+      exec = "echo ok";
+    };
+  };
+  env.PACKAGES_NOTE = "packages = with pkgs; [ fake-env-str ];";
+  env.packages = "fake-env-attr";
+  env = {
+    packages = "fake-env-nested";
+  };
+  other.packages = [ fake-dotted ];
+  other.config.packages = [ fake-other-config ];
+  languages.python.packages = [ fake-python ];
+  my_packages = [ fake-prefix ];
+  packages-extra = [ fake-suffix ];
+  other = {
+    packages = [ fake-nested ];
+  };
+  packages = with pkgs; [
+    jq # [ not-a-pkg ]
+    dprint /* ] also ignored */
+    mbx
+  ];
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+    pins.push(PackagePin { name: "mbx", version: "0.1.0" })
+
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+    assert res.unresolved.is_empty()
+    assert res.resolved.len() == 3u64
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 3u64
+    assert m.packages[0].name == "jq"
+    assert m.packages[0].version == "1.8.2"
+    assert m.packages[1].name == "dprint"
+    assert m.packages[1].version == "0.67.2"
+    assert m.packages[2].name == "mbx"
+    assert m.packages[2].version == "0.1.0"
+    let .Some(s_check) = m.find_script("check") else { assert false; return }
+    assert s_check.cmd == "echo [ not-a-dependency ]"
+    let pkgs_start: u64 = res.manifest.find("[packages]")?
+    let pkgs_tail: str = res.manifest[pkgs_start..res.manifest.len()]
+    let next_sec: u64 = pkgs_tail.find_from("\n[", 1u64)?
+    let pkgs_section: str = pkgs_tail[0..next_sec]
+    assert !pkgs_section.contains("fake-")
+    assert !pkgs_section.contains("not-a-dependency")
+}
+
+test "migrate_devenv_accepts_config_packages_and_skips_let_shadowing" {
+    let nix: str = r#"
+{ pkgs, ... }:
+let
+  packages = [ fake-let ];
+  helper = {
+    packages = [ fake-let-nested ];
+  };
+in
+{
+  config.packages = with pkgs; [ jq ];
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+    assert res.unresolved.is_empty()
+    assert res.resolved.len() == 1u64
+    assert res.resolved[0].name == "jq"
+    assert res.resolved[0].version == "1.8.2"
+}
+
+test "migrate_devenv_reports_unsupported_package_bindings_without_echoing_contents" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let cases: [str; 8] = [
+        "packages = myCustomPackageList;",
+        "packages = with pkgs; lib.optionals true [ jq ];",
+        "packages = with otherPkgs; [ jq ];",
+        "packages = with pkgs; [ jq ] ++ [ secret-extra-pkg ];",
+        "packages = [ \"echo secret-str\" ''echo secret-shell'' ];",
+        "packages = [ (pkgs.writeShellScriptBin \"x\" ''hidden-body'') { k = \"hidden-attr\"; } ];",
+        "packages = [ $${\"hidden-interp\"} ];",
+        "packages = let x = \"hidden-let\"; in [ jq ];",
+    ]
+
+    for i in 0u64..8u64 {
+        let res: MigrationResult = migrate_devenv_with_pins(cases[i], pins.view_of())
+        assert !res.unresolved.is_empty()
+        assert res.manifest.contains("# WARNING: Incomplete migration;")
+        assert res.manifest.contains("# UNRESOLVED:")
+        assert !res.manifest.contains("secret-str")
+        assert !res.manifest.contains("secret-shell")
+        assert !res.manifest.contains("hidden-body")
+        assert !res.manifest.contains("hidden-attr")
+        assert !res.manifest.contains("hidden-interp")
+        assert !res.manifest.contains("hidden-let")
+        assert !res.manifest.contains("secret-extra-pkg")
+        assert !res.manifest.contains("myCustomPackageList")
+        let saw_unsupported: bool = false
+        for j in 0u64..res.unresolved.len() {
+            if res.unresolved[j].kind == UnresolvedKind.UnsupportedBinding {
+                saw_unsupported = true
+            }
+            let msg: str = res.unresolved[j].message()
+            assert !msg.contains("secret-str")
+            assert !msg.contains("secret-shell")
+            assert !msg.contains("hidden-body")
+            assert !msg.contains("hidden-attr")
+            assert !msg.contains("hidden-interp")
+            assert !msg.contains("hidden-let")
+            assert !msg.contains("secret-extra-pkg")
+            assert !msg.contains("myCustomPackageList")
+        }
+        assert saw_unsupported
+        let _ = parse_manifest(res.manifest)?
+    }
+
+    let unterminated: MigrationResult = migrate_devenv_with_pins("packages = [ jq", pins.view_of())
+    assert unterminated.resolved.len() == 1u64
+    assert unterminated.unresolved.len() == 1u64
+    assert unterminated.unresolved[0].kind == UnresolvedKind.UnsupportedBinding
+    assert unterminated.manifest.contains("# WARNING: Incomplete migration;")
 }
 
 test "json_escaping_handles_quotes_slashes_and_controls" {

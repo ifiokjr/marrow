@@ -336,11 +336,26 @@ test = { cmd = "test:rust && test:web && test:py", shell = "sh", description = "
 
 ## Automated Starter Migration (`marrow migrate devenv`)
 
-Generate a starter `marrow.toml` from an existing `devenv.nix` without evaluating or executing Nix:
+Generate a starter `marrow.toml` from an existing `devenv.nix` without network access or evaluating/executing Nix:
 
 ```sh
-marrow migrate devenv devenv.nix --write
+marrow migrate devenv ./devenv.nix > marrow.toml
+# or write directly to ./marrow.toml:
+marrow migrate devenv ./devenv.nix --write
 ```
+
+### Package Pinning from Local Registry
+
+`packages` bindings are matched lexically—comments, strings, environment values, and unrelated dotted or nested attributes are skipped. Versions are pinned exclusively from recipes discovered in your local registry (`MARROW_REGISTRY`, `<project_root>/<registries.default>`, `<marrow_exe_dir>/../packages`, or `./packages`). Only exact recipe names and established aliases (`pkgs.<name>`, `rg` -> `ripgrep`, `fdfind` -> `fd`, `yq-go` -> `yq`, `nodePackages.pnpm` -> `pnpm`) resolve automatically.
+
+Unavailable packages, invalid tokens, and unsupported `packages` bindings are never silently dropped, mapped to `"latest"`, or given guessed versions. Unsupported expressions are not evaluated and arbitrary string or shell contents are not echoed as package names or diagnostics. Instead, the importer:
+
+1. Keeps all resolved entries in a valid partial `marrow.toml`.
+2. Adds a `# WARNING: Incomplete migration` header and `# UNRESOLVED:` comments under `[packages]`.
+3. Prints every unresolved item and reason to `stderr`.
+4. Exits with status `1` so scripts and CI cannot mistake partial output for parity.
+
+Resolve any `# UNRESOLVED:` lines manually before running `marrow lock`.
 
 ### Supported `scripts` Forms
 
