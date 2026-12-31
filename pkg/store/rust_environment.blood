@@ -61,12 +61,13 @@ priv fn require_mbx_binary(store_root: str, dir: str) -> str needs { std.sys.Fs 
     mbx
 }
 
-// mbx uses argv[0] to select Cargo semantics (including --version and help).
-// Its private cargo link lives outside PATH, leaving bin/mbx usable directly.
+// Linux resolves the private cargo symlink to mbx in current_exe(). Report
+// the shim explicitly so mbx excludes its directory instead of the first
+// cargo on PATH, which would also hide rustc and Cargo subcommands.
 priv fn rust_cargo_wrapper(sysroot: str, env: str) -> str {
     let cargo = sh_single_quote(std.path.join(sysroot, "bin/cargo"))
     let shim = sh_single_quote(std.path.join(env, "cargo"))
-    "#!/bin/sh\nexport CARGO=$cargo\nexec $shim \"$@\"\n"
+    "#!/bin/sh\nexport CARGO=$cargo\nexport MBX_CARGO_SHIM_MODE=1 MBX_CARGO_SHIM_PATH=$shim\nexec \"$$MBX_CARGO_SHIM_PATH\" \"$@\"\n"
 }
 
 /// Read-only preflight for commands using an already loaded project. Projects

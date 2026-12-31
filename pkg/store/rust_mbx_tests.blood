@@ -251,6 +251,12 @@ test "rust_mbx_refuses_redirected_links_and_modified_launcher_until_repaired" {
             let env = report.env_dir
             let script = "$env/bin/cargo"
             let original = std.sys.Fs.read_text(script)?
+            let cargo = sh_single_quote("$sysroot/bin/cargo")
+            let shim = sh_single_quote("$env/cargo")
+            write_executable_file(script, "#!/bin/sh\nexport CARGO=$cargo\nexec $shim \"$@\"\n")?
+            assert_rust_activation_refused(root, "invalid mbx Cargo")?
+            assert sync_project_offline(root, target)? == report
+            assert std.sys.Fs.read_text(script)? == original
             write_executable_file(script, original.replace("CARGO", "OTHER"))?
             assert_rust_activation_refused(root, "invalid mbx Cargo")?
             assert sync_project_offline(root, target)? == report

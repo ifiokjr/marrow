@@ -77,6 +77,10 @@ case "$0" in
     test "$MBX_CACHE_DIR" = "$MARROW_PROJECT_ROOT/shared cache" || exit 90
     test "$MBX_REMOTE_URL" = https://fixture.invalid || exit 91
     test "$MBX_REMOTE_TOKEN" = fixture-token || exit 92
+    # On Linux current_exe resolves to mbx. Without a reported cargo shim,
+    # mbx excludes the first directory containing cargo from the child PATH.
+    if [ "${MBX_CARGO_SHIM_PATH-}" != "$0" ]; then PATH=${PATH#*:}; fi
+    test "${MBX_CARGO_SHIM_MODE-}" != 0 || exit 93
     printf '%s\n' "$CARGO" > dispatched
     exec "$CARGO" "$@"
     ;;
@@ -238,13 +242,13 @@ test "cargo_deps_executes_locked_fetch_from_nested_dir_with_safe_path_and_status
     }
 }
 
-test "cargo_deps_preserves_locked_mbx_dispatcher" {
-    let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+test "cargo_deps_and_strict_build_keep_rust_tools_after_mbx_shim_exclusion" {
+    let target: marrow.core.Target = marrow.core.Target.LinuxX86_64
     provide { std.sys.Host, marrow.store.CommandRunner.Live } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cargo-deps-mbx-")?
         defer std.r#test.TempDir.close(move tmp)?
 
-        let store_root: str = tmp.join("store")?
+        let store_root: str = tmp.join("store 'with spaces'")?
         let root: str = tmp.join("proj")?
         let sub: str = std.path.join(root, "nested")
         let ambient: str = tmp.join("ambient-bin")?
@@ -255,7 +259,7 @@ test "cargo_deps_preserves_locked_mbx_dispatcher" {
         let trap_cargo: str = std.path.join(ambient, "cargo")
         marrow.store.write_executable_file(trap_cargo, "#!/bin/sh\n: > '$trap_file'\nexit 98\n")?
 
-        let manifest: str = "$CARGO_RUST_PROJECT\n$CARGO_MBX_SECTION"
+        let manifest: str = "$CARGO_RUST_PROJECT\n$CARGO_MBX_SECTION\n[isolation]\nmode = 'strict'\n"
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let trap_cargo_home: str = tmp.join("host-cargo-home")?
             let trap_rustup_home: str = tmp.join("host-rustup-home")?
@@ -266,6 +270,12 @@ test "cargo_deps_preserves_locked_mbx_dispatcher" {
             std.sys.Env.Test.set("RUSTUP_HOME", trap_rustup_home)
             std.sys.Env.Test.set("RUSTC", "$ambient/rustc")
             std.sys.Env.Test.set("RUSTUP_TOOLCHAIN", "nightly-host-trap")
+            for key in [
+                "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC",
+                "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            ] {
+                std.sys.Env.Test.set(key, trap_cargo)
+            }
             let (sysroot, env_dir, _mbx) = setup_cargo_project(store_root, root, manifest, target, true, true)?
             std.sys.Env.Test.set("MBX_CACHE_DIR", "$root/shared cache")
             std.sys.Env.Test.set("MBX_REMOTE_URL", "https://fixture.invalid")
@@ -275,23 +285,41 @@ test "cargo_deps_preserves_locked_mbx_dispatcher" {
             let project_home: str = std.path.join(std.path.join(std.path.normalize(store_root), "rust-homes"), "v1-${marrow.core.sha256_str(canonical_root)}")
             let expected_cargo_home: str = std.path.join(project_home, "cargo")
             let expected_rustup_home: str = std.path.join(project_home, "rustup")
-            let record_args: str = tmp.join("args")?
-            let record_cwd: str = tmp.join("cwd")?
-            let record_path: str = tmp.join("path")?
-            let record_env: str = tmp.join("env")?
+            marrow.store.write_executable_file("$sysroot/bin/rustc", "#!/bin/sh\nprintf '%s\\n' \"$1\" >> compiler-probes\n")?
             marrow.store.write_executable_file(
                 std.path.join(sysroot, "bin/cargo"),
-                "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > '$record_args'\npwd > '$record_cwd'\nprintf '%s' \"$$PATH\" > '$record_path'\nprintf 'CARGO_HOME=%s\\nRUSTUP_HOME=%s\\nRUSTC=%s\\nRUSTUP_TOOLCHAIN=%s\\n' \"$${CARGO_HOME-UNSET}\" \"$${RUSTUP_HOME-UNSET}\" \"$${RUSTC-UNSET}\" \"$${RUSTUP_TOOLCHAIN-UNSET}\" > '$record_env'\nexit 37\n",
+                r#"#!/bin/sh
+set -eu
+test -z "${RUSTC_WRAPPER+x}${RUSTC_WORKSPACE_WRAPPER+x}${CARGO_BUILD_RUSTC+x}${CARGO_BUILD_RUSTC_WRAPPER+x}${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER+x}"
+bin="$MARROW_HOME/envs/$MARROW_ACTIVE_ENV/bin"
+test "$(command -v rustc)" = "$bin/rustc"
+test "$(command -v cargo-fmt)" = "$bin/cargo-fmt"
+rustc -vV
+printf '<%s>\n' "$@" > args
+pwd > cwd
+printf '%s' "$PATH" > path
+printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\nRUSTC=%s\nRUSTUP_TOOLCHAIN=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" "${RUSTC-UNSET}" "${RUSTUP_TOOLCHAIN-UNSET}" > env
+exit 37
+"#,
             )?
 
             assert run_cargo_deps(sub, target, true) == 37u8
             assert std.sys.Stdio.Capture.stderr_text()? == ""
             assert std.sys.Stdio.Capture.stdout_text()? == ""
             assert std.sys.Fs.read_text(std.path.join(root, "dispatched"))? == "$sysroot/bin/cargo\n"
-            assert std.sys.Fs.read_text(record_args)? == "<fetch>\n<--locked>\n<--offline>\n"
-            assert std.sys.Fs.read_text(record_cwd)? == "$root\n"
-            assert std.sys.Fs.read_text(record_path)? == "$env_bin:/usr/bin:/bin"
-            assert std.sys.Fs.read_text(record_env)? == "CARGO_HOME=$expected_cargo_home\nRUSTUP_HOME=$expected_rustup_home\nRUSTC=UNSET\nRUSTUP_TOOLCHAIN=UNSET\n"
+            assert std.sys.Fs.read_text("$root/args")? == "<fetch>\n<--locked>\n<--offline>\n"
+            assert std.sys.Fs.read_text("$root/cwd")? == "$root\n"
+            assert std.sys.Fs.read_text("$root/path")? == "$env_bin:/usr/bin:/bin"
+            assert std.sys.Fs.read_text("$root/env")? == "CARGO_HOME=$expected_cargo_home\nRUSTUP_HOME=$expected_rustup_home\nRUSTC=UNSET\nRUSTUP_TOOLCHAIN=UNSET\n"
+            std.sys.Env.Test.set("MBX_CARGO_SHIM_PATH", trap_cargo)
+            std.sys.Env.Test.set("MBX_CARGO_SHIM_MODE", "0")
+            let args = Vec.new<str>()
+            args.push("build")
+            args.push("--frozen")
+            assert marrow.store.exec_in_env(root, target, "cargo", args)? == 37u8
+            assert std.sys.Fs.read_text("$root/args")? == "<build>\n<--frozen>\n"
+            assert std.sys.Fs.read_text("$root/path")? == "$env_bin:/usr/bin:/bin"
+            assert std.sys.Fs.read_text("$root/compiler-probes")? == "-vV\n-vV\n"
             assert !std.sys.Fs.exists(trap_file)?
 
             std.sys.write_text("$root/marrow.toml", "$manifest\n[env]\nMBX_REMOTE_URL = 'private-override'\n")?
