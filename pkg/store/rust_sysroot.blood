@@ -1,0 +1,208 @@
+namespace marrow.store
+
+priv fn rust_sysroot_key(dist: marrow.registry.ResolvedRustDist) -> str {
+    "v1-${dist.channel}-${dist.profile}-${dist.target.as_str()}-${dist.manifest_sha256}"
+}
+
+priv fn rust_tar_args(
+    component: marrow.registry.RustDistComponent,
+    host: str,
+    archive: str,
+    stage: str,
+) -> Vec<str> {
+    let root: str = component.archive_name[0..component.archive_name.len() - ".tar.xz".len()].clone()
+    let payload: str = if component.name == "rust-std" { "rust-std-$host" } else { component.name.clone() }
+    let member: str = "$root/$payload"
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-xpf")
+    // GNU tar interprets a leading host: as a remote archive.
+    args.push(if archive.starts_with("/") { archive.clone() } else { "./$archive" })
+    args.push("-C")
+    args.push(stage.clone())
+    args.push("--no-same-owner")
+    args.push("--strip-components")
+    args.push("2")
+    args.push("--exclude")
+    args.push("$member/manifest.in")
+    args.push(member)
+    args
+}
+
+priv fn rust_require_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
+    if !check_store_pkg_dir_hit(path, "rust")? {
+        fail StoreError.Core { detail: "missing offline Rust directory '$path'" }
+    }
+}
+
+priv fn rust_require_file(path: str, executable: bool) needs { std.sys.Fs } fails { StoreError } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if st.kind != std.sys.FileKind.File || st.nlink != 1u64 || st.len == 0u64 {
+        fail StoreError.Core { detail: "expected a nonempty regular Rust file without links at '$path'" }
+    }
+    if executable && !is_valid_script_wrapper_mode(st.mode) {
+        fail StoreError.Core { detail: "invalid Rust executable permissions at '$path'" }
+    }
+}
+
+priv fn validate_rust_layout(dir: str, host: str) needs { std.sys.Fs } fails { StoreError } {
+    let dirs: [str; 9] = [
+        "bin", "share", "share/doc", "share/doc/rust", "share/doc/rust/html",
+        "lib", "lib/rustlib", "lib/rustlib/$host", "lib/rustlib/$host/lib",
+    ]
+    for i in 0u64..9u64 {
+        rust_require_dir(std.path.join(dir, dirs[i]))?
+    }
+    let tools: [str; 7] = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
+    for i in 0u64..7u64 {
+        rust_require_file(std.path.join(dir, "bin/${tools[i]}"), true)?
+    }
+    rust_require_file(std.path.join(dir, "share/doc/rust/html/index.html"), false)?
+    let lib: str = std.path.join(dir, "lib/rustlib/$host/lib")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(lib)?
+    } catch {
+        e => fail io_err(e),
+    }
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name
+        if name.starts_with("libstd-") && name.ends_with(".rlib") {
+            rust_require_file(std.path.join(lib, name), false)?
+            return
+        }
+    }
+    fail StoreError.Core { detail: "missing Rust standard library in '$lib'" }
+}
+
+priv fn rust_sysroot_ready(dir: str, key: str, host: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if !check_store_pkg_dir_hit(dir, "rust")? {
+        return false
+    }
+    let marker: str = std.path.join(dir, ".marrow-complete")
+    rust_require_file(marker, false)?
+    if verify_regular_file_exact(marker, "$key\n", ExpectedFileMode.EnvPrivate).is_none() {
+        fail StoreError.Core { detail: "invalid Rust sysroot marker at '$marker'" }
+    }
+    validate_rust_layout(dir, host)?
+    true
+}
+
+priv fn extract_rust_components(
+    store_root: str,
+    stage: str,
+    dist: marrow.registry.ResolvedRustDist,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    // Verify the private snapshot tar will reopen, even if the shared cache changes.
+    let inputs: str = std.path.join(stage, ".inputs")
+    ensure_dir(blobs_dir(inputs))?
+    let archives: Vec<str> = Vec.new<str>()
+    for i in 0u64..dist.components.len() {
+        let component: marrow.registry.RustDistComponent = dist.components[i]
+        let source: str = blob_path(store_root, component.xz_hash)
+        rust_require_file(source, false)?
+        try {
+            let _ = std.sys.Fs.copy_file(source, blob_path(inputs, component.xz_hash))?
+        } catch {
+            e => fail io_err(e),
+        }
+        let .Some(archive) = verify_cached_blob(inputs, component.name, component.xz_hash)? else {
+            fail StoreError.Core { detail: "missing offline Rust archive '${component.archive_name}'" }
+        }
+        archives.push(archive)
+    }
+    for i in 0u64..dist.components.len() {
+        let component: marrow.registry.RustDistComponent = dist.components[i]
+        let args: Vec<str> = rust_tar_args(component, dist.host_triple, archives[i], stage)
+        let out: RunnerOutput = CommandRunner.run_capture("tar", args, "")?
+        if out.exit_code != 0u8 {
+            fail StoreError.ExtractFailed { archive: component.archive_name.clone(), detail: "tar exited ${out.exit_code}: ${out.stderr}" }
+        }
+    }
+    try {
+        std.sys.Fs.remove_tree(inputs)?
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+// True only if this call moved its own stage. A competing publication must
+// pass the same validation as a warm hit before we discard our private tree.
+priv fn publish_rust_sysroot(
+    stage: str,
+    dest: str,
+    dist: marrow.registry.ResolvedRustDist,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let key: str = rust_sysroot_key(dist)
+    validate_rust_layout(stage, dist.host_triple)?
+    try {
+        std.sys.write_text(std.path.join(stage, ".marrow-complete"), "$key\n")?
+    } catch {
+        e => fail io_err(e),
+    }
+    if rust_sysroot_ready(dest, key, dist.host_triple)? {
+        return false
+    }
+    try {
+        std.sys.Fs.rename(stage, dest)?
+    } catch {
+        e => {
+            if rust_sysroot_ready(dest, key, dist.host_triple)? {
+                return false
+            }
+            fail io_err(e)
+        },
+    }
+    true
+}
+
+/// Return the pinned sysroot directory. A complete installation is reusable
+/// without its source blobs. A cold install reads only the local SHA-256 cache.
+pub fn prepare_rust_sysroot_offline(
+    store_root: str,
+    channel: str,
+    profile: str,
+    target: marrow.core.Target,
+) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let dist: marrow.registry.ResolvedRustDist = try {
+        marrow.registry.resolve_rust_dist(channel, profile, target)?
+    } catch {
+        e => fail StoreError.Registry { detail: e.message() },
+    }
+    let key: str = rust_sysroot_key(dist)
+    let parent: str = std.path.join(store_root, "rust-sysroots")
+    let dest: str = std.path.join(parent, key)
+    rust_require_dir(store_root)?
+    if check_store_pkg_dir_hit(parent, "rust")? && rust_sysroot_ready(dest, key, dist.host_triple)? {
+        return dest
+    }
+    rust_require_dir(std.path.join(store_root, "blobs"))?
+    rust_require_dir(blobs_dir(store_root))?
+    ensure_dir(parent)?
+    rust_require_dir(parent)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(key)
+    let stage: str = std.os.temp_name(parent, key, pid, nonce)
+    try {
+        std.sys.Fs.create_dir_mode(stage, 448u32)? // exclusive, 0700
+    } catch {
+        e => fail io_err(e),
+    }
+    let result: Result<bool, StoreError> = try {
+        extract_rust_components(store_root, stage, dist)?
+        publish_rust_sysroot(stage, dest, dist)?
+    }
+    if result is .Ok(true) {
+        return dest
+    }
+    try {
+        std.sys.Fs.remove_tree(stage)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if result is .Err(e) {
+        fail e
+    }
+    dest
+}
