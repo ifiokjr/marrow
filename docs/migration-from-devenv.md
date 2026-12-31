@@ -352,6 +352,8 @@ marrow migrate devenv ./devenv.nix --target linux-x86_64
 
 When platform conditionals are used, the generated `marrow.toml` includes explicit header and `[packages]` comments naming the selected target and which conditional branches were included or skipped, and marks conditional-only packages inline (`# from stdenv.isDarwin` / `# from stdenv.isLinux`) so cross-target reuse is never silently wrong.
 
+Top-level DevEnv `profiles.<name>.module.packages` declarations (dotted, grouped attribute sets, and mixed nested forms, including quoted static profile names and `config.profiles` / `config = { profiles ... }` forms) are detected statically, never flattened into `[packages]`, and never evaluated. Each such declaration—including unsupported expression values—emits a static `# UNRESOLVED:` diagnostic with its source line (without echoing profile names, private expressions, or dynamic payloads) so `marrow migrate devenv` reports an incomplete migration and exits `1` while preserving resolved top-level pins.
+
 Versions are pinned exclusively from recipes discovered in your local registry (`MARROW_REGISTRY`, `<project_root>/<registries.default>`, `<marrow_exe_dir>/../packages`, or `./packages`). Only exact recipe names and established aliases (`pkgs.<name>`, `rg` -> `ripgrep`, `fdfind` -> `fd`, `yq-go` -> `yq`, `nodePackages.pnpm` -> `pnpm`) resolve automatically.
 
 Unknown predicates, unsupported expressions, unavailable packages, invalid tokens, and unsupported `packages` bindings are never silently dropped, imported unconditionally, mapped to `"latest"`, or given guessed versions. Unsupported expressions are not evaluated and arbitrary string or shell contents are not echoed as package names or diagnostics. Instead, the importer:

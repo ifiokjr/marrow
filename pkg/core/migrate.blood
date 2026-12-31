@@ -90,6 +90,9 @@ pub fn MigrationIssue.message(issue: MigrationIssue) -> str {
         .UnsupportedBinding => {
             if issue.raw == "packages-expr" {
                 "unsupported expression inside packages list was not evaluated (manual resolution required)"
+            } else if issue.raw.starts_with("profiles-module-packages:") {
+                let line: str = issue.raw[25..issue.raw.len()].clone()
+                "unsupported profiles.<name>.module.packages declaration at line ${line} was not imported (manual resolution required)"
             } else {
                 "unsupported packages binding was not evaluated (manual resolution required)"
             }
@@ -460,6 +463,7 @@ priv fn extract_nix_package_tokens(
     let prev_sig: u8 = 0u8
     let config_prefix: bool = false
     let brace_depth: u64 = 0u64
+    let config_scope_depth: u64 = 0u64
     let paren_depth: u64 = 0u64
     let bracket_depth: u64 = 0u64
     let let_depth: u64 = 0u64
@@ -475,10 +479,36 @@ priv fn extract_nix_package_tokens(
             prev_sig = '"'
             config_prefix = false
         } else if is_nix_ident_start(b) {
+            let ident_start: u64 = pos
             let ident: str = read_nix_ident(nix_text, mut pos)
             let is_module_top_level: bool = let_depth == 0u64 && paren_depth == 0u64 && bracket_depth == 0u64 && brace_depth <= 1u64
+            let is_profile_top_level: bool = let_depth == 0u64 && paren_depth == 0u64 && bracket_depth == 0u64 && (brace_depth <= 1u64 || (config_scope_depth > 0u64 && brace_depth == config_scope_depth))
             let can_be_binding: bool = prev_sig == 0u8 || prev_sig == '{' || prev_sig == ';' || (prev_sig == '.' && config_prefix)
             let next_config_prefix: bool = ident == "config" && (prev_sig == 0u8 || prev_sig == '{' || prev_sig == ';') && is_module_top_level
+
+            if ident == "config" && (prev_sig == 0u8 || prev_sig == '{' || prev_sig == ';') && is_module_top_level && config_scope_depth == 0u64 {
+                let after_config: u64 = pos
+                if consume_nix_assign(nix_text, mut pos) {
+                    skip_nix_ws_and_comments(nix_text, mut pos)
+                    if is_keyword_at(nix_text, pos, "rec") {
+                        let before_rec: u64 = pos
+                        pos += 3u64
+                        skip_nix_ws_and_comments(nix_text, mut pos)
+                        if pos >= n || nix_text.byte(pos) != '{' {
+                            pos = before_rec
+                        }
+                    }
+                    if pos < n && nix_text.byte(pos) == '{' {
+                        brace_depth += 1u64
+                        config_scope_depth = brace_depth
+                        pos += 1u64
+                        prev_sig = '{'
+                        config_prefix = false
+                        continue
+                    }
+                }
+                pos = after_config
+            }
 
             if ident == "packages" && can_be_binding && is_module_top_level {
                 let after_ident: u64 = pos
@@ -487,6 +517,26 @@ priv fn extract_nix_package_tokens(
                     prev_sig = ';'
                     config_prefix = false
                     continue
+                }
+                pos = after_ident
+            }
+
+            if ident == "profiles" && can_be_binding && is_profile_top_level {
+                let after_ident: u64 = pos
+                if consume_nix_assign(nix_text, mut pos) {
+                    parse_profile_packages_rhs(nix_text, mut pos, true, 0u64, ident_start, mut out)
+                    prev_sig = ';'
+                    config_prefix = false
+                    continue
+                }
+                skip_nix_ws_and_comments(nix_text, mut pos)
+                if pos < n && nix_text.byte(pos) == '.' {
+                    pos += 1u64
+                    if parse_profile_packages_stmt(nix_text, mut pos, 0u64, mut out) {
+                        prev_sig = ';'
+                        config_prefix = false
+                        continue
+                    }
                 }
                 pos = after_ident
             }
@@ -504,6 +554,9 @@ priv fn extract_nix_package_tokens(
             if b == '{' {
                 brace_depth += 1u64
             } else if b == '}' && brace_depth > 0u64 {
+                if config_scope_depth > 0u64 && brace_depth == config_scope_depth {
+                    config_scope_depth = 0u64
+                }
                 brace_depth -= 1u64
             } else if b == '(' {
                 paren_depth += 1u64
@@ -522,6 +575,207 @@ priv fn extract_nix_package_tokens(
         }
     }
     out
+}
+
+priv enum AttrSeg {
+    Static(str),
+    Dynamic,
+}
+
+priv fn push_profile_packages_issue(mut out: Vec<ExtractedPkgToken>, line: u64) {
+    out.push(ExtractedPkgToken {
+        raw: "profiles-module-packages:${line}",
+        mapped: "",
+        kind: .UnsupportedBinding,
+        cond: .Always,
+    })
+}
+
+priv fn line_number_at(s: str, offset: u64) -> u64 {
+    let end: u64 = if offset < s.len() { offset } else { s.len() }
+    let line: u64 = 1u64
+    for i in 0u64..end {
+        if s.byte(i) == '\n' {
+            line += 1u64
+        }
+    }
+    line
+}
+
+priv fn read_profile_attr_seg(s: str, mut pos: u64) -> Option<AttrSeg> {
+    let n: u64 = s.len()
+    if pos >= n {
+        return .None
+    }
+    let b: u8 = s.byte(pos)
+    if b == '"' {
+        match parse_nix_string(s, mut pos, false) {
+            .Literal(name) => .Some(.Static(move name)),
+            .Interpolated(_) => .Some(.Dynamic),
+            .Expr(_) => .None,
+        }
+    } else if b == '$' && pos + 1u64 < n && s.byte(pos + 1u64) == '{' {
+        pos += 2u64
+        let _ = skip_nix_span(s, mut pos, true)
+        .Some(.Dynamic)
+    } else if is_nix_ident_start(b) {
+        .Some(.Static(read_nix_ident(s, mut pos)))
+    } else {
+        .None
+    }
+}
+
+priv fn attr_seg_eq(seg: AttrSeg, expected: str) -> bool {
+    match seg {
+        .Static(name) => name == expected,
+        .Dynamic => false,
+    }
+}
+
+priv fn skip_nix_binding_rhs(s: str, mut pos: u64) {
+    while true {
+        skip_nix_ws_and_comments(s, mut pos)
+        if is_keyword_at(s, pos, "with") {
+            pos += 4u64
+            let _ = skip_nix_span(s, mut pos, false)
+            continue
+        }
+        break
+    }
+    let _ = skip_nix_span(s, mut pos, false)
+}
+
+priv fn parse_profile_packages_body(
+    s: str,
+    mut pos: u64,
+    depth: u64,
+    mut out: Vec<ExtractedPkgToken>,
+) {
+    let n: u64 = s.len()
+    while pos < n {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n {
+            break
+        }
+        let b: u8 = s.byte(pos)
+        if b == '}' {
+            pos += 1u64
+            break
+        }
+        if b == ';' {
+            pos += 1u64
+            continue
+        }
+        if is_keyword_at(s, pos, "inherit") {
+            skip_nix_binding_rhs(s, mut pos)
+            continue
+        }
+        let before: u64 = pos
+        if !parse_profile_packages_stmt(s, mut pos, depth, mut out) {
+            skip_nix_binding_rhs(s, mut pos)
+            if pos == before && pos < n {
+                pos += 1u64
+                while pos < n && is_utf8_cont(s.byte(pos)) {
+                    pos += 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_profile_packages_stmt(
+    s: str,
+    mut pos: u64,
+    start_depth: u64,
+    mut out: Vec<ExtractedPkgToken>,
+) -> bool {
+    let n: u64 = s.len()
+    let cur_depth: u64 = start_depth
+    let matched: bool = true
+    let last_seg_offset: u64 = pos
+    let first: bool = true
+
+    while pos < n {
+        let saved: u64 = pos
+        skip_nix_ws_and_comments(s, mut pos)
+        if !first {
+            if pos >= n || s.byte(pos) != '.' {
+                pos = saved
+                break
+            }
+            pos += 1u64
+            skip_nix_ws_and_comments(s, mut pos)
+        }
+        let seg_offset: u64 = pos
+        let .Some(seg) = read_profile_attr_seg(s, mut pos) else {
+            if first {
+                return false
+            }
+            break
+        }
+        if cur_depth == 0u64 {
+            // Any profile name (unquoted, quoted static, or dynamic) matches slot 0.
+        } else if cur_depth == 1u64 {
+            if !attr_seg_eq(seg, "module") {
+                matched = false
+            }
+        } else if cur_depth == 2u64 {
+            if !attr_seg_eq(seg, "packages") {
+                matched = false
+            }
+        } else {
+            matched = false
+        }
+        last_seg_offset = seg_offset
+        cur_depth += 1u64
+        first = false
+    }
+
+    if cur_depth == start_depth || !consume_nix_assign(s, mut pos) {
+        return false
+    }
+    parse_profile_packages_rhs(s, mut pos, matched, cur_depth, last_seg_offset, mut out)
+    true
+}
+
+priv fn parse_profile_packages_rhs(
+    s: str,
+    mut pos: u64,
+    matched: bool,
+    depth: u64,
+    seg_offset: u64,
+    mut out: Vec<ExtractedPkgToken>,
+) {
+    if matched && depth == 3u64 {
+        push_profile_packages_issue(mut out, line_number_at(s, seg_offset))
+        skip_nix_binding_rhs(s, mut pos)
+        return
+    }
+    if matched && depth < 3u64 {
+        let saved: u64 = pos
+        skip_nix_ws_and_comments(s, mut pos)
+        if is_keyword_at(s, pos, "rec") {
+            let before_rec: u64 = pos
+            pos += 3u64
+            skip_nix_ws_and_comments(s, mut pos)
+            if pos >= s.len() || s.byte(pos) != '{' {
+                pos = before_rec
+            }
+        }
+        if pos < s.len() && s.byte(pos) == '{' {
+            pos += 1u64
+            parse_profile_packages_body(s, mut pos, depth, mut out)
+            skip_nix_ws_and_comments(s, mut pos)
+            if pos < s.len() && s.byte(pos) == ';' {
+                pos += 1u64
+            } else if pos < s.len() && s.byte(pos) != '}' {
+                skip_nix_binding_rhs(s, mut pos)
+            }
+            return
+        }
+        pos = saved
+    }
+    skip_nix_binding_rhs(s, mut pos)
 }
 
 priv fn parse_packages_binding_rhs(
