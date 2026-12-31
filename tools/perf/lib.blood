@@ -165,10 +165,11 @@ priv struct ScenarioSpec {
     pub kind: ScenarioKind,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 priv enum ScenarioKind {
     WarmEnvZsh,
     WarmEnvJson,
+    WarmRustEnvJson { sysroot_key: str },
     CachedToolExec,
     CachedScriptRun,
     ShellActivateAndExec,
@@ -786,7 +787,7 @@ pub fn render_report_markdown(rep: ComparisonReport) -> str {
         out.push_str("  - base (${sc.base.count}): `[${format_samples_ms(sc.base.samples_us.view_of())}]`\n")
         out.push_str("  - head (${sc.head.count}): `[${format_samples_ms(sc.head.samples_us.view_of())}]`\n")
     }
-    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline warm/activation fixture and separate 8-tool cold-sync fixture (fresh empty store and controlled child-only PATH with fail-closed local fake curl per sample). Every warmup and measured invocation verifies exit code 0 and expected counts/output/materialized artifacts outside the timed window.\n")
+    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline warm/activation fixture, strict Rust 1.98.0 default-profile fixture and separate 8-tool cold-sync fixture (fresh empty store and controlled child-only PATH with fail-closed local fake curl per sample). Every warmup and measured invocation verifies exit code 0 and expected counts/output/materialized artifacts outside the timed window.\n")
     out.push_str("\n</details>\n")
 
     out.to_str() ?? ""
@@ -1200,6 +1201,7 @@ priv fn run_comparison_in_workdir(
     // 5. Seventh independent cold-sync comparison on its own exclusively owned 8-pinned-tools fixture.
     let cold_sc: ScenarioResult = run_cold_sync_in_workdir(cfg, rt)?
     scenarios.push(move cold_sc)
+    scenarios.push(run_warm_rust(cfg, rt, base_side, head_side)?)
 
     let resolved_cfg: BenchConfig = cfg.clone()
     resolved_cfg.base_bin = base_bin.clone()
@@ -1485,7 +1487,7 @@ priv fn run_interleaved_scenario(
     head_side: VerifiedSide,
     cfg: BenchConfig,
     timeout_ns: u64,
-) -> ScenarioResult needs { std.sys.Process } fails { PerfError } {
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
     let base_cmd: ChildSpec = build_scenario_command(spec.kind, fixture, base_side, timeout_ns)
     let head_cmd: ChildSpec = build_scenario_command(spec.kind, fixture, head_side, timeout_ns)
 
@@ -1552,6 +1554,13 @@ priv fn build_scenario_command(
             env: move env_vars,
             timeout_ns,
         },
+        .WarmRustEnvJson { .. } => ChildSpec {
+            program: side.bin_path.clone(),
+            args: ["env", "--synced-only", "--shell", "json"],
+            cwd: fixture.project_dir.clone(),
+            env: move env_vars,
+            timeout_ns,
+        },
         .CachedToolExec => {
             let args: Vec<str> = Vec.new<str>()
             args.push("exec")
@@ -1601,7 +1610,7 @@ priv fn time_and_verify_once(
     kind: ScenarioKind,
     side: VerifiedSide,
     spec: ChildSpec,
-) -> u64 needs { std.sys.Process } fails { PerfError } {
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
     let cmd: std.sys.Command = std.sys.Command {
         program: spec.program.clone(),
         args: spec.args.clone(),
@@ -1626,14 +1635,15 @@ priv fn time_and_verify_once(
         .Unknown => fail PerfError.CommandFailed { detail: "[${side.label}] '${spec.program}' ended with unknown status" },
     }
 
-    verify_scenario_output(kind, side, out.stdout)?
+    verify_scenario_output(kind, side, spec.cwd, out.stdout)?
 
     let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
     elapsed_ns / 1000u64
 }
 
-priv fn verify_scenario_output(kind: ScenarioKind, side: VerifiedSide, stdout: str) fails { PerfError } {
+priv fn verify_scenario_output(kind: ScenarioKind, side: VerifiedSide, project: str, stdout: str) needs { std.sys.Fs } fails { PerfError } {
     match kind {
+        .WarmRustEnvJson { sysroot_key } => verify_warm_rust(side, project, sysroot_key, stdout)?,
         .WarmEnvZsh => {
             if !stdout.contains("export MARROW_ACTIVE_ENV='${side.env_key}'") || !stdout.contains("export MARROW_BENCH_ENV='perf-fixture-v1'") {
                 fail PerfError.VerificationFailed { detail: "[${side.label}] warm_env_zsh output missing activation markers" }

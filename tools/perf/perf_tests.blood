@@ -316,6 +316,24 @@ test "dispatch_fails_closed_and_writes_invalid_report_on_missing_binary" {
     }
 }
 
+test "warm_rust_env_json_rejects_successful_but_inactive_samples" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-inactive-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let side = VerifiedSide {
+            label: "inactive", bin_path: "/bin/sh", marrow_home: tmp.path(),
+            env_key: "1234567812345678", version_line: "test",
+        }
+        // --synced-only exits zero even when a required link is missing.
+        let cmd = ChildSpec {
+            program: side.bin_path.clone(), args: vec2("-c", r#"printf '%s\n' '{"active":false}'"#),
+            cwd: tmp.path(), env: clean_child_env(tmp.path(), tmp.path()), timeout_ns: 5000000000u64,
+        }
+        let result: Result<u64, PerfError> = try time_and_verify_once(.WarmRustEnvJson { sysroot_key: "unused" }, side, cmd)
+        assert result is .Err(.VerificationFailed { .. })
+    }
+}
+
 test "create_cold_sync_fixture_isolates_registry_routes_and_controlled_path" {
     provide { std.sys.Host } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cold-fix-")?
@@ -586,7 +604,7 @@ test "verify_cold_sync_store_state_validates_freshness_counts_symlinks_and_conte
     }
 }
 
-test "cold_sync_scenario_detects_artificial_slowdown_and_renders_7_scenario_reports" {
+test "cold_sync_scenario_detects_artificial_slowdown_and_renders_8_scenario_reports" {
     provide { std.sys.Host } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cold-regress-")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -714,17 +732,18 @@ done
         assert sc_reg.delta_us > 1500i64
         assert sc_reg.min_delta_us > 1500i64
 
-        // 3. Verify 7-scenario JSON and Markdown report formatting matches CI verification contract.
-        let all_names: [str; 6] = [
+        // 3. Verify 8-scenario JSON and Markdown report formatting matches CI verification contract.
+        let all_names: [str; 7] = [
             "warm_env_zsh",
             "warm_env_json",
             "cached_tool_exec",
             "cached_script_run",
             "shell_activate_and_exec",
             "warm_sync_noop",
+            "warm_rust_env_json",
         ]
         let ok_scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
-        for i in 0u64..6u64 {
+        for i in 0u64..all_names.len {
             let st_b: SampleStats = compute_stats([2000u64, 2100u64, 2200u64])?
             let st_h: SampleStats = compute_stats([2000u64, 2100u64, 2200u64])?
             ok_scenarios.push(ScenarioResult {
@@ -768,19 +787,21 @@ done
             Vec.new<str>(),
         )
         assert rep.status == "regression"
-        assert rep.scenarios.len() == 7u64
+        assert rep.scenarios.len() == 8u64
         assert rep.latency_regressions == 1u64
         assert rep.total_regressions == 1u64
 
         let json_text: str = render_report_json(rep)
         let parsed_doc: std.json.Value = std.json.Value.parse(json_text)?
         assert parsed_doc.get_view("summary").is_some()
-        assert json_text.contains("\"scenario_count\":7")
+        assert json_text.contains("\"scenario_count\":8")
+        assert json_text.contains("\"name\":\"warm_rust_env_json\"")
         assert json_text.contains("\"name\":\"cold_sync\"")
         assert json_text.contains("\"status\":\"regression\"")
 
         let md_text: str = render_report_markdown(rep)
         assert md_text.contains("`cold_sync`")
+        assert md_text.contains("`warm_rust_env_json`")
         assert md_text.contains("REGRESSION")
     }
 }

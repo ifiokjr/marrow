@@ -274,9 +274,11 @@ jobs:
             .schema_version == 1
             and .status == "ok"
             and .verification_ok == true
-            and .summary.scenario_count == 7
-            and (.scenarios | length) == 7
-            and ([.scenarios[].name] | index("cold_sync") != null)
+            and .summary.scenario_count == 8
+            and ([.scenarios[].name] | sort) == ([
+              "warm_env_zsh", "warm_env_json", "cached_tool_exec", "cached_script_run",
+              "shell_activate_and_exec", "warm_sync_noop", "cold_sync", "warm_rust_env_json"
+            ] | sort)
             and .summary.size_metric_count == 2
             and .summary.total_regressions == 0
             and .summary.invalid_count == 0
