@@ -1,0 +1,182 @@
+namespace marrow.core
+
+priv const RUST_LOCK_INPUT: str = "# pinned\r\n[toolchain]\r\nchannel = \"nightly-2024-02-29\"\r\nprofile = \"default\"\r\n"
+priv const RUST_OPT_IN: str = "[ecosystems.rust]\nenabled = true\ntoolchain = \"rust-toolchain.toml\"\n"
+
+test "rust_lock_opt_in_is_explicit_and_local_to_rust" {
+    let enabled: Manifest = parse_manifest("[ecosystems.rust]\nenabled = true\n")?
+    assert enabled.rust_toolchain.is_none()
+    let .Some(rust) = enabled.ecosystem("rust") else { assert false; return }
+    assert rust.enabled && !rust.expose_bins
+    let unrelated: Manifest = parse_manifest("[ecosystems.pnpm]\nenabled = true\ntoolchain = 'rust-toolchain.toml'")?
+    assert unrelated.rust_toolchain.is_none()
+    let with_script: str = "[scripts]\nrun = \"\"\"\n[ecosystems.rust]\nenabled = false\n\"\"\"\n$RUST_OPT_IN"
+    let explicit: Manifest = parse_manifest(with_script)?
+    assert explicit.rust_toolchain == Option.Some("rust-toolchain.toml")
+}
+
+test "rust_lock_rejects_invalid_opt_in" {
+    let bad: [str; 12] = [
+        "toolchain = 'rust-toolchain.toml'",
+        "enabled = false\ntoolchain = 'rust-toolchain.toml'",
+        "enabled = 'true'\ntoolchain = 'rust-toolchain.toml'",
+        "enabled = false\nenabled = true\ntoolchain = 'rust-toolchain.toml'",
+        "enabled = true\ntoolchain = './rust-toolchain.toml'",
+        "enabled = true\ntoolchain = '/rust-toolchain.toml'",
+        "enabled = true\ntoolchain = '../rust-toolchain.toml'",
+        "enabled = true\ntoolchain = 'stable'",
+        "enabled = true\ntoolchain = true",
+        "enabled = true\ntoolchain = 1",
+        "enabled = true\ntoolchain = ['rust-toolchain.toml']",
+        "enabled = true\ntoolchain = { path = 'rust-toolchain.toml' }",
+    ]
+    for body in bad {
+        let result: Result<Manifest, CoreError> = try parse_manifest("[ecosystems.rust]\n$body")
+        assert result.is_err()
+    }
+    let nested: Result<Manifest, CoreError> = try parse_manifest("[ecosystems.rust.toolchain]\npath = 'rust-toolchain.toml'")
+    assert nested.is_err()
+    let dup: Result<Manifest, CoreError> = try parse_manifest("${RUST_OPT_IN}'toolchain' = 'rust-toolchain.toml'")
+    assert dup.is_err()
+}
+
+priv fn rust_lock_fixture(input: str) -> RustLock fails { CoreError } {
+    let names: [str; 6] = ["clippy-preview", "rustfmt-preview", "rust-docs", "rust-std", "cargo", "rustc"]
+    let components: Vec<RustLockComponent> = Vec.new<RustLockComponent>()
+    for name in names {
+        components.push(RustLockComponent {
+            name: name.clone(),
+            url: "https://example.invalid/dist/$name.tar.xz",
+            sha256: sha256_str(name),
+        })
+    }
+    RustLock.from_input(input, "aarch64-apple-darwin", sha256_str("manifest"), components.view_of())?
+}
+
+test "rust_lock_records_original_bytes_and_canonical_component_order" {
+    let pin: RustLock = rust_lock_fixture(RUST_LOCK_INPUT)?
+    assert pin.input_sha256 == "b08feb11fafb83aad017386b8969e123a654c000e582767ee3f36db345cc30ba"
+    let lf: RustLock = rust_lock_fixture(RUST_LOCK_INPUT.replace("\r\n", "\n"))?
+    assert pin.input_sha256 != lf.input_sha256
+    let no_comment: RustLock = rust_lock_fixture(RUST_LOCK_INPUT.replace("# pinned", ""))?
+    assert pin.input_sha256 != no_comment.input_sha256
+    let invalid: Result<RustLock, CoreError> = try rust_lock_fixture("${RUST_LOCK_INPUT}components = ['rust-src']")
+    assert invalid.is_err()
+
+    let lock: Lockfile = Lockfile { target: "darwin-arm64", rust: .Some(move pin) }
+    let text: str = serialize_lockfile(lock)
+    let parsed: Lockfile = parse_lockfile(text)?
+    assert parsed == lock
+    assert serialize_lockfile(parsed) == text
+    let .Some(rust) = parsed.rust else { assert false; return }
+    assert rust.channel == "nightly-2024-02-29" && rust.profile == "default"
+    assert rust.host_triple == "aarch64-apple-darwin"
+    assert rust.manifest_sha256 == sha256_str("manifest")
+    let order: [str; 6] = ["rustc", "cargo", "rust-std", "rust-docs", "rustfmt-preview", "clippy-preview"]
+    let previous: u64 = text.find("[toolchain.rust]")?
+    for i in 0u64..order.len {
+        let name: str = order[i]
+        assert rust.components()[i].name == name
+        let url: u64 = text.find("${name}_url = \"https://example.invalid/dist/$name.tar.xz\"")?
+        let digest: u64 = text.find("${name}_sha256 = \"${sha256_str(name)}\"")?
+        assert previous < url && url < digest
+        previous = digest
+    }
+}
+
+test "rust_lock_constructor_requires_all_six_unique_components" {
+    let pin: RustLock = rust_lock_fixture(RUST_LOCK_INPUT)?
+    let components: Vec<RustLockComponent> = pin.components().to_vec()
+    let duplicate: RustLockComponent = components[0].clone()
+    let _ = std.Vec.replace(mut components, 1u64, move duplicate)?
+    let result: Result<RustLock, CoreError> = try RustLock.from_input(
+        RUST_LOCK_INPUT, pin.host_triple, pin.manifest_sha256, components.view_of(),
+    )
+    assert result.is_err()
+}
+
+test "rust_lock_presence_must_match_opt_in_both_ways" {
+    let enabled: Manifest = parse_manifest("[ecosystems.rust]\nenabled = true")?
+    let explicit: Manifest = parse_manifest(RUST_OPT_IN)?
+    let lock: Lockfile = Lockfile { target: "darwin-arm64" }
+    assert lockfile_matches_manifest(lock, enabled, Target.DarwinArm64, false)
+    assert !lockfile_matches_manifest(lock, explicit, Target.DarwinArm64, false)
+    lock.rust = .Some(rust_lock_fixture(RUST_LOCK_INPUT)?)
+    assert lockfile_matches_manifest(lock, explicit, Target.DarwinArm64, false)
+    assert !lockfile_matches_manifest(lock, enabled, Target.DarwinArm64, false)
+}
+
+test "rust_lock_legacy_package_bytes_are_unchanged" {
+    let legacy: str = """
+# This file is auto-generated by marrow. Do not edit manually.
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.7.1"
+target = "darwin-arm64"
+url = "https://example.invalid/jq"
+sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+source_kind = "github-release"
+attestation = "none"
+bins = ["jq"]
+strip_components = 0
+store_key = "98fe48f6278e2e0b"
+
+"""
+    let lock: Lockfile = parse_lockfile(legacy)?
+    assert lock.rust.is_none()
+    assert serialize_lockfile(lock) == legacy
+    lock.rust = .Some(rust_lock_fixture(RUST_LOCK_INPUT)?)
+    let mixed: Lockfile = parse_lockfile(serialize_lockfile(lock))?
+    assert mixed == lock
+}
+
+test "rust_lock_rejects_malformed_or_unexpected_fields" {
+    let lock: Lockfile = Lockfile { target: "darwin-arm64", rust: .Some(rust_lock_fixture(RUST_LOCK_INPUT)?) }
+    let text: str = serialize_lockfile(lock)
+    let bad: Vec<str> = [
+        "[toolchain.rust]\n",
+        "[toolchain.rust.cargo]\n",
+        "[toolchain]\nrust = false",
+        "toolchain = { rust = false }",
+        text.replace("[toolchain.rust]", "[[toolchain.rust]]"),
+        text.replace("[toolchain.rust]", "['toolchain.rust']"),
+        "${text}[toolchain.rust]\n",
+        "${text}'profile' = 'default'\n",
+        "${text}rust-src_url = 'https://example.invalid/src.tar.xz'\n",
+        text.replace("cargo_url", "extra_url"),
+        text.replace("cargo_sha256 = \"${sha256_str("cargo")}\"\n", ""),
+        text.replace("nightly-2024-02-29", "nightly-2023-02-29"),
+        text.replace("\"default\"", "false"),
+        text.replace("default", "minimal"),
+        text.replace("aarch64-apple-darwin", "../host"),
+        text.replace("aarch64-apple-darwin", "https://example.invalid"),
+        text.replace(sha256_str(RUST_LOCK_INPUT), "abc"),
+        text.replace(sha256_str("manifest"), "no"),
+        text.replace(sha256_str("rustc"), "g${sha256_str("rustc")[1..64]}"),
+        text.replace("\"${sha256_str("cargo")}\"", "true"),
+    ]
+    for malformed in bad {
+        let result: Result<Lockfile, CoreError> = try parse_lockfile(malformed)
+        assert result.is_err()
+    }
+}
+
+test "rust_lock_rejects_paths_and_ambiguous_archive_urls" {
+    let lock: Lockfile = Lockfile { target: "darwin-arm64", rust: .Some(rust_lock_fixture(RUST_LOCK_INPUT)?) }
+    let text: str = serialize_lockfile(lock)
+    let bad: Vec<str> = [
+        "", "/tmp/a.tar.xz", "../a.tar.xz", "file:///tmp/a.tar.xz", "http://example.invalid/a.tar.xz",
+        "https:///a.tar.xz", "https://user@example.invalid/a.tar.xz", "https://example.invalid/../a.tar.xz",
+        "https://example.invalid/C:/a.tar.xz",
+        "https://example.invalid/%2fa.tar.xz", "https://example.invalid/a.tar.xz?file=x.tar.xz",
+        "https://example.invalid/a.tar.xz#x.tar.xz", "https://example.invalid/x\\\\a.tar.xz",
+    ]
+    for url in bad {
+        let malformed: str = text.replace("https://example.invalid/dist/cargo.tar.xz", url)
+        let result: Result<Lockfile, CoreError> = try parse_lockfile(malformed)
+        assert result.is_err()
+    }
+}
