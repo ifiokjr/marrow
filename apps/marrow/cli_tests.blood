@@ -401,3 +401,310 @@ test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
         }
     }
 }
+
+priv fn cli_append_log(log_file: str, line: str) needs { std.sys.Fs } {
+    let prev: str = cli_read_log(log_file)
+    let _ = try {
+        std.sys.write_text(log_file, "$prev$line\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cli_read_log(log_file: str) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(log_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    text_opt ?? ""
+}
+
+layer CliOfflineRecordingRunner(log_file: str): marrow.store.CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        let joined: str = std.text.join(args, " ")
+        cli_append_log(log_file, "capture:$program:$joined")
+        if program == "chmod" {
+            return marrow.store.RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        fail marrow.store.StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden command in cli offline test: $program $joined",
+        }
+    }
+
+    fn run_capture_stdin(program: str, args: Vec<str>, _cwd: str, _stdin: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        let joined: str = std.text.join(args, " ")
+        cli_append_log(log_file, "capture_stdin:$program:$joined")
+        fail marrow.store.StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden stdin command in cli offline test: $program $joined",
+        }
+    }
+
+    fn run_inherit(program: str, args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
+        let joined: str = std.text.join(args, " ")
+        cli_append_log(log_file, "inherit:$program:$joined")
+        fail marrow.store.StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden inherit command in cli offline test: $program $joined",
+        }
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        55u32
+    }
+}
+
+test "cli_sync_offline_help_and_from_source_incompatibility" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, CliOfflineRecordingRunner("/cmd.log") } {
+        let a_help: Vec<str> = Vec.new<str>()
+        a_help.push("--help")
+        assert dispatch(a_help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("sync [--offline] [--from-source]")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_sync_help: Vec<str> = Vec.new<str>()
+        a_sync_help.push("sync")
+        a_sync_help.push("--help")
+        assert dispatch(a_sync_help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow sync [--offline] [--from-source]")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_both1: Vec<str> = Vec.new<str>()
+        a_both1.push("sync")
+        a_both1.push("--offline")
+        a_both1.push("--from-source")
+        assert dispatch(a_both1) == 2u8
+        let err1: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err1.contains("--offline")
+        assert err1.contains("--from-source")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_both2: Vec<str> = Vec.new<str>()
+        a_both2.push("sync")
+        a_both2.push("--from-source")
+        a_both2.push("--offline")
+        assert dispatch(a_both2) == 2u8
+        let err2: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("--offline")
+        assert err2.contains("--from-source")
+        assert cli_read_log("/cmd.log").is_empty()
+    }
+}
+
+test "cli_sync_offline_miss_corrupt_cached_blob_and_warm_sync" {
+    let jq_bin: str = "#!/bin/sh\necho jq-cli-offline\n"
+    let jq_sha: str = marrow.core.sha256_str(jq_bin)
+    let jq_skey: str = marrow.core.store_key("jq", "1.8.2", "darwin-arm64", jq_sha)
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, CliOfflineRecordingRunner("/cmd.log") } {
+        let cwd: str = marrow.store.current_dir()
+        let cache_dir: str = "/marrow-cli-offline-cache"
+        std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+        std.sys.Env.Test.set("HOME", "/fake-home")
+
+        let reg_dir: str = std.path.join(cwd, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), """
+name = "jq"
+version = "1.8.2"
+tag = "jq-1.8.2"
+description = "JSON processor"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+
+[sha256]
+darwin-arm64 = "$jq_sha"
+
+[source_build]
+kind = "shell"
+cmd = "build-jq-{version}"
+""")?
+
+        let manifest_ok: str = """
+[project]
+name = "cli-offline-demo"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "1.8.2"
+"""
+        let lock_ok: str = """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64"
+sha256 = "$jq_sha"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+store_key = "$jq_skey"
+"""
+        std.sys.write_text(std.path.join(cwd, "marrow.toml"), manifest_ok)?
+        std.sys.write_text(std.path.join(cwd, "marrow.lock"), lock_ok)?
+
+        let blob_file: str = marrow.store.blob_path(cache_dir, jq_sha)
+
+        // 1. Offline miss: exits 1, names package, zero commands executed
+        let a_miss: Vec<str> = Vec.new<str>()
+        a_miss.push("sync")
+        a_miss.push("--offline")
+        a_miss.push("--target")
+        a_miss.push("darwin-arm64")
+        assert dispatch(a_miss) == 1u8
+        let err_miss: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_miss.contains("jq")
+        assert err_miss.contains("offline")
+        assert cli_read_log("/cmd.log").is_empty()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // 2. Corrupt cached blob: exits 1, names package & SHA-256 mismatch, zero commands executed
+        std.sys.Fs.make_dir_all(marrow.store.blobs_dir(cache_dir))?
+        std.sys.write_text(blob_file, "corrupt-cli-blob")?
+        let a_corrupt: Vec<str> = Vec.new<str>()
+        a_corrupt.push("sync")
+        a_corrupt.push("--offline")
+        a_corrupt.push("--target")
+        a_corrupt.push("darwin-arm64")
+        assert dispatch(a_corrupt) == 1u8
+        let err_corrupt: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_corrupt.contains("jq")
+        assert err_corrupt.contains("SHA-256 mismatch")
+        assert cli_read_log("/cmd.log").is_empty()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // 3. Valid cached blob: verifies bytes, extracts locally, exits 0, zero curl/sh commands
+        std.sys.write_text(blob_file, jq_bin)?
+        let a_blob: Vec<str> = Vec.new<str>()
+        a_blob.push("sync")
+        a_blob.push("--offline")
+        a_blob.push("--target")
+        a_blob.push("darwin-arm64")
+        assert dispatch(a_blob) == 0u8
+        let out_blob: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_blob.contains("synced 1 package(s) (downloaded: 0, cached: 1, source: 0)")
+        assert out_blob.contains("env ready:")
+        let log_blob: str = cli_read_log("/cmd.log")
+        assert !log_blob.contains("curl")
+        assert !log_blob.contains("capture:sh:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 4. Warm sync with store installed and cached blob deleted: exits 0, ZERO commands executed
+        marrow.store.remove_file_if_exists(blob_file)
+        marrow.store.remove_file_if_exists("/cmd.log")
+        let a_warm: Vec<str> = Vec.new<str>()
+        a_warm.push("sync")
+        a_warm.push("--offline")
+        a_warm.push("--target")
+        a_warm.push("darwin-arm64")
+        assert dispatch(a_warm) == 0u8
+        let out_warm: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_warm.contains("synced 1 package(s) (downloaded: 0, cached: 1, source: 0)")
+        assert cli_read_log("/cmd.log").is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 5. Manifest source request (`from_source = true`): exits 1, names package, zero commands executed
+        std.sys.write_text(std.path.join(cwd, "marrow.toml"), """
+[project]
+name = "cli-offline-demo"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = { version = "1.8.2", from_source = true }
+""")?
+        let a_src: Vec<str> = Vec.new<str>()
+        a_src.push("sync")
+        a_src.push("--offline")
+        a_src.push("--target")
+        a_src.push("darwin-arm64")
+        assert dispatch(a_src) == 1u8
+        let err_src: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_src.contains("jq")
+        assert err_src.contains("source")
+        assert cli_read_log("/cmd.log").is_empty()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // 6. Missing lock + missing checksum in local registry: exits 1, names package, zero commands executed
+        std.sys.write_text(std.path.join(reg_dir, "unpinned.toml"), """
+name = "unpinned"
+version = "1.0.0"
+tag = "v1.0.0"
+description = "Unpinned tool"
+repo = "example/unpinned"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "SHA256SUMS.txt"
+bins = ["unpinned"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "unpinned-macos-arm64"
+""")?
+        marrow.store.remove_file_if_exists(std.path.join(cwd, "marrow.lock"))
+        std.sys.write_text(std.path.join(cwd, "marrow.toml"), """
+[project]
+name = "cli-offline-demo"
+
+[registries]
+default = "packages"
+
+[packages]
+unpinned = "1.0.0"
+""")?
+        let a_unpinned: Vec<str> = Vec.new<str>()
+        a_unpinned.push("sync")
+        a_unpinned.push("--offline")
+        a_unpinned.push("--target")
+        a_unpinned.push("darwin-arm64")
+        assert dispatch(a_unpinned) == 1u8
+        let err_unpinned: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_unpinned.contains("unpinned")
+        assert err_unpinned.contains("offline")
+        assert !std.sys.Fs.exists(std.path.join(cwd, "marrow.lock"))?
+        assert cli_read_log("/cmd.log").is_empty()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // 7. Missing lock + pinned local registry sha256 + cached blob: resolves lock offline and extracts
+        let fresh_cache: str = "/marrow-cli-offline-cache-2"
+        std.sys.Env.Test.set("MARROW_HOME", fresh_cache)
+        std.sys.Fs.make_dir_all(marrow.store.blobs_dir(fresh_cache))?
+        std.sys.write_text(marrow.store.blob_path(fresh_cache, jq_sha), jq_bin)?
+        std.sys.write_text(std.path.join(cwd, "marrow.toml"), manifest_ok)?
+        let a_relock: Vec<str> = Vec.new<str>()
+        a_relock.push("sync")
+        a_relock.push("--offline")
+        a_relock.push("--target")
+        a_relock.push("darwin-arm64")
+        assert dispatch(a_relock) == 0u8
+        let out_relock: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_relock.contains("synced 1 package(s) (downloaded: 0, cached: 1, source: 0)")
+        assert std.sys.Fs.exists(std.path.join(cwd, "marrow.lock"))?
+        let log_relock: str = cli_read_log("/cmd.log")
+        assert !log_relock.contains("curl")
+        assert !log_relock.contains("capture:sh:")
+    }
+}

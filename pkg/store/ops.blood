@@ -274,7 +274,7 @@ pub fn lock_project(
     target: marrow.core.Target,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let (_, manifest, _, existing_lock) = load_project_files(project_root)?
-    let (lock, _) = write_project_lock(
+    let (lock, serialized) = resolve_project_lock(
         project_root,
         manifest,
         existing_lock,
@@ -285,10 +285,20 @@ pub fn lock_project(
             reuse_matching_pins: false,
         },
     )?
+    write_lockfile_text(project_root, serialized)?
     lock
 }
 
-priv fn write_project_lock(
+priv fn write_lockfile_text(project_root: str, serialized: str) needs { std.sys.Fs } fails { StoreError } {
+    let lock_path: str = std.path.join(project_root, "marrow.lock")
+    try {
+        std.sys.write_text(lock_path, serialized)?
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+priv fn resolve_project_lock(
     project_root: str,
     manifest: marrow.core.Manifest,
     existing_lock: Option<marrow.core.Lockfile>,
@@ -298,7 +308,7 @@ priv fn write_project_lock(
     let store_root: str = resolve_store_root()
     let exe_path: str = CommandRunner.self_path()
     let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
-    let github_token: Option<str> = std.sys.Env.var("GITHUB_TOKEN")
+    let github_token: Option<str> = if opts.offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
 
     let locked_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
     for i in 0u64..manifest.packages.len() {
@@ -402,12 +412,6 @@ priv fn write_project_lock(
         packages: move locked_pkgs,
     }
     let serialized: str = marrow.core.serialize_lockfile(lock)
-    let lock_path: str = std.path.join(project_root, "marrow.lock")
-    try {
-        std.sys.write_text(lock_path, serialized)?
-    } catch {
-        e => fail io_err(e),
-    }
     (move lock, serialized)
 }
 
@@ -566,6 +570,61 @@ priv fn download_from_ordered_urls(urls: [str], dest: str, github_token: Option<
     fail last_err
 }
 
+@derive(Copy, Eq)
+priv enum SyncMode {
+    Online,
+    OnlineFromSource,
+    Offline,
+}
+
+priv fn verify_cached_blob(
+    store_root: str,
+    pkg_name: str,
+    expected_sha256: str,
+) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let trimmed: str = expected_sha256.trim()
+    if !marrow.core.is_valid_sha256_hex(trimmed) {
+        fail StoreError.Core {
+            detail: "invalid expected SHA-256 digest for package '$pkg_name'",
+        }
+    }
+    let expected_lower: str = std.text.ascii_lower_str(trimmed)
+    let dest: str = blob_path(store_root, expected_lower)
+
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dest)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail StoreError.Core {
+            detail: "cached blob for package '$pkg_name' at '$dest' is unreadable (${e.kind.message()}); run `marrow cache gc` and re-sync online",
+        },
+    }
+    let .Some(st) = st_opt else {
+        return .None
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail StoreError.Core {
+            detail: "corrupt cached blob for package '$pkg_name' at '$dest': expected a regular file; remove it and re-sync online",
+        }
+    }
+
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(dest)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        e => fail StoreError.Core {
+            detail: "cached blob for package '$pkg_name' at '$dest' is unreadable (${e.kind.message()}); run `marrow cache gc` and re-sync online",
+        },
+    }
+    let actual: str = marrow.core.sha256_bytes(bytes.view_of())
+    if !std.text.eq_ignore_ascii_case(actual, expected_lower) {
+        fail StoreError.Core {
+            detail: "corrupt cached blob for package '$pkg_name' at '$dest': SHA-256 mismatch (expected $expected_lower, got $actual); run `marrow cache gc` and re-sync online",
+        }
+    }
+    .Some(dest)
+}
+
 pub fn fetch_and_verify_blob(
     store_root: str,
     pkg_name: str,
@@ -573,16 +632,13 @@ pub fn fetch_and_verify_blob(
     expected_sha256: str,
     github_token: Option<str>,
 ) -> (str, bool) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
-    let dest: str = blob_path(store_root, expected_sha256)
-    let exists: bool = try {
-        std.sys.Fs.exists(dest)?
-    } catch {
-        std.sys.IoError { .. } => false,
+    if verify_cached_blob(store_root, pkg_name, expected_sha256)? is .Some(cached) {
+        // Verified warm blob hit — zero network!
+        return (cached, true)
     }
-    if exists {
-        // Warm cache hit — zero network!
-        return (dest, true)
-    }
+
+    let expected_lower: str = std.text.ascii_lower_str(expected_sha256.trim())
+    let dest: str = blob_path(store_root, expected_lower)
 
     ensure_dir(blobs_dir(store_root))?
     let pid: u32 = CommandRunner.pid()
@@ -606,7 +662,7 @@ pub fn fetch_and_verify_blob(
         },
     }
     let actual: str = marrow.core.sha256_bytes(bytes.view_of())
-    if !marrow.core.verify_sha256(bytes.view_of(), expected_sha256) {
+    if !std.text.eq_ignore_ascii_case(actual, expected_lower) {
         remove_file_if_exists(tmp_file)
         fail StoreError.ChecksumMismatch {
             pkg: pkg_name.clone(),
@@ -631,23 +687,67 @@ pub fn sync_project(
     from_source: bool,
     target: marrow.core.Target,
 ) -> SyncReport needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let mode: SyncMode = if from_source { .OnlineFromSource } else { .Online }
+    sync_project_with_mode(project_root, mode, target)?
+}
+
+pub fn sync_project_offline(
+    project_root: str,
+    target: marrow.core.Target,
+) -> SyncReport needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    sync_project_with_mode(project_root, .Offline, target)?
+}
+
+priv fn ensure_reg_dirs(
+    mut cache: Option<Vec<str>>,
+    project_root: str,
+    manifest_default: str,
+) -> Vec<str> needs { std.sys.Env, CommandRunner } {
+    if cache is .Some(dirs) {
+        return dirs.clone()
+    }
+    let exe_path: str = CommandRunner.self_path()
+    let dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest_default, exe_path)
+    cache = .Some(dirs.clone())
+    dirs
+}
+
+priv fn sync_project_with_mode(
+    project_root: str,
+    mode: SyncMode,
+    target: marrow.core.Target,
+) -> SyncReport needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let offline: bool = mode == .Offline
+    let from_source: bool = mode == .OnlineFromSource
     let store_root: str = resolve_store_root()
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
-    let github_token: Option<str> = std.sys.Env.var("GITHUB_TOKEN")
+    let github_token: Option<str> = if offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    if offline {
+        for i in 0u64..manifest.packages.len() {
+            if manifest.packages[i].from_source {
+                fail StoreError.Core {
+                    detail: "offline sync cannot build package '${manifest.packages[i].name}' from source (manifest sets from_source = true; remove from_source or run `marrow sync` online)",
+                }
+            }
+        }
+    }
+
+    let need_write_lock: bool = false
     let (lock, final_lock_text) = match maybe_lock {
         .Some(existing) if marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source) => {
             (move existing, lock_text)
         },
         other_lock => {
-            write_project_lock(
+            need_write_lock = true
+            resolve_project_lock(
                 project_root,
                 manifest,
                 other_lock,
                 target,
                 LockOptions {
-                    offline: false,
+                    offline,
                     cli_from_source: from_source,
                     reuse_matching_pins: true,
                 },
@@ -655,8 +755,7 @@ pub fn sync_project(
         },
     }
 
-    let exe_path: str = CommandRunner.self_path()
-    let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
+    let reg_dirs_cache: Option<Vec<str>> = .None
 
     let downloaded: u64 = 0u64
     let cache_hits: u64 = 0u64
@@ -664,6 +763,12 @@ pub fn sync_project(
 
     for i in 0u64..lock.packages.len() {
         let pkg: marrow.core.LockPackage = lock.packages[i].clone()
+        if offline && pkg.source_kind == "source-build" {
+            fail StoreError.Core {
+                detail: "offline sync cannot build package '${pkg.name}' from source",
+            }
+        }
+
         let pdir: str = pkg_store_dir(store_root, pkg)
         let store_hit: bool = try {
             std.sys.Fs.exists(pdir)?
@@ -675,12 +780,29 @@ pub fn sync_project(
             continue
         }
 
+        if offline {
+            let bpath: str = match verify_cached_blob(store_root, pkg.name, pkg.sha256)? {
+                .Some(p) => p,
+                .None => {
+                    let expected_lower: str = std.text.ascii_lower_str(pkg.sha256.trim())
+                    let missing_blob: str = blob_path(store_root, expected_lower)
+                    fail StoreError.Core {
+                        detail: "package '${pkg.name}' (${pkg.version}, ${pkg.target}) is not installed in store and cached blob is missing at '$missing_blob' in offline mode (run `marrow sync` online to populate the cache)",
+                    }
+                },
+            }
+            cache_hits += 1u64
+            let _ = extract_blob_to_store(bpath, pkg, store_root)?
+            continue
+        }
+
         if pkg.source_kind == "source-build" {
             if !source_build_requested_for(manifest, pkg.name, from_source) {
                 fail StoreError.Core {
                     detail: "refusing to run source-build command for '${pkg.name}' without explicit from_source opt-in",
                 }
             }
+            let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
             verify_source_build_cmd(reg_dirs.view_of(), manifest, target, pkg)?
             run_source_build(pkg, pdir)?
             source_built += 1u64
@@ -692,6 +814,7 @@ pub fn sync_project(
             urls.push(pkg.url.clone())
         }
         // Append mirrors from recipe/manifest if available
+        let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
         let maybe_recipe: Option<marrow.registry.Recipe> = try {
             .Some(marrow.registry.load_recipe(reg_dirs.view_of(), pkg.name)?)
         } catch {
@@ -739,6 +862,10 @@ pub fn sync_project(
         }
 
         let _ = extract_blob_to_store(bpath, pkg, store_root)?
+    }
+
+    if need_write_lock {
+        write_lockfile_text(project_root, final_lock_text)?
     }
 
     let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)

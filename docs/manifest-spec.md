@@ -192,8 +192,9 @@ sha256 = "54268ab4643c00a..."
 
 ### Lockfile Invariants
 
-- **`marrow lock --offline`**: Resolves strictly from local registry manifests (`packages/<name>.toml`) and fails if any required target lacks a verified SHA-256 digest (unless `--allow-unhashed` is explicitly passed during development).
-- **Tamper detection**: Before extracting any blob, Marrow verifies `sha256(downloaded_bytes) == lockfile.targets[host].sha256`. A mismatch aborts immediately and deletes the staging file.
+- **`marrow lock --offline`**: Resolves strictly from local registry manifests (`packages/<name>.toml`) and existing verified lock pins, failing if any required target lacks a verified SHA-256 digest.
+- **`marrow sync --offline`**: Deterministically reconstructs the environment without network lookups or source builds (incompatible with `--from-source` and manifest `from_source = true`). Reuses matching locks or resolves missing/stale locks offline like `marrow lock --offline`, uses already-installed store packages directly, verifies cached blob bytes against the expected SHA-256 before extraction, and rejects corrupt blobs or missing store/blob entries with package-specific errors.
+- **Tamper detection**: Before extracting any downloaded or cached blob, Marrow verifies `sha256(bytes) == lockfile.sha256`. A mismatch aborts immediately without extracting unverified bytes.
 - **Env keying**: `env-key = hash(marrow.toml || marrow.lock || host_target)`. Any lockfile update produces a fresh, immutable `<env-key>` directory.
 
 ---
