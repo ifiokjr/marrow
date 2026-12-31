@@ -1,0 +1,1009 @@
+namespace marrow.perf
+
+pub const COLD_SYNC_SCENARIO_NAME: str = "cold_sync"
+pub const COLD_SYNC_TOOL_COUNT: u64 = 8u64
+pub const COLD_SYNC_SCRIPT_COUNT: u64 = 1u64
+pub const COLD_SYNC_DELAY_MS: u64 = 10u64
+pub const COLD_SYNC_MAX_DELAY_MS: u64 = 5000u64
+
+pub const FAKE_CURL_MODE_ENV: str = "MARROW_PERF_FAKE_CURL_MODE"
+pub const FAKE_CURL_ROUTES_ENV: str = "MARROW_PERF_FAKE_CURL_ROUTES"
+pub const FAKE_CURL_DELAY_MS_ENV: str = "MARROW_PERF_FAKE_CURL_DELAY_MS"
+pub const FAKE_CURL_DEST_PREFIX_ENV: str = "MARROW_PERF_FAKE_CURL_DEST_PREFIX"
+pub const FAKE_CURL_TRACE_DIR_ENV: str = "MARROW_PERF_FAKE_CURL_TRACE_DIR"
+
+@derive(Eq, Show)
+pub struct ColdToolSpec {
+    pub name: str,
+    pub url: str,
+    pub asset_path: str,
+    pub sha256: str,
+    pub payload: str,
+}
+
+@derive(Eq, Show)
+pub struct ColdSyncFixture {
+    pub root: str,
+    pub project_dir: str,
+    pub assets_dir: str,
+    pub fake_bin_dir: str,
+    pub routes_file: str,
+    pub runs_dir: str,
+    pub host_target: str,
+    pub tools: Vec<ColdToolSpec>,
+    pub delay_ms: u64,
+}
+
+@derive(Eq, Show)
+pub struct ColdVerifiedSide {
+    pub label: str,
+    pub bin_path: str,
+    pub env_key: str,
+}
+
+@derive(Eq, Show)
+pub struct ColdSamplePaths {
+    pub home_dir: str,
+    pub trace_dir: str,
+    pub home_parent: str,
+}
+
+@derive(Eq, Show)
+priv struct FakeCurlRoute {
+    pub tool_name: str,
+    pub url: str,
+    pub asset_path: str,
+    pub sha256: str,
+}
+
+@derive(Eq, Show)
+priv struct ParsedCurlArgs {
+    pub url: str,
+    pub dest_path: str,
+}
+
+@derive(Eq, Show)
+priv struct FakeCurlEnvConfig {
+    pub routes_file: str,
+    pub dest_prefix: str,
+    pub trace_dir: str,
+    pub delay_ms: u64,
+}
+
+pub fn is_fake_curl_mode() -> bool needs { std.sys.Env } {
+    let mode_on: bool = match std.sys.Env.var(FAKE_CURL_MODE_ENV) {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    mode_on && std.sys.Env.var(FAKE_CURL_ROUTES_ENV).is_some()
+}
+
+/// Waits for `delay_ms` using the OS event/timer poller (`epoll` on Linux, `kqueue` on macOS).
+/// Uses a monotonic deadline loop solely to handle EINTR/spurious wakeups; never polls with sleep.
+pub fn wait_event_timer_ms(delay_ms: u64) needs { std.sys.Poll } fails { PerfError } {
+    if delay_ms == 0u64 {
+        return
+    }
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail PerfError.Io { path: "poller", detail: e.kind.message() },
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let delay_ns: u64 = delay_ms * 1000000u64
+    let target_ns: u64 = std.perf.now_ns() + delay_ns
+
+    let wait_res: Result<(), std.sys.IoError> = try {
+        loop {
+            let now: u64 = std.perf.now_ns()
+            if now >= target_ns {
+                break
+            }
+            let remaining_ns: u64 = target_ns - now
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns))?
+        }
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.close(mut poller)?
+    }
+    if wait_res is .Err(e) {
+        fail PerfError.Io { path: "poller", detail: e.kind.message() }
+    }
+    if close_res is .Err(e) {
+        fail PerfError.Io { path: "poller", detail: e.kind.message() }
+    }
+}
+
+pub fn dispatch_fake_curl(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll } {
+    let res: Result<(), PerfError> = try {
+        run_fake_curl(args.view_of())?
+    }
+    match res {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fake-curl: ${e.message()}")
+            22u8
+        },
+    }
+}
+
+pub fn run_fake_curl(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Poll } fails { PerfError } {
+    let env_cfg: FakeCurlEnvConfig = read_fake_curl_env()?
+    let parsed: ParsedCurlArgs = parse_fake_curl_args(args)?
+    validate_dest_within_prefix(parsed.dest_path, env_cfg.dest_prefix)?
+
+    let routes: Vec<FakeCurlRoute> = load_fake_curl_routes(env_cfg.routes_file)?
+    let matched: Option<FakeCurlRoute> = find_exact_route(routes.view_of(), parsed.url)
+    let .Some(route) = matched else {
+        fail PerfError.VerificationFailed { detail: "blocked unallowlisted URL '${parsed.url}'" }
+    }
+
+    wait_event_timer_ms(env_cfg.delay_ms)?
+
+    let payload: Vec<u8> = read_bytes_file(route.asset_path)?
+    write_bytes_direct(parsed.dest_path, payload.view_of())?
+
+    let marker_path: str = std.path.join(env_cfg.trace_dir, "${route.tool_name}.fetched")
+    let marker_bytes: Vec<u8> = std.bytes.of_str("${route.url}\n${route.sha256}\n")
+    write_bytes_direct(marker_path, marker_bytes.view_of())?
+}
+
+priv fn read_fake_curl_env() -> FakeCurlEnvConfig needs { std.sys.Env } fails { PerfError } {
+    if std.sys.Env.var("GITHUB_TOKEN") is .Some(tok) {
+        if !tok.trim().is_empty() {
+            fail PerfError.VerificationFailed { detail: "GITHUB_TOKEN must not be set in offline cold-sync benchmark" }
+        }
+    }
+    let routes_file: str = require_env_non_empty(FAKE_CURL_ROUTES_ENV)?
+    let dest_prefix: str = require_env_non_empty(FAKE_CURL_DEST_PREFIX_ENV)?
+    let trace_dir: str = require_env_non_empty(FAKE_CURL_TRACE_DIR_ENV)?
+    let delay_raw: str = require_env_non_empty(FAKE_CURL_DELAY_MS_ENV)?
+    let delay_ms: u64 = parse_u64_strict(delay_raw)?
+    if delay_ms > COLD_SYNC_MAX_DELAY_MS {
+        fail PerfError.InvalidArg { detail: "$FAKE_CURL_DELAY_MS_ENV exceeds maximum $COLD_SYNC_MAX_DELAY_MS ms" }
+    }
+    FakeCurlEnvConfig {
+        routes_file,
+        dest_prefix,
+        trace_dir,
+        delay_ms,
+    }
+}
+
+priv fn require_env_non_empty(key: str) -> str needs { std.sys.Env } fails { PerfError } {
+    match std.sys.Env.var(key) {
+        .Some(v) => {
+            let trimmed: str = v.trim()
+            if trimmed.is_empty() {
+                fail PerfError.VerificationFailed { detail: "required environment variable '$key' is empty" }
+            }
+            trimmed
+        },
+        .None => fail PerfError.VerificationFailed { detail: "required environment variable '$key' is missing" },
+    }
+}
+
+priv fn parse_fake_curl_args(args: [str]) -> ParsedCurlArgs fails { PerfError } {
+    let url: str = ""
+    let dest_path: str = ""
+    let i: u64 = 0u64
+
+    while i < args.len {
+        let a: str = args[i]
+        if a == "-q"
+            || a == "-f"
+            || a == "-s"
+            || a == "-S"
+            || a == "-L"
+            || a == "-fsSL"
+            || a == "-sSL"
+            || a == "-fSL"
+            || a == "--globoff"
+            || a == "--silent"
+            || a == "--show-error"
+            || a == "--fail"
+            || a == "--location"
+            || a == "--no-progress-meter"
+        {
+            i += 1u64
+        } else if a == "--proto" || a == "--proto-redir" {
+            let val: str = require_next_arg(args, i, a)?
+            if val != "=https" {
+                fail PerfError.VerificationFailed { detail: "fake-curl requires '$a =https', got '$val'" }
+            }
+            i += 2u64
+        } else if a == "--retry"
+            || a == "--retry-delay"
+            || a == "--retry-max-time"
+            || a == "--connect-timeout"
+            || a == "--max-time"
+            || a == "-m"
+        {
+            let val: str = require_next_arg(args, i, a)?
+            if val.is_empty() || val.starts_with("-") {
+                fail PerfError.InvalidArg { detail: "invalid value '$val' for '$a'" }
+            }
+            i += 2u64
+        } else if a == "-o" || a == "--output" {
+            if !dest_path.is_empty() {
+                fail PerfError.InvalidArg { detail: "duplicate output flag '$a'" }
+            }
+            dest_path = require_next_arg(args, i, a)?
+            i += 2u64
+        } else if a == "--url" {
+            if !url.is_empty() {
+                fail PerfError.InvalidArg { detail: "duplicate URL argument" }
+            }
+            url = require_next_arg(args, i, a)?
+            i += 2u64
+        } else if a == "-H"
+            || a == "--header"
+            || a == "-u"
+            || a == "--user"
+            || a == "-K"
+            || a == "--config"
+            || a == "--netrc"
+            || a == "--netrc-file"
+            || a == "-x"
+            || a == "--proxy"
+            || a == "--socks5"
+            || a == "--resolve"
+            || a == "--connect-to"
+            || a == "--interface"
+            || a == "--doh-url"
+            || a == "--unix-socket"
+        {
+            fail PerfError.VerificationFailed { detail: "blocked credential or network-override curl flag '$a'" }
+        } else if a.starts_with("-") {
+            fail PerfError.VerificationFailed { detail: "unsupported curl flag '$a'" }
+        } else {
+            if !url.is_empty() {
+                fail PerfError.InvalidArg { detail: "unexpected extra positional argument '$a'" }
+            }
+            url = a.clone()
+            i += 1u64
+        }
+    }
+
+    if dest_path.is_empty() {
+        fail PerfError.VerificationFailed { detail: "missing required -o destination path" }
+    }
+    if !url.starts_with("https://") {
+        fail PerfError.VerificationFailed { detail: "only https:// allowlisted URLs are permitted, got '$url'" }
+    }
+    ParsedCurlArgs { url, dest_path }
+}
+
+priv fn validate_dest_within_prefix(dest_path: str, dest_prefix: str) needs { std.sys.Fs } fails { PerfError } {
+    if !dest_path.starts_with("/") || !dest_prefix.starts_with("/") {
+        fail PerfError.VerificationFailed { detail: "destination and prefix must be absolute paths" }
+    }
+    if has_control_or_traversal(dest_path) {
+        fail PerfError.VerificationFailed { detail: "destination path '$dest_path' contains disallowed characters or traversal" }
+    }
+
+    let resolved_prefix: str = resolve_existing_path(dest_prefix)?
+    if resolved_prefix == "/" {
+        fail PerfError.VerificationFailed { detail: "destination prefix must not be root '/'" }
+    }
+
+    let parent_dir: str = try {
+        std.path.parent(dest_path)?
+    } catch {
+        NotFound => fail PerfError.VerificationFailed { detail: "destination path '$dest_path' has no parent directory" },
+    }
+    let resolved_parent: str = resolve_existing_path(parent_dir)?
+    let inside_prefix: bool = resolved_parent == resolved_prefix
+        || resolved_parent.starts_with("$resolved_prefix/")
+    if !inside_prefix {
+        fail PerfError.VerificationFailed { detail: "destination '$dest_path' escapes allowed store prefix '$resolved_prefix'" }
+    }
+
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dest_path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail PerfError.Io { path: dest_path.clone(), detail: e.kind.message() },
+    }
+    if existing is .Some(st) {
+        if st.kind != std.sys.FileKind.File {
+            fail PerfError.VerificationFailed { detail: "destination '$dest_path' must not be a symlink or directory" }
+        }
+    }
+}
+
+priv fn has_control_or_traversal(path: str) -> bool {
+    for i in 0u64..path.len() {
+        let ch: u8 = path.byte(i)
+        if ch < 32u8 || ch == 127u8 {
+            return true
+        }
+    }
+    let parts: Vec<str> = std.text.split(path, "/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn load_fake_curl_routes(routes_file: str) -> Vec<FakeCurlRoute> needs { std.sys.Fs } fails { PerfError } {
+    let text: str = try {
+        std.sys.Fs.read_text(routes_file)?
+    } catch {
+        std.sys.IoError { path, kind } => fail PerfError.Io { path, detail: kind.message() },
+        std.Malformed { at } => fail PerfError.InvalidData { detail: "routes file '$routes_file' is not valid UTF-8 at byte $at" },
+    }
+    let lines: Vec<str> = text.lines()
+    let routes: Vec<FakeCurlRoute> = Vec.new<FakeCurlRoute>()
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() != 4u64 {
+            fail PerfError.InvalidData { detail: "malformed route entry on line ${i + 1u64} in '$routes_file'" }
+        }
+        routes.push(FakeCurlRoute {
+            tool_name: cols[0].clone(),
+            url: cols[1].clone(),
+            asset_path: cols[2].clone(),
+            sha256: cols[3].clone(),
+        })
+    }
+    if routes.is_empty() {
+        fail PerfError.InvalidData { detail: "routes file '$routes_file' contains zero allowlisted routes" }
+    }
+    routes
+}
+
+priv fn find_exact_route(routes: [FakeCurlRoute], req_url: str) -> Option<FakeCurlRoute> {
+    for i in 0u64..routes.len {
+        if routes[i].url == req_url {
+            return .Some(routes[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn cold_tool_payload(name: str, index: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("#!/bin/sh\n")
+    out.push_str("# marrow cold-sync benchmark fixture payload: ")
+    out.push_str(name)
+    out.push_str(" (index=")
+    out.push_u64(index)
+    out.push_str(")\n")
+    for row in 0u64..8u64 {
+        out.push_str("# deterministic-cold-payload-")
+        out.push_str(name)
+        out.push_str("-row-")
+        out.push_u64(row)
+        out.push_str("-0123456789abcdef\n")
+    }
+    out.push_str("printf '%s-ok env=%s active=%s\\n' '")
+    out.push_str(name)
+    out.push_str(r#"' "${MARROW_COLD_SYNC_BENCH:-}" "${MARROW_ACTIVE_ENV:-}""#)
+    out.push_byte('\n')
+    out.to_str() ?? "#!/bin/sh\n"
+}
+
+priv fn resolve_host_chmod() -> str needs { std.sys.Fs } fails { PerfError } {
+    let candidates: [str; 2] = ["/bin/chmod", "/usr/bin/chmod"]
+    for i in 0u64..2u64 {
+        let cand: str = candidates[i]
+        let exists: bool = try {
+            std.sys.Fs.exists(cand)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            return resolve_existing_path(cand)?
+        }
+    }
+    fail PerfError.VerificationFailed { detail: "could not locate host chmod at /bin/chmod or /usr/bin/chmod" }
+}
+
+priv fn create_or_replace_symlink(target_path: str, link_path: str) needs { std.sys.Fs } fails { PerfError } {
+    remove_path_quiet(link_path)
+    try {
+        std.sys.Fs.symlink(target_path, link_path)?
+    } catch {
+        e => fail PerfError.Io { path: link_path.clone(), detail: e.kind.message() },
+    }
+}
+
+pub fn create_cold_sync_fixture(
+    root_dir: str,
+    fake_curl_bin: str,
+    delay_ms: u64,
+) -> ColdSyncFixture needs { std.sys.Fs, std.sys.Env } fails { PerfError } {
+    if delay_ms > COLD_SYNC_MAX_DELAY_MS {
+        fail PerfError.InvalidArg { detail: "cold-sync delay_ms ($delay_ms) exceeds maximum $COLD_SYNC_MAX_DELAY_MS" }
+    }
+    ensure_dir(root_dir)?
+    let canonical_root: str = resolve_existing_path(root_dir)?
+    let canonical_curl_bin: str = resolve_existing_path(fake_curl_bin)?
+    ensure_regular_file(canonical_curl_bin)?
+
+    let project_dir: str = std.path.join(canonical_root, "project")
+    let registry_dir: str = std.path.join(project_dir, "registry")
+    let assets_dir: str = std.path.join(canonical_root, "assets")
+    let fake_bin_dir: str = std.path.join(canonical_root, "fake-bin")
+    let runs_dir: str = std.path.join(canonical_root, "runs")
+    let routes_file: str = std.path.join(canonical_root, "fake-curl-routes.tsv")
+
+    ensure_dir(registry_dir)?
+    ensure_dir(assets_dir)?
+    ensure_dir(fake_bin_dir)?
+    ensure_dir(runs_dir)?
+
+    // Controlled child-only PATH contains ONLY fake curl and host chmod (no /usr/bin or /bin fallback).
+    create_or_replace_symlink(canonical_curl_bin, std.path.join(fake_bin_dir, "curl"))?
+    let host_chmod: str = resolve_host_chmod()?
+    create_or_replace_symlink(host_chmod, std.path.join(fake_bin_dir, "chmod"))?
+
+    let host_target: str = host_target_triple()
+    let tool_names: [str; 8] = [
+        "cold-tool-01",
+        "cold-tool-02",
+        "cold-tool-03",
+        "cold-tool-04",
+        "cold-tool-05",
+        "cold-tool-06",
+        "cold-tool-07",
+        "cold-tool-08",
+    ]
+
+    let tools: Vec<ColdToolSpec> = Vec.with_capacity<ColdToolSpec>(COLD_SYNC_TOOL_COUNT)
+    let routes_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+
+    for i in 0u64..COLD_SYNC_TOOL_COUNT {
+        let name: str = tool_names[i]
+        let payload: str = cold_tool_payload(name, i + 1u64)
+        let payload_bytes: Vec<u8> = std.bytes.of_str(payload)
+        let digest: [u8; 32] = std.crypto.sha256(payload_bytes.view_of())
+        let sha_hex: str = std.enc.hex_32(digest)
+
+        let asset_path: str = std.path.join(assets_dir, name)
+        write_bytes_file(asset_path, payload_bytes.view_of())?
+
+        let url_base: str = "https://cold-sync.marrow.invalid/v1.0.0/$name"
+        let host_url: str = "$url_base-$host_target"
+
+        let recipe_text: str = """
+name = "$name"
+version = "1.0.0"
+tag = "v1.0.0"
+description = "Deterministic offline cold-sync benchmark tool ($name)"
+repo = "marrow-bench-cold/$name"
+source_kind = "official-dist"
+attestation = "checksum"
+bins = ["$name"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "$url_base-darwin-arm64"
+darwin-x86_64 = "$url_base-darwin-x86_64"
+linux-x86_64 = "$url_base-linux-x86_64"
+linux-arm64 = "$url_base-linux-arm64"
+windows-x86_64 = "$url_base-windows-x86_64"
+
+[sha256]
+darwin-arm64 = "$sha_hex"
+darwin-x86_64 = "$sha_hex"
+linux-x86_64 = "$sha_hex"
+linux-arm64 = "$sha_hex"
+windows-x86_64 = "$sha_hex"
+"""
+        write_text_file(std.path.join(registry_dir, "$name.toml"), recipe_text)?
+
+        routes_buf.push_str(name)
+        routes_buf.push_byte('\t')
+        routes_buf.push_str(host_url)
+        routes_buf.push_byte('\t')
+        routes_buf.push_str(asset_path)
+        routes_buf.push_byte('\t')
+        routes_buf.push_str(sha_hex)
+        routes_buf.push_byte('\n')
+
+        tools.push(ColdToolSpec {
+            name: name.clone(),
+            url: host_url,
+            asset_path,
+            sha256: sha_hex,
+            payload,
+        })
+    }
+
+    write_text_file(routes_file, routes_buf.to_str() ?? "")?
+
+    let manifest_text: str = r#"[project]
+name = "marrow-cold-sync-fixture"
+description = "Deterministic offline cold-sync benchmark fixture for Marrow CI performance gate"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "registry"
+mirrors = []
+
+[packages]
+cold-tool-01 = "1.0.0"
+cold-tool-02 = "1.0.0"
+cold-tool-03 = "1.0.0"
+cold-tool-04 = "1.0.0"
+cold-tool-05 = "1.0.0"
+cold-tool-06 = "1.0.0"
+cold-tool-07 = "1.0.0"
+cold-tool-08 = "1.0.0"
+
+[ecosystems.pnpm]
+enabled = false
+expose_bins = false
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+MARROW_COLD_SYNC_BENCH = "cold-fixture-v1"
+
+[scripts]
+"cold:probe" = { cmd = "cold-tool-01", shell = "sh", description = "Execute cold-synced tool through script wrapper" }
+"#
+    write_text_file(std.path.join(project_dir, "marrow.toml"), manifest_text)?
+
+    ColdSyncFixture {
+        root: canonical_root,
+        project_dir,
+        assets_dir,
+        fake_bin_dir,
+        routes_file,
+        runs_dir,
+        host_target,
+        tools: move tools,
+        delay_ms,
+    }
+}
+
+pub fn cold_sync_child_env(fixture: ColdSyncFixture, sample: ColdSamplePaths) -> Vec<str> {
+    let env: Vec<str> = Vec.new<str>()
+    env.push("PATH=${fixture.fake_bin_dir}")
+    env.push("HOME=${sample.home_parent}")
+    env.push("MARROW_HOME=${sample.home_dir}")
+    env.push("SHELL=/bin/sh")
+    env.push("LC_ALL=C")
+    env.push("HTTPS_PROXY=http://proxy.marrow.invalid:1")
+    env.push("HTTP_PROXY=http://proxy.marrow.invalid:1")
+    env.push("ALL_PROXY=http://proxy.marrow.invalid:1")
+    env.push("https_proxy=http://proxy.marrow.invalid:1")
+    env.push("http_proxy=http://proxy.marrow.invalid:1")
+    env.push("all_proxy=http://proxy.marrow.invalid:1")
+    env.push("$FAKE_CURL_MODE_ENV=1")
+    env.push("$FAKE_CURL_ROUTES_ENV=${fixture.routes_file}")
+    env.push("$FAKE_CURL_DELAY_MS_ENV=${fixture.delay_ms}")
+    env.push("$FAKE_CURL_DEST_PREFIX_ENV=${sample.home_dir}")
+    env.push("$FAKE_CURL_TRACE_DIR_ENV=${sample.trace_dir}")
+    env
+}
+
+pub fn cold_lock_offline_env(fixture: ColdSyncFixture, lock_home: str) -> Vec<str> {
+    let env: Vec<str> = Vec.new<str>()
+    // PATH has only fake-bin without FAKE_CURL_ROUTES_ENV so any accidental curl fails closed.
+    env.push("PATH=${fixture.fake_bin_dir}")
+    env.push("HOME=${fixture.root}")
+    env.push("MARROW_HOME=$lock_home")
+    env.push("SHELL=/bin/sh")
+    env.push("LC_ALL=C")
+    env.push("$FAKE_CURL_MODE_ENV=1")
+    env
+}
+
+priv fn allocate_fresh_cold_sample(fixture: ColdSyncFixture, tag: str) -> ColdSamplePaths needs { std.sys.Fs } fails { PerfError } {
+    let sample_root: str = std.path.join(fixture.runs_dir, tag)
+    remove_path_quiet(sample_root)
+    let home_dir: str = std.path.join(sample_root, "marrow-home")
+    let trace_dir: str = std.path.join(sample_root, "trace")
+    ensure_dir(home_dir)?
+    ensure_dir(trace_dir)?
+
+    let sample: ColdSamplePaths = ColdSamplePaths {
+        home_dir,
+        trace_dir,
+        home_parent: sample_root,
+    }
+    assert_fresh_cold_store(sample)?
+    sample
+}
+
+pub fn assert_fresh_cold_store(sample: ColdSamplePaths) needs { std.sys.Fs } fails { PerfError } {
+    let home_entries: Vec<std.sys.DirEntry> = list_dir_checked(sample.home_dir)?
+    if !home_entries.is_empty() {
+        fail PerfError.VerificationFailed { detail: "cold-sync sample store '${sample.home_dir}' is not empty before timing (${home_entries.len()} entries)" }
+    }
+    let trace_entries: Vec<std.sys.DirEntry> = list_dir_checked(sample.trace_dir)?
+    if !trace_entries.is_empty() {
+        fail PerfError.VerificationFailed { detail: "cold-sync trace dir '${sample.trace_dir}' is not empty before timing" }
+    }
+}
+
+pub fn prepare_and_verify_cold_side(
+    fixture: ColdSyncFixture,
+    label: str,
+    bin_path: str,
+    side_tag: str,
+    timeout_ns: u64,
+) -> ColdVerifiedSide needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let sample: ColdSamplePaths = allocate_fresh_cold_sample(fixture, "verify-$side_tag")?
+    defer remove_path_quiet(sample.home_parent)
+
+    let sync_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec1("sync"),
+        cwd: fixture.project_dir.clone(),
+        env: cold_sync_child_env(fixture, sample),
+        timeout_ns,
+    })?
+
+    let want_sync: str = "synced 8 package(s) (downloaded: 8, cached: 0, source: 0)"
+    let want_bins: str = "(8 bins, 1 scripts)"
+    if !sync_out.stdout.contains(want_sync) || !sync_out.stdout.contains(want_bins) {
+        fail PerfError.VerificationFailed { detail: "[$label] unexpected cold sync output: ${sync_out.stdout.trim()}" }
+    }
+
+    let clean_env: Vec<str> = clean_child_env(sample.home_dir, sample.home_parent)
+    let status_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec2("status", "--json"),
+        cwd: fixture.project_dir.clone(),
+        env: clean_env.clone(),
+        timeout_ns,
+    })?
+    let status_doc: std.json.Value = try {
+        std.json.Value.parse(status_out.stdout)?
+    } catch {
+        e => fail PerfError.VerificationFailed { detail: "[$label] cold `status --json` invalid JSON (expected ${e.expected} at byte ${e.at})" },
+    }
+    let found_ok: bool = json_field_bool(status_doc, "found") ?? false
+    let ready_ok: bool = json_field_bool(status_doc, "env_ready") ?? false
+    let lock_ok: bool = json_field_bool(status_doc, "has_lockfile") ?? false
+    let pkg_count: u64 = json_field_u64(status_doc, "package_count") ?? 0u64
+    let script_count: u64 = json_field_u64(status_doc, "script_count") ?? 0u64
+    let env_key: str = json_field_str(status_doc, "env_key") ?? ""
+    if !found_ok || !ready_ok || !lock_ok || pkg_count != COLD_SYNC_TOOL_COUNT || script_count != COLD_SYNC_SCRIPT_COUNT || env_key.len() < 8u64 {
+        fail PerfError.VerificationFailed { detail: "[$label] cold `status --json` verification failed: ${status_out.stdout.trim()}" }
+    }
+
+    verify_cold_sync_store_state(fixture, sample, env_key, label)?
+
+    // Execute first and last cold-synced tools plus the script wrapper to prove end-to-end usability.
+    let exec_first_args: Vec<str> = vec3("exec", "--", "cold-tool-01")
+    let first_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: move exec_first_args,
+        cwd: fixture.project_dir.clone(),
+        env: clean_env.clone(),
+        timeout_ns,
+    })?
+    let want_first: str = "cold-tool-01-ok env=cold-fixture-v1 active=$env_key\n"
+    if first_out.stdout != want_first {
+        fail PerfError.VerificationFailed { detail: "[$label] cold tool exec mismatch for cold-tool-01: got '${first_out.stdout.trim()}', want '${want_first.trim()}'" }
+    }
+
+    let exec_last_args: Vec<str> = vec3("exec", "--", "cold-tool-08")
+    let last_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: move exec_last_args,
+        cwd: fixture.project_dir.clone(),
+        env: clean_env.clone(),
+        timeout_ns,
+    })?
+    let want_last: str = "cold-tool-08-ok env=cold-fixture-v1 active=$env_key\n"
+    if last_out.stdout != want_last {
+        fail PerfError.VerificationFailed { detail: "[$label] cold tool exec mismatch for cold-tool-08: got '${last_out.stdout.trim()}', want '${want_last.trim()}'" }
+    }
+
+    let probe_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec2("run", "cold:probe"),
+        cwd: fixture.project_dir.clone(),
+        env: move clean_env,
+        timeout_ns,
+    })?
+    if probe_out.stdout != want_first {
+        fail PerfError.VerificationFailed { detail: "[$label] cold script probe mismatch: got '${probe_out.stdout.trim()}', want '${want_first.trim()}'" }
+    }
+
+    ColdVerifiedSide {
+        label: label.clone(),
+        bin_path: bin_path.clone(),
+        env_key,
+    }
+}
+
+pub fn verify_cold_sync_store_state(
+    fixture: ColdSyncFixture,
+    sample: ColdSamplePaths,
+    env_key: str,
+    label: str,
+) needs { std.sys.Fs } fails { PerfError } {
+    // 1. Verify fake curl served all 8 tools (and nothing extra).
+    let trace_entries: Vec<std.sys.DirEntry> = list_dir_checked(sample.trace_dir)?
+    if trace_entries.len() != fixture.tools.len() {
+        fail PerfError.VerificationFailed { detail: "[$label] expected ${fixture.tools.len()} fake-curl fetch markers, found ${trace_entries.len()}" }
+    }
+    for i in 0u64..fixture.tools.len() {
+        let tool: ColdToolSpec = fixture.tools[i].clone()
+        let marker_path: str = std.path.join(sample.trace_dir, "${tool.name}.fetched")
+        let marker_text: str = read_text_checked(marker_path)?
+        let want_marker: str = "${tool.url}\n${tool.sha256}\n"
+        if marker_text != want_marker {
+            fail PerfError.VerificationFailed { detail: "[$label] fake-curl trace mismatch for '${tool.name}'" }
+        }
+    }
+
+    // 2. Verify content-addressed blobs/sha256 count and exact payload bytes.
+    let blobs_dir: str = std.path.join(std.path.join(sample.home_dir, "blobs"), "sha256")
+    let blob_entries: Vec<std.sys.DirEntry> = list_dir_checked(blobs_dir)?
+    if blob_entries.len() != fixture.tools.len() {
+        fail PerfError.VerificationFailed { detail: "[$label] expected ${fixture.tools.len()} blobs in '$blobs_dir', found ${blob_entries.len()}" }
+    }
+    for i in 0u64..fixture.tools.len() {
+        let tool: ColdToolSpec = fixture.tools[i].clone()
+        let bpath: str = std.path.join(blobs_dir, tool.sha256)
+        let bst: std.sys.Stat = lstat_checked(bpath)?
+        if bst.kind != std.sys.FileKind.File {
+            fail PerfError.VerificationFailed { detail: "[$label] blob '$bpath' is not a regular file" }
+        }
+        let blob_text: str = read_text_checked(bpath)?
+        if blob_text != tool.payload {
+            fail PerfError.VerificationFailed { detail: "[$label] blob content mismatch for '${tool.name}'" }
+        }
+    }
+
+    // 3. Verify store/ extracted package directory count.
+    let store_dir: str = std.path.join(sample.home_dir, "store")
+    let store_entries: Vec<std.sys.DirEntry> = list_dir_checked(store_dir)?
+    if store_entries.len() != fixture.tools.len() {
+        fail PerfError.VerificationFailed { detail: "[$label] expected ${fixture.tools.len()} store package dirs in '$store_dir', found ${store_entries.len()}" }
+    }
+    for i in 0u64..store_entries.len() {
+        if store_entries[i].kind != std.sys.FileKind.Dir {
+            fail PerfError.VerificationFailed { detail: "[$label] non-directory entry '${store_entries[i].name}' in '$store_dir'" }
+        }
+    }
+
+    // 4. Verify materialized env ready marker and exact content.
+    let env_dir: str = std.path.join(std.path.join(sample.home_dir, "envs"), env_key)
+    let ready_path: str = std.path.join(env_dir, "ready")
+    let ready_st: std.sys.Stat = lstat_checked(ready_path)?
+    if ready_st.kind != std.sys.FileKind.File {
+        fail PerfError.VerificationFailed { detail: "[$label] ready marker '$ready_path' is not a regular file" }
+    }
+    let ready_text: str = read_text_checked(ready_path)?
+    let want_ready: str = "env_key=$env_key\nproject_root=${fixture.project_dir}\n"
+    if ready_text != want_ready {
+        fail PerfError.VerificationFailed { detail: "[$label] ready marker content mismatch at '$ready_path'" }
+    }
+
+    // 5. Verify all 8 materialized tool symlinks, their store targets, exact content, and script wrapper.
+    let env_bin_dir: str = std.path.join(env_dir, "bin")
+    let bin_entries: Vec<std.sys.DirEntry> = list_dir_checked(env_bin_dir)?
+    let want_bin_count: u64 = fixture.tools.len() + COLD_SYNC_SCRIPT_COUNT
+    if bin_entries.len() != want_bin_count {
+        fail PerfError.VerificationFailed { detail: "[$label] expected $want_bin_count entries in '$env_bin_dir', found ${bin_entries.len()}" }
+    }
+    let store_prefix: str = "$store_dir/"
+    for i in 0u64..fixture.tools.len() {
+        let tool: ColdToolSpec = fixture.tools[i].clone()
+        let link_path: str = std.path.join(env_bin_dir, tool.name)
+        let lst: std.sys.Stat = lstat_checked(link_path)?
+        if lst.kind != std.sys.FileKind.Symlink {
+            fail PerfError.VerificationFailed { detail: "[$label] cold-synced tool '$link_path' is not a direct OS symlink" }
+        }
+        let target_path: str = try {
+            std.sys.Fs.read_link(link_path)?
+        } catch {
+            e => fail PerfError.Io { path: link_path.clone(), detail: e.kind.message() },
+        }
+        if !target_path.starts_with(store_prefix) {
+            fail PerfError.VerificationFailed { detail: "[$label] cold-synced tool symlink '$link_path' points outside sample store: '$target_path'" }
+        }
+        let target_text: str = read_text_checked(target_path)?
+        if target_text != tool.payload {
+            fail PerfError.VerificationFailed { detail: "[$label] materialized tool content mismatch for '${tool.name}'" }
+        }
+    }
+
+    let script_path: str = std.path.join(env_bin_dir, "cold:probe")
+    let script_st: std.sys.Stat = lstat_checked(script_path)?
+    if script_st.kind != std.sys.FileKind.File {
+        fail PerfError.VerificationFailed { detail: "[$label] cold script wrapper '$script_path' is not a regular file" }
+    }
+    let script_text: str = read_text_checked(script_path)?
+    if !script_text.contains("cold-tool-01") {
+        fail PerfError.VerificationFailed { detail: "[$label] cold script wrapper '$script_path' missing expected command" }
+    }
+}
+
+pub fn run_cold_sync_scenario(
+    fixture: ColdSyncFixture,
+    base_side: ColdVerifiedSide,
+    head_side: ColdVerifiedSide,
+    cfg: BenchConfig,
+    timeout_ns: u64,
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    // Interleaved warmup pairs (fresh store + post-timing verification every run)
+    for w in 0u64..cfg.warmup {
+        if (w % 2u64) == 0u64 {
+            let _ = time_and_verify_cold_sync_once(fixture, base_side, "w$w-base", timeout_ns)?
+            let _ = time_and_verify_cold_sync_once(fixture, head_side, "w$w-head", timeout_ns)?
+        } else {
+            let _ = time_and_verify_cold_sync_once(fixture, head_side, "w$w-head", timeout_ns)?
+            let _ = time_and_verify_cold_sync_once(fixture, base_side, "w$w-base", timeout_ns)?
+        }
+    }
+
+    // Interleaved alternating measured pairs
+    let base_samples: Vec<u64> = Vec.with_capacity<u64>(cfg.iterations)
+    let head_samples: Vec<u64> = Vec.with_capacity<u64>(cfg.iterations)
+    for i in 0u64..cfg.iterations {
+        if (i % 2u64) == 0u64 {
+            base_samples.push(time_and_verify_cold_sync_once(fixture, base_side, "m$i-base", timeout_ns)?)
+            head_samples.push(time_and_verify_cold_sync_once(fixture, head_side, "m$i-head", timeout_ns)?)
+        } else {
+            head_samples.push(time_and_verify_cold_sync_once(fixture, head_side, "m$i-head", timeout_ns)?)
+            base_samples.push(time_and_verify_cold_sync_once(fixture, base_side, "m$i-base", timeout_ns)?)
+        }
+    }
+
+    let base_stats: SampleStats = compute_stats(base_samples.view_of())?
+    let head_stats: SampleStats = compute_stats(head_samples.view_of())?
+    let eval: LatencyEval = evaluate_latency(base_stats, head_stats, cfg.thresholds)
+
+    ScenarioResult {
+        name: COLD_SYNC_SCENARIO_NAME,
+        description: "actual `marrow sync` CLI process from empty store across 8 pinned tools via local fake curl",
+        base: move base_stats,
+        head: move head_stats,
+        delta_us: eval.delta_us,
+        delta_pct_x100: eval.delta_pct_x100,
+        min_delta_us: eval.min_delta_us,
+        min_delta_pct_x100: eval.min_delta_pct_x100,
+        status: eval.status,
+    }
+}
+
+priv fn time_and_verify_cold_sync_once(
+    fixture: ColdSyncFixture,
+    side: ColdVerifiedSide,
+    sample_tag: str,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let sample: ColdSamplePaths = allocate_fresh_cold_sample(fixture, sample_tag)?
+    defer remove_path_quiet(sample.home_parent)
+
+    let cmd: std.sys.Command = std.sys.Command {
+        program: side.bin_path.clone(),
+        args: vec1("sync"),
+        cwd: fixture.project_dir.clone(),
+        env: .Some(cold_sync_child_env(fixture, sample)),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns,
+    }
+
+    // Time ONLY the real CLI `marrow sync` process.
+    let t0: u64 = std.perf.now_ns()
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail PerfError.CommandFailed { detail: "[${side.label}] cold sync '${side.bin_path}' failed to run: ${e.kind.message()}" },
+    }
+    let t1: u64 = std.perf.now_ns()
+
+    // Validate exit status, reported counts, blobs, store, symlinks, and tool content outside timing.
+    match out.status {
+        .Code { code } if code == 0u8 => {},
+        .Code { code } => fail PerfError.CommandFailed { detail: "[${side.label}] cold sync '${side.bin_path}' exited $code: ${out.stderr.trim()}" },
+        .Signal { number } => fail PerfError.CommandFailed { detail: "[${side.label}] cold sync '${side.bin_path}' killed by signal $number" },
+        .Unknown => fail PerfError.CommandFailed { detail: "[${side.label}] cold sync '${side.bin_path}' ended with unknown status" },
+    }
+
+    if !out.stdout.contains("synced 8 package(s) (downloaded: 8, cached: 0, source: 0)")
+        || !out.stdout.contains("env ready: ${side.env_key} (8 bins, 1 scripts)")
+    {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] cold_sync output mismatch: got '${out.stdout.trim()}'" }
+    }
+
+    verify_cold_sync_store_state(fixture, sample, side.env_key, side.label)?
+
+    let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    elapsed_ns / 1000u64
+}
+
+priv fn list_dir_checked(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { PerfError } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn lstat_checked(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { PerfError } {
+    try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn read_text_checked(path: str) -> str needs { std.sys.Fs } fails { PerfError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: err_path, kind } => fail PerfError.Io { path: err_path, detail: kind.message() },
+        std.Malformed { at } => fail PerfError.InvalidData { detail: "file '$path' is not valid UTF-8 at byte $at" },
+    }
+}
+
+priv fn write_bytes_direct(path: str, data: [u8]) needs { std.sys.Fs } fails { PerfError } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    // 0o644 == 420
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 420u32)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
+    }
+    if close_res is .Err(e) {
+        fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
+    }
+}
+
+priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st {
+        .Some(s) if s.kind == std.sys.FileKind.Dir => {
+            let _ = try {
+                std.sys.Fs.remove_tree(path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .Some(_) => {
+            let _ = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => {},
+    }
+}

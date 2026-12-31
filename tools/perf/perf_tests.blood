@@ -316,3 +316,468 @@ test "dispatch_fails_closed_and_writes_invalid_report_on_missing_binary" {
     }
 }
 
+test "create_cold_sync_fixture_isolates_registry_routes_and_controlled_path" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cold-fix-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dummy_curl: str = tmp.join("dummy-curl")?
+        write_exec_text(dummy_curl, "#!/bin/sh\nexit 0\n")?
+
+        let fix: ColdSyncFixture = create_cold_sync_fixture(tmp.join("cold")?, dummy_curl, COLD_SYNC_DELAY_MS)?
+        assert fix.tools.len() == 8u64
+        assert fix.delay_ms == COLD_SYNC_DELAY_MS
+        assert std.sys.Fs.exists(std.path.join(fix.project_dir, "marrow.toml"))?
+        assert std.sys.Fs.exists(fix.routes_file)?
+
+        // All 8 tools must have unique SHA-256 digests, .invalid HTTPS URLs, and matching recipes/assets.
+        for i in 0u64..fix.tools.len() {
+            let t: ColdToolSpec = fix.tools[i].clone()
+            assert t.url.starts_with("https://cold-sync.marrow.invalid/v1.0.0/")
+            assert std.sys.Fs.exists(t.asset_path)?
+            let asset_bytes: Vec<u8> = std.sys.Fs.read(t.asset_path)?
+            let actual_sha: str = std.enc.hex_32(std.crypto.sha256(asset_bytes.view_of()))
+            assert actual_sha == t.sha256
+            let recipe_text: str = std.sys.Fs.read_text(std.path.join(std.path.join(fix.project_dir, "registry"), "${t.name}.toml"))?
+            assert recipe_text.contains("https://cold-sync.marrow.invalid/v1.0.0/${t.name}-")
+            assert recipe_text.contains(t.sha256)
+            for j in (i + 1u64)..fix.tools.len() {
+                assert t.sha256 != fix.tools[j].sha256
+            }
+        }
+
+        // Controlled PATH dir contains ONLY fake curl and host chmod symlinks.
+        let bin_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(fix.fake_bin_dir)?
+        assert bin_entries.len() == 2u64
+        let curl_st: std.sys.Stat = std.sys.Fs.lstat(std.path.join(fix.fake_bin_dir, "curl"))?
+        let chmod_st: std.sys.Stat = std.sys.Fs.lstat(std.path.join(fix.fake_bin_dir, "chmod"))?
+        assert curl_st.kind == std.sys.FileKind.Symlink
+        assert chmod_st.kind == std.sys.FileKind.Symlink
+
+        // Child-only env sets PATH strictly to fake-bin, sets fail-closed proxies, and omits GITHUB_TOKEN.
+        let sample: ColdSamplePaths = ColdSamplePaths {
+            home_dir: std.path.join(fix.runs_dir, "s/marrow-home"),
+            trace_dir: std.path.join(fix.runs_dir, "s/trace"),
+            home_parent: std.path.join(fix.runs_dir, "s"),
+        }
+        let child_env: Vec<str> = cold_sync_child_env(fix, sample)
+        let has_exact_path: bool = false
+        let has_invalid_proxy: bool = false
+        let has_github_token: bool = false
+        for i in 0u64..child_env.len() {
+            let entry: str = child_env[i].clone()
+            if entry == "PATH=${fix.fake_bin_dir}" {
+                has_exact_path = true
+            }
+            if entry == "HTTPS_PROXY=http://proxy.marrow.invalid:1" {
+                has_invalid_proxy = true
+            }
+            if entry.starts_with("GITHUB_TOKEN=") {
+                has_github_token = true
+            }
+        }
+        assert has_exact_path
+        assert has_invalid_proxy
+        assert !has_github_token
+
+        let lock_env: Vec<str> = cold_lock_offline_env(fix, std.path.join(fix.runs_dir, "lock-home"))
+        let lock_has_routes: bool = false
+        for i in 0u64..lock_env.len() {
+            if lock_env[i].starts_with("$FAKE_CURL_ROUTES_ENV=") {
+                lock_has_routes = true
+            }
+        }
+        assert !lock_has_routes
+    }
+}
+
+test "fake_curl_serves_allowlisted_assets_waits_via_event_timer_and_fails_closed" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-fake-curl-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dummy_curl: str = tmp.join("dummy-curl")?
+        write_exec_text(dummy_curl, "#!/bin/sh\nexit 0\n")?
+
+        let fix: ColdSyncFixture = create_cold_sync_fixture(tmp.join("cold")?, dummy_curl, 10u64)?
+        let sample_home: str = tmp.join("sample-home")?
+        let blobs_dir: str = std.path.join(std.path.join(sample_home, "blobs"), "sha256")
+        let trace_dir: str = tmp.join("trace")?
+        let outside_dir: str = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(blobs_dir)?
+        std.sys.Fs.make_dir_all(trace_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        let tool0: ColdToolSpec = fix.tools[0].clone()
+        let dest_ok: str = std.path.join(blobs_dir, ".tmp-cold-tool-01-42")
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(FAKE_CURL_MODE_ENV, "1")
+            std.sys.Env.Test.set(FAKE_CURL_ROUTES_ENV, fix.routes_file)
+            std.sys.Env.Test.set(FAKE_CURL_DELAY_MS_ENV, "10")
+            std.sys.Env.Test.set(FAKE_CURL_DEST_PREFIX_ENV, sample_home)
+            std.sys.Env.Test.set(FAKE_CURL_TRACE_DIR_ENV, trace_dir)
+            assert is_fake_curl_mode()
+
+            // 1. Valid allowlisted request succeeds, respects event/timer delay, writes exact bytes + trace.
+            let ok_args: Vec<str> = Vec.new<str>()
+            ok_args.push("-q")
+            ok_args.push("-fsSL")
+            ok_args.push("--globoff")
+            ok_args.push("--proto")
+            ok_args.push("=https")
+            ok_args.push("--proto-redir")
+            ok_args.push("=https")
+            ok_args.push("--retry")
+            ok_args.push("2")
+            ok_args.push("--connect-timeout")
+            ok_args.push("15")
+            ok_args.push("-o")
+            ok_args.push(dest_ok.clone())
+            ok_args.push("--url")
+            ok_args.push(tool0.url.clone())
+
+            let t0: u64 = std.perf.now_ns()
+            run_fake_curl(ok_args.view_of())?
+            let t1: u64 = std.perf.now_ns()
+            let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+            assert elapsed_ns >= 8000000u64
+            assert std.sys.Fs.read_text(dest_ok)? == tool0.payload
+            let marker: str = std.sys.Fs.read_text(std.path.join(trace_dir, "${tool0.name}.fetched"))?
+            assert marker == "${tool0.url}\n${tool0.sha256}\n"
+
+            // 2. Unallowlisted real-looking internet URL fails closed without writing destination.
+            let dest_bad_url: str = std.path.join(blobs_dir, ".tmp-evil")
+            let bad_url_args: Vec<str> = Vec.new<str>()
+            bad_url_args.push("-q")
+            bad_url_args.push("-fsSL")
+            bad_url_args.push("--proto")
+            bad_url_args.push("=https")
+            bad_url_args.push("-o")
+            bad_url_args.push(dest_bad_url.clone())
+            bad_url_args.push("--url")
+            bad_url_args.push("https://github.com/evil/repo/releases/download/v1.0.0/bin")
+            let res_bad_url: Result<(), PerfError> = try run_fake_curl(bad_url_args.view_of())
+            assert res_bad_url.is_err()
+            assert !std.sys.Fs.exists(dest_bad_url)?
+
+            // 3. Non-HTTPS protocol flag fails closed.
+            let bad_proto_args: Vec<str> = Vec.new<str>()
+            bad_proto_args.push("--proto")
+            bad_proto_args.push("=http,https")
+            bad_proto_args.push("-o")
+            bad_proto_args.push(dest_bad_url.clone())
+            bad_proto_args.push("--url")
+            bad_proto_args.push(tool0.url.clone())
+            let res_bad_proto: Result<(), PerfError> = try run_fake_curl(bad_proto_args.view_of())
+            assert res_bad_proto.is_err()
+
+            // 4. Auth header flag fails closed.
+            let auth_args: Vec<str> = Vec.new<str>()
+            auth_args.push("-H")
+            auth_args.push("@-")
+            auth_args.push("-o")
+            auth_args.push(dest_bad_url.clone())
+            auth_args.push("--url")
+            auth_args.push(tool0.url.clone())
+            let res_auth: Result<(), PerfError> = try run_fake_curl(auth_args.view_of())
+            assert res_auth.is_err()
+
+            // 5. Destination escaping DEST_PREFIX fails closed.
+            let escape_dest: str = std.path.join(outside_dir, "escape.bin")
+            let esc_args: Vec<str> = Vec.new<str>()
+            esc_args.push("-o")
+            esc_args.push(escape_dest.clone())
+            esc_args.push("--url")
+            esc_args.push(tool0.url.clone())
+            let res_esc: Result<(), PerfError> = try run_fake_curl(esc_args.view_of())
+            assert res_esc.is_err()
+            assert !std.sys.Fs.exists(escape_dest)?
+
+            // 6. GITHUB_TOKEN present in child env fails closed.
+            std.sys.Env.Test.set("GITHUB_TOKEN", "ghp_should_be_rejected")
+            let res_tok: Result<(), PerfError> = try run_fake_curl(ok_args.view_of())
+            assert res_tok.is_err()
+        }
+    }
+}
+
+test "verify_cold_sync_store_state_validates_freshness_counts_symlinks_and_content" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cold-verify-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dummy_curl: str = tmp.join("dummy-curl")?
+        write_exec_text(dummy_curl, "#!/bin/sh\nexit 0\n")?
+
+        let fix: ColdSyncFixture = create_cold_sync_fixture(tmp.join("cold")?, dummy_curl, 0u64)?
+        let sample_root: str = std.path.join(fix.runs_dir, "check-store")
+        let home_dir: str = std.path.join(sample_root, "marrow-home")
+        let trace_dir: str = std.path.join(sample_root, "trace")
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(trace_dir)?
+
+        let sample: ColdSamplePaths = ColdSamplePaths {
+            home_dir: home_dir.clone(),
+            trace_dir: trace_dir.clone(),
+            home_parent: sample_root,
+        }
+        assert_fresh_cold_store(sample)?
+
+        // Non-empty store before timing must fail closed.
+        let blobs_dir: str = std.path.join(std.path.join(home_dir, "blobs"), "sha256")
+        std.sys.Fs.make_dir_all(blobs_dir)?
+        let dirty_res: Result<(), PerfError> = try assert_fresh_cold_store(sample)
+        assert dirty_res.is_err()
+
+        // Populate a complete valid cold-sync store state.
+        let env_key: str = "deadbeefcafebabe"
+        let store_dir: str = std.path.join(home_dir, "store")
+        let env_dir: str = std.path.join(std.path.join(home_dir, "envs"), env_key)
+        let env_bin: str = std.path.join(env_dir, "bin")
+        std.sys.Fs.make_dir_all(store_dir)?
+        std.sys.Fs.make_dir_all(env_bin)?
+
+        for i in 0u64..fix.tools.len() {
+            let t: ColdToolSpec = fix.tools[i].clone()
+            std.sys.write_text(std.path.join(trace_dir, "${t.name}.fetched"), "${t.url}\n${t.sha256}\n")?
+            std.sys.write_text(std.path.join(blobs_dir, t.sha256), t.payload)?
+            let pkg_dir: str = std.path.join(store_dir, "${t.name}-1.0.0-${fix.host_target}-${t.sha256}")
+            std.sys.Fs.make_dir_all(pkg_dir)?
+            let target_bin: str = std.path.join(pkg_dir, t.name)
+            write_exec_text(target_bin, t.payload)?
+            std.sys.Fs.symlink(target_bin, std.path.join(env_bin, t.name))?
+        }
+        write_exec_text(std.path.join(env_bin, "cold:probe"), "#!/bin/sh\nexec sh -c 'cold-tool-01'\n")?
+        std.sys.write_text(std.path.join(env_dir, "ready"), "env_key=$env_key\nproject_root=${fix.project_dir}\n")?
+
+        verify_cold_sync_store_state(fix, sample, env_key, "test")?
+
+        // 1. Tampering a blob's content must fail closed.
+        let t0: ColdToolSpec = fix.tools[0].clone()
+        std.sys.write_text(std.path.join(blobs_dir, t0.sha256), "corrupted-blob\n")?
+        let r_blob: Result<(), PerfError> = try verify_cold_sync_store_state(fix, sample, env_key, "test")
+        assert r_blob.is_err()
+        std.sys.write_text(std.path.join(blobs_dir, t0.sha256), t0.payload)?
+
+        // 2. Replacing a tool symlink with a regular file must fail closed.
+        let link0: str = std.path.join(env_bin, t0.name)
+        let saved_target: str = std.sys.Fs.read_link(link0)?
+        std.sys.Fs.remove(link0)?
+        write_exec_text(link0, t0.payload)?
+        let r_sym: Result<(), PerfError> = try verify_cold_sync_store_state(fix, sample, env_key, "test")
+        assert r_sym.is_err()
+        std.sys.Fs.remove(link0)?
+        std.sys.Fs.symlink(saved_target, link0)?
+
+        // 3. Removing ready marker must fail closed.
+        std.sys.Fs.remove(std.path.join(env_dir, "ready"))?
+        let r_ready: Result<(), PerfError> = try verify_cold_sync_store_state(fix, sample, env_key, "test")
+        assert r_ready.is_err()
+        std.sys.write_text(std.path.join(env_dir, "ready"), "env_key=$env_key\nproject_root=${fix.project_dir}\n")?
+
+        // 4. Missing fake-curl trace marker must fail closed.
+        std.sys.Fs.remove(std.path.join(trace_dir, "${t0.name}.fetched"))?
+        let r_trace: Result<(), PerfError> = try verify_cold_sync_store_state(fix, sample, env_key, "test")
+        assert r_trace.is_err()
+    }
+}
+
+test "cold_sync_scenario_detects_artificial_slowdown_and_renders_7_scenario_reports" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cold-regress-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Minimal test-only fake curl script (blood test self_path is the test runner, not marrow-perf).
+        let test_fake_curl: str = tmp.join("test-fake-curl")?
+        write_exec_text(test_fake_curl, r#"#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin"
+dest=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--output) dest="$2"; shift 2 ;;
+    --url) url="$2"; shift 2 ;;
+    --proto|--proto-redir|--retry|--connect-timeout) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+tab="$(printf '\t')"
+matched=0
+while IFS="$tab" read -r name rurl asset sha; do
+  if [ "$rurl" = "$url" ]; then
+    cp "$asset" "$dest"
+    printf '%s\n%s\n' "$rurl" "$sha" > "$MARROW_PERF_FAKE_CURL_TRACE_DIR/$name.fetched"
+    matched=1
+    break
+  fi
+done < "$MARROW_PERF_FAKE_CURL_ROUTES"
+[ "$matched" -eq 1 ]
+"#)?
+
+        let fix: ColdSyncFixture = create_cold_sync_fixture(tmp.join("cold")?, test_fake_curl, 0u64)?
+        let env_key: str = "1122334455667788"
+
+        let common_sync_prefix: str = """
+#!/bin/sh
+set -eu
+ENV_KEY="$env_key"
+HOST_TARGET="${fix.host_target}"
+PROJECT_DIR="${fix.project_dir}"
+"""
+        let common_sync_body: str = r#"PATH="$PATH:/usr/bin:/bin"
+mkdir -p "$MARROW_HOME/blobs/sha256" "$MARROW_HOME/store" "$MARROW_HOME/envs/$ENV_KEY/bin"
+tab="$(printf '\t')"
+while IFS="$tab" read -r name url _asset sha; do
+  tmpf="$MARROW_HOME/blobs/sha256/.tmp-$name"
+  curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$tmpf" --url "$url"
+  mv "$tmpf" "$MARROW_HOME/blobs/sha256/$sha"
+  pdir="$MARROW_HOME/store/$name-1.0.0-$HOST_TARGET-$sha"
+  mkdir -p "$pdir"
+  cp "$MARROW_HOME/blobs/sha256/$sha" "$pdir/$name"
+  chmod +x "$pdir/$name"
+  ln -s "$pdir/$name" "$MARROW_HOME/envs/$ENV_KEY/bin/$name"
+done < "$MARROW_PERF_FAKE_CURL_ROUTES"
+printf '#!/bin/sh\nexec sh -c cold-tool-01\n' > "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+chmod +x "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME/envs/$ENV_KEY/ready"
+"#
+        let common_sync_tail: str = r#"printf 'synced 8 package(s) (downloaded: 8, cached: 0, source: 0)\nenv ready: %s (8 bins, 1 scripts) -> %s/envs/%s\n' "$ENV_KEY" "$MARROW_HOME" "$ENV_KEY"
+"#
+
+        let fast_bin: str = tmp.join("marrow-fast")?
+        write_exec_text(
+            fast_bin,
+            "$common_sync_prefix\n$common_sync_body$common_sync_tail",
+        )?
+
+        // Slow candidate performs bounded extra local process work (no sleep, no network) to simulate a regression.
+        let slow_extra: str = r#"i=0
+while [ "$i" -lt 40 ]; do
+  chmod +x "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+  i=$((i + 1))
+done
+"#
+        let slow_bin: str = tmp.join("marrow-slow")?
+        write_exec_text(
+            slow_bin,
+            "$common_sync_prefix\n$common_sync_body$slow_extra$common_sync_tail",
+        )?
+
+        let fast_side: ColdVerifiedSide = ColdVerifiedSide {
+            label: "base:fast",
+            bin_path: fast_bin.clone(),
+            env_key: env_key.clone(),
+        }
+        let fast_head_side: ColdVerifiedSide = ColdVerifiedSide {
+            label: "head:fast",
+            bin_path: fast_bin.clone(),
+            env_key: env_key.clone(),
+        }
+        let slow_side: ColdVerifiedSide = ColdVerifiedSide {
+            label: "head:slow",
+            bin_path: slow_bin.clone(),
+            env_key: env_key.clone(),
+        }
+
+        let cfg: BenchConfig = BenchConfig {
+            base_bin: fast_bin.clone(),
+            head_bin: slow_bin.clone(),
+            base_label: "base:fast",
+            head_label: "head:slow",
+            blood_version: "blood 0.0.28",
+            iterations: 5u64,
+            warmup: 1u64,
+            fail_on_regression: true,
+        }
+        let timeout_ns: u64 = 30000000000u64
+
+        // 1. Equal base vs head passes neutral with 5 verified fresh samples.
+        let sc_neutral: ScenarioResult = run_cold_sync_scenario(fix, fast_side, fast_head_side, cfg, timeout_ns)?
+        assert sc_neutral.name == COLD_SYNC_SCENARIO_NAME
+        assert sc_neutral.base.count == 5u64
+        assert sc_neutral.head.count == 5u64
+        assert sc_neutral.base.min_us > 0u64
+        assert sc_neutral.head.min_us > 0u64
+        assert sc_neutral.status != GateStatus.Regression
+
+        // 2. Artificial slowdown in head is reliably detected as a regression under unchanged thresholds.
+        let sc_reg: ScenarioResult = run_cold_sync_scenario(fix, fast_side, slow_side, cfg, timeout_ns)?
+        assert sc_reg.name == COLD_SYNC_SCENARIO_NAME
+        assert sc_reg.status == GateStatus.Regression
+        assert sc_reg.delta_us > 1500i64
+        assert sc_reg.min_delta_us > 1500i64
+
+        // 3. Verify 7-scenario JSON and Markdown report formatting matches CI verification contract.
+        let all_names: [str; 6] = [
+            "warm_env_zsh",
+            "warm_env_json",
+            "cached_tool_exec",
+            "cached_script_run",
+            "shell_activate_and_exec",
+            "warm_sync_noop",
+        ]
+        let ok_scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
+        for i in 0u64..6u64 {
+            let st_b: SampleStats = compute_stats([2000u64, 2100u64, 2200u64])?
+            let st_h: SampleStats = compute_stats([2000u64, 2100u64, 2200u64])?
+            ok_scenarios.push(ScenarioResult {
+                name: all_names[i].clone(),
+                description: "warm scenario",
+                base: move st_b,
+                head: move st_h,
+                delta_us: 0i64,
+                delta_pct_x100: 0i64,
+                min_delta_us: 0i64,
+                min_delta_pct_x100: 0i64,
+                status: GateStatus.Ok,
+            })
+        }
+        ok_scenarios.push(sc_reg.clone())
+
+        let sizes: Vec<SizeMetricResult> = Vec.new<SizeMetricResult>()
+        sizes.push(SizeMetricResult {
+            name: "binary_bytes",
+            base_bytes: 1000000u64,
+            head_bytes: 1000000u64,
+            delta_bytes: 0i64,
+            delta_pct_x100: 0i64,
+            status: GateStatus.Ok,
+        })
+        sizes.push(SizeMetricResult {
+            name: "binary_gzip_bytes",
+            base_bytes: 500000u64,
+            head_bytes: 500000u64,
+            delta_bytes: 0i64,
+            delta_pct_x100: 0i64,
+            status: GateStatus.Ok,
+        })
+
+        let rep: ComparisonReport = aggregate_report(
+            cfg,
+            fix.host_target,
+            true,
+            move ok_scenarios,
+            move sizes,
+            Vec.new<str>(),
+        )
+        assert rep.status == "regression"
+        assert rep.scenarios.len() == 7u64
+        assert rep.latency_regressions == 1u64
+        assert rep.total_regressions == 1u64
+
+        let json_text: str = render_report_json(rep)
+        let parsed_doc: std.json.Value = std.json.Value.parse(json_text)?
+        assert parsed_doc.get_view("summary").is_some()
+        assert json_text.contains("\"scenario_count\":7")
+        assert json_text.contains("\"name\":\"cold_sync\"")
+        assert json_text.contains("\"status\":\"regression\"")
+
+        let md_text: str = render_report_markdown(rep)
+        assert md_text.contains("`cold_sync`")
+        assert md_text.contains("REGRESSION")
+    }
+}
+
