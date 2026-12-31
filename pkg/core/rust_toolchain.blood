@@ -44,6 +44,13 @@ pub fn parse_rust_toolchain(input: str) -> RustToolchainRequest fails { CoreErro
 
         if cur < content_end && input.byte(cur) != '#' {
             let raw: str = input[pos..content_end].clone()
+            let directive: str = directive_before_comment(raw)
+            if directive.contains("\"\"\"") || directive.contains("'''") {
+                fail CoreError.Toml {
+                    line,
+                    message: "multiline strings are not supported in rust-toolchain.toml",
+                }
+            }
             if input.byte(cur) == '[' {
                 if cur + 1u64 < content_end && input.byte(cur + 1u64) == '[' {
                     fail CoreError.Toml {
@@ -77,12 +84,6 @@ pub fn parse_rust_toolchain(input: str) -> RustToolchainRequest fails { CoreErro
                     fail CoreError.Toml {
                         line,
                         message: "unexpected directive before [toolchain] section in rust-toolchain.toml",
-                    }
-                }
-                if raw.contains("\"\"\"") || raw.contains("'''") {
-                    fail CoreError.Toml {
-                        line,
-                        message: "multiline strings are not supported in rust-toolchain.toml",
                     }
                 }
                 let doc: TomlDoc = parse_toml_line(raw, line)?
@@ -165,6 +166,16 @@ pub fn parse_rust_toolchain(input: str) -> RustToolchainRequest fails { CoreErro
     }
 
     RustToolchainRequest { channel: ch, profile: prof }
+}
+
+priv fn directive_before_comment(raw: str) -> str {
+    let n: u64 = raw.len()
+    for i in 0u64..n {
+        if raw.byte(i) == '#' {
+            return raw[0u64..i].clone()
+        }
+    }
+    raw.clone()
 }
 
 priv fn parse_toml_line(raw: str, line: u64) -> TomlDoc fails { CoreError } {

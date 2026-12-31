@@ -21,6 +21,13 @@ test "rust_toolchain_valid_quoted_keys_with_trailing_comments" {
     assert req.profile == "default"
 }
 
+test "rust_toolchain_valid_comments_with_triple_delimiters" {
+    let toml: str = "[toolchain] # avoid ''' here\nchannel = \"nightly-2023-10-22\" # avoid \"\"\" strings\nprofile = 'default' # avoid ''' strings\n"
+    let req: RustToolchainRequest = parse_rust_toolchain(toml)?
+    assert req.channel == "nightly-2023-10-22"
+    assert req.profile == "default"
+}
+
 test "rust_toolchain_valid_without_trailing_newline" {
     let toml: str = "[toolchain]\nchannel = \"nightly-2000-02-29\"\nprofile = \"default\""
     let req: RustToolchainRequest = parse_rust_toolchain(toml)?
@@ -158,4 +165,8 @@ test "rust_toolchain_rejects_non_string_multiline_and_malformed" {
     assert r12.is_err()
     let r13: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\r")
     assert r13.is_err()
+    let r14: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[\"\"\"toolchain\"\"\"]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r14.is_err()
+    let r15: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("['''toolchain''']\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r15.is_err()
 }
