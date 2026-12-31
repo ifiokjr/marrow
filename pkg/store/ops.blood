@@ -146,12 +146,40 @@ pub fn parse_checksum_file(text: str, asset_name: str) -> Option<str> {
     .None
 }
 
+@derive(Copy, Eq, Show)
+priv struct LockOptions {
+    offline: bool,
+    cli_from_source: bool,
+    reuse_matching_pins: bool,
+}
+
 pub fn lock_project(
     project_root: str,
     offline: bool,
     target: marrow.core.Target,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
-    let (_, manifest, _, _) = load_project_files(project_root)?
+    let (_, manifest, _, existing_lock) = load_project_files(project_root)?
+    let (lock, _) = write_project_lock(
+        project_root,
+        manifest,
+        existing_lock,
+        target,
+        LockOptions {
+            offline,
+            cli_from_source: false,
+            reuse_matching_pins: false,
+        },
+    )?
+    lock
+}
+
+priv fn write_project_lock(
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    existing_lock: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target,
+    opts: LockOptions,
+) -> (marrow.core.Lockfile, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let store_root: str = resolve_store_root()
     let exe_path: str = CommandRunner.self_path()
     let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
@@ -160,28 +188,42 @@ pub fn lock_project(
     let locked_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
     for i in 0u64..manifest.packages.len() {
         let spec: marrow.core.PackageSpec = manifest.packages[i].clone()
+        let wants_source: bool = opts.cli_from_source || spec.from_source
+
+        if opts.reuse_matching_pins && !wants_source {
+            if existing_lock is .Some(prev_lock) {
+                if find_unique_lock_package(prev_lock, spec.name) is .Some(prev_pkg) {
+                    if marrow.core.lock_package_matches_spec(prev_pkg, spec, target, opts.cli_from_source) {
+                        locked_pkgs.push(move prev_pkg)
+                        continue
+                    }
+                }
+            }
+        }
+
         let recipe: marrow.registry.Recipe = try {
             marrow.registry.load_recipe(reg_dirs.view_of(), spec.name)?
         } catch {
             e => fail StoreError.Registry { detail: e.message() },
         }
 
+        let req_ver: str = spec.version.trim()
         let resolved: marrow.registry.ResolvedArtifact = try {
             marrow.registry.resolve_artifact(
                 recipe,
                 target,
-                spec.version,
+                req_ver,
                 manifest.registries.mirrors.view_of(),
-                spec.from_source,
+                wants_source,
             )?
         } catch {
             e => fail StoreError.Registry { detail: e.message() },
         }
 
-        let effective_version: str = if spec.version == "latest" || spec.version.is_empty() {
+        let effective_version: str = if req_ver == "latest" || req_ver.is_empty() {
             recipe.version.clone()
         } else {
-            spec.version.clone()
+            req_ver
         }
 
         match resolved.kind {
@@ -207,10 +249,18 @@ pub fn lock_project(
                 } else {
                     ""
                 }
+                let existing_pin_sha: Option<str> = find_matching_prebuilt_sha(
+                    existing_lock,
+                    recipe,
+                    effective_version,
+                    target,
+                    primary_url,
+                )
                 let digest: str = resolve_package_sha256(
                     recipe.name,
                     resolved,
-                    offline,
+                    existing_pin_sha,
+                    opts.offline,
                     store_root,
                     github_token,
                 )?
@@ -243,17 +293,64 @@ pub fn lock_project(
     } catch {
         e => fail io_err(e),
     }
-    lock
+    (move lock, serialized)
+}
+
+priv fn find_unique_lock_package(lock: marrow.core.Lockfile, name: str) -> Option<marrow.core.LockPackage> {
+    let found: Option<marrow.core.LockPackage> = .None
+    for i in 0u64..lock.packages.len() {
+        if lock.packages[i].name == name {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(lock.packages[i].clone())
+        }
+    }
+    found
+}
+
+priv fn find_matching_prebuilt_sha(
+    existing_lock: Option<marrow.core.Lockfile>,
+    recipe: marrow.registry.Recipe,
+    effective_version: str,
+    target: marrow.core.Target,
+    primary_url: str,
+) -> Option<str> {
+    let .Some(prev_lock) = existing_lock else {
+        return .None
+    }
+    let .Some(prev) = find_unique_lock_package(prev_lock, recipe.name) else {
+        return .None
+    }
+    if prev.version != effective_version || prev.target != target.as_str() {
+        return .None
+    }
+    if prev.source_kind == "source-build" || prev.source_kind != recipe.source_kind {
+        return .None
+    }
+    if prev.url != primary_url {
+        return .None
+    }
+    if !marrow.core.is_valid_sha256_hex(prev.sha256) {
+        return .None
+    }
+    .Some(std.text.ascii_lower_str(prev.sha256))
 }
 
 priv fn resolve_package_sha256(
     pkg_name: str,
     resolved: marrow.registry.ResolvedArtifact,
+    existing_pin_sha: Option<str>,
     offline: bool,
     store_root: str,
     github_token: Option<str>,
 ) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     if resolved.pinned_sha256 is .Some(pinned) {
+        if marrow.core.is_valid_sha256_hex(pinned) {
+            return std.text.ascii_lower_str(pinned)
+        }
+    }
+    if existing_pin_sha is .Some(pinned) {
         if marrow.core.is_valid_sha256_hex(pinned) {
             return std.text.ascii_lower_str(pinned)
         }
@@ -403,14 +500,23 @@ pub fn sync_project(
     let github_token: Option<str> = std.sys.Env.var("GITHUB_TOKEN")
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
-    let lock: marrow.core.Lockfile = match maybe_lock {
-        .Some(l) if l.target == target.as_str() => l,
-        _ => lock_project(project_root, false, target)?,
-    }
-    let final_lock_text: str = if lock_text.is_empty() {
-        marrow.core.serialize_lockfile(lock)
-    } else {
-        lock_text
+    let (lock, final_lock_text) = match maybe_lock {
+        .Some(existing) if marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source) => {
+            (move existing, lock_text)
+        },
+        other_lock => {
+            write_project_lock(
+                project_root,
+                manifest,
+                other_lock,
+                target,
+                LockOptions {
+                    offline: false,
+                    cli_from_source: from_source,
+                    reuse_matching_pins: true,
+                },
+            )?
+        },
     }
 
     let exe_path: str = CommandRunner.self_path()
@@ -433,12 +539,16 @@ pub fn sync_project(
             continue
         }
 
-        if pkg.source_kind == "source-build" || from_source {
-            if pkg.source_kind == "source-build" {
-                run_source_build(pkg, pdir)?
-                source_built += 1u64
-                continue
+        if pkg.source_kind == "source-build" {
+            if !source_build_requested_for(manifest, pkg.name, from_source) {
+                fail StoreError.Core {
+                    detail: "refusing to run source-build command for '${pkg.name}' without explicit from_source opt-in",
+                }
             }
+            verify_source_build_cmd(reg_dirs.view_of(), manifest, target, pkg)?
+            run_source_build(pkg, pdir)?
+            source_built += 1u64
+            continue
         }
 
         let urls: Vec<str> = Vec.new<str>()
@@ -507,6 +617,52 @@ pub fn sync_project(
         source_built,
         linked_bins: mat.linked_bins.len(),
         script_wrappers: mat.script_bins.len(),
+    }
+}
+
+priv fn source_build_requested_for(
+    manifest: marrow.core.Manifest,
+    pkg_name: str,
+    cli_from_source: bool,
+) -> bool {
+    for i in 0u64..manifest.packages.len() {
+        if manifest.packages[i].name == pkg_name {
+            return cli_from_source || manifest.packages[i].from_source
+        }
+    }
+    false
+}
+
+priv fn verify_source_build_cmd(
+    reg_dirs: [str],
+    manifest: marrow.core.Manifest,
+    target: marrow.core.Target,
+    pkg: marrow.core.LockPackage,
+) needs { std.sys.Fs } fails { StoreError } {
+    let recipe: marrow.registry.Recipe = try {
+        marrow.registry.load_recipe(reg_dirs, pkg.name)?
+    } catch {
+        e => fail StoreError.Core {
+            detail: "refusing to run source-build command for '${pkg.name}': unable to confirm against recipe (${e.message()})",
+        },
+    }
+    let resolved: marrow.registry.ResolvedArtifact = try {
+        marrow.registry.resolve_artifact(
+            recipe,
+            target,
+            pkg.version,
+            manifest.registries.mirrors.view_of(),
+            true,
+        )?
+    } catch {
+        e => fail StoreError.Core {
+            detail: "refusing to run source-build command for '${pkg.name}': unable to confirm against recipe (${e.message()})",
+        },
+    }
+    if resolved.kind != .SourceBuild || pkg.url != resolved.source_build_cmd {
+        fail StoreError.Core {
+            detail: "refusing to run source-build command for '${pkg.name}': lockfile command does not match recipe",
+        }
     }
 }
 

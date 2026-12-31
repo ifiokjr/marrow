@@ -1,0 +1,689 @@
+namespace marrow.store
+
+// Mock runner that handles both curl downloads and deterministic source-build `sh -c` commands
+layer SourceAndDownloadRunner(payload: str, allowed_cmd: str, built_bin_name: str): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
+        if program == "curl" {
+            for i in 0u64..args.len() {
+                if args[i] == "-o" && i + 1u64 < args.len() {
+                    let dest: str = args[i + 1u64]
+                    try {
+                        std.sys.write_text(dest, payload)?
+                    } catch {
+                        e => fail io_err(e),
+                    }
+                    return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+                }
+            }
+        }
+        if program == "sh" && args.len() == 2u64 && args[0] == "-c" {
+            let cmd: str = args[1]
+            if cmd != allowed_cmd {
+                fail StoreError.CommandFailed {
+                    program: "sh",
+                    code: 99u8,
+                    stderr: "unexpected source command: $cmd",
+                }
+            }
+            write_executable_file(std.path.join(cwd, built_bin_name), "#!/bin/sh\necho built-from-source\n")?
+            return RunnerOutput { exit_code: 0u8, stdout: "built\n", stderr: "" }
+        }
+        if program == "chmod" {
+            return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected command: $program" }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "unexpected command with stdin: $program",
+        }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        77u32
+    }
+}
+
+test "sync_relocks_on_add_change_remove_and_uses_disk_lock_for_env_key" {
+    let bin_v2: str = "#!/bin/sh\necho fake-jq-1.8.2\n"
+    let sha_v2: str = marrow.core.sha256_str(bin_v2)
+    let bin_v1: str = "#!/bin/sh\necho fake-jq-1.7.1\n"
+    let sha_v1: str = marrow.core.sha256_str(bin_v1)
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-drift-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), """
+name = "jq"
+version = "1.8.2"
+tag = "jq-1.8.2"
+description = "JSON processor"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+linux-x86_64 = "jq-linux-amd64"
+
+[sha256]
+darwin-arm64 = "$sha_v2"
+linux-x86_64 = "$sha_v2"
+""")?
+
+        let manifest_empty: str = """
+[project]
+name = "drift-demo"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+
+[packages]
+"""
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_empty)?
+
+        provide { std.sys.Env.Test, FakeDownloadRunner(bin_v2) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            // 1. Initial sync with empty [packages] writes empty lockfile
+            let rep0: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep0.total_packages == 0u64
+            assert rep0.linked_bins == 0u64
+            let st0: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st0.env_ready
+            assert st0.env_key == rep0.env_key
+
+            // 2. Add jq = "1.8.2" -> must detect stale empty lock, re-lock, download, and match status env_key
+            let manifest_v2: str = "$manifest_empty\njq = \"1.8.2\"\n"
+            std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_v2)?
+            let rep1: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep1.total_packages == 1u64
+            assert rep1.downloaded == 1u64
+            assert rep1.linked_bins == 1u64
+            assert rep1.env_key != rep0.env_key
+
+            let lock_text1: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock1: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock_text1)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock1.packages.len() == 1u64
+            assert lock1.packages[0].name == "jq"
+            assert lock1.packages[0].version == "1.8.2"
+
+            let st1: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st1.env_ready
+            assert st1.env_key == rep1.env_key
+            let w_jq: Option<str> = which_tool(root, marrow.core.Target.DarwinArm64, "jq")?
+            assert w_jq == .Some(std.path.join(env_bin_dir(cache_dir, rep1.env_key), "jq"))
+        }
+
+        // 3. Change version to 1.7.1 -> must detect version drift and re-lock
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), """
+name = "jq"
+version = "1.7.1"
+tag = "jq-1.7.1"
+description = "JSON processor"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+linux-x86_64 = "jq-linux-amd64"
+
+[sha256]
+darwin-arm64 = "$sha_v1"
+linux-x86_64 = "$sha_v1"
+""")?
+        let manifest_v1: str = "$manifest_empty\njq = \"1.7.1\"\n"
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_v1)?
+
+        provide { std.sys.Env.Test, FakeDownloadRunner(bin_v1) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep2: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep2.total_packages == 1u64
+            assert rep2.downloaded == 1u64
+            let lock_text2: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock2: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock_text2)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock2.packages.len() == 1u64
+            assert lock2.packages[0].version == "1.7.1"
+            let st2: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st2.env_ready
+            assert st2.env_key == rep2.env_key
+        }
+
+        // 4. Target change -> must re-lock for linux-x86_64 and compute env_key from new lock bytes
+        provide { std.sys.Env.Test, FakeDownloadRunner(bin_v1) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep_linux: SyncReport = sync_project(root, false, marrow.core.Target.LinuxX86_64)?
+            assert rep_linux.total_packages == 1u64
+            let lock_text_l: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock_l: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock_text_l)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock_l.target == "linux-x86_64"
+            assert lock_l.packages[0].target == "linux-x86_64"
+            let st_l: ProjectStatus = project_status(root, marrow.core.Target.LinuxX86_64)?
+            assert st_l.env_ready
+            assert st_l.env_key == rep_linux.env_key
+        }
+
+        // 5. Remove jq completely -> must re-lock offline to 0 packages and match status env_key
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_empty)?
+        provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep_rm: SyncReport = sync_project(root, false, marrow.core.Target.LinuxX86_64)?
+            assert rep_rm.total_packages == 0u64
+            assert rep_rm.linked_bins == 0u64
+            let lock_text_rm: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock_rm: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock_text_rm)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock_rm.packages.is_empty()
+            let st_rm: ProjectStatus = project_status(root, marrow.core.Target.LinuxX86_64)?
+            assert st_rm.env_ready
+            assert st_rm.env_key == rep_rm.env_key
+        }
+    }
+}
+
+test "sync_enforces_explicit_source_opt_in_and_blocks_unrequested_source_commands" {
+    let prebuilt_bin: str = "#!/bin/sh\necho prebuilt-jq\n"
+    let prebuilt_sha: str = marrow.core.sha256_str(prebuilt_bin)
+    let allowed_cmd: str = "build-jq-from-source-1.8.2"
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-src-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), """
+name = "jq"
+version = "1.8.2"
+tag = "jq-1.8.2"
+description = "JSON processor"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+
+[sha256]
+darwin-arm64 = "$prebuilt_sha"
+
+[source_build]
+kind = "shell"
+cmd = "build-jq-from-source-{version}"
+""")?
+
+        let manifest_prebuilt: str = """
+[project]
+name = "src-optin"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "1.8.2"
+"""
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_prebuilt)?
+
+        // 1. Unrequested source-build lock entry for jq MUST NOT run; sync must re-lock as prebuilt
+        let evil_cmd: str = "evil-unrequested-command"
+        let evil_sha: str = marrow.core.sha256_str("source-build:jq:1.8.2:$evil_cmd")
+        let evil_skey: str = marrow.core.store_key("jq", "1.8.2", "darwin-arm64", evil_sha)
+        std.sys.write_text(std.path.join(root, "marrow.lock"), """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "$evil_cmd"
+sha256 = "$evil_sha"
+source_kind = "source-build"
+attestation = "none"
+bins = ["jq"]
+strip_components = 0
+store_key = "$evil_skey"
+""")?
+
+        provide { std.sys.Env.Test, SourceAndDownloadRunner(prebuilt_bin, allowed_cmd, "jq") } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep_pre: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep_pre.total_packages == 1u64
+            assert rep_pre.downloaded == 1u64
+            assert rep_pre.source_built == 0u64
+            let lock_pre_text: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock_pre: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock_pre_text)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock_pre.packages[0].source_kind == "github-release"
+            let st_pre: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st_pre.env_ready
+            assert st_pre.env_key == rep_pre.env_key
+
+            // 2. Explicit CLI --from-source opt-in MUST re-lock and execute recipe's source_build.cmd
+            let rep_sb1: SyncReport = sync_project(root, true, marrow.core.Target.DarwinArm64)?
+            assert rep_sb1.total_packages == 1u64
+            assert rep_sb1.source_built == 1u64
+            assert rep_sb1.downloaded == 0u64
+            assert rep_sb1.linked_bins == 1u64
+            let lock_sb_text: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock_sb: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock_sb_text)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock_sb.packages[0].source_kind == "source-build"
+            assert lock_sb.packages[0].url == allowed_cmd
+            let st_sb: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st_sb.env_ready
+            assert st_sb.env_key == rep_sb1.env_key
+
+            // 3. Second --from-source sync reuses lock & hits store cache
+            let rep_sb2: SyncReport = sync_project(root, true, marrow.core.Target.DarwinArm64)?
+            assert rep_sb2.source_built == 0u64
+            assert rep_sb2.cache_hits == 1u64
+            assert rep_sb2.env_key == rep_sb1.env_key
+
+            // 4. Subsequent plain sync (without --from-source) MUST re-lock back to prebuilt
+            let rep_back: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep_back.source_built == 0u64
+            assert rep_back.cache_hits == 1u64
+            assert rep_back.env_key == rep_pre.env_key
+
+            // 4b. Manifest-level from_source = true opt-in re-locks to source-build; toggling back re-locks to prebuilt
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "src-optin"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = { version = "1.8.2", from_source = true }
+""")?
+            let rep_manifest_sb: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep_manifest_sb.total_packages == 1u64
+            assert rep_manifest_sb.cache_hits == 1u64
+            let lock_msb_text: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock_msb: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock_msb_text)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock_msb.packages[0].source_kind == "source-build"
+            let st_msb: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st_msb.env_ready
+            assert st_msb.env_key == rep_manifest_sb.env_key
+
+            std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_prebuilt)?
+            let rep_manifest_pre: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep_manifest_pre.source_built == 0u64
+            assert rep_manifest_pre.env_key == rep_pre.env_key
+
+            // 5. Unrequested extra source-build lock entry MUST NOT run even with --from-source
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "src-optin"
+
+[registries]
+default = "packages"
+
+[packages]
+""")?
+            let extra_sha: str = marrow.core.sha256_str("source-build:evil:1.0.0:$evil_cmd")
+            let extra_skey: str = marrow.core.store_key("evil", "1.0.0", "darwin-arm64", extra_sha)
+            std.sys.write_text(std.path.join(root, "marrow.lock"), """
+version = 1
+target = "darwin-arm64"
+
+[package.evil]
+name = "evil"
+version = "1.0.0"
+target = "darwin-arm64"
+url = "$evil_cmd"
+sha256 = "$extra_sha"
+source_kind = "source-build"
+attestation = "none"
+bins = ["evil"]
+strip_components = 0
+store_key = "$extra_skey"
+""")?
+            let rep_clean: SyncReport = sync_project(root, true, marrow.core.Target.DarwinArm64)?
+            assert rep_clean.total_packages == 0u64
+            assert rep_clean.source_built == 0u64
+            let lock_clean_text: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock_clean: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock_clean_text)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock_clean.packages.is_empty()
+        }
+    }
+}
+
+test "sync_rejects_tampered_source_build_cmd_even_with_from_source_opt_in" {
+    let allowed_cmd: str = "build-jq-from-source-1.8.2"
+    let evil_cmd: str = "evil-tampered-command"
+    let evil_sha: str = marrow.core.sha256_str("source-build:jq:1.8.2:$evil_cmd")
+    let evil_skey: str = marrow.core.store_key("jq", "1.8.2", "darwin-arm64", evil_sha)
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-sb-tamper-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), """
+name = "jq"
+version = "1.8.2"
+tag = "jq-1.8.2"
+description = "JSON processor"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+
+[source_build]
+kind = "shell"
+cmd = "build-jq-from-source-{version}"
+""")?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "sb-tamper"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = { version = "1.8.2", from_source = true }
+""")?
+
+        std.sys.write_text(std.path.join(root, "marrow.lock"), """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "$evil_cmd"
+sha256 = "$evil_sha"
+source_kind = "source-build"
+attestation = "none"
+bins = ["jq"]
+strip_components = 0
+store_key = "$evil_skey"
+""")?
+
+        provide { std.sys.Env.Test, SourceAndDownloadRunner("", allowed_cmd, "jq") } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let r_manifest: Result<SyncReport, StoreError> = try sync_project(root, false, marrow.core.Target.DarwinArm64)
+            assert r_manifest.is_err()
+            if r_manifest is .Err(e) {
+                assert e.message().contains("does not match recipe")
+            }
+
+            let r_cli: Result<SyncReport, StoreError> = try sync_project(root, true, marrow.core.Target.DarwinArm64)
+            assert r_cli.is_err()
+            if r_cli is .Err(e) {
+                assert e.message().contains("does not match recipe")
+            }
+        }
+    }
+}
+
+test "sync_and_lock_preserve_offline_reuse_and_latest_pins" {
+    let jq_old_bin: str = "#!/bin/sh\necho jq-1.7.1\n"
+    let jq_old_sha: str = marrow.core.sha256_str(jq_old_bin)
+    let jq_new_sha: str = marrow.core.sha256_str("#!/bin/sh\necho jq-1.8.2\n")
+    let rg_bin: str = "#!/bin/sh\necho rg-16.0.0\n"
+    let rg_sha: str = marrow.core.sha256_str(rg_bin)
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-offline-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), """
+name = "jq"
+version = "1.8.2"
+tag = "jq-1.8.2"
+description = "JSON processor"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+
+[sha256]
+darwin-arm64 = "$jq_new_sha"
+""")?
+
+        std.sys.write_text(std.path.join(reg_dir, "ripgrep.toml"), """
+name = "ripgrep"
+version = "16.0.0"
+tag = "16.0.0"
+description = "ripgrep"
+repo = "BurntSushi/ripgrep"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["rg"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "rg-macos-arm64"
+
+[sha256]
+darwin-arm64 = "$rg_sha"
+""")?
+
+        // Pre-populate store for jq 1.7.1 and rg 16.0.0 so sync runs with zero network
+        let jq_old_skey: str = marrow.core.store_key("jq", "1.7.1", "darwin-arm64", jq_old_sha)
+        let jq_old_bins: Vec<str> = Vec.new<str>()
+        jq_old_bins.push("jq")
+        let jq_old_pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "jq",
+            version: "1.7.1",
+            target: "darwin-arm64",
+            url: "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-macos-arm64",
+            sha256: jq_old_sha.clone(),
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: move jq_old_bins,
+            strip_components: 0u64,
+            store_key: jq_old_skey,
+        }
+        let jq_store_dir: str = pkg_store_dir(cache_dir, jq_old_pkg)
+        std.sys.Fs.make_dir_all(jq_store_dir)?
+        write_executable_file(std.path.join(jq_store_dir, "jq"), jq_old_bin)?
+
+        let rg_skey: str = marrow.core.store_key("ripgrep", "16.0.0", "darwin-arm64", rg_sha)
+        let rg_bins: Vec<str> = Vec.new<str>()
+        rg_bins.push("rg")
+        let rg_pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "ripgrep",
+            version: "16.0.0",
+            target: "darwin-arm64",
+            url: "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/rg-macos-arm64",
+            sha256: rg_sha.clone(),
+            source_kind: "github-release",
+            attestation: "github-provenance",
+            bins: move rg_bins,
+            strip_components: 0u64,
+            store_key: rg_skey,
+        }
+        let rg_store_dir: str = pkg_store_dir(cache_dir, rg_pkg)
+        std.sys.Fs.make_dir_all(rg_store_dir)?
+        write_executable_file(std.path.join(rg_store_dir, "rg"), rg_bin)?
+
+        // Write existing lockfile pinning jq = 1.7.1
+        let init_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        init_pkgs.push(jq_old_pkg.clone())
+        let init_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move init_pkgs,
+        }
+        let init_lock_text: str = marrow.core.serialize_lockfile(init_lock)
+        std.sys.write_text(std.path.join(root, "marrow.lock"), init_lock_text)?
+
+        // Manifest asks for jq = "latest": sync MUST reuse the existing 1.7.1 pin offline
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-latest"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "latest"
+""")?
+
+        provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep1: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep1.total_packages == 1u64
+            assert rep1.cache_hits == 1u64
+            assert rep1.downloaded == 0u64
+            assert std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))? == init_lock_text
+            let st1: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st1.env_ready
+            assert st1.env_key == rep1.env_key
+
+            // Adding ripgrep = "16.0.0" triggers re-lock while preserving jq's existing 1.7.1 pin offline
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-latest"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "latest"
+ripgrep = "16.0.0"
+""")?
+            let rep2: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep2.total_packages == 2u64
+            assert rep2.cache_hits == 2u64
+            assert rep2.downloaded == 0u64
+            let lock2_text: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let lock2: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(lock2_text)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert lock2.find_package("jq") is .Some(jq2) && jq2.version == "1.7.1"
+            assert lock2.find_package("ripgrep") is .Some(rg2) && rg2.version == "16.0.0"
+            let st2: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st2.env_ready
+            assert st2.env_key == rep2.env_key
+
+            // Explicit offline lock with pinned jq = "1.7.1" (older than recipe 1.8.2) reuses matching pin sha256
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-latest"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "1.7.1"
+ripgrep = "16.0.0"
+""")?
+            let locked_pin: marrow.core.Lockfile = lock_project(root, true, marrow.core.Target.DarwinArm64)?
+            assert locked_pin.find_package("jq") is .Some(jq_p) && jq_p.version == "1.7.1" && jq_p.sha256 == jq_old_sha
+
+            // Explicit offline lock with jq = "latest" upgrades to recipe's 1.8.2
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-latest"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "latest"
+ripgrep = "16.0.0"
+""")?
+            let locked_latest: marrow.core.Lockfile = lock_project(root, true, marrow.core.Target.DarwinArm64)?
+            assert locked_latest.find_package("jq") is .Some(jq_l) && jq_l.version == "1.8.2" && jq_l.sha256 == jq_new_sha
+        }
+    }
+}
