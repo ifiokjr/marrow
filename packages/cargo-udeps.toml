@@ -1,0 +1,25 @@
+name = "cargo-udeps"
+version = "0.1.61"
+tag = "v0.1.61"
+description = "Find unused dependencies in Cargo.toml"
+homepage = "https://github.com/est31/cargo-udeps"
+license = "MIT OR Apache-2.0"
+repo = "est31/cargo-udeps"
+source_kind = "github-release"
+attestation = "none"
+checksum_asset = ""
+bins = ["cargo-udeps"]
+strip_components = 2
+mirrors = []
+
+[assets]
+darwin-arm64 = "cargo-udeps-{tag}-aarch64-apple-darwin.tar.gz"
+darwin-x86_64 = "cargo-udeps-{tag}-x86_64-apple-darwin.tar.gz"
+linux-x86_64 = "cargo-udeps-{tag}-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "cargo-udeps-{tag}-aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "0ca49f226c268ff3f7d65e82dd471900b962e4dcb3e75793558e5f4287be2011"
+darwin-x86_64 = "0840c47e3ac640db8cf1ac9136c7a133eff68f07753a8a450363b95124d0ee34"
+linux-x86_64 = "27031ca3902390a1d793901d17ec073ac85297ab3477b13faea984e4c97de479"
+linux-arm64 = "d257553c03b36d2ee7e8028d622c80b1244fc512fabb2de058c1e0ceeb92169b"

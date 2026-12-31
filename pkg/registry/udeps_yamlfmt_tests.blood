@@ -1,0 +1,204 @@
+namespace marrow.registry
+
+test "cargo_udeps_recipe_resolves_verified_targets_and_bins" {
+    provide { std.sys.Host } {
+        let index_text: str = std.sys.Fs.read_text("packages/index.toml")?
+        assert index_text.contains("\"cargo-udeps\" = { version = \"0.1.61\", manifest = \"cargo-udeps.toml\" }")
+
+        let text: str = std.sys.Fs.read_text("packages/cargo-udeps.toml")?
+        let r: Recipe = parse_recipe(text, "cargo-udeps")?
+        assert r.name == "cargo-udeps"
+        assert r.version == "0.1.61"
+        assert r.tag == "v0.1.61"
+        assert r.repo == "est31/cargo-udeps"
+        assert r.license == "MIT OR Apache-2.0"
+        assert r.source_kind == "github-release"
+        assert r.attestation == "none"
+        assert r.checksum_asset == ""
+        assert r.strip_components == 2u64
+        assert r.bins.len() == 1u64
+        assert r.bins[0] == "cargo-udeps"
+
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("packages")?
+        for i in 0u64..entries.len() {
+            let fname: str = entries[i].name
+            if !fname.ends_with(".toml") || fname == "index.toml" || fname == "cargo-udeps.toml" {
+                continue
+            }
+            let other_text: str = std.sys.Fs.read_text(std.path.join("packages", fname))?
+            let other: Recipe = parse_recipe(other_text, fname[0..(fname.len() - 5u64)].clone())?
+            for j in 0u64..other.bins.len() {
+                assert other.bins[j] != "cargo-udeps"
+            }
+        }
+
+        let empty_mirrors: Vec<str> = Vec.new<str>()
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let expected_assets: [str; 4] = [
+            "cargo-udeps-v0.1.61-aarch64-apple-darwin.tar.gz",
+            "cargo-udeps-v0.1.61-x86_64-apple-darwin.tar.gz",
+            "cargo-udeps-v0.1.61-x86_64-unknown-linux-musl.tar.gz",
+            "cargo-udeps-v0.1.61-aarch64-unknown-linux-musl.tar.gz",
+        ]
+        let expected_shas: [str; 4] = [
+            "0ca49f226c268ff3f7d65e82dd471900b962e4dcb3e75793558e5f4287be2011",
+            "0840c47e3ac640db8cf1ac9136c7a133eff68f07753a8a450363b95124d0ee34",
+            "27031ca3902390a1d793901d17ec073ac85297ab3477b13faea984e4c97de479",
+            "d257553c03b36d2ee7e8028d622c80b1244fc512fabb2de058c1e0ceeb92169b",
+        ]
+        for i in 0u64..4u64 {
+            let res: ResolvedArtifact = resolve_artifact(
+                r,
+                targets[i],
+                "0.1.61",
+                empty_mirrors.view_of(),
+                false,
+            )?
+            let expected_url: str = "https://github.com/est31/cargo-udeps/releases/download/v0.1.61/${expected_assets[i]}"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.asset_name == expected_assets[i]
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == expected_url
+            assert res.checksum_url == .None
+            assert res.pinned_sha256 == .Some(expected_shas[i].clone())
+            if res.pinned_sha256 is .Some(hex) {
+                assert marrow.core.is_valid_sha256_hex(hex)
+            }
+        }
+
+        let win_x64: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r,
+            marrow.core.Target.WindowsX86_64,
+            "0.1.61",
+            empty_mirrors.view_of(),
+            false,
+        )
+        assert win_x64.is_err()
+    }
+}
+
+test "yamlfmt_recipe_resolves_verified_targets_and_bins" {
+    provide { std.sys.Host } {
+        let index_text: str = std.sys.Fs.read_text("packages/index.toml")?
+        assert index_text.contains("\"yamlfmt\" = { version = \"0.21.0\", manifest = \"yamlfmt.toml\" }")
+
+        let text: str = std.sys.Fs.read_text("packages/yamlfmt.toml")?
+        let r: Recipe = parse_recipe(text, "yamlfmt")?
+        assert r.name == "yamlfmt"
+        assert r.version == "0.21.0"
+        assert r.tag == "v0.21.0"
+        assert r.repo == "google/yamlfmt"
+        assert r.license == "Apache-2.0"
+        assert r.source_kind == "github-release"
+        assert r.attestation == "checksum"
+        assert r.checksum_asset == "checksums.txt"
+        assert r.strip_components == 0u64
+        assert r.bins.len() == 1u64
+        assert r.bins[0] == "yamlfmt"
+
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("packages")?
+        for i in 0u64..entries.len() {
+            let fname: str = entries[i].name
+            if !fname.ends_with(".toml") || fname == "index.toml" || fname == "yamlfmt.toml" {
+                continue
+            }
+            let other_text: str = std.sys.Fs.read_text(std.path.join("packages", fname))?
+            let other: Recipe = parse_recipe(other_text, fname[0..(fname.len() - 5u64)].clone())?
+            for j in 0u64..other.bins.len() {
+                assert other.bins[j] != "yamlfmt"
+            }
+        }
+
+        let empty_mirrors: Vec<str> = Vec.new<str>()
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let expected_assets: [str; 4] = [
+            "yamlfmt_0.21.0_Darwin_arm64.tar.gz",
+            "yamlfmt_0.21.0_Darwin_x86_64.tar.gz",
+            "yamlfmt_0.21.0_Linux_x86_64.tar.gz",
+            "yamlfmt_0.21.0_Linux_arm64.tar.gz",
+        ]
+        let expected_shas: [str; 4] = [
+            "4b417ecb94339d57e4c122ecc948c1a00fe328b5853266de9806e652a92858fa",
+            "060e943bcb8583c456810eb1ff4721b4f46c4a0c1a4432449d5dc3bbfe29a22b",
+            "1f300d9257b232bb3b541d7fb1b0e6b3c121bcbab381c86cd38cb8722be8a566",
+            "5b2689c963b177271330c5ce8ca7396751107e5a826be46f03d2cb9b6f0c7784",
+        ]
+        let expected_checksum_url: str = "https://github.com/google/yamlfmt/releases/download/v0.21.0/checksums.txt"
+        for i in 0u64..4u64 {
+            let res: ResolvedArtifact = resolve_artifact(
+                r,
+                targets[i],
+                "0.21.0",
+                empty_mirrors.view_of(),
+                false,
+            )?
+            let expected_url: str = "https://github.com/google/yamlfmt/releases/download/v0.21.0/${expected_assets[i]}"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.asset_name == expected_assets[i]
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == expected_url
+            assert res.checksum_url == .Some(expected_checksum_url.clone())
+            assert res.pinned_sha256 == .Some(expected_shas[i].clone())
+            if res.pinned_sha256 is .Some(hex) {
+                assert marrow.core.is_valid_sha256_hex(hex)
+            }
+        }
+
+        let win_x64: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r,
+            marrow.core.Target.WindowsX86_64,
+            "0.21.0",
+            empty_mirrors.view_of(),
+            false,
+        )
+        assert win_x64.is_err()
+    }
+}
+
+test "deno_cargo_udeps_yamlfmt_migrate_from_devenv_with_catalog_pins" {
+    provide { std.sys.Host } {
+        let reg_dirs: [str; 1] = ["packages"]
+        let r_deno: Recipe = load_recipe(reg_dirs, "deno")?
+        let r_udeps: Recipe = load_recipe(reg_dirs, "cargo-udeps")?
+        let r_yamlfmt: Recipe = load_recipe(reg_dirs, "yamlfmt")?
+        let pins: Vec<marrow.core.PackagePin> = Vec.new<marrow.core.PackagePin>()
+        pins.push(marrow.core.PackagePin {
+            name: r_deno.name.clone(),
+            version: r_deno.version.clone(),
+        })
+        pins.push(marrow.core.PackagePin {
+            name: r_udeps.name.clone(),
+            version: r_udeps.version.clone(),
+        })
+        pins.push(marrow.core.PackagePin {
+            name: r_yamlfmt.name.clone(),
+            version: r_yamlfmt.version.clone(),
+        })
+        let nix: str = "{ pkgs, ... }: { packages = [ pkgs.deno pkgs.cargo-udeps pkgs.yamlfmt ]; }\n"
+        let res: marrow.core.MigrationResult = marrow.core.migrate_devenv_with_pins_for_target(
+            nix,
+            pins.view_of(),
+            marrow.core.Target.DarwinArm64,
+        )
+        assert res.unresolved.is_empty()
+        assert res.manifest.contains("cargo-udeps = \"0.1.61\"")
+        assert res.manifest.contains("yamlfmt = \"0.21.0\"")
+        let m: marrow.core.Manifest = marrow.core.parse_manifest(res.manifest)?
+        assert m.packages.len() == 3u64
+        assert m.packages[0].name == "deno"
+        assert m.packages[1].name == "cargo-udeps"
+        assert m.packages[1].version == "0.1.61"
+        assert m.packages[2].name == "yamlfmt"
+        assert m.packages[2].version == "0.21.0"
+    }
+}
