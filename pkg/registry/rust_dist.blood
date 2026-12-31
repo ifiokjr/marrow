@@ -1,0 +1,233 @@
+namespace marrow.registry
+
+pub const RUST_DIST_BASE_URL: str = "https://static.rust-lang.org/dist"
+pub const RUST_DIST_DEFAULT_PROFILE: str = "default"
+pub const RUST_NIGHTLY_2023_10_22_CHANNEL: str = "nightly-2023-10-22"
+pub const RUST_NIGHTLY_2023_10_22_DATE: str = "2023-10-22"
+pub const RUST_NIGHTLY_2023_10_22_MANIFEST_URL: str = "https://static.rust-lang.org/dist/2023-10-22/channel-rust-nightly.toml"
+pub const RUST_NIGHTLY_2023_10_22_MANIFEST_SHA256: str = "dfe873a6e2247f62851b2a29d0380c3c8e67098e88417f08e977485309f89c02"
+
+@derive(Eq, Show)
+pub enum RustDistError {
+    UnsupportedChannel { channel: str },
+    UnsupportedProfile { profile: str },
+    UnsupportedHost { target: str },
+    MissingPin { channel: str, host: str, component: str },
+    InvalidDigest { channel: str, host: str, component: str, digest: str },
+}
+
+pub fn RustDistError.message(e: RustDistError) -> str {
+    match e {
+        .UnsupportedChannel { channel } =>
+            "unsupported Rust toolchain channel '$channel' (reviewed pinned channels: nightly-2023-10-22)",
+        .UnsupportedProfile { profile } =>
+            "unsupported Rust toolchain profile '$profile' (supported: default)",
+        .UnsupportedHost { target } =>
+            "unsupported Rust host target '$target' (supported: darwin-arm64, darwin-x86_64, linux-arm64, linux-x86_64)",
+        .MissingPin { channel, host, component } =>
+            "missing pinned archive for channel '$channel', host '$host', component '$component'",
+        .InvalidDigest { channel, host, component, digest } =>
+            "invalid sha256 digest '$digest' for channel '$channel', host '$host', component '$component'",
+    }
+}
+
+@derive(Eq, Show)
+pub struct RustDistComponent {
+    pub name: str,
+    pub archive_name: str,
+    pub url: str,
+    pub xz_hash: str,
+}
+
+@derive(Eq, Show)
+pub struct ResolvedRustDist {
+    pub channel: str,
+    pub date: str,
+    pub profile: str,
+    pub host_triple: str,
+    pub target: marrow.core.Target,
+    pub manifest_url: str,
+    pub manifest_sha256: str,
+    pub components: Vec<RustDistComponent>,
+}
+
+// --- Reviewed pin data (kept separate from resolution logic) ---
+
+priv struct RustChannelPin {
+    channel: str,
+    date: str,
+    manifest_file: str,
+    manifest_sha256: str,
+    archive_tag: str,
+}
+
+priv struct RustComponentPin {
+    host_triple: str,
+    name: str,
+    archive_stem: str,
+    xz_hash: str,
+}
+
+priv fn rust_default_profile_components() -> [str; 6] {
+    [
+        "rustc",
+        "cargo",
+        "rust-std",
+        "rust-docs",
+        "rustfmt-preview",
+        "clippy-preview",
+    ]
+}
+
+priv fn find_channel_pin(channel: str) -> Option<RustChannelPin> {
+    if channel == RUST_NIGHTLY_2023_10_22_CHANNEL {
+        return .Some(RustChannelPin {
+            channel: RUST_NIGHTLY_2023_10_22_CHANNEL,
+            date: RUST_NIGHTLY_2023_10_22_DATE,
+            manifest_file: "channel-rust-nightly.toml",
+            manifest_sha256: RUST_NIGHTLY_2023_10_22_MANIFEST_SHA256,
+            archive_tag: "nightly",
+        })
+    }
+    .None
+}
+
+// Upstream source: https://static.rust-lang.org/dist/2023-10-22/channel-rust-nightly.toml
+// Reviewed SHA256: dfe873a6e2247f62851b2a29d0380c3c8e67098e88417f08e977485309f89c02
+priv fn nightly_2023_10_22_pins(host_triple: str) -> Option<[RustComponentPin; 6]> {
+    match host_triple {
+        "aarch64-apple-darwin" => .Some([
+            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "rustc", archive_stem: "rustc", xz_hash: "6cc5c74d36d5ab432e737cd8ac58bb70fd9a23017f07bf3c2debdeaf5e3fae22" },
+            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "cargo", archive_stem: "cargo", xz_hash: "c4cbfbce0818515cde58cbfb23bb409bd44d1ce70a6047a0628121e071a9aaef" },
+            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "rust-std", archive_stem: "rust-std", xz_hash: "b66353c16b41fdd0d69b38c6f7bd533c5c9efe511f5f45a8dcd1dd9c0160e135" },
+            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "rust-docs", archive_stem: "rust-docs", xz_hash: "446aa5d9082d1ba8201495c76e19c0c2f5064556ed300035f84404da7028db63" },
+            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "rustfmt-preview", archive_stem: "rustfmt", xz_hash: "4c5aef8169229ea0ee15b237a1500c7d7fcaea85906eca5a7dd6496e667685f8" },
+            RustComponentPin { host_triple: "aarch64-apple-darwin", name: "clippy-preview", archive_stem: "clippy", xz_hash: "410563d57715e7fdf3ceee79a616d6e22838cefd5533790275f72c18c46eda9e" },
+        ]),
+        "x86_64-apple-darwin" => .Some([
+            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "rustc", archive_stem: "rustc", xz_hash: "bf435bb31885a90471e1136d9262fbe8332cf675fb155bb10518a5c462e1ae84" },
+            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "cargo", archive_stem: "cargo", xz_hash: "edb1bb19fcd608bcdc0c908e0fb46ef08f9ba12a539264b685b02a466137cdbc" },
+            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "rust-std", archive_stem: "rust-std", xz_hash: "50e7269203259e85534909653cbb3d80155785db89fbc304bf6645e07b0404d0" },
+            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "rust-docs", archive_stem: "rust-docs", xz_hash: "7686cd42c33626410783d8e739659ba49ccbd0bdc5b51124d526789a86fb5635" },
+            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "rustfmt-preview", archive_stem: "rustfmt", xz_hash: "a5e2bd0dddeb5e01328cf5c6be55422aedcf113ceace217c1d7c5645214a6c47" },
+            RustComponentPin { host_triple: "x86_64-apple-darwin", name: "clippy-preview", archive_stem: "clippy", xz_hash: "f3998506cef6e320032ce38acb466b44a22d2fecff0a5650eea5e2a125d7ce4d" },
+        ]),
+        "aarch64-unknown-linux-gnu" => .Some([
+            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "rustc", archive_stem: "rustc", xz_hash: "57a00538829f78804baa7efa19be50db536d197a8df19d68af46282d13b4e704" },
+            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "cargo", archive_stem: "cargo", xz_hash: "5bb22f78e383bb2652ceb78ed5b71e7178f8393e3643397e0c8fdd563a24a7a1" },
+            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "rust-std", archive_stem: "rust-std", xz_hash: "85ca8da6f7eb231845005c121a536aef822a36fc7578a16cee471b35c71f99bb" },
+            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "rust-docs", archive_stem: "rust-docs", xz_hash: "addf2f13e95f62ae4bb887f086ad7000274993bab12e7b9f4598fd36044e48bf" },
+            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "rustfmt-preview", archive_stem: "rustfmt", xz_hash: "f6fbed8506fcff8cb44e3cfc6a0063aaddc524bb3cb5329825f430543aa3692a" },
+            RustComponentPin { host_triple: "aarch64-unknown-linux-gnu", name: "clippy-preview", archive_stem: "clippy", xz_hash: "258f4a553d6a977638ce5b7a7e677e3cf78e88f57cf1d8cf2bab57d3c861f329" },
+        ]),
+        "x86_64-unknown-linux-gnu" => .Some([
+            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "rustc", archive_stem: "rustc", xz_hash: "617fc87e49c0174712732d2e4c47823c782b618c614189e6660abdf0ea8483a8" },
+            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "cargo", archive_stem: "cargo", xz_hash: "5acf78d024f33ded6abc121ad28981d7b028cd9f7f6d0412557824b2cd864de3" },
+            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "rust-std", archive_stem: "rust-std", xz_hash: "00665984b7233b38f3118d8986b484dc8a4de16c28df3efbfcc3ce54ec2d8454" },
+            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "rust-docs", archive_stem: "rust-docs", xz_hash: "95b010e864683cb5f1adef7f0ae620dd13c63ca2190617edef63f558fdd7e31f" },
+            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "rustfmt-preview", archive_stem: "rustfmt", xz_hash: "bee4e622173b1c11149b295b7ef4b528857a9e3fcbae4ea1b5b69d510dd939c8" },
+            RustComponentPin { host_triple: "x86_64-unknown-linux-gnu", name: "clippy-preview", archive_stem: "clippy", xz_hash: "a5a4f19f102cc095ebcf97e850ab603122abcce9a347308c4cf5c212927323cd" },
+        ]),
+        _ => .None,
+    }
+}
+
+priv fn find_component_pins(channel: str, host_triple: str) -> Option<[RustComponentPin; 6]> {
+    if channel == RUST_NIGHTLY_2023_10_22_CHANNEL {
+        return nightly_2023_10_22_pins(host_triple)
+    }
+    .None
+}
+
+// --- Resolution logic ---
+
+pub fn rust_host_triple(target: marrow.core.Target) -> str fails { RustDistError } {
+    match target {
+        .DarwinArm64 => "aarch64-apple-darwin",
+        .DarwinX86_64 => "x86_64-apple-darwin",
+        .LinuxArm64 => "aarch64-unknown-linux-gnu",
+        .LinuxX86_64 => "x86_64-unknown-linux-gnu",
+        .WindowsX86_64 => fail RustDistError.UnsupportedHost { target: target.as_str() },
+    }
+}
+
+pub fn resolve_rust_dist(
+    channel: str,
+    profile: str,
+    target: marrow.core.Target,
+) -> ResolvedRustDist fails { RustDistError } {
+    let pin: RustChannelPin = match find_channel_pin(channel) {
+        .Some(p) => p,
+        .None => fail RustDistError.UnsupportedChannel { channel: channel.clone() },
+    }
+
+    if profile != RUST_DIST_DEFAULT_PROFILE {
+        fail RustDistError.UnsupportedProfile { profile: profile.clone() }
+    }
+
+    let host_triple: str = rust_host_triple(target)?
+
+    if !marrow.core.is_valid_sha256_hex(pin.manifest_sha256) {
+        fail RustDistError.InvalidDigest {
+            channel: pin.channel.clone(),
+            host: host_triple.clone(),
+            component: pin.manifest_file.clone(),
+            digest: pin.manifest_sha256.clone(),
+        }
+    }
+
+    let table: [RustComponentPin; 6] = match find_component_pins(pin.channel, host_triple) {
+        .Some(t) => t,
+        .None => fail RustDistError.UnsupportedHost { target: target.as_str() },
+    }
+
+    let order: [str; 6] = rust_default_profile_components()
+    let components: Vec<RustDistComponent> = Vec.new<RustDistComponent>()
+    for i in 0u64..6u64 {
+        let wanted: str = order[i]
+        let found_idx: Option<u64> = .None
+        for j in 0u64..6u64 {
+            if table[j].name == wanted && table[j].host_triple == host_triple {
+                found_idx = .Some(j)
+            }
+        }
+        let idx: u64 = match found_idx {
+            .Some(j) => j,
+            .None => fail RustDistError.MissingPin {
+                channel: pin.channel.clone(),
+                host: host_triple.clone(),
+                component: wanted.clone(),
+            },
+        }
+        let entry_name: str = table[idx].name.clone()
+        let entry_stem: str = table[idx].archive_stem.clone()
+        let entry_hash: str = table[idx].xz_hash.clone()
+        if !marrow.core.is_valid_sha256_hex(entry_hash) {
+            fail RustDistError.InvalidDigest {
+                channel: pin.channel.clone(),
+                host: host_triple.clone(),
+                component: entry_name,
+                digest: entry_hash,
+            }
+        }
+        let archive_name: str = "$entry_stem-${pin.archive_tag}-$host_triple.tar.xz"
+        let url: str = "$RUST_DIST_BASE_URL/${pin.date}/$archive_name"
+        components.push(RustDistComponent {
+            name: entry_name,
+            archive_name,
+            url,
+            xz_hash: entry_hash,
+        })
+    }
+
+    ResolvedRustDist {
+        channel: pin.channel.clone(),
+        date: pin.date.clone(),
+        profile: RUST_DIST_DEFAULT_PROFILE,
+        host_triple,
+        target,
+        manifest_url: "$RUST_DIST_BASE_URL/${pin.date}/${pin.manifest_file}",
+        manifest_sha256: pin.manifest_sha256.clone(),
+        components: move components,
+    }
+}
