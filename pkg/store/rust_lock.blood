@@ -1,0 +1,65 @@
+namespace marrow.store
+
+priv fn read_rust_toolchain(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    // Inspect and read the same descriptor, without following links or blocking on a FIFO.
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)?.kind != std.sys.FileKind.File {
+            fail StoreError.Core { detail: "expected a regular file at '$path'" }
+        }
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut bytes)? != 0u64 {}
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail StoreError.Io { path: path.clone(), detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "rust-toolchain.toml is not valid UTF-8 at byte $at" },
+        _ => ?,
+    }
+}
+
+priv fn resolve_project_rust_lock(
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    target: marrow.core.Target,
+) -> Option<marrow.core.RustLock> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(file) = manifest.rust_toolchain else { return .None }
+    let input: str = read_rust_toolchain(std.path.join(project_root, file))?
+    let request = try {
+        marrow.core.parse_rust_toolchain(input)?
+    } catch {
+        e => fail StoreError.Core { detail: "rust-toolchain.toml: ${e.message()}" },
+    }
+    let dist = try {
+        marrow.registry.resolve_rust_dist(request.channel, request.profile, target)?
+    } catch {
+        e => fail StoreError.Registry { detail: e.message() },
+    }
+    let components = Vec.new<marrow.core.RustLockComponent>()
+    for archive in dist.components {
+        components.push(marrow.core.RustLockComponent {
+            name: archive.name.clone(),
+            url: archive.url.clone(),
+            sha256: archive.xz_hash.clone(),
+        })
+    }
+    try {
+        .Some(marrow.core.RustLock.from_input(input, dist.host_triple, dist.manifest_sha256, components.view_of())?)
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+}
+
+// The lock is evidence of the resolution, never a source of download URLs.
+priv fn verify_rust_lock(
+    existing: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target,
+    resolved: marrow.core.RustLock,
+) fails { StoreError } {
+    if existing is .Some(lock) && lock.target == target.as_str() && lock.rust is .Some(pin) && pin == resolved {
+        return
+    }
+    fail StoreError.Core {
+        detail: "missing or stale Rust toolchain pin in marrow.lock; run `marrow lock --target ${target.as_str()}` to re-lock",
+    }
+}

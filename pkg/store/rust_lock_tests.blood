@@ -1,0 +1,166 @@
+namespace marrow.store
+
+priv const RUST_PROJECT: str = "[ecosystems.rust]\nenabled = true\ntoolchain = 'rust-toolchain.toml'\n"
+priv const RUST_INPUT: str = "# pinned 🦀\r\n[toolchain]\r\nchannel = \"nightly-2023-10-22\"\r\nprofile = \"default\"\r\n"
+
+test "rust_lock_offline_records_exact_input_and_reviewed_target_archives" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            for target in [marrow.core.Target.DarwinArm64, marrow.core.Target.LinuxX86_64] {
+                let lock = lock_project(root, true, target)?
+                let .Some(pin) = lock.rust else { assert false; return }
+                let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", target)?
+                assert pin.input_sha256 == "5bae4bad0391352db36490410daffc41935b3a58a641943f292db55c87de1a83"
+                assert pin.host_triple == dist.host_triple
+                assert pin.manifest_sha256 == dist.manifest_sha256
+                assert pin.components().len == 6u64
+                for i in 0u64..6u64 {
+                    assert pin.components()[i].name == dist.components[i].name
+                    assert pin.components()[i].url == dist.components[i].url
+                    assert pin.components()[i].sha256 == dist.components[i].xz_hash
+                }
+                let text = std.sys.Fs.read_text("$root/marrow.lock")?
+                assert marrow.core.parse_lockfile(text)? == lock
+                assert lock_project(root, true, target)? == lock
+                assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+            }
+            assert !std.sys.Fs.exists("$root/store")?
+        }
+    }
+}
+
+priv fn assert_rust_lock_error(
+    root: str,
+    target: marrow.core.Target,
+    expected: str,
+) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { std.sys.IoError, std.Malformed } {
+    let result: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, true, target)
+    let .Err(e) = result else { assert false; return }
+    assert e.message().contains(expected)
+    assert std.sys.Fs.read_text("$root/marrow.lock")? == "version = 1\n"
+    assert !std.sys.Fs.exists("$root/store")?
+}
+
+test "rust_lock_rejects_invalid_inputs_without_writing" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-invalid-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let file = "$root/rust-toolchain.toml"
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        std.sys.write_text("$root/marrow.lock", "version = 1\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            assert_rust_lock_error(root, .LinuxArm64, "rust-toolchain.toml")?
+            std.sys.write_text("$root/other", RUST_INPUT)?
+            std.sys.Fs.symlink("$root/other", file)?
+            assert_rust_lock_error(root, .LinuxArm64, "rust-toolchain.toml")?
+            std.sys.Fs.remove(file)?
+            std.sys.Fs.make_dir_all(file)?
+            assert_rust_lock_error(root, .LinuxArm64, "regular file")?
+            std.sys.Fs.remove_tree(file)?
+            let invalid = Vec.new<u8>()
+            invalid.push(0xffu8)
+            std.sys.Fs.write(file, invalid)?
+            assert_rust_lock_error(root, .LinuxArm64, "UTF-8 at byte 0")?
+            std.sys.write_text(file, "${RUST_INPUT}components = ['rust-src']")?
+            assert_rust_lock_error(root, .LinuxArm64, "components")?
+            std.sys.write_text(file, RUST_INPUT.replace("2023-10-22", "2023-10-21"))?
+            assert_rust_lock_error(root, .LinuxArm64, "unsupported Rust toolchain channel")?
+            std.sys.write_text(file, RUST_INPUT)?
+            assert_rust_lock_error(root, .WindowsX86_64, "unsupported Rust host")?
+        }
+    }
+}
+
+priv fn assert_rust_sync_refused(
+    root: str,
+    text: str,
+    expected: str,
+) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("$root/marrow.lock", text)?
+    let result: Result<SyncReport, StoreError> = try sync_project_offline(root, .DarwinArm64)
+    let .Err(e) = result else { assert false; return }
+    assert e.message().contains(expected)
+    assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+    assert !std.sys.Fs.exists("$root/store")?
+}
+
+test "rust_lock_sync_rejects_missing_stale_and_forged_pins_before_package_work" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-sync-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let file = "$root/rust-toolchain.toml"
+        let relock = "marrow lock --target darwin-arm64"
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        std.sys.write_text(file, RUST_INPUT)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            let missing: Result<SyncReport, StoreError> = try sync_project_offline(root, .DarwinArm64)
+            let .Err(err) = missing else { assert false; return }
+            assert err.message().contains(relock)
+            assert !std.sys.Fs.exists("$root/marrow.lock")?
+            assert_rust_sync_refused(root, "version = 1\ntarget = 'darwin-arm64'\n", relock)?
+
+            let lock = lock_project(root, true, .DarwinArm64)?
+            let .Some(pin) = lock.rust else { assert false; return }
+            let text = std.sys.Fs.read_text("$root/marrow.lock")?
+            let forged = marrow.core.sha256_str("forged")
+            assert_rust_sync_refused(root, text.replace("darwin-arm64", "linux-arm64"), relock)?
+            assert_rust_sync_refused(root, text.replace("host_triple = \"${pin.host_triple}\"", "host_triple = \"x86_64-apple-darwin\""), relock)?
+            assert_rust_sync_refused(root, text.replace(pin.channel, "nightly-2023-10-21"), relock)?
+            assert_rust_sync_refused(root, text.replace(pin.input_sha256, forged), relock)?
+            assert_rust_sync_refused(root, text.replace(pin.manifest_sha256, forged), relock)?
+            for c in pin.components() {
+                assert_rust_sync_refused(root, text.replace(c.url, "https://forged.invalid/archive.tar.xz"), relock)?
+                assert_rust_sync_refused(root, text.replace(c.sha256, forged), relock)?
+            }
+            for changed in [RUST_INPUT.replace("\r\n", "\n"), RUST_INPUT.replace("pinned", "edited")] {
+                std.sys.write_text(file, changed)?
+                assert_rust_sync_refused(root, text, relock)?
+                let updated = lock_project(root, true, .DarwinArm64)?
+                let .Some(fresh) = updated.rust else { assert false; return }
+                assert fresh.input_sha256 == marrow.core.sha256_str(changed)
+                assert fresh.input_sha256 != pin.input_sha256
+            }
+
+            std.sys.write_text(file, RUST_INPUT)?
+            assert_rust_sync_refused(root, text, "not supported yet")?
+            std.sys.write_text("$root/marrow.toml", "${RUST_PROJECT}[packages]\nmissing = '1'\n")?
+            for source in [false, true] {
+                let online: Result<SyncReport, StoreError> = try sync_project(root, source, .DarwinArm64)
+                let .Err(e) = online else { assert false; return }
+                assert e.message().contains("not supported yet")
+            }
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+            assert !std.sys.Fs.exists("$root/store")?
+        }
+    }
+}
+
+test "rust_lock_enabled_only_ignores_toolchain_file_and_syncs_normally" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-legacy-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text("$root/marrow.toml", "[ecosystems.rust]\nenabled = true\n")?
+        std.sys.Fs.make_dir_all("$root/rust-toolchain.toml")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            let lock = lock_project(root, true, .DarwinArm64)?
+            assert lock.rust.is_none()
+            let text = std.sys.Fs.read_text("$root/marrow.lock")?
+            assert !text.contains("[toolchain.rust]")
+            let report = sync_project_offline(root, .DarwinArm64)?
+            assert std.sys.Fs.exists("${report.env_dir}/ready")?
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+        }
+    }
+}
