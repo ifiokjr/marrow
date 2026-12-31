@@ -13,6 +13,7 @@ This guide walks through replacing `devenv.nix` + `devenv.yaml` (and `devenv.loc
 | `languages.rust.enable = true;` | `[ecosystems.rust]` (`enabled = true`) | Integrates with host/project Rust toolchain without re-downloading `rustc` via Nix store. |
 | `languages.deno.enable = true;` | `[packages]` (`deno = "2.9.10"`) + `[ecosystems.deno]` | Official Deno release zip + optional bin exposure. |
 | `languages.javascript.pnpm.enable = true;` | `[packages]` (`pnpm = "12.31.0"`) + `[ecosystems.pnpm]` | Official pnpm release + automatic `node_modules/.bin` exposure. |
+| `languages.javascript.npm.enable = true;` | `[ecosystems.npm]` (`enabled = true`, `expose_bins = true`) | Automatic `node_modules/.bin` exposure for npm projects. |
 | `env.RUST_LOG = "info";` | `[env]` (`RUST_LOG = "info"`) | Exported on `cd` in, cleanly restored on `cd` out (`restore = true`). |
 | `scripts.test.exec = "cargo nextest run";` | `[scripts]` (`test = "cargo nextest run"`) | Materialized directly as `<env-key>/bin/test` (zero prefix, no Nix rebuild on edit). |
 | `git-hooks.hooks.*` / `pre-commit.hooks.*` | `[hooks]` (`"pre-commit" = "lint:format"`) | Invokes materialized scripts using the exact repo-pinned tool versions. |
@@ -364,6 +365,17 @@ Unknown predicates, unsupported expressions, unavailable packages, invalid token
 4. Exits with status `1` so scripts and CI cannot mistake partial output for parity.
 
 Resolve any `# UNRESOLVED:` lines manually before running `marrow lock`.
+
+### Supported `languages` / Ecosystem Forms
+
+Top-level `languages` bindings (and `config.languages` / `config = { languages ...; }`) are parsed lexically across dotted, grouped, and `rec` attribute-set forms (including quoted static segments and comments/whitespace around `.`, `=`, and booleans) for:
+
+- `languages.rust.enable` -> `[ecosystems.rust]` (`enabled = true`)
+- `languages.deno.enable` -> `[ecosystems.deno]` (`enabled = true`, `expose_bins = true`)
+- `languages.javascript.pnpm.enable` -> `[ecosystems.pnpm]` (`enabled = true`, `expose_bins = true`)
+- `languages.javascript.npm.enable` -> `[ecosystems.npm]` (`enabled = true`, `expose_bins = true`)
+
+A real selected `nodePackages.pnpm` (or `pkgs.nodePackages.pnpm`) entry in `packages` also enables `[ecosystems.pnpm]` unless `languages.javascript.pnpm.enable` is explicitly `false` (or unresolved/conflicting); explicit `false` never enables an ecosystem. Comments, strings, `let` bindings, unrelated nested sets, script bodies, profile-only `languages.*`, untracked languages or sub-attributes (such as `languages.javascript.enable` or `languages.javascript.pnpm.install.enable`), and `==` comparisons never enable ecosystems. Dynamic, non-boolean, duplicate/conflicting, or malformed declarations on tracked paths (including relevant `inherit`, dynamic keys, trailing expressions, and unclosed blocks) emit static line-numbered `# UNRESOLVED: ecosystem-...:<line>` diagnostics without echoing expression text, suppress uncertain ecosystem flags and `nodePackages.pnpm` inference for that affected scope (including root `languages`) while preserving the `pnpm` package pin and unrelated valid siblings, and exit `1`.
 
 ### Supported `env` Forms
 
