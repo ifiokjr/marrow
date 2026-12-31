@@ -183,6 +183,199 @@ priv fn EnterShellState.clear_hint(mut st: EnterShellState) {
     st.text = ""
 }
 
+@derive(Copy, Eq)
+priv enum EcoKind {
+    Rust,
+    Deno,
+    Pnpm,
+    Npm,
+}
+
+@derive(Copy, Eq)
+priv enum EcoFlagState {
+    Unset,
+    Enabled,
+    Disabled,
+    Invalid,
+}
+
+@derive(Copy, Eq)
+priv enum EcoScope {
+    Root,
+    Rust,
+    Deno,
+    JavaScript,
+    Pnpm,
+    Npm,
+    Ignored,
+}
+
+@derive(Copy, Eq)
+priv enum EcoStep {
+    Enter(EcoScope),
+    Leaf(EcoKind),
+    Dynamic,
+    Ignore,
+}
+
+priv fn EcoScope.step(scope: EcoScope, seg: AttrSeg) -> EcoStep {
+    match scope {
+        .Root => match seg {
+            .Static("rust") => .Enter(.Rust),
+            .Static("deno") => .Enter(.Deno),
+            .Static("javascript") => .Enter(.JavaScript),
+            .Dynamic => .Dynamic,
+            .Static(_) => .Ignore,
+        },
+        .Rust => match seg {
+            .Static("enable") => .Leaf(.Rust),
+            .Dynamic => .Dynamic,
+            .Static(_) => .Ignore,
+        },
+        .Deno => match seg {
+            .Static("enable") => .Leaf(.Deno),
+            .Dynamic => .Dynamic,
+            .Static(_) => .Ignore,
+        },
+        .JavaScript => match seg {
+            .Static("pnpm") => .Enter(.Pnpm),
+            .Static("npm") => .Enter(.Npm),
+            .Dynamic => .Dynamic,
+            .Static(_) => .Ignore,
+        },
+        .Pnpm => match seg {
+            .Static("enable") => .Leaf(.Pnpm),
+            .Dynamic => .Dynamic,
+            .Static(_) => .Ignore,
+        },
+        .Npm => match seg {
+            .Static("enable") => .Leaf(.Npm),
+            .Dynamic => .Dynamic,
+            .Static(_) => .Ignore,
+        },
+        .Ignored => .Ignore,
+    }
+}
+
+@derive(Copy)
+priv struct EcosystemState {
+    rust: EcoFlagState,
+    deno: EcoFlagState,
+    pnpm: EcoFlagState,
+    npm: EcoFlagState,
+}
+
+priv fn EcosystemState.new() -> EcosystemState {
+    EcosystemState {
+        rust: .Unset,
+        deno: .Unset,
+        pnpm: .Unset,
+        npm: .Unset,
+    }
+}
+
+priv fn EcosystemState.get(st: EcosystemState, k: EcoKind) -> EcoFlagState {
+    match k {
+        .Rust => st.rust,
+        .Deno => st.deno,
+        .Pnpm => st.pnpm,
+        .Npm => st.npm,
+    }
+}
+
+priv fn EcosystemState.set(mut st: EcosystemState, k: EcoKind, v: EcoFlagState) {
+    match k {
+        .Rust => { st.rust = v },
+        .Deno => { st.deno = v },
+        .Pnpm => { st.pnpm = v },
+        .Npm => { st.npm = v },
+    }
+}
+
+priv fn EcosystemState.poison(mut st: EcosystemState, k: EcoKind) {
+    if !(st.get(k) is .Disabled) {
+        st.set(k, .Invalid)
+    }
+}
+
+priv fn EcosystemState.poison_scope(mut st: EcosystemState, scope: EcoScope) {
+    match scope {
+        .Rust => st.poison(.Rust),
+        .Deno => st.poison(.Deno),
+        .JavaScript => {
+            st.poison(.Pnpm)
+            st.poison(.Npm)
+        },
+        .Pnpm => st.poison(.Pnpm),
+        .Npm => st.poison(.Npm),
+        .Root | .Ignored => {},
+    }
+}
+
+priv fn EcosystemState.apply(
+    mut st: EcosystemState,
+    k: EcoKind,
+    next: EcoFlagState,
+    line: u64,
+    mut out: Vec<ExtractedPkgToken>,
+) {
+    let cur: EcoFlagState = st.get(k)
+    if cur is .Unset {
+        if next is .Invalid {
+            st.set(k, .Invalid)
+            push_eco_issue(mut out, .Value, line)
+        } else {
+            st.set(k, next)
+        }
+        return
+    }
+    if (cur is .Disabled) || (next is .Disabled) {
+        st.set(k, .Disabled)
+    } else {
+        st.set(k, .Invalid)
+    }
+    if next is .Invalid {
+        push_eco_issue(mut out, .Value, line)
+    } else {
+        push_eco_issue(mut out, .Duplicate, line)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum EcoIssueKind {
+    Binding,
+    Value,
+    Duplicate,
+    Trailing,
+}
+
+priv fn EcoIssueKind.raw_prefix(k: EcoIssueKind) -> str {
+    match k {
+        .Binding => "ecosystem-binding:",
+        .Value => "ecosystem-value:",
+        .Duplicate => "ecosystem-duplicate:",
+        .Trailing => "ecosystem-trailing:",
+    }
+}
+
+priv fn format_eco_issue_msg(raw: str) -> Option<str> {
+    let kinds: [EcoIssueKind; 4] = [.Binding, .Value, .Duplicate, .Trailing]
+    let labels: [str; 4] = [
+        "unsupported languages ecosystem binding",
+        "unsupported or dynamic languages ecosystem enable value",
+        "duplicate or conflicting languages ecosystem enable declaration",
+        "unsupported trailing expression after languages block",
+    ]
+    for i in 0u64..4u64 {
+        let pfx: str = kinds[i].raw_prefix()
+        if raw.starts_with(pfx) {
+            let line: str = raw[pfx.len()..raw.len()].clone()
+            return .Some("${labels[i]} at line ${line} was not imported (manual resolution required)")
+        }
+    }
+    .None
+}
+
 priv fn format_profile_issue_msg(raw: str) -> Option<str> {
     let kinds: [ProfileIssueKind; 4] = [.Packages, .Env, .Scripts, .EnterShell]
     let attrs: [str; 4] = ["packages", "env", "scripts", "enterShell"]
@@ -236,7 +429,10 @@ pub fn MigrationIssue.message(issue: MigrationIssue) -> str {
                         .Some(msg) => msg,
                         .None => match format_shell_issue_msg(issue.raw) {
                             .Some(msg) => msg,
-                            .None => "unsupported packages binding was not evaluated (manual resolution required)",
+                            .None => match format_eco_issue_msg(issue.raw) {
+                                .Some(msg) => msg,
+                                .None => "unsupported packages binding was not evaluated (manual resolution required)",
+                            },
                         },
                     },
                 }
@@ -350,7 +546,8 @@ priv fn migrate_devenv_with_pins_opt(
     let diagnostics: Vec<str> = Vec.new<str>()
     let envs: Vec<EnvSlot> = Vec.new<EnvSlot>()
     let enter_shell: EnterShellState = EnterShellState.new()
-    scan_nix_module(nix_text, target, mut conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell)
+    let eco: EcosystemState = EcosystemState.new()
+    scan_nix_module(nix_text, target, mut conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell, mut eco)
     let resolved: Vec<PackagePin> = Vec.new<PackagePin>()
     let resolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
     let unresolved: Vec<MigrationIssue> = Vec.new<MigrationIssue>()
@@ -397,9 +594,18 @@ priv fn migrate_devenv_with_pins_opt(
         }
     }
 
-    let has_rust: bool = nix_text.contains("languages.rust.enable") && nix_text.contains("true")
-    let has_deno: bool = nix_text.contains("languages.deno.enable")
-    let has_pnpm: bool = nix_text.contains("pnpm.enable") || nix_text.contains("nodePackages.pnpm")
+    let has_node_pkg_pnpm: bool = for i in 0u64..pkg_tokens.len() {
+        let tok: ExtractedPkgToken = pkg_tokens[i].clone()
+        if tok.kind is .Valid && (tok.raw == "nodePackages.pnpm" || tok.raw == "pkgs.nodePackages.pnpm") {
+            break true
+        }
+    } else {
+        false
+    }
+    let has_rust: bool = eco.rust is .Enabled
+    let has_deno: bool = eco.deno is .Enabled
+    let has_npm: bool = eco.npm is .Enabled
+    let has_pnpm: bool = (eco.pnpm is .Enabled) || ((eco.pnpm is .Unset) && has_node_pkg_pnpm)
     let has_cond: bool = conds.any()
 
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -459,6 +665,9 @@ priv fn migrate_devenv_with_pins_opt(
     out.push_str("\n")
     if has_pnpm {
         out.push_str("[ecosystems.pnpm]\nenabled = true\nexpose_bins = true\n\n")
+    }
+    if has_npm {
+        out.push_str("[ecosystems.npm]\nenabled = true\nexpose_bins = true\n\n")
     }
     if has_deno {
         out.push_str("[ecosystems.deno]\nenabled = true\nexpose_bins = true\n\n")
@@ -625,6 +834,7 @@ priv fn scan_nix_module(
     mut diagnostics: Vec<str>,
     mut envs: Vec<EnvSlot>,
     mut enter_shell: EnterShellState,
+    mut eco: EcosystemState,
 ) {
     let n: u64 = nix_text.len()
     let pos: u64 = 0u64
@@ -734,6 +944,14 @@ priv fn scan_nix_module(
 
             if ident == "env" && can_be_binding && is_profile_top_level {
                 if parse_nix_env_binding(nix_text, mut pos, ident_start, mut line_cursor, mut envs, mut out) {
+                    prev_sig = ';'
+                    config_prefix = false
+                    continue
+                }
+            }
+
+            if ident == "languages" && can_be_binding && is_profile_top_level {
+                if parse_nix_languages_binding(nix_text, mut pos, ident_start, mut line_cursor, mut eco, mut out) {
                     prev_sig = ';'
                     config_prefix = false
                     continue
@@ -1291,6 +1509,292 @@ priv fn apply_env_binding(
             push_env_issue(mut out, .Value, entry_line)
         },
     }
+}
+
+priv fn push_eco_issue(mut out: Vec<ExtractedPkgToken>, kind: EcoIssueKind, line: u64) {
+    let pfx: str = kind.raw_prefix()
+    out.push(ExtractedPkgToken {
+        raw: "${pfx}${line}",
+        mapped: "",
+        kind: .UnsupportedBinding,
+        cond: .Always,
+    })
+}
+
+priv fn parse_nix_languages_binding(
+    s: str,
+    mut pos: u64,
+    lang_offset: u64,
+    mut line_cursor: LineCursor,
+    mut eco: EcosystemState,
+    mut out: Vec<ExtractedPkgToken>,
+) -> bool {
+    let n: u64 = s.len()
+    let saved: u64 = pos
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos >= n {
+        pos = saved
+        return false
+    }
+    if consume_nix_assign(s, mut pos) {
+        let lang_line: u64 = line_cursor.line_at(s, lang_offset)
+        parse_eco_grouped(s, mut pos, .Root, lang_line, mut line_cursor, mut eco, mut out)
+        return true
+    }
+    if s.byte(pos) == '.' {
+        pos += 1u64
+        if parse_eco_stmt(s, mut pos, .Root, mut line_cursor, mut eco, mut out) {
+            return true
+        }
+    }
+    pos = saved
+    false
+}
+
+priv fn parse_eco_grouped(
+    s: str,
+    mut pos: u64,
+    scope: EcoScope,
+    scope_line: u64,
+    mut line_cursor: LineCursor,
+    mut eco: EcosystemState,
+    mut out: Vec<ExtractedPkgToken>,
+) {
+    let n: u64 = s.len()
+    skip_nix_ws_and_comments(s, mut pos)
+    if is_keyword_at(s, pos, "rec") {
+        let before_rec: u64 = pos
+        pos += 3u64
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || s.byte(pos) != '{' {
+            pos = before_rec
+        }
+    }
+    if pos >= n || s.byte(pos) != '{' {
+        eco.poison_scope(scope)
+        push_eco_issue(mut out, .Binding, scope_line)
+        skip_nix_binding_rhs(s, mut pos)
+        return
+    }
+    pos += 1u64
+    let closed: bool = false
+    while pos < n {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n {
+            break
+        }
+        let b: u8 = s.byte(pos)
+        if b == '}' {
+            pos += 1u64
+            closed = true
+            break
+        }
+        if b == ';' {
+            pos += 1u64
+            continue
+        }
+        if is_keyword_at(s, pos, "inherit") {
+            let inh_line: u64 = line_cursor.line_at(s, pos)
+            handle_eco_inherit(s, mut pos, scope, inh_line, mut eco, mut out)
+            continue
+        }
+        let before: u64 = pos
+        let entry_line: u64 = line_cursor.line_at(s, pos)
+        if !parse_eco_stmt(s, mut pos, scope, mut line_cursor, mut eco, mut out) {
+            eco.poison_scope(scope)
+            push_eco_issue(mut out, .Binding, entry_line)
+            skip_nix_binding_rhs(s, mut pos)
+            if pos == before && pos < n {
+                pos += 1u64
+                while pos < n && is_utf8_cont(s.byte(pos)) {
+                    pos += 1u64
+                }
+            }
+        }
+    }
+    if !closed {
+        eco.poison_scope(scope)
+        push_eco_issue(mut out, .Binding, scope_line)
+        return
+    }
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos < n && s.byte(pos) == ';' {
+        pos += 1u64
+    } else if pos < n && s.byte(pos) != '}' {
+        push_eco_issue(mut out, .Trailing, line_cursor.line_at(s, pos))
+        skip_nix_binding_rhs(s, mut pos)
+    }
+}
+
+priv fn handle_eco_inherit(
+    s: str,
+    mut pos: u64,
+    scope: EcoScope,
+    inh_line: u64,
+    mut eco: EcosystemState,
+    mut out: Vec<ExtractedPkgToken>,
+) {
+    let n: u64 = s.len()
+    pos += 7u64
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos < n && s.byte(pos) == '(' {
+        pos += 1u64
+        skip_nix_balanced_delim(s, mut pos, '(', ')')
+    }
+    let flagged: bool = false
+    while pos < n {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n {
+            break
+        }
+        let b: u8 = s.byte(pos)
+        if b == ';' {
+            pos += 1u64
+            break
+        }
+        if b == '}' {
+            break
+        }
+        let .Some(seg) = read_profile_attr_seg(s, mut pos) else {
+            flagged = true
+            skip_nix_binding_rhs(s, mut pos)
+            break
+        }
+        match scope.step(seg) {
+            .Enter(next) => {
+                if !(next is .Ignored) {
+                    eco.poison_scope(next)
+                    flagged = true
+                }
+            },
+            .Leaf(k) => {
+                eco.poison(k)
+                flagged = true
+            },
+            .Dynamic => {
+                flagged = true
+            },
+            .Ignore => {},
+        }
+    }
+    if flagged {
+        push_eco_issue(mut out, .Binding, inh_line)
+    }
+}
+
+priv fn parse_eco_stmt(
+    s: str,
+    mut pos: u64,
+    start_scope: EcoScope,
+    mut line_cursor: LineCursor,
+    mut eco: EcosystemState,
+    mut out: Vec<ExtractedPkgToken>,
+) -> bool {
+    let n: u64 = s.len()
+    let scope: EcoScope = start_scope
+    let leaf: Option<EcoKind> = .None
+    let is_dynamic: bool = false
+    let issue_offset: u64 = pos
+    let first: bool = true
+
+    while pos < n {
+        let saved: u64 = pos
+        skip_nix_ws_and_comments(s, mut pos)
+        if !first {
+            if pos >= n || s.byte(pos) != '.' {
+                pos = saved
+                break
+            }
+            pos += 1u64
+            skip_nix_ws_and_comments(s, mut pos)
+        }
+        let seg_offset: u64 = pos
+        let .Some(seg) = read_profile_attr_seg(s, mut pos) else {
+            if first {
+                return false
+            }
+            break
+        }
+        if first {
+            issue_offset = seg_offset
+        }
+        if leaf is .Some(_) {
+            is_dynamic = true
+        } else if !is_dynamic && !(scope is .Ignored) {
+            match scope.step(seg) {
+                .Enter(next) => {
+                    scope = next
+                },
+                .Leaf(k) => {
+                    leaf = .Some(k)
+                    issue_offset = seg_offset
+                },
+                .Dynamic => {
+                    is_dynamic = true
+                    issue_offset = seg_offset
+                },
+                .Ignore => {
+                    scope = .Ignored
+                },
+            }
+        }
+        first = false
+    }
+
+    if first || !consume_nix_assign(s, mut pos) {
+        return false
+    }
+
+    let line: u64 = line_cursor.line_at(s, issue_offset)
+    if is_dynamic {
+        if leaf is .Some(k) {
+            eco.poison(k)
+            push_eco_issue(mut out, .Value, line)
+        } else {
+            if !(scope is .Root) {
+                eco.poison_scope(scope)
+            }
+            push_eco_issue(mut out, .Binding, line)
+        }
+        skip_nix_binding_rhs(s, mut pos)
+        return true
+    }
+    if leaf is .Some(k) {
+        let state: EcoFlagState = parse_eco_bool_rhs(s, mut pos)
+        eco.apply(k, state, line, mut out)
+        return true
+    }
+    if scope is .Ignored {
+        skip_nix_binding_rhs(s, mut pos)
+        return true
+    }
+    parse_eco_grouped(s, mut pos, scope, line, mut line_cursor, mut eco, mut out)
+    true
+}
+
+priv fn parse_eco_bool_rhs(s: str, mut pos: u64) -> EcoFlagState {
+    let n: u64 = s.len()
+    skip_nix_ws_and_comments(s, mut pos)
+    let parsed: EcoFlagState = if is_keyword_at(s, pos, "true") {
+        pos += 4u64
+        .Enabled
+    } else if is_keyword_at(s, pos, "false") {
+        pos += 5u64
+        .Disabled
+    } else {
+        skip_nix_binding_rhs(s, mut pos)
+        return .Invalid
+    }
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos >= n || s.byte(pos) == '}' {
+        return parsed
+    }
+    if s.byte(pos) == ';' {
+        pos += 1u64
+        return parsed
+    }
+    skip_nix_binding_rhs(s, mut pos)
+    .Invalid
 }
 
 priv fn push_shell_issue(mut out: Vec<ExtractedPkgToken>, kind: ShellIssueKind, line: u64) {

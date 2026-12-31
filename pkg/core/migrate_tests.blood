@@ -1720,3 +1720,336 @@ test "migrate_enter_shell_joins_concatenated_literals_before_line_splitting" {
     assert tm.packages.is_empty()
     assert tm.scripts.is_empty()
 }
+
+test "migrate_scoped_ecosystems_top_level_config_dotted_grouped_and_comments" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    // Top-level dotted and grouped forms with comments/whitespace and quoted static segments
+    let nix: str = r#"{ pkgs, ... }: {
+  packages = with pkgs; [ jq ];
+  languages /* c */ . rust # c
+    . enable = /* c */ true /* c */ ;
+  languages.deno = {
+    enable=true;
+  };
+  languages.javascript = rec {
+    enable = true;
+    "pnpm".enable = true;
+    npm = {
+      enable = /* c */ true;
+    };
+  };
+  env.KEEP = "ok";
+  scripts.hi.exec = "echo hi";
+  enterShell = "echo ready";
+}
+"#
+    let res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert res.unresolved.is_empty()
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 1u64 && m.packages[0].name == "jq"
+    assert m.env.len() == 1u64 && m.env[0].key == "KEEP"
+    assert m.scripts.len() == 1u64 && m.scripts[0].name == "hi"
+    assert res.manifest.contains("#   echo ready")
+    let .Some(r) = m.ecosystem("rust") else { assert false; return }
+    assert r.enabled == true
+    let .Some(d) = m.ecosystem("deno") else { assert false; return }
+    assert d.enabled == true && d.expose_bins == true
+    let .Some(p) = m.ecosystem("pnpm") else { assert false; return }
+    assert p.enabled == true && p.expose_bins == true
+    let .Some(n) = m.ecosystem("npm") else { assert false; return }
+    assert n.enabled == true && n.expose_bins == true
+
+    // config.languages dotted and grouped forms plus quoted static keys
+    let cfg_nix: str = r#"{ pkgs, ... }: {
+  config.languages."rust"."enable" = true;
+  config.languages = {
+    deno.enable = true;
+  };
+  config = rec {
+    languages = {
+      javascript = {
+        pnpm.enable = true;
+        "npm".enable = true;
+      };
+    };
+  };
+}
+"#
+    let cfg_res: MigrationResult = migrate_devenv_with_pins(cfg_nix, pins.view_of())
+    assert cfg_res.unresolved.is_empty()
+    let cm: Manifest = parse_manifest(cfg_res.manifest)?
+    assert cm.ecosystem("rust").is_some()
+    assert cm.ecosystem("deno").is_some()
+    assert cm.ecosystem("pnpm").is_some()
+    assert cm.ecosystem("npm").is_some()
+
+    // Bare top-level binding with no surrounding braces and no spaces around '='
+    let bare_res: MigrationResult = migrate_devenv_with_pins("languages.rust.enable=true;", pins.view_of())
+    assert bare_res.unresolved.is_empty()
+    let bm: Manifest = parse_manifest(bare_res.manifest)?
+    let .Some(br) = bm.ecosystem("rust") else { assert false; return }
+    assert br.enabled == true
+}
+
+test "migrate_scoped_ecosystems_explicit_false_and_node_packages_pnpm" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "pnpm", version: "12.31.0" })
+
+    // Explicit false disables every ecosystem cleanly with zero unresolved items
+    let false_nix: str = r#"{ pkgs, ... }: {
+  languages.rust.enable = false;
+  languages.deno.enable = false;
+  languages.javascript = {
+    pnpm.enable = false;
+    npm.enable = false;
+  };
+}
+"#
+    let false_res: MigrationResult = migrate_devenv_with_pins(false_nix, pins.view_of())
+    assert false_res.unresolved.is_empty()
+    let fm: Manifest = parse_manifest(false_res.manifest)?
+    assert fm.ecosystem("rust") is .None
+    assert fm.ecosystem("deno") is .None
+    assert fm.ecosystem("pnpm") is .None
+    assert fm.ecosystem("npm") is .None
+
+    // Real selected nodePackages.pnpm enables [ecosystems.pnpm] and maps package to pnpm
+    let np_res: MigrationResult = migrate_devenv_with_pins(
+        "packages = with pkgs; [ pkgs.nodePackages.pnpm ];",
+        pins.view_of(),
+    )
+    assert np_res.unresolved.is_empty()
+    let npm_m: Manifest = parse_manifest(np_res.manifest)?
+    assert npm_m.packages.len() == 1u64 && npm_m.packages[0].name == "pnpm"
+    let .Some(np_eco) = npm_m.ecosystem("pnpm") else { assert false; return }
+    assert np_eco.enabled == true && np_eco.expose_bins == true
+
+    // Explicit false beats selected nodePackages.pnpm while preserving the pnpm package pin
+    let np_false_res: MigrationResult = migrate_devenv_with_pins(
+        "packages = [ nodePackages.pnpm ];\nlanguages.javascript.pnpm.enable = false;\n",
+        pins.view_of(),
+    )
+    assert np_false_res.unresolved.is_empty()
+    let npf_m: Manifest = parse_manifest(np_false_res.manifest)?
+    assert npf_m.packages.len() == 1u64 && npf_m.packages[0].name == "pnpm"
+    assert npf_m.ecosystem("pnpm") is .None
+
+    // Target-skipped conditional nodePackages.pnpm does not enable [ecosystems.pnpm]
+    let cond_nix: str = "packages = with pkgs; lib.optionals stdenv.isLinux [ nodePackages.pnpm ];"
+    let darwin_cond: MigrationResult = migrate_devenv_with_pins_for_target(cond_nix, pins.view_of(), Target.DarwinArm64)
+    assert darwin_cond.unresolved.is_empty()
+    let dc_m: Manifest = parse_manifest(darwin_cond.manifest)?
+    assert dc_m.packages.is_empty()
+    assert dc_m.ecosystem("pnpm") is .None
+
+    let linux_cond: MigrationResult = migrate_devenv_with_pins_for_target(cond_nix, pins.view_of(), Target.LinuxX86_64)
+    assert linux_cond.unresolved.is_empty()
+    let lc_m: Manifest = parse_manifest(linux_cond.manifest)?
+    assert lc_m.packages.len() == 1u64 && lc_m.packages[0].name == "pnpm"
+    assert lc_m.ecosystem("pnpm").is_some()
+
+    // Plain pkgs.pnpm does not infer [ecosystems.pnpm]
+    let plain_pnpm: MigrationResult = migrate_devenv_with_pins("packages = [ pkgs.pnpm ];", pins.view_of())
+    assert plain_pnpm.unresolved.is_empty()
+    let pp_m: Manifest = parse_manifest(plain_pnpm.manifest)?
+    assert pp_m.packages.len() == 1u64 && pp_m.packages[0].name == "pnpm"
+    assert pp_m.ecosystem("pnpm") is .None
+
+    // Conflicting/duplicate declarations: explicit false never becomes enabled
+    let conflict_nix: str = r#"languages.rust.enable = false;
+languages.rust.enable = true;
+languages.javascript.pnpm.enable = true;
+languages.javascript.pnpm.enable = false;
+languages.deno.enable = true;
+languages.deno.enable = true;
+"#
+    let conflict_res: MigrationResult = migrate_devenv_with_pins(conflict_nix, pins.view_of())
+    assert conflict_res.unresolved.len() == 3u64
+    assert conflict_res.unresolved[0].raw == "ecosystem-duplicate:2"
+    assert conflict_res.unresolved[1].raw == "ecosystem-duplicate:4"
+    assert conflict_res.unresolved[2].raw == "ecosystem-duplicate:6"
+    let cf_m: Manifest = parse_manifest(conflict_res.manifest)?
+    assert cf_m.ecosystem("rust") is .None
+    assert cf_m.ecosystem("pnpm") is .None
+    assert cf_m.ecosystem("deno") is .None
+}
+
+test "migrate_scoped_ecosystems_ignores_comments_strings_profiles_nested_and_untracked" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let nix: str = r#"{ pkgs, ... }:
+let
+  languages.rust.enable = true;
+  languages = { deno.enable = true; };
+in
+{
+  # languages.rust.enable = true;
+  /* languages.deno.enable = true; languages.javascript.pnpm.enable = true; */
+  env.NOTE = "languages.rust.enable = true; languages.javascript.npm.enable = true; nodePackages.pnpm";
+  scripts.s.exec = ''
+    echo "languages.deno.enable = true"
+    echo "languages.javascript.pnpm.enable = true"
+  '';
+  enterShell = ''
+    echo "languages.rust.enable = true; nodePackages.pnpm"
+  '';
+  other.languages.rust.enable = true;
+  other.config.languages.deno.enable = true;
+  other = {
+    languages.javascript.pnpm.enable = true;
+  };
+  config = {
+    other = {
+      languages.javascript.npm.enable = true;
+    };
+  };
+  my_languages.rust.enable = true;
+  languages-extra.deno.enable = true;
+  profiles.ci.module.languages = {
+    rust.enable = true;
+    deno.enable = true;
+    javascript.pnpm.enable = true;
+    javascript.npm.enable = true;
+  };
+  languages.python.enable = true;
+  languages.python.extra = somePyVar;
+  languages.python = mkPython;
+  languages.javascript.enable = true;
+  languages.javascript.pnpm.install.enable = true;
+  languages.javascript.pnpm.install = { enable = someInstallVar; };
+  languages.rust.channel = "stable";
+  languages.rust = { inherit (enable) something; };
+  check = languages.rust.enable == true;
+  packages = with pkgs; [ jq ];
+}
+"#
+    let res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert res.unresolved.is_empty()
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 1u64 && m.packages[0].name == "jq"
+    assert m.ecosystem("rust") is .None
+    assert m.ecosystem("deno") is .None
+    assert m.ecosystem("pnpm") is .None
+    assert m.ecosystem("npm") is .None
+    assert m.env.len() == 1u64 && m.env[0].key == "NOTE"
+    assert m.scripts.len() == 1u64 && m.scripts[0].name == "s"
+}
+
+test "migrate_scoped_ecosystems_rejects_dynamic_non_bool_and_malformed_without_leaking" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "pnpm", version: "12.31.0" })
+
+    let nix: str = r#"{ pkgs, ... }: {
+  packages = with pkgs; [ jq nodePackages.pnpm ];
+  languages.rust.enable = secretFlag;
+  languages.deno.enable = lib.mkIf stdenv.isDarwin true;
+  languages.javascript.pnpm.enable = secretPnpmFlag;
+  languages.javascript.npm.enable = if true then true else false;
+  languages.rust = mkSecretRust;
+  languages.deno = if cond then { enable = true; } else { enable = false; };
+  languages.javascript.npm = mkSecretNpm;
+  languages.javascript = mkSecretJs;
+  languages.${secretDynTop}.enable = true;
+  languages.rust.${secretDynMid} = true;
+  languages.javascript.pnpm.${secretDynLeaf} = true;
+  languages.rust.enable.secretExtra = true;
+  languages = { inherit rust; };
+  languages.rust = { inherit enable; };
+  languages.javascript.pnpm = { inherit (cfg) enable; };
+}
+"#
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+    let expected_raws: [str; 15] = [
+        "ecosystem-value:3",
+        "ecosystem-value:4",
+        "ecosystem-value:5",
+        "ecosystem-value:6",
+        "ecosystem-binding:7",
+        "ecosystem-binding:8",
+        "ecosystem-binding:9",
+        "ecosystem-binding:10",
+        "ecosystem-binding:11",
+        "ecosystem-binding:12",
+        "ecosystem-binding:13",
+        "ecosystem-value:14",
+        "ecosystem-binding:15",
+        "ecosystem-binding:16",
+        "ecosystem-binding:17",
+    ]
+    assert res.unresolved.len() == 15u64
+    for i in 0u64..15u64 {
+        assert res.unresolved[i].kind == UnresolvedKind.UnsupportedBinding
+        assert res.unresolved[i].raw == expected_raws[i]
+        let msg: str = res.unresolved[i].message()
+        assert !msg.contains("secret")
+        assert !msg.contains("Secret")
+        assert !msg.contains("mkIf")
+        assert !msg.contains("cond")
+    }
+    assert !res.manifest.contains("secret")
+    assert !res.manifest.contains("Secret")
+    assert !res.manifest.contains("mkIf")
+    assert !res.manifest.contains("if true")
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 2u64
+    assert m.ecosystem("rust") is .None
+    assert m.ecosystem("deno") is .None
+    assert m.ecosystem("pnpm") is .None
+    assert m.ecosystem("npm") is .None
+
+    // Dynamic top-level key does not clobber explicit valid rust.enable = true
+    let keep_valid: MigrationResult = migrate_devenv_with_pins(
+        "languages.rust.enable = true;\nlanguages.$${secretOther}.enable = true;\n",
+        pins.view_of(),
+    )
+    assert keep_valid.unresolved.len() == 1u64
+    assert keep_valid.unresolved[0].raw == "ecosystem-binding:2"
+    assert !keep_valid.manifest.contains("secretOther")
+    let kvm: Manifest = parse_manifest(keep_valid.manifest)?
+    let .Some(kvr) = kvm.ecosystem("rust") else { assert false; return }
+    assert kvr.enabled == true
+
+    // Non-boolean leaf literals and compound expressions are rejected without leaking
+    let bad_vals: [str; 6] = [
+        "languages.rust.enable = !false;",
+        "languages.rust.enable = true && secretAnd;",
+        "languages.rust.enable = \"true\";",
+        "languages.rust.enable = 1;",
+        "languages.rust.enable = true_secret;",
+        "languages.rust.enable = {};",
+    ]
+    for i in 0u64..6u64 {
+        let r: MigrationResult = migrate_devenv_with_pins(bad_vals[i], pins.view_of())
+        assert r.unresolved.len() == 1u64
+        assert r.unresolved[0].raw == "ecosystem-value:1"
+        assert !r.manifest.contains("secret")
+        let rm: Manifest = parse_manifest(r.manifest)?
+        assert rm.ecosystem("rust") is .None
+    }
+
+    // Trailing expression after grouped block emits ecosystem-trailing while preserving valid flag
+    let trail: MigrationResult = migrate_devenv_with_pins(
+        "languages = { deno.enable = true; } // secretExtra;\n",
+        pins.view_of(),
+    )
+    assert trail.unresolved.len() == 1u64
+    assert trail.unresolved[0].raw == "ecosystem-trailing:1"
+    assert !trail.manifest.contains("secretExtra")
+    let tm: Manifest = parse_manifest(trail.manifest)?
+    let .Some(td) = tm.ecosystem("deno") else { assert false; return }
+    assert td.enabled == true
+
+    // Unclosed grouped block emits ecosystem-binding and poisons scope
+    let unclosed: MigrationResult = migrate_devenv_with_pins(
+        "languages.rust = {\n  enable = true;\n",
+        pins.view_of(),
+    )
+    assert unclosed.unresolved.len() == 1u64
+    assert unclosed.unresolved[0].raw == "ecosystem-binding:1"
+    let um: Manifest = parse_manifest(unclosed.manifest)?
+    assert um.ecosystem("rust") is .None
+}
