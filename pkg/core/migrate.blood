@@ -1,8 +1,67 @@
 namespace marrow.core
 
+priv struct MigratedScript {
+    name: str,
+    cmd: str,
+    shell: str,
+    description: str,
+    has_exec: bool,
+    blocked_reason: str,
+}
+
+@derive(Copy, Eq)
+priv enum ScriptAttr {
+    Exec,
+    Description,
+    Shell,
+    Blocked,
+}
+
+priv enum NixRhsString {
+    Literal(str),
+    Interpolated(str),
+    Expr(str),
+}
+
+priv fn push3(mut out: std.bytes.Bytes, a: str, b: str, c: str) {
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+}
+
+priv fn cat3(a: str, b: str, c: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push3(mut out, a, b, c)
+    out.to_str() ?? ""
+}
+
+priv fn push_paren_diag(mut diagnostics: Vec<str>, prefix: str, detail: str, suffix: str) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push3(mut out, prefix, " (", detail)
+    push3(mut out, ")", suffix, "")
+    diagnostics.push(out.to_str() ?? "")
+}
+
+priv fn push_script_note(mut diagnostics: Vec<str>, sname: str, body: str) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push3(mut out, "Note: script '", sname, "' ")
+    out.push_str(body)
+    diagnostics.push(out.to_str() ?? "")
+}
+
+priv fn find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        .Some(s.find_from(needle, from)?)
+    } catch {
+        NotFound => .None,
+    }
+}
+
 pub fn migrate_devenv(nix_text: str) -> str {
     let pkgs: Vec<str> = extract_nix_packages(nix_text)
-    let scripts: Vec<(str, str)> = extract_nix_scripts(nix_text)
+    let scripts: Vec<MigratedScript> = Vec.new<MigratedScript>()
+    let diagnostics: Vec<str> = Vec.new<str>()
+    extract_nix_scripts(nix_text, mut scripts, mut diagnostics)
     let envs: Vec<(str, str)> = extract_nix_env(nix_text)
     let enter_shell: Option<str> = extract_nix_multiline_attr(nix_text, "enterShell")
 
@@ -11,62 +70,86 @@ pub fn migrate_devenv(nix_text: str) -> str {
     let has_pnpm: bool = nix_text.contains("pnpm.enable") || nix_text.contains("nodePackages.pnpm")
 
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("# Migrated from devenv.nix by marrow\n")
-    out.push_str("[project]\nname = \"migrated-project\"\ndescription = \"Migrated from devenv.nix\"\n\n")
-    out.push_str("[isolation]\nmode = \"overlay\"\nrestore = true\n\n")
-    out.push_str("[registries]\ndefault = \"packages\"\nmirrors = []\n\n")
-
-    out.push_str("[packages]\n")
+    out.push_str("# Migrated from devenv.nix by marrow\n[project]\nname = \"migrated-project\"\ndescription = \"Migrated from devenv.nix\"\n\n[isolation]\nmode = \"overlay\"\nrestore = true\n\n[registries]\ndefault = \"packages\"\nmirrors = []\n\n[packages]\n")
     if pkgs.is_empty() {
         out.push_str("# No Nix packages detected; add pinned versions here, e.g. ripgrep = \"14.1.1\"\n")
     } else {
         for i in 0u64..pkgs.len() {
             let name: str = pkgs[i].clone()
-            let ver: str = default_migrated_version(name)
-            out.push_str(toml_format_key(name))
-            out.push_str(" = \"")
-            out.push_str(ver)
+            push3(mut out, toml_format_key(name), " = \"", default_migrated_version(name))
             out.push_str("\"\n")
         }
     }
 
-    if has_pnpm || has_deno || has_rust {
-        out.push_str("\n")
-        if has_pnpm {
-            out.push_str("[ecosystems.pnpm]\nenabled = true\nexpose_bins = true\n\n")
-        }
-        if has_deno {
-            out.push_str("[ecosystems.deno]\nenabled = true\nexpose_bins = true\n\n")
-        }
-        if has_rust {
-            out.push_str("[ecosystems.rust]\nenabled = true\n\n")
-        }
-    } else {
-        out.push_str("\n")
+    out.push_str("\n")
+    if has_pnpm {
+        out.push_str("[ecosystems.pnpm]\nenabled = true\nexpose_bins = true\n\n")
+    }
+    if has_deno {
+        out.push_str("[ecosystems.deno]\nenabled = true\nexpose_bins = true\n\n")
+    }
+    if has_rust {
+        out.push_str("[ecosystems.rust]\nenabled = true\n\n")
     }
 
     if !envs.is_empty() {
         out.push_str("[env]\n")
         for i in 0u64..envs.len() {
-            let k: str = envs[i].0.clone()
-            let v: str = envs[i].1.clone()
-            out.push_str(toml_format_key(k))
-            out.push_str(" = \"")
-            out.push_str(toml_escape_str(v))
+            push3(mut out, toml_format_key(envs[i].0), " = \"", toml_escape_str(envs[i].1))
             out.push_str("\"\n")
         }
         out.push_str("\n")
     }
 
-    if !scripts.is_empty() {
+    let runnable: Vec<MigratedScript> = Vec.new<MigratedScript>()
+    for i in 0u64..scripts.len() {
+        let s: MigratedScript = scripts[i].clone()
+        let skip_reason: str = if !s.blocked_reason.is_empty() {
+            s.blocked_reason.clone()
+        } else if s.name.is_empty() || s.name.contains("/") || s.name.contains("..") {
+            "invalid marrow script name (must be non-empty and not contain '/' or '..')"
+        } else if !s.has_exec {
+            "missing 'exec' attribute"
+        } else if s.cmd.is_empty() {
+            "empty 'exec' command"
+        } else {
+            ""
+        }
+        if !skip_reason.is_empty() {
+            diagnostics.push(cat3("Skipped script '", s.name, cat3("': ", skip_reason, "")))
+        } else {
+            runnable.push(move s)
+        }
+    }
+
+    if !runnable.is_empty() || !diagnostics.is_empty() {
         out.push_str("[scripts]\n")
-        for i in 0u64..scripts.len() {
-            let sname: str = scripts[i].0.clone()
-            let scmd: str = scripts[i].1.clone()
-            out.push_str(toml_format_key(sname))
-            out.push_str(" = \"")
-            out.push_str(toml_escape_str(scmd))
-            out.push_str("\"\n")
+        for i in 0u64..runnable.len() {
+            let s: MigratedScript = runnable[i].clone()
+            let explicit_shell: bool = !s.shell.is_empty()
+            let effective_shell: str = if explicit_shell {
+                s.shell.clone()
+            } else if needs_bash_shell(s.cmd) {
+                "bash"
+            } else {
+                "sh"
+            }
+            let key: str = toml_format_key(s.name)
+            let esc_cmd: str = toml_escape_str(s.cmd)
+            if explicit_shell || effective_shell != "sh" || !s.description.is_empty() {
+                push3(mut out, key, " = { cmd = \"", esc_cmd)
+                push3(mut out, "\", shell = \"", toml_escape_str(effective_shell), "\"")
+                if !s.description.is_empty() {
+                    push3(mut out, ", description = \"", toml_escape_str(s.description), "\"")
+                }
+                out.push_str(" }\n")
+            } else {
+                push3(mut out, key, " = \"", esc_cmd)
+                out.push_str("\"\n")
+            }
+        }
+        for i in 0u64..diagnostics.len() {
+            push3(mut out, "# ", sanitize_single_line_text(diagnostics[i]), "\n")
         }
         out.push_str("\n")
     }
@@ -77,9 +160,7 @@ pub fn migrate_devenv(nix_text: str) -> str {
         for i in 0u64..lines.len() {
             let t: str = lines[i].trim()
             if !t.is_empty() {
-                out.push_str("#   ")
-                out.push_str(t)
-                out.push_str("\n")
+                push3(mut out, "#   ", t, "\n")
             }
         }
     }
@@ -108,8 +189,11 @@ priv fn is_plausible_nix_pkg_token(tok: str) -> bool {
     if tok.starts_with("-") {
         return false
     }
-    if tok.contains("$") || tok.contains("\"") || tok.contains("'") || tok.contains("=") || tok.contains("(") || tok.contains(")") || tok.contains(";") || tok.contains("/") {
-        return false
+    for i in 0u64..tok.len() {
+        let b: u8 = tok.byte(i)
+        if b == '$' || b == '"' || b == '\'' || b == '=' || b == '(' || b == ')' || b == ';' || b == '/' {
+            return false
+        }
     }
     true
 }
@@ -133,31 +217,11 @@ priv fn extract_nix_packages(nix_text: str) -> Vec<str> {
     let search_from: u64 = 0u64
     let n: u64 = nix_text.len()
     while search_from < n {
-        let found: Option<u64> = try {
-            .Some(nix_text.find_from("packages", search_from)?)
-        } catch {
-            NotFound => .None,
-        }
-        let .Some(idx) = found else { break }
+        let .Some(idx) = find_from_opt(nix_text, "packages", search_from) else { break }
         search_from = idx + 8u64
-        let eq_pos: Option<u64> = try {
-            .Some(nix_text.find_from("=", search_from)?)
-        } catch {
-            NotFound => .None,
-        }
-        let .Some(eq) = eq_pos else { break }
-        let lb_pos: Option<u64> = try {
-            .Some(nix_text.find_from("[", eq + 1u64)?)
-        } catch {
-            NotFound => .None,
-        }
-        let .Some(lb) = lb_pos else { break }
-        let rb_pos: Option<u64> = try {
-            .Some(nix_text.find_from("]", lb + 1u64)?)
-        } catch {
-            NotFound => .None,
-        }
-        let .Some(rb) = rb_pos else { break }
+        let .Some(eq) = find_from_opt(nix_text, "=", search_from) else { break }
+        let .Some(lb) = find_from_opt(nix_text, "[", eq + 1u64) else { break }
+        let .Some(rb) = find_from_opt(nix_text, "]", lb + 1u64) else { break }
         let block: str = nix_text[(lb + 1u64)..rb]
         let lines: Vec<str> = block.lines()
         for li in 0u64..lines.len() {
@@ -179,55 +243,711 @@ priv fn extract_nix_packages(nix_text: str) -> Vec<str> {
     out
 }
 
-priv fn extract_nix_scripts(nix_text: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = Vec.new<(str, str)>()
-    let search_from: u64 = 0u64
+priv fn extract_nix_scripts(
+    nix_text: str,
+    mut scripts: Vec<MigratedScript>,
+    mut diagnostics: Vec<str>,
+) {
     let n: u64 = nix_text.len()
-    while search_from < n {
-        let found: Option<u64> = try {
-            .Some(nix_text.find_from("scripts.", search_from)?)
-        } catch {
-            NotFound => .None,
+    let pos: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    let prev_ident: str = ""
+
+    while pos < n {
+        skip_nix_ws_and_comments(nix_text, mut pos)
+        if pos >= n {
+            break
         }
-        let .Some(idx) = found else { break }
-        let name_start: u64 = idx + 8u64
-        let exec_found: Option<u64> = try {
-            .Some(nix_text.find_from(".exec", name_start)?)
-        } catch {
-            NotFound => .None,
-        }
-        let .Some(exec_idx) = exec_found else {
-            search_from = name_start
-            continue
-        }
-        if exec_idx - name_start > 64u64 {
-            search_from = name_start
-            continue
-        }
-        let raw_name: str = nix_text[name_start..exec_idx].trim()
-        let script_name: str = unquote_simple(raw_name)
-        let after_exec: u64 = exec_idx + 5u64
-        let eq_pos: Option<u64> = try {
-            .Some(nix_text.find_from("=", after_exec)?)
-        } catch {
-            NotFound => .None,
-        }
-        let .Some(eq) = eq_pos else {
-            search_from = after_exec
-            continue
-        }
-        let parsed: Option<(str, u64)> = parse_nix_string_after(nix_text, eq + 1u64)
-        if parsed is .Some((body, next_pos)) {
-            let clean_body: str = normalize_script_body(body)
-            if !script_name.is_empty() && !clean_body.is_empty() {
-                out.push((script_name, clean_body))
+        let b: u8 = nix_text.byte(pos)
+        if is_nix_string_start(nix_text, pos) {
+            let _ = parse_nix_string(nix_text, mut pos, false)
+            prev_sig = '"'
+            prev_ident = ""
+        } else if is_nix_ident_start(b) {
+            let ident: str = read_nix_ident(nix_text, mut pos)
+            let can_be_binding: bool = prev_sig == 0u8 || prev_sig == '{' || prev_sig == ';' || (prev_sig == '.' && prev_ident == "config")
+            if ident == "scripts" && can_be_binding {
+                let after_ident: u64 = pos
+                if consume_nix_assign(nix_text, mut pos) {
+                    parse_nix_attrset_value(nix_text, mut pos, false, "", mut scripts, mut diagnostics)
+                    prev_sig = ';'
+                    prev_ident = ""
+                    continue
+                } else if pos < n && nix_text.byte(pos) == '.' {
+                    pos += 1u64
+                    let (segs, dyn_hint) = parse_nix_attr_path(nix_text, mut pos)
+                    if (!segs.is_empty() || dyn_hint is .Some(_)) && consume_nix_assign(nix_text, mut pos) {
+                        dispatch_scripts_binding(nix_text, mut pos, segs, dyn_hint, true, mut scripts, mut diagnostics)
+                        prev_sig = ';'
+                        prev_ident = ""
+                        continue
+                    }
+                    pos = after_ident
+                } else {
+                    pos = after_ident
+                }
             }
-            search_from = next_pos
+            prev_sig = 'a'
+            prev_ident = ident
         } else {
-            search_from = eq + 1u64
+            if b != '.' {
+                prev_ident = ""
+            }
+            prev_sig = b
+            pos += 1u64
         }
     }
-    out
+}
+
+priv fn parse_nix_attrset_value(
+    s: str,
+    mut pos: u64,
+    in_script: bool,
+    sname: str,
+    mut scripts: Vec<MigratedScript>,
+    mut diagnostics: Vec<str>,
+) {
+    let n: u64 = s.len()
+    skip_nix_ws_and_comments(s, mut pos)
+    if is_keyword_at(s, pos, "rec") {
+        let saved: u64 = pos
+        pos += 3u64
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || s.byte(pos) != '{' {
+            pos = saved
+        }
+    }
+    if pos < n && s.byte(pos) == '{' {
+        pos += 1u64
+        if in_script {
+            let _ = find_or_insert_script(mut scripts, sname)
+        }
+        parse_nix_attrset_body(s, mut pos, in_script, sname, mut scripts, mut diagnostics)
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos < n && s.byte(pos) == ';' {
+            pos += 1u64
+        } else if pos < n && s.byte(pos) != '}' {
+            let snip: str = skip_nix_expr_snippet(s, mut pos, 64u64)
+            if !snip.is_empty() {
+                if in_script {
+                    update_script(mut scripts, sname, .Blocked, cat3("unsupported trailing Nix expression (", snip, ")"))
+                } else {
+                    push_paren_diag(mut diagnostics, "Unsupported trailing Nix expression after scripts block", snip, " was not evaluated")
+                }
+            }
+        }
+    } else {
+        let snip: str = skip_nix_expr_snippet(s, mut pos, 64u64)
+        if in_script {
+            update_script(mut scripts, sname, .Blocked, cat3("unsupported Nix expression (", snip, ")"))
+        } else {
+            push_paren_diag(mut diagnostics, "Skipped unsupported Nix expression for scripts", snip, "")
+        }
+    }
+}
+
+priv fn parse_nix_attrset_body(
+    s: str,
+    mut pos: u64,
+    in_script: bool,
+    sname: str,
+    mut scripts: Vec<MigratedScript>,
+    mut diagnostics: Vec<str>,
+) {
+    let n: u64 = s.len()
+    while pos < n {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n {
+            break
+        }
+        let b: u8 = s.byte(pos)
+        if b == '}' {
+            pos += 1u64
+            break
+        }
+        if b == ';' {
+            pos += 1u64
+            continue
+        }
+        if is_keyword_at(s, pos, "inherit") {
+            let raw: str = skip_nix_span(s, mut pos, false)
+            let snip: str = compact_snippet(raw, 64u64)
+            if !in_script {
+                push_paren_diag(mut diagnostics, "Skipped unsupported Nix 'inherit' inside scripts", snip, "")
+            } else if raw.contains("exec") || raw.contains("binary") {
+                update_script(mut scripts, sname, .Blocked, cat3("uses unsupported Nix 'inherit' (", snip, ")"))
+            } else {
+                push_script_note(mut diagnostics, sname, cat3("contains Nix 'inherit' (", snip, ") that was not evaluated"))
+            }
+            continue
+        }
+
+        let before: u64 = pos
+        let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
+        let bad_kind: str = ""
+        if segs.is_empty() && dyn_hint is .None {
+            bad_kind = "unrecognized"
+        } else if !consume_nix_assign(s, mut pos) {
+            bad_kind = "malformed"
+        }
+        if !bad_kind.is_empty() {
+            let snip: str = skip_nix_expr_snippet(s, mut pos, 64u64)
+            if pos == before && pos < n {
+                pos += 1u64
+                while pos < n && is_utf8_cont(s.byte(pos)) {
+                    pos += 1u64
+                }
+            }
+            if !in_script && !snip.is_empty() {
+                push_paren_diag(mut diagnostics, cat3("Skipped ", bad_kind, " entry in scripts block"), snip, "")
+            }
+            continue
+        }
+
+        if !in_script {
+            dispatch_scripts_binding(s, mut pos, segs, dyn_hint, false, mut scripts, mut diagnostics)
+        } else if dyn_hint is .Some(dh) {
+            let _ = skip_nix_span(s, mut pos, false)
+            push_script_note(mut diagnostics, sname, cat3("has dynamic Nix attribute (", dh, "); skipped attribute"))
+        } else {
+            let field: str = if segs.len() == 1u64 { segs[0].clone() } else { std.text.join(segs, ".") }
+            apply_script_field(s, mut pos, sname, field, mut scripts, mut diagnostics)
+        }
+    }
+}
+
+priv fn dispatch_scripts_binding(
+    s: str,
+    mut pos: u64,
+    segs: Vec<str>,
+    dyn_hint: Option<str>,
+    top_level: bool,
+    mut scripts: Vec<MigratedScript>,
+    mut diagnostics: Vec<str>,
+) {
+    if dyn_hint is .Some(dh) {
+        let _ = skip_nix_span(s, mut pos, false)
+        push_paren_diag(mut diagnostics, "Skipped script with dynamic Nix attribute name", dh, "")
+    } else if segs.len() == 1u64 {
+        parse_nix_attrset_value(s, mut pos, true, segs[0], mut scripts, mut diagnostics)
+    } else if segs.len() == 2u64 {
+        apply_script_field(s, mut pos, segs[0], segs[1], mut scripts, mut diagnostics)
+    } else {
+        let snip: str = skip_nix_expr_snippet(s, mut pos, 48u64)
+        let pfx: str = if top_level { "Skipped unsupported nested script attribute 'scripts." } else { "Skipped unsupported nested script attribute '" }
+        push_paren_diag(mut diagnostics, cat3(pfx, std.text.join(segs, "."), "'"), snip, "")
+    }
+}
+
+priv fn apply_script_field(
+    s: str,
+    mut pos: u64,
+    sname: str,
+    field: str,
+    mut scripts: Vec<MigratedScript>,
+    mut diagnostics: Vec<str>,
+) {
+    if field != "exec" && field != "description" && field != "binary" {
+        let _ = find_or_insert_script(mut scripts, sname)
+        let snip: str = skip_nix_expr_snippet(s, mut pos, 48u64)
+        push_script_note(mut diagnostics, sname, cat3("attribute '", field, cat3("' (", snip, ") is Nix-specific and not translated")))
+        return
+    }
+    let parsed: NixRhsString = parse_nix_string_stmt(s, mut pos)
+    let is_interp: bool = false
+    let err_detail: str = ""
+    match parsed {
+        .Literal(val) => {
+            if field == "exec" {
+                update_script(mut scripts, sname, .Exec, normalize_script_body(val))
+            } else if field == "description" {
+                update_script(mut scripts, sname, .Description, sanitize_single_line_text(val))
+            } else {
+                let clean_bin: str = val.trim()
+                if word_in_list(clean_bin, "sh bash zsh dash ksh ash") {
+                    update_script(mut scripts, sname, .Shell, clean_bin)
+                } else {
+                    update_script(
+                        mut scripts,
+                        sname,
+                        .Blocked,
+                        cat3("unsupported binary '", clean_bin, "' (marrow scripts support sh, bash, zsh, dash, ksh, ash)"),
+                    )
+                }
+            }
+            return
+        },
+        .Interpolated(hint) => {
+            is_interp = true
+            err_detail = hint
+        },
+        .Expr(snip) => {
+            err_detail = snip
+        },
+    }
+    let tail: str = cat3(if is_interp { "interpolation (" } else { "expression (" }, err_detail, ")")
+    if field == "description" {
+        let _ = find_or_insert_script(mut scripts, sname)
+        push_script_note(mut diagnostics, sname, cat3("description uses unsupported Nix ", tail, "; omitted description"))
+    } else {
+        let verb: str = if is_interp { " contains unsupported Nix " } else { " uses unsupported Nix " }
+        update_script(mut scripts, sname, .Blocked, cat3(field, verb, tail))
+    }
+}
+
+priv fn find_or_insert_script(mut scripts: Vec<MigratedScript>, name: str) -> u64 {
+    for i in 0u64..scripts.len() {
+        if scripts[i].name == name {
+            return i
+        }
+    }
+    let idx: u64 = scripts.len()
+    scripts.push(MigratedScript {
+        name: name.clone(),
+        cmd: "",
+        shell: "",
+        description: "",
+        has_exec: false,
+        blocked_reason: "",
+    })
+    idx
+}
+
+priv fn update_script(mut scripts: Vec<MigratedScript>, name: str, attr: ScriptAttr, val: str) {
+    let idx: u64 = find_or_insert_script(mut scripts, name)
+    let placeholder: MigratedScript = MigratedScript {
+        name: "",
+        cmd: "",
+        shell: "",
+        description: "",
+        has_exec: false,
+        blocked_reason: "",
+    }
+    let cur: MigratedScript = try {
+        std.Vec.replace(mut scripts, idx, move placeholder)?
+    } catch {
+        NotFound => return,
+    }
+    match attr {
+        .Exec => {
+            cur.cmd = val.clone()
+            cur.has_exec = true
+        },
+        .Description => {
+            cur.description = val.clone()
+        },
+        .Shell => {
+            cur.shell = val.clone()
+        },
+        .Blocked => {
+            if cur.blocked_reason.is_empty() {
+                cur.blocked_reason = val.clone()
+            }
+        },
+    }
+    let _ = try {
+        let _ = std.Vec.replace(mut scripts, idx, move cur)?
+        true
+    } catch {
+        NotFound => false,
+    }
+}
+
+priv fn skip_nix_ws_and_comments(s: str, mut pos: u64) {
+    let n: u64 = s.len()
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            pos += 1u64
+        } else if b == '#' {
+            pos += 1u64
+            while pos < n && s.byte(pos) != '\n' {
+                pos += 1u64
+            }
+        } else if b == '/' && pos + 1u64 < n && s.byte(pos + 1u64) == '*' {
+            pos += 2u64
+            while pos < n {
+                if s.byte(pos) == '*' && pos + 1u64 < n && s.byte(pos + 1u64) == '/' {
+                    pos += 2u64
+                    break
+                }
+                pos += 1u64
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn consume_nix_assign(s: str, mut pos: u64) -> bool {
+    skip_nix_ws_and_comments(s, mut pos)
+    let n: u64 = s.len()
+    if pos < n && s.byte(pos) == '=' && !(pos + 1u64 < n && s.byte(pos + 1u64) == '=') {
+        pos += 1u64
+        return true
+    }
+    false
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    b >= 128u8 && b < 192u8
+}
+
+priv fn is_nix_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ascii_ident_char(b: u8) -> bool {
+    is_nix_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_nix_ident_cont(s: str, pos: u64) -> bool {
+    let n: u64 = s.len()
+    if pos >= n {
+        return false
+    }
+    let b: u8 = s.byte(pos)
+    if is_ascii_ident_char(b) || b == '-' {
+        return true
+    }
+    b == '\'' && !(pos + 1u64 < n && s.byte(pos + 1u64) == '\'')
+}
+
+priv fn read_nix_ident(s: str, mut pos: u64) -> str {
+    let start: u64 = pos
+    let n: u64 = s.len()
+    while pos < n && is_nix_ident_cont(s, pos) {
+        pos += 1u64
+    }
+    s[start..pos].clone()
+}
+
+priv fn bytes_eq_at(s: str, pos: u64, lit: str) -> bool {
+    let m: u64 = lit.len()
+    if pos + m > s.len() {
+        return false
+    }
+    for i in 0u64..m {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_keyword_at(s: str, pos: u64, kw: str) -> bool {
+    bytes_eq_at(s, pos, kw) && !is_nix_ident_cont(s, pos + kw.len())
+}
+
+priv fn word_in_list(word: str, list: str) -> bool {
+    let wlen: u64 = word.len()
+    if wlen == 0u64 {
+        return false
+    }
+    let n: u64 = list.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && list.byte(pos) != ' ' {
+            pos += 1u64
+        }
+        if pos - start == wlen && bytes_eq_at(list, start, word) {
+            return true
+        }
+        pos += 1u64
+    }
+    false
+}
+
+priv fn is_nix_string_start(s: str, pos: u64) -> bool {
+    let n: u64 = s.len()
+    if pos >= n {
+        return false
+    }
+    let b: u8 = s.byte(pos)
+    b == '"' || (b == '\'' && pos + 1u64 < n && s.byte(pos + 1u64) == '\'')
+}
+
+priv fn parse_nix_attr_path(s: str, mut pos: u64) -> (Vec<str>, Option<str>) {
+    let segs: Vec<str> = Vec.new<str>()
+    let dyn_hint: Option<str> = .None
+    let n: u64 = s.len()
+    let first: bool = true
+
+    while pos < n {
+        let saved: u64 = pos
+        skip_nix_ws_and_comments(s, mut pos)
+        if !first {
+            if pos >= n || s.byte(pos) != '.' {
+                pos = saved
+                break
+            }
+            pos += 1u64
+            skip_nix_ws_and_comments(s, mut pos)
+        }
+        if pos >= n {
+            break
+        }
+        let b: u8 = s.byte(pos)
+        if b == '"' {
+            match parse_nix_string(s, mut pos, false) {
+                .Literal(name) => segs.push(move name),
+                .Interpolated(hint) => {
+                    if dyn_hint is .None {
+                        dyn_hint = .Some(hint)
+                    }
+                },
+                .Expr(_) => break,
+            }
+        } else if b == '$' && pos + 1u64 < n && s.byte(pos + 1u64) == '{' {
+            let start: u64 = pos
+            pos += 2u64
+            let _ = skip_nix_span(s, mut pos, true)
+            if dyn_hint is .None {
+                dyn_hint = .Some(compact_snippet(s[start..pos], 60u64))
+            }
+        } else if is_nix_ident_start(b) {
+            segs.push(read_nix_ident(s, mut pos))
+        } else {
+            break
+        }
+        first = false
+    }
+
+    (move segs, move dyn_hint)
+}
+
+priv fn parse_nix_string_stmt(s: str, mut pos: u64) -> NixRhsString {
+    skip_nix_ws_and_comments(s, mut pos)
+    let n: u64 = s.len()
+    let expr_start: u64 = pos
+    if pos >= n {
+        return .Expr("empty expression")
+    }
+    if is_nix_string_start(s, pos) {
+        let parsed: NixRhsString = parse_nix_string(s, mut pos, false)
+        skip_nix_ws_and_comments(s, mut pos)
+        let is_semi: bool = pos < n && s.byte(pos) == ';'
+        if is_semi || pos >= n || s.byte(pos) == '}' {
+            if is_semi {
+                pos += 1u64
+            }
+            return parsed
+        }
+        pos = expr_start
+    }
+    .Expr(skip_nix_expr_snippet(s, mut pos, 64u64))
+}
+
+priv fn parse_nix_string(s: str, mut pos: u64, allow_interp: bool) -> NixRhsString {
+    let n: u64 = s.len()
+    let is_indented: bool = pos + 1u64 < n && s.byte(pos) == '\'' && s.byte(pos + 1u64) == '\''
+    if is_indented {
+        pos += 2u64
+    } else if pos < n && s.byte(pos) == '"' {
+        pos += 1u64
+    } else {
+        return .Expr("unterminated string")
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_interp: bool = false
+    let interp_hint: str = ""
+    let closed: bool = false
+
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        let emit_b: u8 = b
+        let step: u64 = 1u64
+        let decode_esc: bool = false
+
+        if !is_indented {
+            if b == '"' {
+                pos += 1u64
+                closed = true
+                break
+            }
+            if b == '\\' {
+                if pos + 1u64 >= n {
+                    pos = n
+                    return .Expr("unterminated string")
+                }
+                emit_b = s.byte(pos + 1u64)
+                decode_esc = true
+                step = 2u64
+            }
+        } else if b == '\'' && pos + 1u64 < n && s.byte(pos + 1u64) == '\'' {
+            let nb: u8 = if pos + 2u64 < n { s.byte(pos + 2u64) } else { 0u8 }
+            if nb == '\'' {
+                out.push_byte('\'')
+                emit_b = '\''
+                step = 3u64
+            } else if nb == '$' {
+                emit_b = '$'
+                step = 3u64
+            } else if nb == '\\' {
+                if pos + 3u64 >= n {
+                    pos = n
+                    return .Expr("unterminated string")
+                }
+                emit_b = s.byte(pos + 3u64)
+                decode_esc = true
+                step = 4u64
+            } else {
+                pos += 2u64
+                closed = true
+                break
+            }
+        }
+
+        if step == 1u64 && b == '$' && pos + 1u64 < n && s.byte(pos + 1u64) == '{' {
+            let interp_start: u64 = pos
+            pos += 2u64
+            let _ = skip_nix_span(s, mut pos, true)
+            if allow_interp {
+                out.push_str(s[interp_start..pos])
+            } else if !has_interp {
+                has_interp = true
+                interp_hint = compact_snippet(s[interp_start..pos], 60u64)
+            }
+            continue
+        }
+
+        if decode_esc {
+            emit_b = match emit_b {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                _ => emit_b,
+            }
+        }
+        out.push_byte(emit_b)
+        pos += step
+    }
+
+    if !closed {
+        return .Expr("unterminated string")
+    }
+    if has_interp {
+        return .Interpolated(interp_hint)
+    }
+    let decoded: str = out.to_str() ?? ""
+    .Literal(if is_indented { dedent_nix_indented(decoded) } else { decoded })
+}
+
+priv fn skip_nix_expr_snippet(s: str, mut pos: u64, max_len: u64) -> str {
+    compact_snippet(skip_nix_span(s, mut pos, false), max_len)
+}
+
+priv fn skip_nix_span(s: str, mut pos: u64, until_brace: bool) -> str {
+    let n: u64 = s.len()
+    let start: u64 = pos
+    let nest_depth: u64 = if until_brace { 1u64 } else { 0u64 }
+    let let_depth: u64 = 0u64
+
+    while pos < n {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n {
+            break
+        }
+        let b: u8 = s.byte(pos)
+        if is_nix_string_start(s, pos) {
+            let _ = parse_nix_string(s, mut pos, false)
+        } else if b == '{' || (!until_brace && (b == '(' || b == '[')) {
+            nest_depth += 1u64
+            pos += 1u64
+        } else if b == '}' {
+            if !until_brace && nest_depth == 0u64 && let_depth == 0u64 {
+                break
+            }
+            if nest_depth > 0u64 {
+                nest_depth -= 1u64
+            }
+            pos += 1u64
+            if until_brace && nest_depth == 0u64 {
+                break
+            }
+        } else if !until_brace && (b == ')' || b == ']') {
+            if nest_depth > 0u64 {
+                nest_depth -= 1u64
+            }
+            pos += 1u64
+        } else if !until_brace && b == ';' && nest_depth == 0u64 && let_depth == 0u64 {
+            let raw: str = s[start..pos].clone()
+            pos += 1u64
+            return raw
+        } else if !until_brace && is_nix_ident_start(b) {
+            let kw: str = read_nix_ident(s, mut pos)
+            if kw == "let" {
+                let_depth += 1u64
+            } else if kw == "in" && let_depth > 0u64 {
+                let_depth -= 1u64
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    if until_brace { "" } else { s[start..pos].clone() }
+}
+
+priv fn is_blank_line(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dedent_nix_indented(raw: str) -> str {
+    if !raw.contains("\n") {
+        return raw.clone()
+    }
+    let lines: Vec<str> = raw.lines()
+    let start: u64 = 0u64
+    let end: u64 = lines.len()
+    if start < end && is_blank_line(lines[start]) {
+        start += 1u64
+    }
+    if start < end && is_blank_line(lines[end - 1u64]) {
+        end -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+
+    let min_indent: u64 = 1000000u64
+    let found_non_empty: bool = false
+    for i in start..end {
+        let line: str = lines[i]
+        if !is_blank_line(line) {
+            let sp: u64 = 0u64
+            while sp < line.len() && line.byte(sp) == ' ' {
+                sp += 1u64
+            }
+            if !found_non_empty || sp < min_indent {
+                min_indent = sp
+                found_non_empty = true
+            }
+        }
+    }
+    if !found_non_empty {
+        return ""
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in start..end {
+        if i > start {
+            out.push_byte('\n')
+        }
+        let line: str = lines[i]
+        if !is_blank_line(line) {
+            let off: u64 = if line.len() >= min_indent { min_indent } else { 0u64 }
+            out.push_str(line[off..line.len()])
+        }
+    }
+    out.to_str() ?? ""
 }
 
 priv fn extract_nix_env(nix_text: str) -> Vec<(str, str)> {
@@ -236,12 +956,7 @@ priv fn extract_nix_env(nix_text: str) -> Vec<(str, str)> {
     for i in 0u64..lines.len() {
         let line: str = strip_nix_comment(lines[i]).trim()
         if line.starts_with("env.") {
-            let eq_pos: Option<u64> = try {
-                .Some(line.find("=")?)
-            } catch {
-                NotFound => .None,
-            }
-            if eq_pos is .Some(eq) {
+            if find_from_opt(line, "=", 4u64) is .Some(eq) {
                 let key: str = line[4..eq].trim()
                 let rhs: str = line[(eq + 1u64)..line.len()].trim()
                 let val: str = strip_nix_rhs_string(rhs)
@@ -255,70 +970,152 @@ priv fn extract_nix_env(nix_text: str) -> Vec<(str, str)> {
 }
 
 priv fn extract_nix_multiline_attr(nix_text: str, attr: str) -> Option<str> {
-    let found: Option<u64> = try {
-        .Some(nix_text.find(attr)?)
-    } catch {
-        NotFound => .None,
+    let .Some(idx) = find_from_opt(nix_text, attr, 0u64) else { return .None }
+    let .Some(eq) = find_from_opt(nix_text, "=", idx + attr.len()) else { return .None }
+    let pos: u64 = eq + 1u64
+    skip_nix_ws_and_comments(nix_text, mut pos)
+    if !is_nix_string_start(nix_text, pos) {
+        return .None
     }
-    let .Some(idx) = found else { return .None }
-    let eq_pos: Option<u64> = try {
-        .Some(nix_text.find_from("=", idx + attr.len())?)
-    } catch {
-        NotFound => .None,
+    match parse_nix_string(nix_text, mut pos, true) {
+        .Literal(body) => .Some(body),
+        _ => .None,
     }
-    let .Some(eq) = eq_pos else { return .None }
-    if parse_nix_string_after(nix_text, eq + 1u64) is .Some((body, _)) {
-        .Some(body)
-    } else {
-        .None
-    }
-}
-
-priv fn parse_nix_string_after(s: str, start: u64) -> Option<(str, u64)> {
-    let pos: u64 = start
-    let n: u64 = s.len()
-    while pos < n && (s.byte(pos) == ' ' || s.byte(pos) == '\t' || s.byte(pos) == '\n' || s.byte(pos) == '\r') {
-        pos += 1u64
-    }
-    if pos + 1u64 < n && s.byte(pos) == '\'' && s.byte(pos + 1u64) == '\'' {
-        let body_start: u64 = pos + 2u64
-        let close: Option<u64> = try {
-            .Some(s.find_from("''", body_start)?)
-        } catch {
-            NotFound => .None,
-        }
-        let .Some(end_idx) = close else { return .None }
-        let body: str = s[body_start..end_idx].clone()
-        return .Some((body, end_idx + 2u64))
-    }
-    if pos < n && s.byte(pos) == '"' {
-        let body_start: u64 = pos + 1u64
-        let cur: u64 = body_start
-        while cur < n {
-            let b: u8 = s.byte(cur)
-            if b == '\\' && cur + 1u64 < n {
-                cur += 2u64
-            } else if b == '"' {
-                let body: str = s[body_start..cur].clone()
-                return .Some((body, cur + 1u64))
-            } else {
-                cur += 1u64
-            }
-        }
-    }
-    .None
 }
 
 priv fn normalize_script_body(raw: str) -> str {
     let lines: Vec<str> = raw.lines()
-    let non_empty: Vec<str> = Vec.new<str>()
-    for i in 0u64..lines.len() {
+    let start: u64 = 0u64
+    let end: u64 = lines.len()
+    while start < end && is_blank_line(lines[start]) {
+        start += 1u64
+    }
+    while end > start && is_blank_line(lines[end - 1u64]) {
+        end -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    if end - start == 1u64 {
+        return lines[start].trim()
+    }
+
+    let simple_join: bool = for i in start..end {
         let t: str = lines[i].trim()
-        if !t.is_empty() {
-            non_empty.push(move t)
+        if !t.is_empty() && !is_simple_joinable_shell_line(t) {
+            break false
+        }
+    } else {
+        true
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sep: str = if simple_join { " && " } else { "\n" }
+    let wrote: bool = false
+    for i in start..end {
+        let line: str = lines[i]
+        let piece: str = if simple_join {
+            line.trim()
+        } else {
+            let lend: u64 = line.len()
+            while lend > 0u64 {
+                let lb: u8 = line.byte(lend - 1u64)
+                if lb == ' ' || lb == '\t' || lb == '\r' {
+                    lend -= 1u64
+                } else {
+                    break
+                }
+            }
+            line[0..lend].clone()
+        }
+        if simple_join && piece.is_empty() {
+            continue
+        }
+        if wrote {
+            out.push_str(sep)
+        }
+        out.push_str(piece)
+        wrote = true
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_simple_joinable_shell_line(line: str) -> bool {
+    let n: u64 = line.len()
+    if n == 0u64 {
+        return true
+    }
+    let last: u8 = line.byte(n - 1u64)
+    if last == '\\' || last == '&' || last == '(' || last == ')' {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = line.byte(i)
+        if b == '#' || b == '{' || b == '}' || b == ';' || b == '|' {
+            return false
+        }
+        if i + 1u64 < n {
+            let nx: u8 = line.byte(i + 1u64)
+            if (b == '<' && nx == '<') || (b == '&' && nx == '&') || (b == '(' && nx == ')') {
+                return false
+            }
         }
     }
-    std.text.join(non_empty, " && ")
+    if !is_nix_ident_start(line.byte(0u64)) {
+        return true
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == '=' {
+            return false
+        }
+        if !is_ascii_ident_char(b) {
+            break
+        }
+        i += 1u64
+    }
+    if i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != ';' {
+        return true
+    }
+    !word_in_list(
+        line[0..i],
+        "if elif else fi then for while until do done case esac select function set trap local return exit break continue",
+    )
+}
+
+priv fn needs_bash_shell(cmd: str) -> bool {
+    cmd.contains("<(") || cmd.contains(">(") || cmd.contains("<<<") || cmd.contains("for ((") || cmd.contains("[[ ") || cmd.contains("pipefail") || cmd.contains("=(")
+}
+
+priv fn sanitize_single_line_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_space: bool = true
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn compact_snippet(s: str, max_len: u64) -> str {
+    let flat: str = sanitize_single_line_text(s)
+    if flat.len() <= max_len {
+        return flat
+    }
+    let cut: u64 = if max_len > 3u64 { max_len - 3u64 } else { max_len }
+    while cut > 0u64 && is_utf8_cont(flat.byte(cut)) {
+        cut -= 1u64
+    }
+    cat3(flat[0..cut], "...", "")
 }
 
 priv fn strip_nix_comment(line: str) -> str {
@@ -339,10 +1136,6 @@ priv fn strip_nix_rhs_string(rhs: str) -> str {
     if s.ends_with(";") {
         s = s[0..(s.len() - 1u64)].trim()
     }
-    unquote_simple(s)
-}
-
-priv fn unquote_simple(s: str) -> str {
     if s.len() >= 2u64 && s.byte(0u64) == '"' && s.byte(s.len() - 1u64) == '"' {
         return s[1..(s.len() - 1u64)].clone()
     }

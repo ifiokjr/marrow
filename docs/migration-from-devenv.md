@@ -334,6 +334,26 @@ test = { cmd = "test:rust && test:web && test:py", shell = "sh", description = "
 
 ---
 
+## Automated Starter Migration (`marrow migrate devenv`)
+
+Generate a starter `marrow.toml` from an existing `devenv.nix` without evaluating or executing Nix:
+
+```sh
+marrow migrate devenv devenv.nix --write
+```
+
+### Supported `scripts` Forms
+
+- **Grouped attrsets**: `scripts = { "lint:code" = { exec = ''...''; description = "..."; binary = "bash"; }; };` (quoted or unquoted names, nested shell braces, Nix `#` / `/* ... */` comments, quoted `exec`, and dotted entries such as `"test:unit".exec = "...";`).
+- **Top-level dotted forms**: `scripts.check.exec = ''...'';`, `scripts."lint:format".exec = "...";`, and matching `.description` / `.binary` attributes.
+- **Shell metadata & escaping**: preserves supported POSIX shell `binary` values (`sh`, `bash`, `zsh`, `dash`, `ksh`, `ash`) as `shell = "..."` alongside `description`, and decodes Nix-escaped shell interpolation (`''${VAR}` / `''$1` in `''...''` and `\${VAR}` / `\$1` in `"..."`).
+
+### Diagnostics & Limitations
+
+`marrow migrate devenv` is a static text migrator—it never runs Nix or evaluates dynamic expressions. When a `scripts` entry uses unsupported Nix constructs (such as unescaped `${...}` Nix interpolations, variables, `builtins.readFile`, string concatenation `+`, `inherit`, dynamic attribute names, or non-POSIX `binary` interpreters like `python3`), Marrow omits the broken runnable entry and writes a visible `# Skipped ...` TOML comment under `[scripts]` so you can translate it manually.
+
+---
+
 ## Step-by-Step Cutover Checklist
 
 1. **Create `marrow.toml`** at the repo root (or start from `examples/`).
