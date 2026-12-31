@@ -3348,88 +3348,20 @@ priv fn normalize_script_body(raw: str) -> str {
         return lines[start].trim()
     }
 
-    let simple_join: bool = for i in start..end {
-        let t: str = lines[i].trim()
-        if !t.is_empty() && !is_simple_joinable_shell_line(t) {
-            break false
-        }
-    } else {
-        true
-    }
-
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let sep: str = if simple_join { " && " } else { "\n" }
-    let wrote: bool = false
     for i in start..end {
+        if i > start {
+            out.push_byte('\n')
+        }
         let line: str = lines[i]
-        let piece: str = if simple_join {
-            line.trim()
+        let lend: u64 = if line.len() > 0u64 && line.byte(line.len() - 1u64) == '\r' {
+            line.len() - 1u64
         } else {
-            let lend: u64 = line.len()
-            while lend > 0u64 {
-                let lb: u8 = line.byte(lend - 1u64)
-                if lb == ' ' || lb == '\t' || lb == '\r' {
-                    lend -= 1u64
-                } else {
-                    break
-                }
-            }
-            line[0..lend].clone()
+            line.len()
         }
-        if simple_join && piece.is_empty() {
-            continue
-        }
-        if wrote {
-            out.push_str(sep)
-        }
-        out.push_str(piece)
-        wrote = true
+        out.push_str(line[0..lend])
     }
     out.to_str() ?? ""
-}
-
-priv fn is_simple_joinable_shell_line(line: str) -> bool {
-    let n: u64 = line.len()
-    if n == 0u64 {
-        return true
-    }
-    let last: u8 = line.byte(n - 1u64)
-    if last == '\\' || last == '&' || last == '(' || last == ')' {
-        return false
-    }
-    for i in 0u64..n {
-        let b: u8 = line.byte(i)
-        if b == '#' || b == '{' || b == '}' || b == ';' || b == '|' {
-            return false
-        }
-        if i + 1u64 < n {
-            let nx: u8 = line.byte(i + 1u64)
-            if (b == '<' && nx == '<') || (b == '&' && nx == '&') || (b == '(' && nx == ')') {
-                return false
-            }
-        }
-    }
-    if !is_nix_ident_start(line.byte(0u64)) {
-        return true
-    }
-    let i: u64 = 1u64
-    while i < n {
-        let b: u8 = line.byte(i)
-        if b == '=' {
-            return false
-        }
-        if !is_ascii_ident_char(b) {
-            break
-        }
-        i += 1u64
-    }
-    if i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != ';' {
-        return true
-    }
-    !word_in_list(
-        line[0..i],
-        "if elif else fi then for while until do done case esac select function set trap local return exit break continue",
-    )
 }
 
 priv fn needs_bash_shell(cmd: str) -> bool {

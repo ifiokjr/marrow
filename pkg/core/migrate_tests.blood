@@ -157,7 +157,7 @@ test "migrate_preserves_dotted_mixed_and_rec_script_forms" {
     assert m.scripts.len() == 5u64
 
     let .Some(s_check) = m.find_script("check") else { assert false; return }
-    assert s_check.cmd == "cargo test && dprint check"
+    assert s_check.cmd == "cargo test\ndprint check"
     assert s_check.shell == "sh"
 
     let .Some(s_fmt) = m.find_script("lint:format") else { assert false; return }
@@ -371,7 +371,7 @@ test "migrate_handles_multibyte_utf8_in_scripts_and_truncated_diagnostics" {
 
     let .Some(s_utf8) = m.find_script("utf8:lines") else { assert false; return }
     assert s_utf8.shell == "sh"
-    assert s_utf8.cmd == "✓ check step one && → run step two && echo \"done — ✓\""
+    assert s_utf8.cmd == "✓ check step one\n→ run step two\necho \"done — ✓\""
 
     assert m.find_script("utf8:snippet") is .None
     assert migrated.contains("# Skipped script 'utf8:snippet': unsupported Nix expression (")
@@ -439,6 +439,34 @@ test "migrate_selects_bash_for_default_process_substitution_and_preserves_explic
 
     let .Some(s_plain) = m.find_script("plain:posix") else { assert false; return }
     assert s_plain.shell == "sh"
+}
+
+test "migrate_preserves_multiline_script_newlines_semantics_and_whitespace" {
+    let nix: str = "{\n  pkgs, ... }: {\n  scripts = {\n    \"seq:newline\" = {\n      exec = ''\n        false\n        true\n      '';\n    };\n\n    \"chain:explicit\" = {\n      exec = ''\n        false && true\n      '';\n    };\n\n    \"fail:set-e\" = {\n      exec = ''\n        set -e\n        false\n        echo should-not-run\n      '';\n    };\n\n    \"ws:preserve\" = {\n      exec = \"first  \\n\\n  indented\\t\\n# comment\\n  'quoted' \\\"double\\\"\";\n    };\n\n    \"ws:indented\" = {\n      exec = ''\n        cat <<'EOF'\n          kept  \n        EOF\n\n        echo done\t\n      '';\n    };\n  };\n}\n"
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+
+    assert m.scripts.len() == 5u64
+
+    let .Some(s_seq) = m.find_script("seq:newline") else { assert false; return }
+    assert s_seq.shell == "sh"
+    assert s_seq.cmd == "false\ntrue"
+
+    let .Some(s_chain) = m.find_script("chain:explicit") else { assert false; return }
+    assert s_chain.shell == "sh"
+    assert s_chain.cmd == "false && true"
+
+    let .Some(s_sete) = m.find_script("fail:set-e") else { assert false; return }
+    assert s_sete.shell == "sh"
+    assert s_sete.cmd == "set -e\nfalse\necho should-not-run"
+
+    let .Some(s_ws) = m.find_script("ws:preserve") else { assert false; return }
+    assert s_ws.shell == "sh"
+    assert s_ws.cmd == "first  \n\n  indented\t\n# comment\n  'quoted' \"double\""
+
+    let .Some(s_ind) = m.find_script("ws:indented") else { assert false; return }
+    assert s_ind.shell == "sh"
+    assert s_ind.cmd == "cat <<'EOF'\n  kept  \nEOF\n\necho done\t"
 }
 
 test "migrate_platform_lists_resolves_darwin_linux_and_windows_targets" {
