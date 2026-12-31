@@ -100,6 +100,44 @@ test "rust_activation_rechecks_input_sysroot_and_links_even_with_a_warm_snapshot
     }
 }
 
+test "rust_default_activation_refuses_swapped_dates_tags_and_digests" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-pinned-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let target = marrow.core.Target.DarwinArm64
+        std.sys.write_text("$root/marrow.toml", RUST_ACTIVATION_PROJECT)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "old")
+            for channel in ["1.96.0", "1.98.1", "nightly-2026-09-07", "nightly-2026-09-15", "nightly-2026-10-21"] {
+                std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT.replace("nightly-2023-10-22", channel))?
+                let _ = lock_project(root, true, target)?
+                let text = std.sys.Fs.read_text("$root/marrow.lock")?
+                let dist = marrow.registry.resolve_rust_dist(channel, "default", target)?
+                let id = rust_sysroot_key(dist)
+                let dest = "$store/rust-sysroots/$id"
+                make_rust_layout(dest, dist.host_triple)?
+                std.sys.write_text("$dest/.marrow-complete", "$id\n")?
+                let synced = sync_project_offline(root, target)?
+                assert activate_env_synced_only(root, "sh", target)? == std.sys.Fs.read_text("${synced.env_dir}/env.sh")?
+                let forged = marrow.core.sha256_str("forged")
+                let rustc = dist.components[0]
+                for changed in [
+                    text.replace("/${dist.date}/", "/2026-08-20/"),
+                    text.replace(rustc.archive_name, "rustc-1.98.0-${dist.host_triple}.tar.xz"),
+                    text.replace(dist.manifest_sha256, forged),
+                    text.replace(rustc.xz_hash, forged),
+                ] {
+                    std.sys.write_text("$root/marrow.lock", changed)?
+                    assert_rust_activation_refused(root, "missing or stale Rust toolchain pin")?
+                }
+            }
+        }
+    }
+}
+
 test "rust_activation_requires_the_full_reviewed_lock_for_this_host" {
     provide { std.sys.Host, CommandRunner.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-rust-host-")?

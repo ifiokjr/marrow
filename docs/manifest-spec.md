@@ -128,7 +128,12 @@ channel = "1.98.0"
 profile = "default"
 ```
 
-Both `1.98.0` and `nightly-2023-10-22` support the explicit `default` profile. It includes Cargo, rustc, rustdoc, the host standard library, documentation, rustfmt and Clippy. Floating channels such as `stable`, partial versions such as `1.98` and local paths are rejected.
+The explicit `default` profile is available for these pinned channels.
+
+- Stable releases include `1.96.0`, `1.98.0` and `1.98.1`.
+- Dated nightlies include `nightly-2023-10-22`, `nightly-2026-09-07`, `nightly-2026-09-15` and `nightly-2026-10-21`.
+
+The six default components provide rustc (including rustdoc), Cargo, the host standard library, documentation, rustfmt and Clippy. Marrow rejects other releases, floating channels such as `stable`, partial versions such as `1.98` and local paths.
 
 For `1.98.0` only, you can choose `minimal` and add components or targets to either profile. For example, this installs the compiler, Cargo, rustdoc, the host standard library, formatting and lint tools, and the standard library for WebAssembly.
 
@@ -144,7 +149,7 @@ targets = ["wasm32-unknown-unknown"]
 - `components` accepts `cargo`, `rustfmt`, `clippy`, `llvm-tools-preview`, `rust-analyzer` and `rust-src`. Components already included by the profile are installed once. Rustfmt includes `cargo-fmt` and Clippy includes `cargo-clippy` and `clippy-driver`. LLVM tools stay under `lib/rustlib/<host>/bin` in the sysroot.
 - `targets` accepts `wasm32-unknown-unknown` and `wasm32-wasip1`. These are additional compilation targets. The CLI flag `--target` selects the host.
 
-`marrow lock --offline --target <host>` resolves reviewed pins for `darwin-arm64`, `darwin-x86_64`, `linux-arm64` or `linux-x86_64`. The lock records the exact input digest, distribution manifest digest and each selected archive's URL and digest. The [1.98.0 manifest](https://static.rust-lang.org/dist/2026-08-20/channel-rust-1.98.0.toml) uses the same documentation archive for both Mac hosts.
+`marrow lock --offline --target <host>` resolves reviewed pins for `darwin-arm64`, `darwin-x86_64`, `linux-arm64` or `linux-x86_64`. The lock records the exact input digest, distribution manifest digest and each selected archive's URL and digest. All listed releases except `nightly-2023-10-22` share one documentation archive across both Mac hosts.
 
 Run `marrow sync` to verify and install the locked archives. After any edit to the toolchain file, rerun `marrow lock` and `marrow sync`. Comments and list order change the input digest but reuse the same installation. Distinct selections have separate sysroots. Activation checks the lock, local tool links and selected files without downloading anything. A complete installation supports `marrow sync --offline` even after the source archives are removed.
 
