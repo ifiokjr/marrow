@@ -111,10 +111,67 @@ priv enum ExtractedPkgKind {
     UnsupportedBinding,
 }
 
+@derive(Copy, Eq)
+priv enum PkgCond {
+    Always,
+    Darwin,
+    Linux,
+}
+
+priv fn PkgCond.label(c: PkgCond) -> str {
+    match c {
+        .Always => "",
+        .Darwin => "stdenv.isDarwin",
+        .Linux => "stdenv.isLinux",
+    }
+}
+
+@derive(Copy)
+priv struct CondSummary {
+    darwin_included: bool,
+    darwin_skipped: bool,
+    linux_included: bool,
+    linux_skipped: bool,
+}
+
+priv fn CondSummary.empty() -> CondSummary {
+    CondSummary {
+        darwin_included: false,
+        darwin_skipped: false,
+        linux_included: false,
+        linux_skipped: false,
+    }
+}
+
+priv fn CondSummary.any(c: CondSummary) -> bool {
+    c.darwin_included || c.darwin_skipped || c.linux_included || c.linux_skipped
+}
+
+priv fn CondSummary.record(mut c: CondSummary, cond: PkgCond, included: bool) {
+    match cond {
+        .Darwin => {
+            if included {
+                c.darwin_included = true
+            } else {
+                c.darwin_skipped = true
+            }
+        },
+        .Linux => {
+            if included {
+                c.linux_included = true
+            } else {
+                c.linux_skipped = true
+            }
+        },
+        .Always => {},
+    }
+}
+
 priv struct ExtractedPkgToken {
     raw: str,
     mapped: str,
     kind: ExtractedPkgKind,
+    cond: PkgCond,
 }
 
 pub fn migrate_devenv(nix_text: str) -> str {
@@ -123,9 +180,28 @@ pub fn migrate_devenv(nix_text: str) -> str {
 }
 
 pub fn migrate_devenv_with_pins(nix_text: str, available_pins: [PackagePin]) -> MigrationResult {
-    let pkg_tokens: Vec<ExtractedPkgToken> = extract_nix_package_tokens(nix_text)
+    migrate_devenv_with_pins_opt(nix_text, available_pins, .None)
+}
+
+pub fn migrate_devenv_with_pins_for_target(
+    nix_text: str,
+    available_pins: [PackagePin],
+    target: Target,
+) -> MigrationResult {
+    migrate_devenv_with_pins_opt(nix_text, available_pins, .Some(target))
+}
+
+priv fn migrate_devenv_with_pins_opt(
+    nix_text: str,
+    available_pins: [PackagePin],
+    target: Option<Target>,
+) -> MigrationResult {
+    let conds: CondSummary = CondSummary.empty()
+    let pkg_tokens: Vec<ExtractedPkgToken> = extract_nix_package_tokens(nix_text, target, mut conds)
     let resolved: Vec<PackagePin> = Vec.new<PackagePin>()
+    let resolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
     let unresolved: Vec<MigrationIssue> = Vec.new<MigrationIssue>()
+    let unresolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
 
     for i in 0u64..pkg_tokens.len() {
         let tok: ExtractedPkgToken = pkg_tokens[i].clone()
@@ -136,6 +212,7 @@ pub fn migrate_devenv_with_pins(nix_text: str, available_pins: [PackagePin]) -> 
                     mapped: "",
                     kind: .InvalidToken,
                 })
+                unresolved_cond.push(tok.cond)
             },
             .UnsupportedBinding => {
                 unresolved.push(MigrationIssue {
@@ -143,6 +220,7 @@ pub fn migrate_devenv_with_pins(nix_text: str, available_pins: [PackagePin]) -> 
                     mapped: "",
                     kind: .UnsupportedBinding,
                 })
+                unresolved_cond.push(.Always)
             },
             .Valid => {
                 match lookup_pin_version(available_pins, tok.mapped) {
@@ -151,6 +229,7 @@ pub fn migrate_devenv_with_pins(nix_text: str, available_pins: [PackagePin]) -> 
                             name: tok.mapped,
                             version: ver,
                         })
+                        resolved_cond.push(tok.cond)
                     },
                     .None => {
                         unresolved.push(MigrationIssue {
@@ -158,6 +237,7 @@ pub fn migrate_devenv_with_pins(nix_text: str, available_pins: [PackagePin]) -> 
                             mapped: tok.mapped,
                             kind: .Unavailable,
                         })
+                        unresolved_cond.push(tok.cond)
                     },
                 }
             },
@@ -173,25 +253,59 @@ pub fn migrate_devenv_with_pins(nix_text: str, available_pins: [PackagePin]) -> 
     let has_rust: bool = nix_text.contains("languages.rust.enable") && nix_text.contains("true")
     let has_deno: bool = nix_text.contains("languages.deno.enable")
     let has_pnpm: bool = nix_text.contains("pnpm.enable") || nix_text.contains("nodePackages.pnpm")
+    let has_cond: bool = conds.any()
 
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("# Migrated from devenv.nix by marrow\n")
+    if has_cond {
+        if target is .Some(t) {
+            push3(mut out, "# NOTE: Platform-conditional packages resolved for target ", t.as_str(), "; review before reusing on another OS.\n")
+        }
+    }
     if !unresolved.is_empty() {
         out.push_str("# WARNING: Incomplete migration; ${unresolved.len()} package token(s) require manual resolution.\n")
     }
     out.push_str("[project]\nname = \"migrated-project\"\ndescription = \"Migrated from devenv.nix\"\n\n[isolation]\nmode = \"overlay\"\nrestore = true\n\n[registries]\ndefault = \"packages\"\nmirrors = []\n\n[packages]\n")
-    if resolved.is_empty() && unresolved.is_empty() {
+    if has_cond {
+        if target is .Some(t) {
+            push3(mut out, "# Target-specific selection for ", t.as_str(), " (cross-target reuse requires review):\n")
+            if conds.darwin_included {
+                out.push_str("# - stdenv.isDarwin: included\n")
+            }
+            if conds.darwin_skipped {
+                out.push_str("# - stdenv.isDarwin: skipped\n")
+            }
+            if conds.linux_included {
+                out.push_str("# - stdenv.isLinux: included\n")
+            }
+            if conds.linux_skipped {
+                out.push_str("# - stdenv.isLinux: skipped\n")
+            }
+        }
+    }
+    if resolved.is_empty() && unresolved.is_empty() && !has_cond {
         out.push_str("# No Nix packages detected; add pinned versions here, e.g. ripgrep = \"16.0.0\"\n")
     } else {
         for i in 0u64..resolved.len() {
             let pin: PackagePin = resolved[i].clone()
             push3(mut out, toml_format_key(pin.name), " = \"", toml_escape_str(pin.version))
-            out.push_str("\"\n")
+            let clabel: str = resolved_cond[i].label()
+            if !clabel.is_empty() {
+                push3(mut out, "\" # from ", clabel, "\n")
+            } else {
+                out.push_str("\"\n")
+            }
         }
         for i in 0u64..unresolved.len() {
             let issue: MigrationIssue = unresolved[i].clone()
             push3(mut out, "# UNRESOLVED: ", issue.raw, " - ")
-            push3(mut out, issue.message(), "\n", "")
+            out.push_str(issue.message())
+            let clabel: str = unresolved_cond[i].label()
+            if !clabel.is_empty() {
+                push3(mut out, " (from ", clabel, ")\n")
+            } else {
+                out.push_str("\n")
+            }
         }
     }
 
@@ -335,7 +449,11 @@ priv fn map_nix_pkg_name(raw: str) -> str {
     }
 }
 
-priv fn extract_nix_package_tokens(nix_text: str) -> Vec<ExtractedPkgToken> {
+priv fn extract_nix_package_tokens(
+    nix_text: str,
+    target: Option<Target>,
+    mut conds: CondSummary,
+) -> Vec<ExtractedPkgToken> {
     let out: Vec<ExtractedPkgToken> = Vec.new<ExtractedPkgToken>()
     let n: u64 = nix_text.len()
     let pos: u64 = 0u64
@@ -365,7 +483,7 @@ priv fn extract_nix_package_tokens(nix_text: str) -> Vec<ExtractedPkgToken> {
             if ident == "packages" && can_be_binding && is_module_top_level {
                 let after_ident: u64 = pos
                 if consume_nix_assign(nix_text, mut pos) {
-                    parse_packages_binding_rhs(nix_text, mut pos, mut out)
+                    parse_packages_binding_rhs(nix_text, mut pos, mut out, target, mut conds)
                     prev_sig = ';'
                     config_prefix = false
                     continue
@@ -406,20 +524,23 @@ priv fn extract_nix_package_tokens(nix_text: str) -> Vec<ExtractedPkgToken> {
     out
 }
 
-priv fn parse_packages_binding_rhs(s: str, mut pos: u64, mut out: Vec<ExtractedPkgToken>) {
+priv fn parse_packages_binding_rhs(
+    s: str,
+    mut pos: u64,
+    mut out: Vec<ExtractedPkgToken>,
+    target: Option<Target>,
+    mut conds: CondSummary,
+) {
     let n: u64 = s.len()
     skip_nix_ws_and_comments(s, mut pos)
     let _ = try_skip_with_pkgs(s, mut pos)
     skip_nix_ws_and_comments(s, mut pos)
 
-    if pos >= n || s.byte(pos) != '[' {
+    if !parse_packages_concat_expr(s, mut pos, mut out, target, true, .Always, 0u64, mut conds) {
         let _ = skip_nix_span(s, mut pos, false)
         push_unsupported_pkg_binding(mut out, "packages")
         return
     }
-
-    pos += 1u64
-    parse_packages_list_body(s, mut pos, mut out)
 
     skip_nix_ws_and_comments(s, mut pos)
     if pos >= n || s.byte(pos) == '}' {
@@ -431,6 +552,174 @@ priv fn parse_packages_binding_rhs(s: str, mut pos: u64, mut out: Vec<ExtractedP
     }
     let _ = skip_nix_span(s, mut pos, false)
     push_unsupported_pkg_binding(mut out, "packages")
+}
+
+priv fn parse_packages_concat_expr(
+    s: str,
+    mut pos: u64,
+    mut out: Vec<ExtractedPkgToken>,
+    target: Option<Target>,
+    active: bool,
+    cond: PkgCond,
+    depth: u64,
+    mut conds: CondSummary,
+) -> bool {
+    if !parse_packages_operand(s, mut pos, mut out, target, active, cond, depth, mut conds) {
+        return false
+    }
+    while consume_nix_concat(s, mut pos) {
+        if !parse_packages_operand(s, mut pos, mut out, target, active, cond, depth, mut conds) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn consume_nix_concat(s: str, mut pos: u64) -> bool {
+    let saved: u64 = pos
+    skip_nix_ws_and_comments(s, mut pos)
+    let n: u64 = s.len()
+    if pos + 1u64 < n && s.byte(pos) == '+' && s.byte(pos + 1u64) == '+' && !(pos + 2u64 < n && s.byte(pos + 2u64) == '+') {
+        pos += 2u64
+        return true
+    }
+    pos = saved
+    false
+}
+
+priv fn parse_packages_operand(
+    s: str,
+    mut pos: u64,
+    mut out: Vec<ExtractedPkgToken>,
+    target: Option<Target>,
+    active: bool,
+    cond: PkgCond,
+    depth: u64,
+    mut conds: CondSummary,
+) -> bool {
+    if depth > 16u64 {
+        return false
+    }
+    let n: u64 = s.len()
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos >= n {
+        return false
+    }
+    let b: u8 = s.byte(pos)
+    if b == '(' {
+        pos += 1u64
+        skip_nix_ws_and_comments(s, mut pos)
+        if cond is .Always {
+            let _ = try_skip_with_pkgs(s, mut pos)
+        }
+        if !parse_packages_concat_expr(s, mut pos, mut out, target, active, cond, depth + 1u64, mut conds) {
+            return false
+        }
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || s.byte(pos) != ')' {
+            return false
+        }
+        pos += 1u64
+        return true
+    }
+    if b == '[' {
+        pos += 1u64
+        return parse_packages_list_body(s, mut pos, mut out, active, cond)
+    }
+    if is_optionals_prefix(s, mut pos) {
+        let .Some(pred_cond) = parse_optionals_predicate(s, mut pos) else {
+            return false
+        }
+        let .Some(t) = target else {
+            return false
+        }
+        let os_match: bool = match pred_cond {
+            .Darwin => t.os() == "darwin",
+            .Linux => t.os() == "linux",
+            .Always => false,
+        }
+        let child_active: bool = active && os_match
+        let next_conds: CondSummary = CondSummary {
+            darwin_included: conds.darwin_included,
+            darwin_skipped: conds.darwin_skipped,
+            linux_included: conds.linux_included,
+            linux_skipped: conds.linux_skipped,
+        }
+        if active {
+            next_conds.record(pred_cond, os_match)
+        }
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || (s.byte(pos) != '[' && s.byte(pos) != '(') {
+            return false
+        }
+        if !parse_packages_operand(s, mut pos, mut out, target, child_active, pred_cond, depth + 1u64, mut next_conds) {
+            return false
+        }
+        conds = next_conds
+        return true
+    }
+    false
+}
+
+priv fn is_optionals_prefix(s: str, mut pos: u64) -> bool {
+    let saved: u64 = pos
+    let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
+    if dyn_hint is .None {
+        if segs.len() == 2u64 && segs[0] == "lib" && segs[1] == "optionals" {
+            return true
+        }
+        if segs.len() == 3u64 && segs[0] == "pkgs" && segs[1] == "lib" && segs[2] == "optionals" {
+            return true
+        }
+    }
+    pos = saved
+    false
+}
+
+priv fn parse_optionals_predicate(s: str, mut pos: u64) -> Option<PkgCond> {
+    let saved: u64 = pos
+    skip_nix_ws_and_comments(s, mut pos)
+    let has_paren: bool = false
+    if pos < s.len() && s.byte(pos) == '(' {
+        has_paren = true
+        pos += 1u64
+        skip_nix_ws_and_comments(s, mut pos)
+    }
+    let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
+    let pred: Option<PkgCond> = if dyn_hint is .Some(_) {
+        .None
+    } else if segs.len() == 2u64 && segs[0] == "stdenv" {
+        if segs[1] == "isDarwin" {
+            .Some(.Darwin)
+        } else if segs[1] == "isLinux" {
+            .Some(.Linux)
+        } else {
+            .None
+        }
+    } else if segs.len() == 3u64 && segs[0] == "pkgs" && segs[1] == "stdenv" {
+        if segs[2] == "isDarwin" {
+            .Some(.Darwin)
+        } else if segs[2] == "isLinux" {
+            .Some(.Linux)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if pred is .None {
+        pos = saved
+        return .None
+    }
+    if has_paren {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= s.len() || s.byte(pos) != ')' {
+            pos = saved
+            return .None
+        }
+        pos += 1u64
+    }
+    pred
 }
 
 priv fn try_skip_with_pkgs(s: str, mut pos: u64) -> bool {
@@ -454,18 +743,23 @@ priv fn try_skip_with_pkgs(s: str, mut pos: u64) -> bool {
     false
 }
 
-priv fn parse_packages_list_body(s: str, mut pos: u64, mut out: Vec<ExtractedPkgToken>) {
+priv fn parse_packages_list_body(
+    s: str,
+    mut pos: u64,
+    mut out: Vec<ExtractedPkgToken>,
+    active: bool,
+    cond: PkgCond,
+) -> bool {
     let n: u64 = s.len()
     while pos < n {
         skip_nix_ws_and_comments(s, mut pos)
         if pos >= n {
-            push_unsupported_pkg_binding(mut out, "packages")
-            return
+            return false
         }
         let b: u8 = s.byte(pos)
         if b == ']' {
             pos += 1u64
-            return
+            return true
         }
         if is_nix_string_start(s, pos) {
             let _ = parse_nix_string(s, mut pos, false)
@@ -484,8 +778,8 @@ priv fn parse_packages_list_body(s: str, mut pos: u64, mut out: Vec<ExtractedPkg
             pos += 2u64
             skip_nix_balanced_delim(s, mut pos, '{', '}')
             let raw: str = s[start..pos].clone()
-            if is_simple_interp_token(raw) {
-                push_invalid_pkg_token(mut out, raw)
+            if active && is_simple_interp_token(raw) {
+                push_invalid_pkg_token(mut out, raw, cond)
             } else {
                 push_unsupported_pkg_binding(mut out, "packages-expr")
             }
@@ -523,19 +817,24 @@ priv fn parse_packages_list_body(s: str, mut pos: u64, mut out: Vec<ExtractedPkg
             continue
         }
         if !is_plausible_nix_pkg_token(tok) {
-            push_invalid_pkg_token(mut out, tok)
+            if active {
+                push_invalid_pkg_token(mut out, tok, cond)
+            } else {
+                push_unsupported_pkg_binding(mut out, "packages-expr")
+            }
+            continue
+        }
+        if !active {
             continue
         }
         let mapped: str = map_nix_pkg_name(tok)
         if mapped.is_empty() {
-            push_invalid_pkg_token(mut out, tok)
+            push_invalid_pkg_token(mut out, tok, cond)
             continue
         }
-        if !contains_mapped_token(out.view_of(), mapped) {
-            out.push(ExtractedPkgToken { raw: tok.clone(), mapped, kind: .Valid })
-        }
+        upsert_valid_pkg_token(mut out, tok, mapped, cond)
     }
-    push_unsupported_pkg_binding(mut out, "packages")
+    false
 }
 
 priv fn is_simple_interp_token(tok: str) -> bool {
@@ -554,16 +853,39 @@ priv fn is_simple_interp_token(tok: str) -> bool {
     true
 }
 
-priv fn push_invalid_pkg_token(mut out: Vec<ExtractedPkgToken>, tok: str) {
+priv fn push_invalid_pkg_token(mut out: Vec<ExtractedPkgToken>, tok: str, cond: PkgCond) {
     if !contains_issue_token(out.view_of(), .InvalidToken, tok) {
-        out.push(ExtractedPkgToken { raw: tok.clone(), mapped: "", kind: .InvalidToken })
+        out.push(ExtractedPkgToken { raw: tok.clone(), mapped: "", kind: .InvalidToken, cond })
     }
 }
 
 priv fn push_unsupported_pkg_binding(mut out: Vec<ExtractedPkgToken>, label: str) {
     if !contains_issue_token(out.view_of(), .UnsupportedBinding, label) {
-        out.push(ExtractedPkgToken { raw: label.clone(), mapped: "", kind: .UnsupportedBinding })
+        out.push(ExtractedPkgToken { raw: label.clone(), mapped: "", kind: .UnsupportedBinding, cond: .Always })
     }
+}
+
+priv fn upsert_valid_pkg_token(mut out: Vec<ExtractedPkgToken>, raw: str, mapped: str, cond: PkgCond) {
+    for i in 0u64..out.len() {
+        if out[i].kind is .Valid && out[i].mapped == mapped {
+            if cond is .Always && !(out[i].cond is .Always) {
+                let updated: ExtractedPkgToken = ExtractedPkgToken {
+                    raw: out[i].raw.clone(),
+                    mapped: out[i].mapped.clone(),
+                    kind: .Valid,
+                    cond: .Always,
+                }
+                let _ = try {
+                    let _ = std.Vec.replace(mut out, i, move updated)?
+                    true
+                } catch {
+                    NotFound => false,
+                }
+            }
+            return
+        }
+    }
+    out.push(ExtractedPkgToken { raw: raw.clone(), mapped: mapped.clone(), kind: .Valid, cond })
 }
 
 priv fn extract_nix_scripts(
@@ -1491,15 +1813,6 @@ priv fn strip_nix_rhs_string(rhs: str) -> str {
 priv fn contains_issue_token(items: [ExtractedPkgToken], kind: ExtractedPkgKind, raw: str) -> bool {
     for i in 0u64..items.len {
         if items[i].kind == kind && items[i].raw == raw {
-            return true
-        }
-    }
-    false
-}
-
-priv fn contains_mapped_token(items: [ExtractedPkgToken], mapped: str) -> bool {
-    for i in 0u64..items.len {
-        if items[i].kind is .Valid && items[i].mapped == mapped {
             return true
         }
     }
