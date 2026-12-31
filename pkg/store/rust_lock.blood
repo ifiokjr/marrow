@@ -40,7 +40,7 @@ priv fn resolve_project_rust_lock_and_dist(
         e => fail StoreError.Core { detail: "rust-toolchain.toml: ${e.message()}" },
     }
     let dist = try {
-        marrow.registry.resolve_rust_dist(request.channel, request.profile, target)?
+        marrow.registry.resolve_rust_request(request, target)?
     } catch {
         e => fail StoreError.Registry { detail: e.message() },
     }
@@ -53,7 +53,7 @@ priv fn resolve_project_rust_lock_and_dist(
         })
     }
     try {
-        let pin = marrow.core.RustLock.from_input(input, dist.host_triple, dist.manifest_sha256, components.view_of())?
+        let pin = marrow.core.RustLock.from_request(request, dist.host_triple, dist.manifest_sha256, components.view_of())?
         .Some((move pin, move dist))
     } catch {
         e => fail StoreError.Core { detail: e.message() },
@@ -67,6 +67,12 @@ priv fn verify_rust_lock(
     resolved: marrow.core.RustLock,
 ) fails { StoreError } {
     if existing is .Some(lock) && lock.target == target.as_str() && lock.rust is .Some(pin) && pin == resolved {
+        // Sync and read-only activation both pass here before consulting the
+        // cache. The v1 sysroot key cannot distinguish additions to default.
+        let defaults = marrow.core.rust_default_components()
+        if resolved.profile != "default" || resolved.components().len != defaults.len {
+            fail StoreError.Core { detail: "this Rust selection supports locking only; installation and activation are unavailable" }
+        }
         return
     }
     fail StoreError.Core {

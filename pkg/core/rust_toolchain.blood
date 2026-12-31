@@ -6,187 +6,197 @@ pub const RUST_STABLE_1_98_0_CHANNEL: str = "1.98.0"
 pub struct RustToolchainRequest {
     pub channel: str,
     pub profile: str,
+    priv input_sha256: str,
+    priv ids: Vec<str>,
+}
+
+/// Effective distribution IDs, including the profile, in canonical lock order.
+pub fn RustToolchainRequest.components(request: RustToolchainRequest) -> [str] {
+    request.ids.view_of()
+}
+
+pub fn rust_default_components() -> [str; 6] {
+    ["rustc", "cargo", "rust-std", "rust-docs", "rustfmt-preview", "clippy-preview"]
+}
+
+// Only these input spellings are supported. Walk this order after the profile,
+// skipping overlaps so the same union always produces the same archive list.
+priv fn rust_selection_options() -> [(str, str, str); 8] {
+    [
+        ("components", "cargo", "cargo"),
+        ("components", "rustfmt", "rustfmt-preview"),
+        ("components", "clippy", "clippy-preview"),
+        ("components", "llvm-tools-preview", "llvm-tools-preview"),
+        ("components", "rust-analyzer", "rust-analyzer-preview"),
+        ("components", "rust-src", "rust-src"),
+        ("targets", "wasm32-unknown-unknown", "rust-std-wasm32-unknown-unknown"),
+        ("targets", "wasm32-wasip1", "rust-std-wasm32-wasip1"),
+    ]
+}
+
+priv fn has_rust_id(ids: [str], id: str) -> bool {
+    for item in ids {
+        if item == id { return true }
+    }
+    false
+}
+
+priv fn rust_request(
+    channel: str,
+    profile: str,
+    selected: [str],
+    line: u64,
+    input_sha256: str,
+) -> RustToolchainRequest fails { CoreError } {
+    let ids: Vec<str> = Vec.new<str>()
+    if profile == "default" {
+        for id in rust_default_components() {
+            ids.push(id.clone())
+        }
+    } else if profile == "minimal" && channel == RUST_STABLE_1_98_0_CHANNEL {
+        ids = ["rustc", "cargo", "rust-std"]
+    } else {
+        fail CoreError.Toml { line, message: "unsupported toolchain profile '$profile' for '$channel'" }
+    }
+    if channel == RUST_STABLE_1_98_0_CHANNEL {
+        for option in rust_selection_options() {
+            let (_, _, id) = option
+            if has_rust_id(selected, id) && !has_rust_id(ids.view_of(), id) {
+                ids.push(id.clone())
+            }
+        }
+    }
+    RustToolchainRequest {
+        channel: channel.clone(),
+        profile: profile.clone(),
+        input_sha256: input_sha256.clone(),
+        ids: move ids,
+    }
+}
+
+// The shared TOML reader accepts multiline strings and merges duplicate keys.
+// Use its token readers directly for the stricter rust-toolchain.toml subset.
+priv fn rust_string(input: str, mut pos: u64, line: u64) -> str fails { CoreError } {
+    if pos >= input.len() || (input.byte(pos) != '"' && input.byte(pos) != '\'') {
+        fail CoreError.Toml { line, message: "expected a single-line quoted string in [toolchain]" }
+    }
+    rust_key(input, mut pos, line)?
+}
+
+priv fn rust_key(input: str, mut pos: u64, line: u64) -> str fails { CoreError } {
+    skip_inline_ws(input, mut pos)
+    if pos + 2u64 < input.len() && input.byte(pos) == '"' && input.byte(pos + 1u64) == '"' && input.byte(pos + 2u64) == '"' {
+        fail CoreError.Toml { line, message: "multiline strings are not supported in rust-toolchain.toml" }
+    }
+    parse_key(input, mut pos, line)?
+}
+
+priv fn parse_rust_selection(
+    input: str,
+    mut pos: u64,
+    mut line: u64,
+    key: str,
+    mut selected: Vec<str>,
+) fails { CoreError } {
+    if pos >= input.len() || input.byte(pos) != '[' {
+        fail CoreError.Toml { line, message: "expected a string array for '$key' in [toolchain]" }
+    }
+    pos += 1u64
+    skip_ws_and_comments(input, mut pos, mut line)
+    while pos < input.len() && input.byte(pos) != ']' {
+        let item = rust_string(input, mut pos, line)?
+        let id: str = for option in rust_selection_options() {
+            let (field, value, name) = option
+            if field == key && value == item { break name.clone() }
+        } else {
+            fail CoreError.Toml { line, message: "unsupported '$key' entry '$item' in [toolchain]" }
+        }
+        if has_rust_id(selected.view_of(), id) {
+            fail CoreError.Toml { line, message: "duplicate '$key' entry '$item' in [toolchain]" }
+        }
+        selected.push(move id)
+        skip_ws_and_comments(input, mut pos, mut line)
+        if pos >= input.len() || input.byte(pos) != ',' { break }
+        pos += 1u64
+        skip_ws_and_comments(input, mut pos, mut line)
+    }
+    if pos >= input.len() || input.byte(pos) != ']' {
+        fail CoreError.Toml { line, message: "expected ',' or ']' in '$key'" }
+    }
+    pos += 1u64
 }
 
 pub fn parse_rust_toolchain(input: str) -> RustToolchainRequest fails { CoreError } {
-    let n: u64 = input.len()
     let pos: u64 = 0u64
     let line: u64 = 1u64
-    let saw_toolchain: bool = false
+    for i in 0u64..input.len() {
+        let b = input.byte(i)
+        if b == '\n' {
+            line += 1u64
+        } else if b == '\r' && i + 1u64 < input.len() && input.byte(i + 1u64) == '\n' {
+            continue
+        } else if (b < 32u8 && b != '\t') || b == 127u8 {
+            fail CoreError.Toml { line, message: "invalid control character in rust-toolchain.toml" }
+        }
+    }
+    line = 1u64
+    skip_ws_and_comments(input, mut pos, mut line)
+    if pos >= input.len() || input.byte(pos) != '[' {
+        fail CoreError.Toml { line, message: "expected [toolchain] in rust-toolchain.toml" }
+    }
+    pos += 1u64
+    let section = rust_key(input, mut pos, line)?
+    skip_inline_ws(input, mut pos)
+    if section != "toolchain" || pos >= input.len() || input.byte(pos) != ']' {
+        fail CoreError.Toml { line, message: "expected a single [toolchain] table" }
+    }
+    pos += 1u64
+    expect_eol(input, mut pos, mut line)?
+
     let channel: Option<str> = .None
     let profile: Option<str> = .None
-    let channel_line: u64 = 1u64
     let profile_line: u64 = 1u64
-
-    while pos < n {
-        let eol: u64 = pos
-        while eol < n && input.byte(eol) != '\n' {
-            eol += 1u64
+    let keys = Vec.new<str>()
+    let selected = Vec.new<str>()
+    while pos < input.len() {
+        skip_ws_and_comments(input, mut pos, mut line)
+        if pos == input.len() { break }
+        let key = rust_key(input, mut pos, line)?
+        if has_rust_id(keys.view_of(), key) {
+            fail CoreError.Toml { line, message: "duplicate key '$key' in [toolchain]" }
         }
-        let has_lf: bool = eol < n && input.byte(eol) == '\n'
-        let content_end: u64 = if has_lf && eol > pos && input.byte(eol - 1u64) == '\r' {
-            eol - 1u64
+        skip_inline_ws(input, mut pos)
+        if pos == input.len() || input.byte(pos) != '=' {
+            fail CoreError.Toml { line, message: "expected '=' after '$key' in [toolchain]" }
+        }
+        pos += 1u64
+        skip_inline_ws(input, mut pos)
+        if key == "channel" {
+            let value = rust_string(input, mut pos, line)?
+            validate_rust_channel(value, line)?
+            channel = .Some(move value)
+        } else if key == "profile" {
+            profile = .Some(rust_string(input, mut pos, line)?)
+            profile_line = line
+        } else if key == "components" || key == "targets" {
+            parse_rust_selection(input, mut pos, mut line, key, mut selected)?
         } else {
-            eol
+            fail CoreError.Toml { line, message: "unexpected key '$key' in [toolchain]" }
         }
-
-        for i in pos..content_end {
-            if input.byte(i) == '\r' {
-                fail CoreError.Toml {
-                    line,
-                    message: "unexpected carriage return in rust-toolchain.toml (use LF or CRLF line endings)",
-                }
-            }
-        }
-
-        let cur: u64 = pos
-        while cur < content_end && (input.byte(cur) == ' ' || input.byte(cur) == '\t') {
-            cur += 1u64
-        }
-
-        if cur < content_end && input.byte(cur) != '#' {
-            let raw: str = input[pos..content_end].clone()
-            let directive: str = directive_before_comment(raw)
-            if directive.contains("\"\"\"") || directive.contains("'''") {
-                fail CoreError.Toml {
-                    line,
-                    message: "multiline strings are not supported in rust-toolchain.toml",
-                }
-            }
-            if input.byte(cur) == '[' {
-                if cur + 1u64 < content_end && input.byte(cur + 1u64) == '[' {
-                    fail CoreError.Toml {
-                        line,
-                        message: "array tables ('[[...]]') are not supported in rust-toolchain.toml",
-                    }
-                }
-                let doc: TomlDoc = parse_toml_line(raw, line)?
-                if !doc.root.is_empty() || doc.sections.len() != 1u64 || !doc.sections[0].entries.is_empty() {
-                    fail CoreError.Toml {
-                        line,
-                        message: "expected a single [toolchain] table header in rust-toolchain.toml",
-                    }
-                }
-                let sec_name: str = doc.sections[0].name.clone()
-                if sec_name != "toolchain" {
-                    fail CoreError.Toml {
-                        line,
-                        message: "unexpected section '[$sec_name]' in rust-toolchain.toml (only [toolchain] is supported)",
-                    }
-                }
-                if saw_toolchain {
-                    fail CoreError.Toml {
-                        line,
-                        message: "duplicate [toolchain] table in rust-toolchain.toml",
-                    }
-                }
-                saw_toolchain = true
-            } else {
-                if !saw_toolchain {
-                    fail CoreError.Toml {
-                        line,
-                        message: "unexpected directive before [toolchain] section in rust-toolchain.toml",
-                    }
-                }
-                let doc: TomlDoc = parse_toml_line(raw, line)?
-                if !doc.sections.is_empty() || doc.root.len() != 1u64 {
-                    fail CoreError.Toml {
-                        line,
-                        message: "expected a single key = value assignment in [toolchain]",
-                    }
-                }
-                let key: str = doc.root[0].key.clone()
-                let val: str = match doc.root[0].value {
-                    .Str(s) => s.clone(),
-                    _ => fail CoreError.Toml {
-                        line,
-                        message: "value for '$key' in [toolchain] must be a single-line quoted string",
-                    },
-                }
-
-                if key == "channel" {
-                    if channel.is_some() {
-                        fail CoreError.Toml {
-                            line,
-                            message: "duplicate key 'channel' in [toolchain]",
-                        }
-                    }
-                    channel = .Some(val)
-                    channel_line = line
-                } else if key == "profile" {
-                    if profile.is_some() {
-                        fail CoreError.Toml {
-                            line,
-                            message: "duplicate key 'profile' in [toolchain]",
-                        }
-                    }
-                    profile = .Some(val)
-                    profile_line = line
-                } else if key == "targets" || key == "components" {
-                    fail CoreError.Toml {
-                        line,
-                        message: "unsupported override '$key' in [toolchain] (only 'channel' and 'profile' are supported)",
-                    }
-                } else {
-                    fail CoreError.Toml {
-                        line,
-                        message: "unexpected key '$key' in [toolchain] (only 'channel' and 'profile' are supported)",
-                    }
-                }
-            }
-        }
-
-        pos = if has_lf { eol + 1u64 } else { n }
-        line += 1u64
+        keys.push(move key)
+        expect_eol(input, mut pos, mut line)?
     }
 
-    if !saw_toolchain {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "missing required [toolchain] section in rust-toolchain.toml",
-        }
-    }
     let .Some(ch) = channel else {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "missing required string key 'channel' in [toolchain]",
-        }
+        fail CoreError.Toml { line: 1u64, message: "missing required string key 'channel' in [toolchain]" }
     }
     let .Some(prof) = profile else {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "missing required string key 'profile' in [toolchain]",
-        }
+        fail CoreError.Toml { line: 1u64, message: "missing required string key 'profile' in [toolchain]" }
     }
-
-    validate_rust_channel(ch, channel_line)?
-    if prof != "default" {
-        fail CoreError.Toml {
-            line: profile_line,
-            message: "unsupported toolchain profile '$prof' (only explicit profile = \"default\" is supported)",
-        }
+    if ch != RUST_STABLE_1_98_0_CHANNEL && (has_rust_id(keys.view_of(), "components") || has_rust_id(keys.view_of(), "targets")) {
+        fail CoreError.Toml { line, message: "components and targets require channel '1.98.0'" }
     }
-
-    RustToolchainRequest { channel: ch, profile: prof }
-}
-
-priv fn directive_before_comment(raw: str) -> str {
-    let n: u64 = raw.len()
-    for i in 0u64..n {
-        if raw.byte(i) == '#' {
-            return raw[0u64..i].clone()
-        }
-    }
-    raw.clone()
-}
-
-priv fn parse_toml_line(raw: str, line: u64) -> TomlDoc fails { CoreError } {
-    try {
-        parse_toml(raw)?
-    } catch {
-        CoreError.Toml { line: _, message } => fail CoreError.Toml { line, message },
-        other => fail other,
-    }
+    rust_request(ch, prof, selected.view_of(), profile_line, sha256_str(input))?
 }
 
 priv fn validate_rust_channel(channel: str, line: u64) fails { CoreError } {

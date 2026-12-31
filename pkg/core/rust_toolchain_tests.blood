@@ -1,6 +1,6 @@
 namespace marrow.core
 
-test "rust_toolchain_accepts_only_reviewed_stable_with_explicit_default_profile" {
+test "rust_toolchain_accepts_only_reviewed_stable_with_explicit_profile" {
     let input = "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n"
     let request = parse_rust_toolchain(input)?
     assert request.channel == "1.98.0" && request.profile == "default"
@@ -10,13 +10,56 @@ test "rust_toolchain_accepts_only_reviewed_stable_with_explicit_default_profile"
     }
     for invalid in [
         input.replace("profile = 'default'", ""),
-        input.replace("default", "minimal"),
         input.replace("default", "complete"),
-        "${input}components = ['rust-src']",
-        "${input}targets = ['wasm32-unknown-unknown']",
         "${input}path = '/opt/rust'",
     ] {
         let result = try parse_rust_toolchain(invalid)
+        assert result.is_err()
+    }
+}
+
+test "rust_selection_uses_profile_union_and_canonical_order_for_omissions_and_overlaps" {
+    let minimal = "[toolchain]\nchannel = '1.98.0'\nprofile = 'minimal'\n"
+    let bare = parse_rust_toolchain(minimal)?
+    assert bare.components().len == 3u64
+    assert bare.components()[0] == "rustc" && bare.components()[1] == "cargo" && bare.components()[2] == "rust-std"
+    let overlap = parse_rust_toolchain("${minimal}components = ['cargo']\ntargets = []")?
+    assert overlap.components().to_vec() == bare.components().to_vec()
+    let partial = parse_rust_toolchain("${minimal}components = ['rust-src', 'clippy']")?
+    assert partial.components().len == 5u64
+    assert partial.components()[3] == "clippy-preview" && partial.components()[4] == "rust-src"
+    let cross = parse_rust_toolchain("${minimal}targets = ['wasm32-wasip1']")?
+    assert cross.components().len == 4u64 && cross.components()[3] == "rust-std-wasm32-wasip1"
+    let default_input = minimal.replace("minimal", "default")
+    let default_request = parse_rust_toolchain(default_input)?
+    let repeated = parse_rust_toolchain("${default_input}components = ['clippy', 'cargo', 'rustfmt']")?
+    assert repeated.components().to_vec() == default_request.components().to_vec()
+    let multiline = "[toolchain]\n'components' = [ # ]\n 'rust-src',\n 'rust-analyzer', # trailing\n]\ntargets = [\n 'wasm32-wasip1', 'wasm32-unknown-unknown',\n]\nprofile = 'default'\nchannel = '1.98.0'"
+    let ordered = "${default_input}components = ['rust-analyzer', 'rust-src']\ntargets = ['wasm32-unknown-unknown', 'wasm32-wasip1']"
+    let a = parse_rust_toolchain(multiline.replace("\n", "\r\n"))?
+    let b = parse_rust_toolchain(ordered)?
+    assert a.components().to_vec() == b.components().to_vec()
+    assert a.input_sha256 != b.input_sha256
+}
+
+test "rust_selection_rejects_unsupported_duplicate_and_malformed_entries" {
+    let input = "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n"
+    for bad in [
+        "components = ['rust-docs']", "components = ['rust-analyzer-preview']", "components = ['llvm-tools']",
+        "targets = ['rust-src']", "components = ['wasm32-wasip1']", "targets = ['wasm32-wasi']",
+        "components = ['cargo', \"cargo\"]", "targets = ['wasm32-wasip1',\n'wasm32-wasip1']",
+        "components = []\n'components' = []", "targets = []\n\"targets\" = []",
+        "components = 'cargo'", "targets = [true]", "components = [['cargo']]", "components = [{}]",
+        "components = [,]", "components = ['cargo',,]", "components = ['cargo'\n'clippy']",
+        "components = ['cargo', # ]", "components = [\"\"\"cargo\"\"\"]", "components = [\r'cargo']",
+        "components = ['cargo'] targets = []", "targets = [] extra", "targets = [\n ]\n[toolchain]",
+    ] {
+        let result = try parse_rust_toolchain("$input$bad")
+        assert result.is_err()
+    }
+    let nightly = input.replace("1.98.0", "nightly-2023-10-22")
+    for key in ["components", "targets"] {
+        let result = try parse_rust_toolchain("$nightly$key = []")
         assert result.is_err()
     }
 }
