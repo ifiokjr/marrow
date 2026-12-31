@@ -118,6 +118,22 @@ For `npm`, `marrow deps` executes the pinned `node` interpreter directly with th
 - `<pinned pnpm> install --frozen-lockfile --ignore-scripts` (requires `pnpm-lock.yaml`)
 - `<pinned deno> install --frozen` (requires `deno.lock`, without granting scripts)
 
+#### Rust toolchains
+
+Set `enabled = true` and `toolchain = "rust-toolchain.toml"` under `[ecosystems.rust]`. In the project root, create `rust-toolchain.toml` with both fields below.
+
+```toml
+[toolchain]
+channel = "1.98.0"
+profile = "default"
+```
+
+Marrow accepts only `1.98.0` and `nightly-2023-10-22` with the explicit `default` profile. Floating channels such as `stable`, partial versions such as `1.98`, paths, and component or target overrides are rejected.
+
+`marrow lock --offline --target <target>` resolves the reviewed pins for `darwin-arm64`, `darwin-x86_64`, `linux-arm64`, or `linux-x86_64`. The lock records the exact input digest, distribution manifest digest, and archive URLs and digests for rustc, Cargo, the standard library, documentation, rustfmt, and Clippy. The [1.98.0 manifest](https://static.rust-lang.org/dist/2026-08-20/channel-rust-1.98.0.toml) uses the same documentation archive for both Mac targets.
+
+Run `marrow sync` to install the locked tools. After editing the toolchain file, even a comment, rerun `marrow lock` and `marrow sync`. A verified local installation can be reused with `marrow sync --offline`.
+
 #### Rust cache policy
 
 With an explicit Rust toolchain and a pinned `[packages]` entry such as `mbx = "2.7.1"`, Marrow routes `cargo` through the locked mbx binary. Cargo's registry and Git sources stay in each project's private `CARGO_HOME`. Compatible builds across projects can reuse compiled dependencies through mbx's local action cache, which defaults to the platform cache directory under `mbx/actions`.

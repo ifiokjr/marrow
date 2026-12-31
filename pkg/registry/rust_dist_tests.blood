@@ -99,16 +99,30 @@ test "rust_dist_matches_upstream_exact_digests_per_host" {
     assert linux_x64.components[5].xz_hash == "a5a4f19f102cc095ebcf97e850ab603122abcce9a347308c4cf5c212927323cd"
 }
 
+test "rust_1_98_0_intel_mac_uses_the_manifest_apple_silicon_docs_archive" {
+    let dist = resolve_rust_dist("1.98.0", "default", .DarwinX86_64)?
+    assert dist.host_triple == "x86_64-apple-darwin"
+    assert dist.manifest_url == "https://static.rust-lang.org/dist/2026-08-20/channel-rust-1.98.0.toml"
+    assert dist.manifest_sha256 == "3f7d139b73bbbd0004ef6e58b430831c68cdad2b1f64ee2eb35d54c09199489a"
+    let docs = dist.components[3]
+    assert docs.name == "rust-docs"
+    assert docs.archive_name == "rust-docs-1.98.0-aarch64-apple-darwin.tar.xz"
+    assert docs.url == "https://static.rust-lang.org/dist/2026-08-20/rust-docs-1.98.0-aarch64-apple-darwin.tar.xz"
+    assert docs.xz_hash == "8ea860c74f037f224ff776a049dcfb30227c09a5d2878c3162d41f2714ddcca9"
+}
+
 test "rust_dist_rejects_floating_unreviewed_channels_profiles_and_hosts" {
-    let bad_channels: [str; 6] = [
+    let bad_channels: [str; 8] = [
         "nightly",
         "stable",
+        "1.98",
+        "1.98.1",
         "beta",
         "nightly-2023-10-21",
         "nightly-2023-10-22 ",
         "",
     ]
-    for i in 0u64..6u64 {
+    for i in 0u64..bad_channels.len {
         let res: Result<ResolvedRustDist, RustDistError> = try resolve_rust_dist(
             bad_channels[i],
             "default",

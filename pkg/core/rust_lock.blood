@@ -179,7 +179,7 @@ priv fn parse_rust_lock(text: str, doc: TomlDoc) -> Option<RustLock> fails { Cor
     let channel: str = rust_lock_string(entries, "channel")?
     let profile: str = rust_lock_string(entries, "profile")?
     try {
-        validate_dated_nightly(channel, 1u64)?
+        validate_rust_channel(channel, 1u64)?
     } catch {
         CoreError.Toml { message, .. } => fail CoreError.InvalidLockfile { message },
         other => fail other,
