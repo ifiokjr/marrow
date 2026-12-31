@@ -4,6 +4,54 @@ priv fn rust_environment_tools() -> [str; 7] {
     ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
 }
 
+priv struct PreparedRust {
+    sysroot: str,
+    mbx_dir: Option<str>,
+}
+
+// Resolve before sync can refresh unrelated packages. A stale wrapper pin
+// must never silently select a different Cargo dispatcher.
+priv fn pinned_rust_mbx_dir(
+    manifest: marrow.core.Manifest,
+    lock: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target,
+    store_root: str,
+) -> Option<str> fails { StoreError } {
+    for spec in manifest.packages {
+        if spec.name != "mbx" || spec.version == "latest" {
+            continue
+        }
+        if lock is .Some(file) && find_unique_lock_package(file, "mbx") is .Some(pkg)
+            && marrow.core.lock_package_matches_spec(pkg, spec, target, false)
+            && !spec.from_source && pkg.bins.len() == 1u64 && pkg.bins[0] == "mbx" {
+            return .Some(pkg_store_dir(store_root, pkg))
+        }
+        fail StoreError.Core { detail: "missing or stale mbx pin in marrow.lock; run `marrow lock --target ${target.as_str()}`" }
+    }
+    .None
+}
+
+// The reviewed release unpacks mbx at the archive root. Never search PATH
+// or follow a redirected package directory or executable.
+priv fn require_mbx_binary(store_root: str, dir: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    if !store_root.starts_with("/") {
+        fail StoreError.Core { detail: "mbx requires an absolute store path" }
+    }
+    rust_require_dir(store_packages_dir(store_root))?
+    rust_require_dir(dir)?
+    let mbx = std.path.join(dir, "mbx")
+    rust_require_file(mbx, true)?
+    mbx
+}
+
+// mbx uses argv[0] to select Cargo semantics (including --version and help).
+// Its private cargo link lives outside PATH, leaving bin/mbx usable directly.
+priv fn rust_cargo_wrapper(sysroot: str, env: str) -> str {
+    let cargo = sh_single_quote(std.path.join(sysroot, "bin/cargo"))
+    let shim = sh_single_quote(std.path.join(env, "cargo"))
+    "#!/bin/sh\nexport CARGO=$cargo\nexec $shim \"$@\"\n"
+}
+
 /// Read-only preflight for commands using an already loaded project. Projects
 /// without an explicit Rust toolchain need no additional filesystem access.
 pub fn require_rust_environment(
@@ -16,6 +64,7 @@ pub fn require_rust_environment(
 ) needs { std.sys.Fs } fails { StoreError } {
     let .Some((pin, dist)) = resolve_project_rust_lock_and_dist(project_root, manifest, target)? else { return }
     verify_rust_lock(lock, target, pin)?
+    let mbx_dir = pinned_rust_mbx_dir(manifest, lock, target, store_root)?
 
     rust_require_dir(store_root)?
     rust_require_dir(envs_dir(store_root))?
@@ -36,7 +85,19 @@ pub fn require_rust_environment(
     // A ready stamp and a valid sysroot alone do not put the tools on PATH.
     let bin = env_bin_dir(store_root, env_key)
     rust_require_dir(bin)?
+    if mbx_dir is .Some(dir) {
+        let path = require_mbx_binary(store_root, dir)?
+        let env = env_dir(store_root, env_key)
+        let wrapper = rust_cargo_wrapper(sysroot, env)
+        if !link_matches("$env/cargo", path) || !link_matches("$bin/mbx", path)
+            || verify_regular_file_exact("$bin/cargo", wrapper, .ScriptWrapper).is_none() {
+            fail StoreError.Core { detail: "invalid mbx Cargo environment '$env'; run `marrow sync` first" }
+        }
+    }
     for tool in rust_environment_tools() {
+        if tool == "cargo" && mbx_dir.is_some() {
+            continue
+        }
         let link = std.path.join(bin, tool)
         let dest = try {
             std.sys.Fs.read_link(link)?

@@ -1,0 +1,207 @@
+namespace marrow.store
+
+priv const MBX_PROJECT: str = """
+[packages]
+mbx = '2.7.1'
+[scripts]
+probe = { cmd = 'cargo --version', shell = '/bin/sh' }
+"""
+
+priv fn setup_mbx_project(
+    root: str,
+) -> (str, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails {
+    StoreError, std.sys.IoError, marrow.core.CoreError, marrow.registry.RustDistError,
+} {
+    let store = resolve_store_root()
+    let target = marrow.core.Target.DarwinArm64
+    let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", target)?
+    let id = rust_sysroot_key(dist)
+    let sysroot = "$store/rust-sysroots/$id"
+    make_rust_layout(sysroot, dist.host_triple)?
+    std.sys.write_text("$sysroot/.marrow-complete", "$id\n")?
+    std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT)?
+    std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+    let rust = lock_project(root, true, target)?
+    let sha = marrow.core.sha256_str("fixture")
+    let pkg = "[package.mbx]\nversion = '2.7.1'\nsha256 = '$sha'\nbins = ['mbx']\n"
+    let text = "${marrow.core.serialize_lockfile(rust)}\n$pkg"
+    std.sys.write_text("$root/marrow.toml", "$RUST_PROJECT$MBX_PROJECT")?
+    std.sys.write_text("$root/marrow.lock", text)?
+    let lock = marrow.core.parse_lockfile(text)?
+    let dir = pkg_store_dir(store, lock.packages[0])
+    std.sys.Fs.make_dir_all(dir)?
+    write_executable_file("$dir/mbx", r#"#!/bin/sh
+case "$0" in
+  */mbx) exit 23 ;;
+  */cargo) printf '%s\n' "$CARGO" > dispatched; exec "$CARGO" "$@" ;;
+  *) exit 99 ;;
+esac
+"#)?
+    write_executable_file("$sysroot/bin/cargo", r#"#!/bin/sh
+printf '<%s>\n' "$@" > args
+exit 37
+"#)?
+    write_executable_file("$root/cargo", "#!/bin/sh\n: > trap\nexit 98\n")?
+    ("$dir/mbx", sysroot)
+}
+
+test "rust_mbx_online_checks_dispatcher_before_downloads_and_reuses_both_pins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mbx-online-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test, CountingModeRunner("$root/commands", "unexpected") } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let (mbx, sysroot) = setup_mbx_project(root)?
+            let text = std.sys.Fs.read_text("$root/marrow.lock")?
+            std.sys.Fs.rename(sysroot, "$root/saved")?
+            std.sys.write_text("$root/marrow.lock", text.replace("['mbx']", "['other']"))?
+            let stale: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+            let .Err(pin_error) = stale else { assert false; return }
+            assert pin_error.message().contains("stale mbx pin")
+
+            std.sys.write_text("$root/marrow.lock", text)?
+            let packages = store_packages_dir(store)
+            std.sys.Fs.rename(packages, "$root/packages-saved")?
+            std.sys.Fs.symlink("$root/packages-saved", packages)?
+            let redirected: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+            let .Err(dir_error) = redirected else { assert false; return }
+            assert dir_error.message().contains("symlinks are not allowed")
+            assert !std.sys.Fs.exists("$store/envs")?
+            std.sys.Fs.remove(packages)?
+            std.sys.Fs.rename("$root/packages-saved", packages)?
+            std.sys.Fs.rename("$root/saved", sysroot)?
+
+            let report = sync_project(root, false, target)?
+            assert report.total_packages == 1u64 && report.cache_hits == 1u64
+            assert report.downloaded == 0u64 && report.source_built == 0u64
+            assert std.sys.Fs.read_link("${report.env_dir}/cargo")? == mbx
+            assert std.sys.Fs.read_link("${report.env_dir}/bin/mbx")? == mbx
+            assert project_status(root, target)?.env_ready
+            assert sync_project(root, false, target)? == report
+            assert !std.sys.Fs.exists("$store/blobs")?
+            assert !std.sys.Fs.exists("$root/commands")?
+        }
+    }
+}
+
+test "rust_mbx_dispatch_preserves_cargo_argv_status_and_bare_mbx" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mbx-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store 'with spaces'")
+            std.sys.Env.Test.set("PATH", "$root:/usr/bin:/bin")
+            std.sys.Env.Test.set("CARGO", "$root/cargo")
+            let (mbx, sysroot) = setup_mbx_project(root)?
+            let report = sync_project_offline(root, target)?
+            let env = report.env_dir
+            assert report.linked_bins == 7u64 && report.script_wrappers == 2u64
+            assert std.sys.Fs.read_link("$env/cargo")? == mbx
+            assert std.sys.Fs.read_link("$env/bin/mbx")? == mbx
+            for tool in ["rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"] {
+                assert std.sys.Fs.read_link("$env/bin/$tool")? == "$sysroot/bin/$tool"
+            }
+            let inode = test_file_id("$env/bin/cargo")?
+            assert sync_project_offline(root, target)? == report
+            assert test_file_id("$env/bin/cargo")? == inode
+            assert activate_env_synced_only(root, "sh", target)? == std.sys.Fs.read_text("$env/env.sh")?
+            assert which_tool(root, target, "cargo")? == .Some("$env/bin/cargo")
+            assert exec_in_env(root, target, "mbx", Vec.new<str>())? == 23u8
+            let args = Vec.new<str>()
+            args.push("metadata")
+            args.push("two words")
+            args.push("")
+            args.push("a'b;*")
+            assert exec_in_env(root, target, "cargo", args)? == 37u8
+            assert std.sys.Fs.read_text("$root/dispatched")? == "$sysroot/bin/cargo\n"
+            assert std.sys.Fs.read_text("$root/args")? == "<metadata>\n<two words>\n<>\n<a'b;*>\n"
+            assert run_script(root, target, "probe", Vec.new<str>())? == 37u8
+            assert std.sys.Fs.read_text("$root/args")? == "<--version>\n"
+            assert !std.sys.Fs.exists("$root/trap")?
+        }
+    }
+}
+
+test "rust_mbx_refuses_redirected_links_and_modified_launcher_until_repaired" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mbx-repair-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "old")
+            let (mbx, sysroot) = setup_mbx_project(root)?
+            let report = sync_project_offline(root, target)?
+            let env = report.env_dir
+            let script = "$env/bin/cargo"
+            let original = std.sys.Fs.read_text(script)?
+            write_executable_file(script, original.replace("CARGO", "OTHER"))?
+            assert_rust_activation_refused(root, "invalid mbx Cargo")?
+            assert sync_project_offline(root, target)? == report
+            assert std.sys.Fs.read_text(script)? == original
+            test_set_path_mode(script, 420u32)? // 0644
+            assert_rust_activation_refused(root, "invalid mbx Cargo")?
+            assert sync_project_offline(root, target)? == report
+            assert project_status(root, target)?.env_ready
+            for path in [script, "$env/cargo", "$env/bin/mbx"] {
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.symlink("$sysroot/bin/cargo", path)?
+                assert_rust_activation_refused(root, "invalid mbx Cargo")?
+                assert sync_project_offline(root, target)? == report
+                assert project_status(root, target)?.env_ready
+            }
+            test_set_path_mode(mbx, 420u32)?
+            assert_rust_activation_refused(root, "invalid Rust executable permissions")?
+            std.sys.Fs.remove(mbx)?
+            assert_rust_activation_refused(root, "mbx")?
+            std.sys.Fs.symlink("$root/cargo", mbx)?
+            assert_rust_activation_refused(root, "without links")?
+            let bad: Result<SyncReport, StoreError> = try sync_project_offline(root, target)
+            assert bad.is_err()
+        }
+    }
+}
+
+test "rust_mbx_requires_consistent_explicit_pins_and_shares_bin_claims" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mbx-pin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let target = marrow.core.Target.DarwinArm64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            let (_, sysroot) = setup_mbx_project(root)?
+            let text = std.sys.Fs.read_text("$root/marrow.lock")?
+            std.sys.write_text("$root/marrow.lock", text.replace("[package.mbx]", "[package.other]"))?
+            assert_rust_sync_unpublished(root, "stale mbx pin")?
+            for changed in [
+                "version = '1'",
+                "target = 'linux-arm64'\nversion = '2.7.1'",
+                "version = '2.7.1'\nsource_kind = 'source-build'",
+            ] {
+                std.sys.write_text("$root/marrow.lock", text.replace("version = '2.7.1'", changed))?
+                assert_rust_sync_unpublished(root, "stale mbx pin")?
+            }
+            std.sys.write_text("$root/marrow.lock", text.replace("['mbx']", "['other']"))?
+            assert_rust_sync_unpublished(root, "stale mbx pin")?
+            std.sys.write_text("$root/marrow.lock", "${text}store_key = 'bad'\n")?
+            assert_rust_sync_unpublished(root, "store_key")?
+            std.sys.write_text("$root/marrow.lock", text)?
+            std.sys.write_text("$root/marrow.toml", "$RUST_PROJECT${MBX_PROJECT}\nCaRgO = 'false'\n")?
+            assert_rust_sync_unpublished(root, "case-colliding binary name 'CaRgO'")?
+            std.sys.write_text("$root/marrow.toml", "$RUST_PROJECT${MBX_PROJECT.replace("2.7.1", "latest")}")?
+            let ordinary = sync_project_offline(root, target)?
+            assert std.sys.Fs.read_link("${ordinary.env_dir}/bin/cargo")? == "$sysroot/bin/cargo"
+            std.sys.write_text("$root/marrow.toml", MBX_PROJECT)?
+            let bare = sync_project_offline(root, target)?
+            assert std.sys.Fs.exists("${bare.env_dir}/bin/mbx")?
+            assert !std.sys.Fs.exists("${bare.env_dir}/bin/cargo")?
+        }
+    }
+}
