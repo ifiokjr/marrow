@@ -55,6 +55,13 @@ priv struct EnvSlot {
     valid: bool,
 }
 
+priv struct StagedEnvOp {
+    key: str,
+    value: str,
+    line: u64,
+    is_poison: bool,
+}
+
 @derive(Copy, Eq)
 priv enum EnvIssueKind {
     Binding,
@@ -517,6 +524,21 @@ priv fn CondSummary.record(mut c: CondSummary, cond: PkgCond, included: bool) {
     }
 }
 
+priv fn CondSummary.merge(mut dst: CondSummary, src: CondSummary) {
+    if src.darwin_included {
+        dst.darwin_included = true
+    }
+    if src.darwin_skipped {
+        dst.darwin_skipped = true
+    }
+    if src.linux_included {
+        dst.linux_included = true
+    }
+    if src.linux_skipped {
+        dst.linux_skipped = true
+    }
+}
+
 priv struct ExtractedPkgToken {
     raw: str,
     mapped: str,
@@ -547,13 +569,14 @@ priv fn migrate_devenv_with_pins_opt(
     target: Option<Target>,
 ) -> MigrationResult {
     let conds: CondSummary = CondSummary.empty()
+    let env_conds: CondSummary = CondSummary.empty()
     let pkg_tokens: Vec<ExtractedPkgToken> = Vec.new<ExtractedPkgToken>()
     let scripts: Vec<MigratedScript> = Vec.new<MigratedScript>()
     let diagnostics: Vec<str> = Vec.new<str>()
     let envs: Vec<EnvSlot> = Vec.new<EnvSlot>()
     let enter_shell: EnterShellState = EnterShellState.new()
     let eco: EcosystemState = EcosystemState.new()
-    scan_nix_module(nix_text, target, mut conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell, mut eco)
+    scan_nix_module(nix_text, target, mut conds, mut env_conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell, mut eco)
     let resolved: Vec<PackagePin> = Vec.new<PackagePin>()
     let resolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
     let unresolved: Vec<MigrationIssue> = Vec.new<MigrationIssue>()
@@ -613,12 +636,18 @@ priv fn migrate_devenv_with_pins_opt(
     let has_npm: bool = eco.npm is .Enabled
     let has_pnpm: bool = (eco.pnpm is .Enabled) || ((eco.pnpm is .Unset) && has_node_pkg_pnpm)
     let has_cond: bool = conds.any()
+    let has_env_cond: bool = env_conds.any()
 
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("# Migrated from devenv.nix by marrow\n")
     if has_cond {
         if target is .Some(t) {
             push3(mut out, "# NOTE: Platform-conditional packages resolved for target ", t.as_str(), "; review before reusing on another OS.\n")
+        }
+    }
+    if has_env_cond {
+        if target is .Some(t) {
+            push3(mut out, "# NOTE: Platform-conditional env resolved for target ", t.as_str(), "; review before reusing on another OS.\n")
         }
     }
     if !unresolved.is_empty() {
@@ -689,12 +718,31 @@ priv fn migrate_devenv_with_pins_opt(
     } else {
         false
     }
-    if has_valid_env {
+    if has_valid_env || has_env_cond {
         out.push_str("[env]\n")
-        for i in 0u64..envs.len() {
-            if envs[i].valid {
-                push3(mut out, toml_format_key(envs[i].key), " = \"", toml_escape_str(envs[i].value))
-                out.push_str("\"\n")
+        if has_env_cond {
+            if target is .Some(t) {
+                push3(mut out, "# Target-specific selection for ", t.as_str(), " (cross-target reuse requires review):\n")
+                if env_conds.darwin_included {
+                    out.push_str("# - stdenv.isDarwin: included\n")
+                }
+                if env_conds.darwin_skipped {
+                    out.push_str("# - stdenv.isDarwin: skipped\n")
+                }
+                if env_conds.linux_included {
+                    out.push_str("# - stdenv.isLinux: included\n")
+                }
+                if env_conds.linux_skipped {
+                    out.push_str("# - stdenv.isLinux: skipped\n")
+                }
+            }
+        }
+        if has_valid_env {
+            for i in 0u64..envs.len() {
+                if envs[i].valid {
+                    push3(mut out, toml_format_key(envs[i].key), " = \"", toml_escape_str(envs[i].value))
+                    out.push_str("\"\n")
+                }
             }
         }
         out.push_str("\n")
@@ -835,6 +883,7 @@ priv fn scan_nix_module(
     nix_text: str,
     target: Option<Target>,
     mut conds: CondSummary,
+    mut env_conds: CondSummary,
     mut out: Vec<ExtractedPkgToken>,
     mut scripts: Vec<MigratedScript>,
     mut diagnostics: Vec<str>,
@@ -949,7 +998,7 @@ priv fn scan_nix_module(
             }
 
             if ident == "env" && can_be_binding && is_profile_top_level {
-                if parse_nix_env_binding(nix_text, mut pos, ident_start, mut line_cursor, mut envs, mut out) {
+                if parse_nix_env_binding(nix_text, mut pos, ident_start, target, mut line_cursor, mut env_conds, mut envs, mut out) {
                     prev_sig = ';'
                     config_prefix = false
                     continue
@@ -1361,7 +1410,9 @@ priv fn parse_nix_env_binding(
     s: str,
     mut pos: u64,
     env_offset: u64,
+    target: Option<Target>,
     mut line_cursor: LineCursor,
+    mut env_conds: CondSummary,
     mut envs: Vec<EnvSlot>,
     mut out: Vec<ExtractedPkgToken>,
 ) -> bool {
@@ -1374,7 +1425,7 @@ priv fn parse_nix_env_binding(
     }
     if consume_nix_assign(s, mut pos) {
         let env_line: u64 = line_cursor.line_at(s, env_offset)
-        parse_nix_env_grouped(s, mut pos, env_line, mut line_cursor, mut envs, mut out)
+        parse_nix_env_grouped(s, mut pos, env_line, target, mut line_cursor, mut env_conds, mut envs, mut out)
         return true
     }
     if s.byte(pos) == '.' {
@@ -1387,23 +1438,186 @@ priv fn parse_nix_env_binding(
             return false
         }
         let key_line: u64 = line_cursor.line_at(s, key_offset)
-        apply_env_binding(s, mut pos, segs, dyn_hint, key_line, mut envs, mut out)
+        let unused_staged: Vec<StagedEnvOp> = Vec.new<StagedEnvOp>()
+        apply_env_binding(s, mut pos, segs, dyn_hint, key_line, true, false, mut envs, mut unused_staged, mut out)
         return true
     }
     pos = saved
     false
 }
 
+priv fn consume_nix_merge_op(s: str, mut pos: u64, mut op_offset: u64) -> bool {
+    let saved: u64 = pos
+    skip_nix_ws_and_comments(s, mut pos)
+    let n: u64 = s.len()
+    if pos + 1u64 < n && s.byte(pos) == '/' && s.byte(pos + 1u64) == '/' && !(pos + 2u64 < n && s.byte(pos + 2u64) == '/') {
+        op_offset = pos
+        pos += 2u64
+        return true
+    }
+    pos = saved
+    false
+}
+
+priv fn starts_with_optional_attrs_operand(s: str, pos: u64) -> bool {
+    let peek: u64 = pos
+    let n: u64 = s.len()
+    while peek < n {
+        skip_nix_ws_and_comments(s, mut peek)
+        if peek < n && s.byte(peek) == '(' {
+            peek += 1u64
+            continue
+        }
+        break
+    }
+    is_lib_fn_prefix(s, mut peek, "optionalAttrs")
+}
+
 priv fn parse_nix_env_grouped(
     s: str,
     mut pos: u64,
     env_line: u64,
+    target: Option<Target>,
     mut line_cursor: LineCursor,
+    mut env_conds: CondSummary,
     mut envs: Vec<EnvSlot>,
     mut out: Vec<ExtractedPkgToken>,
 ) {
     let n: u64 = s.len()
+    let staged_conds: CondSummary = CondSummary.empty()
+    let staged: Vec<StagedEnvOp> = Vec.new<StagedEnvOp>()
+    if !parse_env_overlay_expr(s, mut pos, target, true, false, false, 0u64, env_line, mut line_cursor, mut staged_conds, mut envs, mut staged, mut out) {
+        skip_nix_binding_rhs(s, mut pos)
+        return
+    }
     skip_nix_ws_and_comments(s, mut pos)
+    if pos < n && s.byte(pos) == ';' {
+        pos += 1u64
+    } else if pos < n && s.byte(pos) != '}' {
+        push_env_issue(mut out, .Trailing, line_cursor.line_at(s, pos))
+        skip_nix_binding_rhs(s, mut pos)
+        return
+    }
+    env_conds.merge(staged_conds)
+    for i in 0u64..staged.len() {
+        let op: StagedEnvOp = staged[i].clone()
+        if op.is_poison {
+            poison_env_slot(mut envs, op.key)
+        } else if !insert_env_slot(mut envs, op.key, op.value) {
+            push_env_issue(mut out, .Duplicate, op.line)
+        }
+    }
+}
+
+priv fn parse_env_overlay_expr(
+    s: str,
+    mut pos: u64,
+    target: Option<Target>,
+    active: bool,
+    in_cond: bool,
+    require_optional_first: bool,
+    depth: u64,
+    fallback_line: u64,
+    mut line_cursor: LineCursor,
+    mut env_conds: CondSummary,
+    mut envs: Vec<EnvSlot>,
+    mut staged: Vec<StagedEnvOp>,
+    mut out: Vec<ExtractedPkgToken>,
+) -> bool {
+    if depth > 16u64 {
+        push_env_issue(mut out, .Binding, fallback_line)
+        return false
+    }
+    if !parse_env_operand(s, mut pos, target, active, in_cond, require_optional_first, depth, fallback_line, mut line_cursor, mut env_conds, mut envs, mut staged, mut out) {
+        return false
+    }
+    let merge_offset: u64 = 0u64
+    while consume_nix_merge_op(s, mut pos, mut merge_offset) {
+        let merge_line: u64 = line_cursor.line_at(s, merge_offset)
+        if !starts_with_optional_attrs_operand(s, pos) {
+            push_env_issue(mut out, .Trailing, merge_line)
+            return false
+        }
+        if !parse_env_operand(s, mut pos, target, active, true, true, depth + 1u64, merge_line, mut line_cursor, mut env_conds, mut envs, mut staged, mut out) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_env_operand(
+    s: str,
+    mut pos: u64,
+    target: Option<Target>,
+    active: bool,
+    in_cond: bool,
+    require_optional: bool,
+    depth: u64,
+    fallback_line: u64,
+    mut line_cursor: LineCursor,
+    mut env_conds: CondSummary,
+    mut envs: Vec<EnvSlot>,
+    mut staged: Vec<StagedEnvOp>,
+    mut out: Vec<ExtractedPkgToken>,
+) -> bool {
+    if depth > 16u64 {
+        push_env_issue(mut out, .Binding, fallback_line)
+        return false
+    }
+    let n: u64 = s.len()
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos >= n {
+        push_env_issue(mut out, .Binding, fallback_line)
+        return false
+    }
+    let op_line: u64 = line_cursor.line_at(s, pos)
+    if s.byte(pos) == '(' {
+        pos += 1u64
+        if !parse_env_overlay_expr(s, mut pos, target, active, in_cond, require_optional, depth + 1u64, op_line, mut line_cursor, mut env_conds, mut envs, mut staged, mut out) {
+            return false
+        }
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || s.byte(pos) != ')' {
+            push_env_issue(mut out, .Binding, op_line)
+            return false
+        }
+        pos += 1u64
+        return true
+    }
+    if is_lib_fn_prefix(s, mut pos, "optionalAttrs") {
+        let .Some(pred_cond) = parse_optionals_predicate(s, mut pos) else {
+            push_env_issue(mut out, .Binding, op_line)
+            return false
+        }
+        let .Some(t) = target else {
+            push_env_issue(mut out, .Binding, op_line)
+            return false
+        }
+        let os_match: bool = match pred_cond {
+            .Darwin => t.os() == "darwin",
+            .Linux => t.os() == "linux",
+            .Always => false,
+        }
+        let child_active: bool = active && os_match
+        let next_conds: CondSummary = CondSummary {
+            darwin_included: env_conds.darwin_included,
+            darwin_skipped: env_conds.darwin_skipped,
+            linux_included: env_conds.linux_included,
+            linux_skipped: env_conds.linux_skipped,
+        }
+        if active {
+            next_conds.record(pred_cond, os_match)
+        }
+        if !parse_env_operand(s, mut pos, target, child_active, true, false, depth + 1u64, op_line, mut line_cursor, mut next_conds, mut envs, mut staged, mut out) {
+            return false
+        }
+        env_conds = next_conds
+        return true
+    }
+    if require_optional {
+        push_env_issue(mut out, .Binding, op_line)
+        return false
+    }
     if is_keyword_at(s, pos, "rec") {
         let before_rec: u64 = pos
         pos += 3u64
@@ -1413,12 +1627,29 @@ priv fn parse_nix_env_grouped(
         }
     }
     if pos >= n || s.byte(pos) != '{' {
-        push_env_issue(mut out, .Binding, env_line)
-        skip_nix_binding_rhs(s, mut pos)
-        return
+        push_env_issue(mut out, .Binding, if in_cond { op_line } else { fallback_line })
+        return false
     }
     pos += 1u64
-    let closed: bool = false
+    let closed: bool = parse_env_attrset_body(s, mut pos, active, in_cond, mut line_cursor, mut envs, mut staged, mut out)
+    if !closed {
+        push_env_issue(mut out, .Binding, fallback_line)
+        return false
+    }
+    true
+}
+
+priv fn parse_env_attrset_body(
+    s: str,
+    mut pos: u64,
+    active: bool,
+    in_cond: bool,
+    mut line_cursor: LineCursor,
+    mut envs: Vec<EnvSlot>,
+    mut staged: Vec<StagedEnvOp>,
+    mut out: Vec<ExtractedPkgToken>,
+) -> bool {
+    let n: u64 = s.len()
     while pos < n {
         skip_nix_ws_and_comments(s, mut pos)
         if pos >= n {
@@ -1427,8 +1658,7 @@ priv fn parse_nix_env_grouped(
         let b: u8 = s.byte(pos)
         if b == '}' {
             pos += 1u64
-            closed = true
-            break
+            return true
         }
         if b == ';' {
             pos += 1u64
@@ -1453,19 +1683,9 @@ priv fn parse_nix_env_grouped(
             }
             continue
         }
-        apply_env_binding(s, mut pos, segs, dyn_hint, entry_line, mut envs, mut out)
+        apply_env_binding(s, mut pos, segs, dyn_hint, entry_line, active, in_cond, mut envs, mut staged, mut out)
     }
-    if !closed {
-        push_env_issue(mut out, .Binding, env_line)
-        return
-    }
-    skip_nix_ws_and_comments(s, mut pos)
-    if pos < n && s.byte(pos) == ';' {
-        pos += 1u64
-    } else if pos < n && s.byte(pos) != '}' {
-        push_env_issue(mut out, .Trailing, line_cursor.line_at(s, pos))
-        skip_nix_binding_rhs(s, mut pos)
-    }
+    false
 }
 
 priv fn apply_env_binding(
@@ -1474,7 +1694,10 @@ priv fn apply_env_binding(
     segs: Vec<str>,
     dyn_hint: Option<str>,
     entry_line: u64,
+    active: bool,
+    in_cond: bool,
     mut envs: Vec<EnvSlot>,
+    mut staged: Vec<StagedEnvOp>,
     mut out: Vec<ExtractedPkgToken>,
 ) {
     if dyn_hint is .Some(_) || segs.len() != 1u64 {
@@ -1490,7 +1713,13 @@ priv fn apply_env_binding(
     }
     skip_nix_ws_and_comments(s, mut pos)
     if !is_nix_string_start(s, pos) {
-        poison_env_slot(mut envs, key)
+        if active {
+            if in_cond {
+                staged.push(StagedEnvOp { key, value: "", line: entry_line, is_poison: true })
+            } else {
+                poison_env_slot(mut envs, key)
+            }
+        }
         push_env_issue(mut out, .Value, entry_line)
         skip_nix_binding_rhs(s, mut pos)
         return
@@ -1498,20 +1727,43 @@ priv fn apply_env_binding(
     match parse_nix_string_stmt(s, mut pos) {
         .Literal(val) => {
             if !is_representable_env_value(val) {
-                poison_env_slot(mut envs, key)
+                if active {
+                    if in_cond {
+                        staged.push(StagedEnvOp { key, value: "", line: entry_line, is_poison: true })
+                    } else {
+                        poison_env_slot(mut envs, key)
+                    }
+                }
                 push_env_issue(mut out, .Value, entry_line)
                 return
             }
-            if !insert_env_slot(mut envs, key, val) {
+            if !active {
+                return
+            }
+            if in_cond {
+                staged.push(StagedEnvOp { key, value: val, line: entry_line, is_poison: false })
+            } else if !insert_env_slot(mut envs, key, val) {
                 push_env_issue(mut out, .Duplicate, entry_line)
             }
         },
         .Interpolated(_) => {
-            poison_env_slot(mut envs, key)
+            if active {
+                if in_cond {
+                    staged.push(StagedEnvOp { key, value: "", line: entry_line, is_poison: true })
+                } else {
+                    poison_env_slot(mut envs, key)
+                }
+            }
             push_env_issue(mut out, .Interpolation, entry_line)
         },
         .Expr(_) => {
-            poison_env_slot(mut envs, key)
+            if active {
+                if in_cond {
+                    staged.push(StagedEnvOp { key, value: "", line: entry_line, is_poison: true })
+                } else {
+                    poison_env_slot(mut envs, key)
+                }
+            }
             push_env_issue(mut out, .Value, entry_line)
         },
     }
@@ -2189,24 +2441,24 @@ priv fn parse_optionals_predicate(s: str, mut pos: u64) -> Option<PkgCond> {
     let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
     let pred: Option<PkgCond> = if dyn_hint is .Some(_) {
         .None
-    } else if segs.len() == 2u64 && segs[0] == "stdenv" {
-        if segs[1] == "isDarwin" {
-            .Some(.Darwin)
-        } else if segs[1] == "isLinux" {
-            .Some(.Linux)
-        } else {
-            .None
-        }
-    } else if segs.len() == 3u64 && segs[0] == "pkgs" && segs[1] == "stdenv" {
-        if segs[2] == "isDarwin" {
-            .Some(.Darwin)
-        } else if segs[2] == "isLinux" {
-            .Some(.Linux)
-        } else {
-            .None
-        }
     } else {
-        .None
+        let off: u64 = if !segs.is_empty() && segs[0] == "pkgs" { 1u64 } else { 0u64 }
+        let rem: u64 = segs.len() - off
+        if rem == 2u64 && segs[off] == "stdenv" {
+            match segs[off + 1u64] {
+                "isDarwin" => .Some(.Darwin),
+                "isLinux" => .Some(.Linux),
+                _ => .None,
+            }
+        } else if rem == 3u64 && segs[off] == "stdenv" && segs[off + 1u64] == "hostPlatform" {
+            match segs[off + 2u64] {
+                "isDarwin" => .Some(.Darwin),
+                "isLinux" => .Some(.Linux),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
     }
     if pred is .None {
         pos = saved
