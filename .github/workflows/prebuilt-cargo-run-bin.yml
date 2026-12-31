@@ -11,6 +11,8 @@ permissions: {}
 env:
   CRATE_VERSION: "1.7.5"
   NOTICES_FILE: THIRD-PARTY-NOTICES.txt
+  ATTRIBUTIONS_FILE: SOURCE-ATTRIBUTIONS.txt
+  ATTRIBUTIONS_SHA256: e893e407e1b403ea5ade28f8ddadd4beabed5cbfcff727c0a7871790da3bc8c3
   LINUX_NOTICES_SHA256: ec644e02dffea20803f80a3b295ad313cf8251000ba641b6d1d3031c4bb2fba6
   DARWIN_NOTICES_SHA256: c33246b441f1a04d84a922f8e51a217b854f321f9e754130802d23524d3bb526
   RUST_LIBRARY_SHA256: 025c0dd1236493fcd5b6386b68453852e6528722bd5f8dce5949e94d225e7a60
@@ -193,6 +195,71 @@ jobs:
           [[ -f "${library}" && ! -L "${library}" ]] || { echo "::error::Missing regular Rust library notice"; exit 1; }
           cp "${library}" "${stage}/COPYRIGHT-library.html"
 
+          # Reviewed against the locked sources. Recheck when updating the crate or lock.
+          # vec-map LICENSE-MIT SHA-256: 7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0
+          cat > "${stage}/${ATTRIBUTIONS_FILE}" <<'ATTRIBUTIONS'
+          Source attributions for cargo-run-bin 1.7.5
+          Both archives include these credits from the combined Linux and macOS
+          normal dependency graphs. See THIRD-PARTY-NOTICES.txt for crate licenses.
+
+          bitflags 2.4.0 (src/lib.rs)
+          Copyright 2014 The Rust Project Developers.
+
+          errno 0.3.8 (src/unix.rs, macOS dependency)
+          Adapted from src/libstd/sys/unix/os.rs in the Rust distribution.
+          Copyright 2015 The Rust Project Developers.
+
+          Both headers refer to http://rust-lang.org/COPYRIGHT and offer a choice
+          of the Apache License, Version 2.0 or the MIT license.
+
+          clap 4.3.19 and clap_builder 4.3.19 (src/lib.rs)
+          Copyright ⓒ 2015-2016 Kevin B. Knapp and [`clap-rs` contributors](https://github.com/clap-rs/clap/graphs/contributors).
+          Licensed under the MIT license.
+
+          clap_builder 4.3.19 (src/output/textwrap/mod.rs)
+          Fork of the textwrap crate.
+
+          toml 0.5.9 (src/map.rs)
+          Copyright 2017 Serde Developers
+          Licensed under the Apache License, Version 2.0 or the MIT license, at your option.
+
+          toml_edit 0.19.14 (src/index.rs)
+          Copied from serde_json (https://github.com/serde-rs/json/blob/master/src/value/index.rs).
+
+          winnow 0.5.15 (src/_topic/why.rs and README.md)
+          winnow is a fork of nom. Its contributors thank Geal for the original nom crate.
+
+          clap_builder 4.3.19 (src/parser/matches/arg_matches.rs)
+          Adapted from vec_map. The cited revision's LICENSE-MIT follows.
+          https://github.com/contain-rs/vec-map/blob/be5e1fa3c26e351761b33010ddbdaf5f05dbcc33/LICENSE-MIT
+
+          Copyright (c) 2015 The Rust Project Developers
+
+          Permission is hereby granted, free of charge, to any
+          person obtaining a copy of this software and associated
+          documentation files (the "Software"), to deal in the
+          Software without restriction, including without
+          limitation the rights to use, copy, modify, merge,
+          publish, distribute, sublicense, and/or sell copies of
+          the Software, and to permit persons to whom the Software
+          is furnished to do so, subject to the following
+          conditions:
+
+          The above copyright notice and this permission notice
+          shall be included in all copies or substantial portions
+          of the Software.
+
+          THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+          ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+          TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+          PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+          SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+          CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+          OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+          IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+          DEALINGS IN THE SOFTWARE.
+          ATTRIBUTIONS
+
           # Keep explicit C order for both GNU tar and bsdtar.
           docs=(COPYRIGHT-library.html "${LICENSE_FILE}")
           if [[ "${TARGET}" == linux-x86_64 ]]; then
@@ -208,13 +275,14 @@ jobs:
               https://raw.githubusercontent.com/rust-lang/llvm-project/e8a2ffcf322f45b8dce82c65ab27a3e2430a6b51/libunwind/LICENSE.TXT
             docs+=(LICENSE-libunwind.txt MUSL-COPYRIGHT)
           fi
-          docs+=("${NOTICES_FILE}")
+          docs+=("${ATTRIBUTIONS_FILE}" "${NOTICES_FILE}")
           members=("${docs[@]}" "${BIN_NAME}")
 
           verify_notices() (
             cd "$1"
             {
               printf '%s  %s\n' "${expected_notices}" "${NOTICES_FILE}" "${RUST_LIBRARY_SHA256}" COPYRIGHT-library.html
+              printf '%s  %s\n' "${ATTRIBUTIONS_SHA256}" "${ATTRIBUTIONS_FILE}"
               if [[ "${TARGET}" == linux-x86_64 ]]; then
                 printf '%s  %s\n' "${MUSL_COPYRIGHT_SHA256}" MUSL-COPYRIGHT "${LIBUNWIND_LICENSE_SHA256}" LICENSE-libunwind.txt
               fi
@@ -342,7 +410,7 @@ jobs:
                   docs+=(LICENSE-libunwind.txt MUSL-COPYRIGHT) ;;
                 darwin-arm64) expected_notices="${DARWIN_NOTICES_SHA256}" ;;
               esac
-              docs+=("${NOTICES_FILE}")
+              docs+=("${ATTRIBUTIONS_FILE}" "${NOTICES_FILE}")
               tar -tzf "${archive}" | cmp - <(printf '%s\n' "${docs[@]}" cargo-bin)
               tar -tvzf "${archive}" | awk '{print $1, $NF}' |
                 cmp - <(printf -- '-rw-r--r-- %s\n' "${docs[@]}"; printf '%s\n' '-rwxr-xr-x cargo-bin')
@@ -352,6 +420,7 @@ jobs:
                 [[ "${digest}" == "$2" ]] || { echo "::error::Archived $1 hash mismatch"; exit 1; }
               }
               verify_notice "${NOTICES_FILE}" "${expected_notices}"
+              verify_notice "${ATTRIBUTIONS_FILE}" "${ATTRIBUTIONS_SHA256}"
               verify_notice COPYRIGHT-library.html "${RUST_LIBRARY_SHA256}"
               if [[ "${target}" == linux-x86_64 ]]; then
                 verify_notice LICENSE-libunwind.txt "${LIBUNWIND_LICENSE_SHA256}"
