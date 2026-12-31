@@ -1,0 +1,517 @@
+namespace marrow
+
+@derive(Eq, Show)
+pub struct ProfilePin {
+    pub name: str,
+    pub version: str,
+}
+
+@derive(Eq, Show)
+pub struct ProfileManifest {
+    pub name: str,
+    pub shell: str,
+    pub registries_default: str,
+    pub registries_mirrors: Vec<str>,
+    pub packages: Vec<ProfilePin>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProfilePackageState {
+    CachedStore,
+    CachedBlob,
+    Download,
+}
+
+pub fn ProfilePackageState.as_str(s: ProfilePackageState) -> str {
+    match s {
+        .CachedStore => "cached (store)",
+        .CachedBlob => "cached (blob)",
+        .Download => "download",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProfilePlanEntry {
+    pub name: str,
+    pub version: str,
+    pub state: ProfilePackageState,
+    pub sha256: str,
+    pub asset: str,
+}
+
+@derive(Eq, Show)
+pub struct ProfilePlan {
+    pub profile_path: str,
+    pub profile_name: str,
+    pub profile_shell: str,
+    pub target: str,
+    pub store_root: str,
+    pub cached_count: u64,
+    pub download_count: u64,
+    pub packages: Vec<ProfilePlanEntry>,
+}
+
+pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    if args.len == 0u64 {
+        write_stderr("usage: marrow profile plan [path] [--target <triple>]")
+        return 2u8
+    }
+    let sub: str = args[0]
+    if sub == "-h" || sub == "--help" {
+        write_stdout("usage: marrow profile plan [path] [--target <triple>]\n")
+        return 0u8
+    }
+    if sub != "plan" {
+        write_stderr("error: unknown `profile` subcommand '$sub' (supported: plan)")
+        return 2u8
+    }
+
+    let explicit_path: Option<str> = .None
+    let target_override: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--target" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --target requires a value")
+                return 2u8
+            }
+            target_override = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--target=") {
+            target_override = .Some(a[9..a.len()].clone())
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow profile plan [path] [--target <triple>]\n")
+            return 0u8
+        } else if a.starts_with("-") {
+            write_stderr("error: unexpected flag '$a' for `marrow profile plan`")
+            return 2u8
+        } else if explicit_path.is_none() {
+            explicit_path = .Some(a.clone())
+            i += 1u64
+        } else {
+            write_stderr("error: unexpected extra argument '$a' for `marrow profile plan`")
+            return 2u8
+        }
+    }
+
+    let target: marrow.core.Target = match resolve_target_arg(target_override) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
+    }
+
+    let profile_path: str = match resolve_profile_path(explicit_path) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 1u8
+        },
+    }
+
+    let plan: ProfilePlan = match build_profile_plan(profile_path, target) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 1u8
+        },
+    }
+
+    write_stdout(format_profile_plan(plan))
+    0u8
+}
+
+pub fn resolve_profile_path(explicit: Option<str>) -> Result<str, str> needs { std.sys.Env } {
+    if explicit is .Some(p) {
+        if p.trim().is_empty() {
+            return .Err("profile path must not be empty")
+        }
+        return .Ok(p.clone())
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let t: str = xdg.trim()
+        if !t.is_empty() {
+            return .Ok(std.path.normalize(std.path.join(std.path.join(t, "marrow"), "marrow.profile.toml")))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t: str = home.trim()
+        if !t.is_empty() {
+            return .Ok(std.path.normalize(std.path.join(std.path.join(std.path.join(t, ".config"), "marrow"), "marrow.profile.toml")))
+        }
+    }
+    .Err("could not resolve default profile path: set XDG_CONFIG_HOME or HOME, or pass an explicit path")
+}
+
+pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
+    let doc: marrow.core.TomlDoc = try {
+        marrow.core.parse_toml(text)?
+    } catch {
+        e => return .Err(e.message()),
+    }
+
+    if !doc.root.is_empty() {
+        return .Err("unsupported root key '${doc.root[0].key}' in marrow.profile.toml")
+    }
+
+    let name: str = ""
+    let shell: str = ""
+    let reg_default: str = "packages"
+    let reg_mirrors: Vec<str> = Vec.new<str>()
+    let packages: Vec<ProfilePin> = Vec.new<ProfilePin>()
+
+    for i in 0u64..doc.sections.len() {
+        let sname: str = doc.sections[i].name.clone()
+        if sname == "profile" {
+            for j in 0u64..doc.sections[i].entries.len() {
+                let k: str = doc.sections[i].entries[j].key.clone()
+                match k {
+                    "name" => match doc.sections[i].entries[j].value {
+                        .Str(v) => {
+                            let t: str = v.trim()
+                            if t.is_empty() {
+                                return .Err("[profile].name must not be empty")
+                            }
+                            name = t
+                        },
+                        _ => return .Err("[profile].name must be a string"),
+                    },
+                    "shell" => match doc.sections[i].entries[j].value {
+                        .Str(v) => {
+                            let t: str = v.trim()
+                            if !is_valid_shell_name(t) {
+                                return .Err("invalid [profile].shell '$t'")
+                            }
+                            shell = t
+                        },
+                        _ => return .Err("[profile].shell must be a string"),
+                    },
+                    other => return .Err("unsupported key '$other' in [profile]"),
+                }
+            }
+        } else if sname == "registries" {
+            for j in 0u64..doc.sections[i].entries.len() {
+                let k: str = doc.sections[i].entries[j].key.clone()
+                match k {
+                    "default" => match doc.sections[i].entries[j].value {
+                        .Str(v) => {
+                            let t: str = v.trim()
+                            if t.is_empty() {
+                                return .Err("[registries].default must not be empty")
+                            }
+                            reg_default = t
+                        },
+                        _ => return .Err("[registries].default must be a string"),
+                    },
+                    "mirrors" => match doc.sections[i].entries[j].value {
+                        .Array(items) => {
+                            let parsed_mirrors: Vec<str> = Vec.new<str>()
+                            for m in 0u64..items.len() {
+                                match items[m] {
+                                    .Str(mv) => {
+                                        let mt: str = mv.trim()
+                                        if mt.is_empty() {
+                                            return .Err("[registries].mirrors entries must not be empty")
+                                        }
+                                        parsed_mirrors.push(mt)
+                                    },
+                                    _ => return .Err("[registries].mirrors must contain only strings"),
+                                }
+                            }
+                            reg_mirrors = move parsed_mirrors
+                        },
+                        _ => return .Err("[registries].mirrors must be an array of strings"),
+                    },
+                    other => return .Err("unsupported key '$other' in [registries]"),
+                }
+            }
+        } else if sname == "packages" {
+            for j in 0u64..doc.sections[i].entries.len() {
+                let pkg_name: str = doc.sections[i].entries[j].key.clone()
+                if !is_valid_pkg_name(pkg_name) {
+                    return .Err("invalid package name '$pkg_name' in [packages]")
+                }
+                match doc.sections[i].entries[j].value {
+                    .Str(ver) => {
+                        let vt: str = ver.trim()
+                        if !is_valid_exact_version(vt) {
+                            return .Err("invalid pin '$ver' for package '$pkg_name' (expected exact version string)")
+                        }
+                        packages.push(ProfilePin { name: pkg_name, version: vt })
+                    },
+                    _ => return .Err("invalid pin for package '$pkg_name' (expected exact version string)"),
+                }
+            }
+        } else if sname == "env" || sname.starts_with("env.") {
+            return .Err("unsupported section '[$sname]' in marrow.profile.toml: [env] is not supported yet")
+        } else if sname == "files" || sname.starts_with("files.") {
+            return .Err("unsupported section '[$sname]' in marrow.profile.toml: [files] is not supported yet")
+        } else if sname == "shell" || sname.starts_with("shell.") {
+            return .Err("unsupported section '[$sname]' in marrow.profile.toml: [shell.init] is not supported yet")
+        } else {
+            return .Err("unsupported section '[$sname]' in marrow.profile.toml")
+        }
+    }
+
+    packages.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    .Ok(ProfileManifest {
+        name,
+        shell,
+        registries_default: reg_default,
+        registries_mirrors: move reg_mirrors,
+        packages: move packages,
+    })
+}
+
+pub fn build_profile_plan(
+    profile_path: str,
+    target: marrow.core.Target,
+) -> Result<ProfilePlan, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
+    let text: str = try {
+        std.sys.Fs.read_text(profile_path)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err("could not read profile '$path': ${kind.message()}"),
+        std.Malformed { at } => return .Err("profile '$profile_path' is not valid UTF-8 at byte $at"),
+    }
+
+    let profile: ProfileManifest = match parse_profile(text) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(msg),
+    }
+
+    let manifest_dir: str = manifest_parent_dir(profile_path)
+    let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(
+        manifest_dir,
+        profile.registries_default,
+        marrow.store.CommandRunner.self_path(),
+    )
+    let store_root: str = marrow.store.resolve_store_root()
+    let target_str: str = target.as_str()
+
+    let entries: Vec<ProfilePlanEntry> = Vec.new<ProfilePlanEntry>()
+    let cached_count: u64 = 0u64
+    let download_count: u64 = 0u64
+
+    for i in 0u64..profile.packages.len() {
+        let pin: ProfilePin = profile.packages[i].clone()
+        let recipe: marrow.registry.Recipe = try {
+            marrow.registry.load_recipe(reg_dirs.view_of(), pin.name)?
+        } catch {
+            e => return .Err(e.message()),
+        }
+
+        if recipe.name != pin.name {
+            return .Err("recipe name mismatch for pin '${pin.name}': recipe declares '${recipe.name}'")
+        }
+        if recipe.version != pin.version {
+            return .Err("package '${pin.name}' pinned to '${pin.version}', but registry recipe provides '${recipe.version}'")
+        }
+
+        let resolved: marrow.registry.ResolvedArtifact = try {
+            marrow.registry.resolve_artifact(
+                recipe,
+                target,
+                pin.version,
+                profile.registries_mirrors.view_of(),
+                false,
+            )?
+        } catch {
+            e => return .Err(e.message()),
+        }
+
+        let .Some(raw_sha) = resolved.pinned_sha256 else {
+            return .Err("package '${pin.name}' ${pin.version} has no pinned SHA-256 for target '$target_str'")
+        }
+        if !marrow.core.is_valid_sha256_hex(raw_sha) {
+            return .Err("package '${pin.name}' ${pin.version} has invalid SHA-256 metadata for target '$target_str'")
+        }
+        if resolved.urls.is_empty() {
+            return .Err("package '${pin.name}' ${pin.version} has no download URL for target '$target_str'")
+        }
+
+        let sha: str = std.text.ascii_lower_str(raw_sha)
+        let skey: str = marrow.core.store_key(recipe.name, pin.version, target_str, sha)
+        let lock_pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: recipe.name.clone(),
+            version: pin.version.clone(),
+            target: target_str.clone(),
+            url: "",
+            sha256: sha.clone(),
+            source_kind: recipe.source_kind.clone(),
+            attestation: recipe.attestation.clone(),
+            bins: recipe.bins.clone(),
+            strip_components: recipe.strip_components,
+            store_key: skey,
+        }
+
+        let pdir: str = marrow.store.pkg_store_dir(store_root, lock_pkg)
+        let bpath: str = marrow.store.blob_path(store_root, sha)
+        let store_hit: bool = try {
+            std.sys.Fs.exists(pdir)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let state: ProfilePackageState = if store_hit {
+            cached_count += 1u64
+            .CachedStore
+        } else {
+            let blob_hit: bool = try {
+                std.sys.Fs.exists(bpath)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if blob_hit {
+                cached_count += 1u64
+                .CachedBlob
+            } else {
+                download_count += 1u64
+                .Download
+            }
+        }
+
+        entries.push(ProfilePlanEntry {
+            name: recipe.name,
+            version: pin.version,
+            state,
+            sha256: sha,
+            asset: sanitize_asset_label(resolved.asset_name),
+        })
+    }
+
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    .Ok(ProfilePlan {
+        profile_path: profile_path.clone(),
+        profile_name: profile.name,
+        profile_shell: profile.shell,
+        target: target_str,
+        store_root,
+        cached_count,
+        download_count,
+        packages: move entries,
+    })
+}
+
+pub fn format_profile_plan(plan: ProfilePlan) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if plan.profile_name.is_empty() {
+        b.push_str("profile:    ${plan.profile_path}\n")
+    } else {
+        b.push_str("profile:    ${plan.profile_name} (${plan.profile_path})\n")
+    }
+    if !plan.profile_shell.is_empty() {
+        b.push_str("shell:      ${plan.profile_shell}\n")
+    }
+    b.push_str("target:     ${plan.target}\n")
+    b.push_str("store:      ${plan.store_root}\n")
+    b.push_str("packages:   ${plan.packages.len()} (cached: ${plan.cached_count}, download: ${plan.download_count})\n")
+    for i in 0u64..plan.packages.len() {
+        let e: ProfilePlanEntry = plan.packages[i].clone()
+        b.push_str("  ${e.name}  ${e.version}  ${e.state.as_str()}  sha256:${e.sha256}  asset:${e.asset}\n")
+    }
+    b.to_str() ?? ""
+}
+
+priv fn manifest_parent_dir(profile_path: str) -> str {
+    let norm: str = std.path.normalize(profile_path)
+    let parent: Option<str> = try {
+        .Some(std.path.parent(norm)?)
+    } catch {
+        NotFound => .None,
+    }
+    match parent {
+        .Some(p) if !p.is_empty() => p,
+        _ => ".",
+    }
+}
+
+priv fn is_valid_shell_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_pkg_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.byte(0u64) == '.' {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_exact_version(ver: str) -> bool {
+    if ver.is_empty() {
+        return false
+    }
+    let lower: str = std.text.ascii_lower_str(ver)
+    if lower == "latest" || lower == "any" || lower == "head" || lower == "main" {
+        return false
+    }
+    for i in 0u64..ver.len() {
+        let c: u8 = ver.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '+'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sanitize_asset_label(raw: str) -> str {
+    if !raw.contains("://") {
+        return raw.clone()
+    }
+    let n: u64 = raw.len()
+    let scheme_end: u64 = 0u64
+    for i in 0u64..(n - 2u64) {
+        if raw.byte(i) == ':' && raw.byte(i + 1u64) == '/' && raw.byte(i + 2u64) == '/' {
+            scheme_end = i + 3u64
+            break
+        }
+    }
+    let path_start: u64 = n
+    let at_pos: Option<u64> = .None
+    for i in scheme_end..n {
+        let c: u8 = raw.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            path_start = i
+            break
+        }
+        if c == '@' {
+            at_pos = .Some(i)
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(raw[0..scheme_end])
+    if at_pos is .Some(ap) {
+        out.push_str(raw[(ap + 1u64)..path_start])
+    } else {
+        out.push_str(raw[scheme_end..path_start])
+    }
+    for i in path_start..n {
+        let c: u8 = raw.byte(i)
+        if c == '?' || c == '#' {
+            break
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}

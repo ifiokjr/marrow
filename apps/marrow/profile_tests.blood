@@ -1,0 +1,280 @@
+namespace marrow
+
+priv fn test_recipe_toml(name: str, version: str, asset: str, sha: str) -> str {
+    """
+name = "$name"
+version = "$version"
+tag = "v$version"
+repo = "example/$name"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["$name"]
+
+[assets]
+darwin-arm64 = "$asset"
+linux-x86_64 = "$asset"
+
+[sha256]
+darwin-arm64 = "$sha"
+linux-x86_64 = "$sha"
+"""
+}
+
+test "profile_resolve_path_precedence" {
+    provide { std.sys.Env.Test } {
+        let missing: Result<str, str> = resolve_profile_path(.None)
+        assert missing.is_err()
+
+        let empty: Result<str, str> = resolve_profile_path(.Some("   "))
+        assert empty.is_err()
+
+        let explicit: Result<str, str> = resolve_profile_path(.Some("/fixture/my.profile.toml"))
+        assert explicit == .Ok("/fixture/my.profile.toml")
+
+        std.sys.Env.Test.set("HOME", "/tmp/fake-home")
+        let from_home: Result<str, str> = resolve_profile_path(.None)
+        assert from_home == .Ok("/tmp/fake-home/.config/marrow/marrow.profile.toml")
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/fake-xdg")
+        let from_xdg: Result<str, str> = resolve_profile_path(.None)
+        assert from_xdg == .Ok("/tmp/fake-xdg/marrow/marrow.profile.toml")
+    }
+}
+
+test "profile_plan_happy_path_deterministic_and_sorted" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("HOME", "/tmp/profile-home")
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/profile-cache")
+
+        let sha_a: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let sha_b: str = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        let sha_b_lower: str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        let sha_c: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+        std.sys.Fs.make_dir_all("/tmp/profile-fixture/reg")?
+        std.sys.write_text("/tmp/profile-fixture/reg/zeta.toml", test_recipe_toml("zeta", "1.0.0", "zeta-{version}.tar.gz", sha_a))?
+        std.sys.write_text("/tmp/profile-fixture/reg/beta.toml", test_recipe_toml("beta", "2.1.0", "https://user:supersecret@example.com/beta-{version}.tar.gz?token=tok123", sha_b))?
+        std.sys.write_text("/tmp/profile-fixture/reg/alpha.toml", test_recipe_toml("alpha", "3.0.0", "alpha-{version}.tar.gz", sha_c))?
+
+        let manifest: str = """
+[profile]
+name = "demo"
+shell = "zsh"
+
+[registries]
+default = "reg"
+mirrors = []
+
+[packages]
+zeta = "1.0.0"
+beta = "2.1.0"
+alpha = "3.0.0"
+"""
+        std.sys.write_text("/tmp/profile-fixture/marrow.profile.toml", manifest)?
+
+        // Mark alpha as extracted in store and beta as a cached blob
+        let alpha_skey: str = marrow.core.store_key("alpha", "3.0.0", "linux-x86_64", sha_c)
+        let alpha_dir: str = std.path.join("/tmp/profile-cache/store", "alpha-3.0.0-linux-x86_64-$alpha_skey")
+        std.sys.Fs.make_dir_all(alpha_dir)?
+        std.sys.Fs.make_dir_all("/tmp/profile-cache/blobs/sha256")?
+        std.sys.write_text(marrow.store.blob_path("/tmp/profile-cache", sha_b_lower), "blob")?
+
+        let args1: Vec<str> = Vec.new<str>()
+        args1.push("profile")
+        args1.push("plan")
+        args1.push("/tmp/profile-fixture/marrow.profile.toml")
+        args1.push("--target")
+        args1.push("linux-x86_64")
+        assert dispatch(args1) == 0u8
+        let out1: str = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let args2: Vec<str> = Vec.new<str>()
+        args2.push("profile")
+        args2.push("plan")
+        args2.push("/tmp/profile-fixture/marrow.profile.toml")
+        args2.push("--target=linux-x86_64")
+        assert dispatch(args2) == 0u8
+        let out2: str = std.sys.Stdio.Capture.stdout_text()?
+
+        assert out1 == out2
+        assert out1.contains("profile:    demo (/tmp/profile-fixture/marrow.profile.toml)")
+        assert out1.contains("shell:      zsh")
+        assert out1.contains("target:     linux-x86_64")
+        assert out1.contains("packages:   3 (cached: 2, download: 1)")
+        assert out1.contains("alpha  3.0.0  cached (store)  sha256:$sha_c  asset:alpha-3.0.0.tar.gz")
+        assert out1.contains("beta  2.1.0  cached (blob)  sha256:$sha_b_lower  asset:https://example.com/beta-2.1.0.tar.gz")
+        assert out1.contains("zeta  1.0.0  download  sha256:$sha_a  asset:zeta-1.0.0.tar.gz")
+        assert !out1.contains("supersecret")
+        assert !out1.contains("tok123")
+
+        // Verify sorted order: alpha before beta before zeta
+        let lines: Vec<str> = out1.lines()
+        let alpha_idx: u64 = 0u64
+        let beta_idx: u64 = 0u64
+        let zeta_idx: u64 = 0u64
+        for i in 0u64..lines.len() {
+            if lines[i].starts_with("  alpha  ") {
+                alpha_idx = i
+            } else if lines[i].starts_with("  beta  ") {
+                beta_idx = i
+            } else if lines[i].starts_with("  zeta  ") {
+                zeta_idx = i
+            }
+        }
+        assert alpha_idx > 0u64
+        assert alpha_idx < beta_idx
+        assert beta_idx < zeta_idx
+
+        // Verify no generation/state files created
+        let gen_exists: bool = std.sys.Fs.exists("/tmp/profile-home/.local/state/marrow/profile")?
+        assert !gen_exists
+    }
+}
+
+test "profile_plan_default_path_via_xdg" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/xdg-cfg")
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/xdg-cache")
+
+        let sha: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        std.sys.Fs.make_dir_all("/tmp/xdg-cfg/marrow/packages")?
+        std.sys.write_text("/tmp/xdg-cfg/marrow/packages/tool.toml", test_recipe_toml("tool", "1.2.3", "tool-{version}.tar.gz", sha))?
+        std.sys.write_text(
+            "/tmp/xdg-cfg/marrow/marrow.profile.toml",
+            "[profile]\nname = \"user\"\n\n[packages]\ntool = \"1.2.3\"\n",
+        )?
+
+        let args: Vec<str> = Vec.new<str>()
+        args.push("profile")
+        args.push("plan")
+        args.push("--target")
+        args.push("darwin-arm64")
+        assert dispatch(args) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("profile:    user (/tmp/xdg-cfg/marrow/marrow.profile.toml)")
+        assert out.contains("tool  1.2.3  download")
+    }
+}
+
+test "profile_rejects_unsupported_sections_and_invalid_pins" {
+    let r_env: Result<ProfileManifest, str> = parse_profile("[env]\nAPI_KEY = \"secret-value\"\n")
+    assert r_env.is_err()
+    if r_env is .Err(m) {
+        assert m.contains("[env]")
+        assert !m.contains("secret-value")
+    }
+
+    let r_files: Result<ProfileManifest, str> = parse_profile("[files]\n\".gitconfig\" = { source = \"dotfiles/gitconfig\", mode = \"0644\" }\n")
+    assert r_files.is_err()
+    if r_files is .Err(m) {
+        assert m.contains("[files]")
+    }
+
+    let r_shell: Result<ProfileManifest, str> = parse_profile("[shell.init]\nzsh = \"eval foo\"\n")
+    assert r_shell.is_err()
+    if r_shell is .Err(m) {
+        assert m.contains("[shell.init]")
+    }
+
+    let r_unknown: Result<ProfileManifest, str> = parse_profile("[mystery]\nx = 1\n")
+    assert r_unknown.is_err()
+    if r_unknown is .Err(m) {
+        assert m.contains("[mystery]")
+    }
+
+    let r_root: Result<ProfileManifest, str> = parse_profile("foo = \"bar\"\n")
+    assert r_root.is_err()
+
+    let r_bad_profile_key: Result<ProfileManifest, str> = parse_profile("[profile]\nname = \"a\"\nextra = true\n")
+    assert r_bad_profile_key.is_err()
+
+    let r_bad_reg_key: Result<ProfileManifest, str> = parse_profile("[registries]\ndefault = \"packages\"\ntoken = \"abc\"\n")
+    assert r_bad_reg_key.is_err()
+
+    let r_table_pin: Result<ProfileManifest, str> = parse_profile("[packages]\njq = { version = \"1.8.2\", from_source = true }\n")
+    assert r_table_pin.is_err()
+
+    let r_latest: Result<ProfileManifest, str> = parse_profile("[packages]\njq = \"latest\"\n")
+    assert r_latest.is_err()
+
+    let r_range: Result<ProfileManifest, str> = parse_profile("[packages]\njq = \"^1.8.2\"\n")
+    assert r_range.is_err()
+
+    let r_traversal: Result<ProfileManifest, str> = parse_profile("[packages]\n\"../jq\" = \"1.8.2\"\n")
+    assert r_traversal.is_err()
+}
+
+test "profile_plan_rejects_missing_version_target_and_sha" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/fail-cache")
+        let sha: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+        std.sys.Fs.make_dir_all("/tmp/fail-fixture/reg")?
+        std.sys.write_text("/tmp/fail-fixture/reg/pinned.toml", test_recipe_toml("pinned", "1.0.0", "pinned-{version}.tar.gz", sha))?
+        std.sys.write_text("/tmp/fail-fixture/reg/nosha.toml", test_recipe_toml("nosha", "1.0.0", "nosha-{version}.tar.gz", "not-a-sha"))?
+        std.sys.write_text("/tmp/fail-fixture/reg/wrongname.toml", test_recipe_toml("other", "1.0.0", "other-{version}.tar.gz", sha))?
+
+        // Version mismatch
+        std.sys.write_text("/tmp/fail-fixture/ver.toml", "[registries]\ndefault = \"reg\"\n\n[packages]\npinned = \"9.9.9\"\n")?
+        let rv: Result<ProfilePlan, str> = build_profile_plan("/tmp/fail-fixture/ver.toml", marrow.core.Target.LinuxX86_64)
+        assert rv.is_err()
+        if rv is .Err(m) {
+            assert m.contains("pinned to '9.9.9'")
+            assert m.contains("'1.0.0'")
+        }
+
+        // Unsupported target
+        let rt: Result<ProfilePlan, str> = build_profile_plan("/tmp/fail-fixture/ver.toml", marrow.core.Target.WindowsX86_64)
+        assert rt.is_err()
+
+        // Valid pin, unsupported target
+        std.sys.write_text("/tmp/fail-fixture/tgt.toml", "[registries]\ndefault = \"reg\"\n\n[packages]\npinned = \"1.0.0\"\n")?
+        let rwt: Result<ProfilePlan, str> = build_profile_plan("/tmp/fail-fixture/tgt.toml", marrow.core.Target.WindowsX86_64)
+        assert rwt.is_err()
+        if rwt is .Err(m) {
+            assert m.contains("windows-x86_64")
+        }
+
+        // Invalid SHA-256
+        std.sys.write_text("/tmp/fail-fixture/sha.toml", "[registries]\ndefault = \"reg\"\n\n[packages]\nnosha = \"1.0.0\"\n")?
+        let rs: Result<ProfilePlan, str> = build_profile_plan("/tmp/fail-fixture/sha.toml", marrow.core.Target.LinuxX86_64)
+        assert rs.is_err()
+        if rs is .Err(m) {
+            assert m.contains("invalid SHA-256")
+        }
+
+        // Misnamed recipe
+        std.sys.write_text("/tmp/fail-fixture/name.toml", "[registries]\ndefault = \"reg\"\n\n[packages]\nwrongname = \"1.0.0\"\n")?
+        let rn: Result<ProfilePlan, str> = build_profile_plan("/tmp/fail-fixture/name.toml", marrow.core.Target.LinuxX86_64)
+        assert rn.is_err()
+        if rn is .Err(m) {
+            assert m.contains("name mismatch")
+        }
+
+        // Missing package
+        std.sys.write_text("/tmp/fail-fixture/miss.toml", "[registries]\ndefault = \"reg\"\n\n[packages]\ndoes-not-exist = \"1.0.0\"\n")?
+        let rm: Result<ProfilePlan, str> = build_profile_plan("/tmp/fail-fixture/miss.toml", marrow.core.Target.LinuxX86_64)
+        assert rm.is_err()
+        if rm is .Err(m) {
+            assert m.contains("not found")
+        }
+
+        // CLI usage errors
+        let a_empty: Vec<str> = Vec.new<str>()
+        a_empty.push("profile")
+        assert dispatch(a_empty) == 2u8
+
+        let a_sub: Vec<str> = Vec.new<str>()
+        a_sub.push("profile")
+        a_sub.push("switch")
+        assert dispatch(a_sub) == 2u8
+
+        let a_help: Vec<str> = Vec.new<str>()
+        a_help.push("--help")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(a_help) == 0u8
+        let h: str = std.sys.Stdio.Capture.stdout_text()?
+        assert h.contains("profile plan [path]")
+    }
+}

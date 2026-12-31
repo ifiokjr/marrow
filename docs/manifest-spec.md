@@ -236,9 +236,9 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 
 ---
 
-## 4. `marrow.profile.toml` (Tier 2 — User Profile, Planned)
+## 4. `marrow.profile.toml` (Tier 2 — User Profile, Partial)
 
-Lives at `~/.config/marrow/marrow.profile.toml`. Replaces Home Manager for user-level tools, shell configuration, and declarative dotfiles.
+Lives at `$XDG_CONFIG_HOME/marrow/marrow.profile.toml`, falling back to `~/.config/marrow/marrow.profile.toml` (or an explicit path passed to `marrow profile plan [path]`). Replaces Home Manager for user-level tools, shell configuration, and declarative dotfiles.
 
 ```toml
 [profile]
@@ -273,7 +273,9 @@ eval "$(atuin init zsh)"
 """
 ```
 
-`marrow profile switch` builds a new immutable generation under `~/.local/state/marrow/profile/gen-<N>`, verifies all packages and file targets, and flips the `current` symlink atomically. `marrow profile rollback` restores `gen-<N-1>` in a single rename.
+`marrow profile plan [path] [--target <triple>]` is read-only: it resolves relative `[registries].default` paths against the profile manifest directory, verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their cache or download state (`cached (store)`, `cached (blob)`, or `download`). It performs no network requests, writes no files, and executes no hooks or shell init. Until implemented, `[env]`, `[files]`, `[shell.init]`, root keys, unknown keys/sections, and invalid or unavailable pins are rejected with explicit errors.
+
+`marrow profile switch` (planned) will build a new immutable generation under `~/.local/state/marrow/profile/gen-<N>`, verify all packages and file targets, and flip the `current` symlink atomically. `marrow profile rollback` (planned) will restore `gen-<N-1>` in a single rename.
 
 ---
 
