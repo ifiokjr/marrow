@@ -1,0 +1,599 @@
+namespace marrow.core
+
+@derive(Eq, Show)
+pub enum TomlValue {
+    Str(str),
+    Int(i64),
+    Bool(bool),
+    Array(Vec<TomlValue>),
+    Table(Vec<TomlEntry>),
+}
+
+@derive(Eq, Show)
+pub struct TomlEntry {
+    pub key: str,
+    pub value: TomlValue,
+}
+
+@derive(Eq, Show)
+pub struct TomlSection {
+    pub name: str,
+    pub entries: Vec<TomlEntry>,
+}
+
+@derive(Eq, Show)
+pub struct TomlDoc {
+    pub root: Vec<TomlEntry>,
+    pub sections: Vec<TomlSection>,
+}
+
+pub fn TomlDoc.get_root(doc: TomlDoc, key: str) -> Option<view TomlValue> {
+    find_entry_view(doc.root.view_of(), key)
+}
+
+pub fn TomlDoc.get_section(doc: TomlDoc, name: str) -> Option<view TomlSection> {
+    let n: u64 = doc.sections.len()
+    for i in 0u64..n {
+        if doc.sections[i].name == name {
+            return doc.sections.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn TomlSection.get(sec: TomlSection, key: str) -> Option<view TomlValue> {
+    find_entry_view(sec.entries.view_of(), key)
+}
+
+pub fn find_entry_view(entries: [TomlEntry], key: str) -> Option<view TomlValue> {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            return .Some(entries[i].value)
+        }
+    }
+    .None
+}
+
+pub fn entry_str(entries: [TomlEntry], key: str) -> Option<str> {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            match entries[i].value {
+                .Str(s) => return .Some(s.clone()),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn entry_bool(entries: [TomlEntry], key: str) -> Option<bool> {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            match entries[i].value {
+                .Bool(b) => return .Some(b),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn entry_i64(entries: [TomlEntry], key: str) -> Option<i64> {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            match entries[i].value {
+                .Int(v) => return .Some(v),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn entry_str_array(entries: [TomlEntry], key: str) -> Option<Vec<str>> {
+    for i in 0u64..entries.len {
+        if entries[i].key == key {
+            match entries[i].value {
+                .Array(items) => {
+                    let out: Vec<str> = Vec.new<str>()
+                    for j in 0u64..items.len() {
+                        match items[j] {
+                            .Str(s) => out.push(s.clone()),
+                            _ => return .None,
+                        }
+                    }
+                    return .Some(move out)
+                },
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn toml_escape_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn toml_format_key(k: str) -> str {
+    if k.is_empty() {
+        return "\"\""
+    }
+    let bare: bool = for i in 0u64..k.len() {
+        if !is_bare_key_byte(k.byte(i)) {
+            break false
+        }
+    } else {
+        true
+    }
+    if bare {
+        k.clone()
+    } else {
+        "\"${toml_escape_str(k)}\""
+    }
+}
+
+pub fn parse_toml(input: str) -> TomlDoc fails { CoreError } {
+    let root: Vec<TomlEntry> = Vec.new<TomlEntry>()
+    let sections: Vec<TomlSection> = Vec.new<TomlSection>()
+    let cur_sec_idx: Option<u64> = .None
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
+    let n: u64 = input.len()
+
+    while pos < n {
+        skip_ws_and_comments(input, mut pos, mut line)
+        if pos >= n {
+            break
+        }
+        let b: u8 = input.byte(pos)
+        if b == '[' {
+            pos += 1u64
+            let is_array_table: bool = pos < n && input.byte(pos) == '['
+            if is_array_table {
+                pos += 1u64
+            }
+            let sec_name: str = parse_dotted_key(input, mut pos, line)?
+            skip_inline_ws(input, mut pos)
+            if pos >= n || input.byte(pos) != ']' {
+                fail CoreError.Toml { line, message: "expected ']' to close table header" }
+            }
+            pos += 1u64
+            if is_array_table {
+                if pos >= n || input.byte(pos) != ']' {
+                    fail CoreError.Toml { line, message: "expected ']]' to close array table header" }
+                }
+                pos += 1u64
+            }
+            expect_eol(input, mut pos, mut line)?
+            let found: Option<u64> = find_section_index(sections.view_of(), sec_name)
+            match found {
+                .Some(idx) => {
+                    cur_sec_idx = .Some(idx)
+                },
+                .None => {
+                    let idx: u64 = sections.len()
+                    sections.push(TomlSection { name: sec_name, entries: Vec.new<TomlEntry>() })
+                    cur_sec_idx = .Some(idx)
+                },
+            }
+        } else {
+            let key: str = parse_key(input, mut pos, line)?
+            skip_inline_ws(input, mut pos)
+            if pos >= n || input.byte(pos) != '=' {
+                fail CoreError.Toml { line, message: "expected '=' after key '$key'" }
+            }
+            pos += 1u64
+            skip_inline_ws(input, mut pos)
+            let val: TomlValue = parse_value(input, mut pos, mut line)?
+            expect_eol(input, mut pos, mut line)?
+            let entry: TomlEntry = TomlEntry { key, value: move val }
+            match cur_sec_idx {
+                .None => upsert_entry(mut root, move entry, line)?,
+                .Some(idx) => {
+                    let placeholder: TomlSection = TomlSection { name: "", entries: Vec.new<TomlEntry>() }
+                    let cur: TomlSection = try {
+                        std.Vec.replace(mut sections, idx, move placeholder)?
+                    } catch {
+                        NotFound => fail CoreError.Toml { line, message: "internal section index error" },
+                    }
+                    upsert_entry(mut cur.entries, move entry, line)?
+                    try {
+                        let _ = std.Vec.replace(mut sections, idx, move cur)?
+                    } catch {
+                        NotFound => fail CoreError.Toml { line, message: "internal section replace error" },
+                    }
+                },
+            }
+        }
+    }
+
+    TomlDoc { root: move root, sections: move sections }
+}
+
+priv fn find_section_index(sections: [TomlSection], name: str) -> Option<u64> {
+    for i in 0u64..sections.len {
+        if sections[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_entry(mut entries: Vec<TomlEntry>, move entry: TomlEntry, line: u64) fails { CoreError } {
+    let n: u64 = entries.len()
+    for i in 0u64..n {
+        if entries[i].key == entry.key {
+            try {
+                let _ = std.Vec.replace(mut entries, i, move entry)?
+            } catch {
+                NotFound => fail CoreError.Toml { line, message: "internal entry replace error" },
+            }
+            return
+        }
+    }
+    entries.push(move entry)
+}
+
+priv fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn skip_inline_ws(s: str, mut pos: u64) {
+    let n: u64 = s.len()
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if b == ' ' || b == '\t' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_comment_to_eol(s: str, mut pos: u64) {
+    let n: u64 = s.len()
+    while pos < n && s.byte(pos) != '\n' {
+        pos += 1u64
+    }
+}
+
+priv fn skip_ws_and_comments(s: str, mut pos: u64, mut line: u64) {
+    let n: u64 = s.len()
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if b == ' ' || b == '\t' || b == '\r' {
+            pos += 1u64
+        } else if b == '\n' {
+            pos += 1u64
+            line += 1u64
+        } else if b == '#' {
+            skip_comment_to_eol(s, mut pos)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn expect_eol(s: str, mut pos: u64, mut line: u64) fails { CoreError } {
+    skip_inline_ws(s, mut pos)
+    let n: u64 = s.len()
+    if pos >= n {
+        return
+    }
+    let b: u8 = s.byte(pos)
+    if b == '#' {
+        skip_comment_to_eol(s, mut pos)
+    }
+    if pos >= n {
+        return
+    }
+    if s.byte(pos) == '\r' {
+        pos += 1u64
+    }
+    if pos < n && s.byte(pos) == '\n' {
+        pos += 1u64
+        line += 1u64
+        return
+    }
+    if pos < n {
+        fail CoreError.Toml { line, message: "unexpected trailing tokens on line" }
+    }
+}
+
+priv fn parse_key(s: str, mut pos: u64, line: u64) -> str fails { CoreError } {
+    skip_inline_ws(s, mut pos)
+    let n: u64 = s.len()
+    if pos >= n {
+        fail CoreError.Toml { line, message: "unexpected end of input while parsing key" }
+    }
+    let b: u8 = s.byte(pos)
+    if b == '"' {
+        return parse_basic_string(s, mut pos, line)?
+    }
+    if b == '\'' {
+        return parse_literal_string(s, mut pos, line)?
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < n && is_bare_key_byte(s.byte(pos)) {
+        out.push_byte(s.byte(pos))
+        pos += 1u64
+    }
+    if out.is_empty() {
+        fail CoreError.Toml { line, message: "expected key name" }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in key" },
+    }
+}
+
+priv fn parse_dotted_key(s: str, mut pos: u64, line: u64) -> str fails { CoreError } {
+    let parts: Vec<str> = Vec.new<str>()
+    let first: str = parse_key(s, mut pos, line)?
+    parts.push(move first)
+    let n: u64 = s.len()
+    while pos < n {
+        skip_inline_ws(s, mut pos)
+        if pos < n && s.byte(pos) == '.' {
+            pos += 1u64
+            let seg: str = parse_key(s, mut pos, line)?
+            parts.push(move seg)
+        } else {
+            break
+        }
+    }
+    std.text.join(parts, ".")
+}
+
+priv fn parse_basic_string(s: str, mut pos: u64, line: u64) -> str fails { CoreError } {
+    let n: u64 = s.len()
+    if pos >= n || s.byte(pos) != '"' {
+        fail CoreError.Toml { line, message: "expected opening '\"'" }
+    }
+    pos += 1u64
+    // Multi-line basic string """..."""
+    if pos + 1u64 < n && s.byte(pos) == '"' && s.byte(pos + 1u64) == '"' {
+        pos += 2u64
+        if pos < n && s.byte(pos) == '\r' {
+            pos += 1u64
+        }
+        if pos < n && s.byte(pos) == '\n' {
+            pos += 1u64
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while pos < n {
+            if pos + 2u64 < n && s.byte(pos) == '"' && s.byte(pos + 1u64) == '"' && s.byte(pos + 2u64) == '"' {
+                pos += 3u64
+                return try {
+                    out.to_str()?
+                } catch {
+                    std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in multiline string" },
+                }
+            }
+            let b: u8 = s.byte(pos)
+            if b == '\\' {
+                pos += 1u64
+                if pos >= n {
+                    fail CoreError.Toml { line, message: "unterminated escape in multiline string" }
+                }
+                push_escape(s, mut pos, line, mut out)?
+            } else {
+                out.push_byte(b)
+                pos += 1u64
+            }
+        }
+        fail CoreError.Toml { line, message: "unterminated multiline basic string" }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if b == '"' {
+            pos += 1u64
+            return try {
+                out.to_str()?
+            } catch {
+                std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in string" },
+            }
+        }
+        if b == '\n' {
+            fail CoreError.Toml { line, message: "unterminated string literal" }
+        }
+        if b == '\\' {
+            pos += 1u64
+            if pos >= n {
+                fail CoreError.Toml { line, message: "unterminated escape sequence" }
+            }
+            push_escape(s, mut pos, line, mut out)?
+        } else {
+            out.push_byte(b)
+            pos += 1u64
+        }
+    }
+    fail CoreError.Toml { line, message: "unterminated string literal" }
+}
+
+priv fn push_escape(s: str, mut pos: u64, line: u64, mut out: std.bytes.Bytes) fails { CoreError } {
+    let esc: u8 = s.byte(pos)
+    pos += 1u64
+    if esc == '"' {
+        out.push_byte('"')
+    } else if esc == '\\' {
+        out.push_byte('\\')
+    } else if esc == 'n' {
+        out.push_byte('\n')
+    } else if esc == 'r' {
+        out.push_byte('\r')
+    } else if esc == 't' {
+        out.push_byte('\t')
+    } else if esc == 'b' {
+        out.push_byte(8u8)
+    } else if esc == 'f' {
+        out.push_byte(12u8)
+    } else {
+        fail CoreError.Toml { line, message: "unsupported escape sequence" }
+    }
+}
+
+priv fn parse_literal_string(s: str, mut pos: u64, line: u64) -> str fails { CoreError } {
+    let n: u64 = s.len()
+    if pos >= n || s.byte(pos) != '\'' {
+        fail CoreError.Toml { line, message: "expected opening '''" }
+    }
+    pos += 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if b == '\'' {
+            pos += 1u64
+            return try {
+                out.to_str()?
+            } catch {
+                std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in literal string" },
+            }
+        }
+        if b == '\n' {
+            fail CoreError.Toml { line, message: "unterminated literal string" }
+        }
+        out.push_byte(b)
+        pos += 1u64
+    }
+    fail CoreError.Toml { line, message: "unterminated literal string" }
+}
+
+priv fn parse_value(s: str, mut pos: u64, mut line: u64) -> TomlValue fails { CoreError } {
+    skip_inline_ws(s, mut pos)
+    let n: u64 = s.len()
+    if pos >= n {
+        fail CoreError.Toml { line, message: "expected value, found end of input" }
+    }
+    let b: u8 = s.byte(pos)
+    if b == '"' {
+        let v: str = parse_basic_string(s, mut pos, line)?
+        return .Str(move v)
+    }
+    if b == '\'' {
+        let v: str = parse_literal_string(s, mut pos, line)?
+        return .Str(move v)
+    }
+    if b == '[' {
+        return parse_array(s, mut pos, mut line)?
+    }
+    if b == '{' {
+        return parse_inline_table(s, mut pos, mut line)?
+    }
+    // bare token: bool or int
+    let start: u64 = pos
+    while pos < n {
+        let c: u8 = s.byte(pos)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#' || c == ',' || c == ']' || c == '}' {
+            break
+        }
+        pos += 1u64
+    }
+    let tok: str = s[start..pos].clone()
+    if tok == "true" {
+        return .Bool(true)
+    }
+    if tok == "false" {
+        return .Bool(false)
+    }
+    let cleaned: str = tok.replace("_", "")
+    try {
+        let num: i64 = std.text.parse_i64(cleaned)?
+        .Int(num)
+    } catch {
+        std.Malformed { at: _ } | std.Overflow => fail CoreError.Toml { line, message: "invalid TOML value '$tok'" },
+    }
+}
+
+priv fn parse_array(s: str, mut pos: u64, mut line: u64) -> TomlValue fails { CoreError } {
+    pos += 1u64
+    let items: Vec<TomlValue> = Vec.new<TomlValue>()
+    let n: u64 = s.len()
+    while pos < n {
+        skip_ws_and_comments(s, mut pos, mut line)
+        if pos >= n {
+            fail CoreError.Toml { line, message: "unterminated array" }
+        }
+        if s.byte(pos) == ']' {
+            pos += 1u64
+            return .Array(move items)
+        }
+        let item: TomlValue = parse_value(s, mut pos, mut line)?
+        items.push(move item)
+        skip_ws_and_comments(s, mut pos, mut line)
+        if pos >= n {
+            fail CoreError.Toml { line, message: "unterminated array" }
+        }
+        let c: u8 = s.byte(pos)
+        if c == ',' {
+            pos += 1u64
+        } else if c == ']' {
+            pos += 1u64
+            return .Array(move items)
+        } else {
+            fail CoreError.Toml { line, message: "expected ',' or ']' in array" }
+        }
+    }
+    fail CoreError.Toml { line, message: "unterminated array" }
+}
+
+priv fn parse_inline_table(s: str, mut pos: u64, mut line: u64) -> TomlValue fails { CoreError } {
+    pos += 1u64
+    let entries: Vec<TomlEntry> = Vec.new<TomlEntry>()
+    let n: u64 = s.len()
+    while pos < n {
+        skip_inline_ws(s, mut pos)
+        if pos >= n {
+            fail CoreError.Toml { line, message: "unterminated inline table" }
+        }
+        if s.byte(pos) == '}' {
+            pos += 1u64
+            return .Table(move entries)
+        }
+        let key: str = parse_key(s, mut pos, line)?
+        skip_inline_ws(s, mut pos)
+        if pos >= n || s.byte(pos) != '=' {
+            fail CoreError.Toml { line, message: "expected '=' after key '$key' in inline table" }
+        }
+        pos += 1u64
+        skip_inline_ws(s, mut pos)
+        let val: TomlValue = parse_value(s, mut pos, mut line)?
+        upsert_entry(mut entries, TomlEntry { key, value: move val }, line)?
+        skip_inline_ws(s, mut pos)
+        if pos >= n {
+            fail CoreError.Toml { line, message: "unterminated inline table" }
+        }
+        let c: u8 = s.byte(pos)
+        if c == ',' {
+            pos += 1u64
+        } else if c == '}' {
+            pos += 1u64
+            return .Table(move entries)
+        } else {
+            fail CoreError.Toml { line, message: "expected ',' or '}' in inline table" }
+        }
+    }
+    fail CoreError.Toml { line, message: "unterminated inline table" }
+}

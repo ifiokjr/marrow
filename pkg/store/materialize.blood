@@ -1,0 +1,433 @@
+namespace marrow.store
+
+@derive(Copy, Eq, Show)
+pub enum ArchiveKind {
+    TarGz,
+    TarXz,
+    TarBz2,
+    Zip,
+    RawBinary,
+}
+
+pub fn detect_archive_kind(filename: str) -> ArchiveKind {
+    let lower: str = std.text.ascii_lower_str(filename)
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        .TarGz
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        .TarXz
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        .TarBz2
+    } else if lower.ends_with(".zip") {
+        .Zip
+    } else {
+        .RawBinary
+    }
+}
+
+pub fn url_basename(url: str) -> str {
+    let trimmed: str = url.clone()
+    let q_pos: Option<u64> = try {
+        .Some(trimmed.find("?")?)
+    } catch {
+        NotFound => .None,
+    }
+    if q_pos is .Some(q) {
+        trimmed = trimmed[0..q].clone()
+    }
+    let slash: Option<u64> = try {
+        .Some(std.text.rfind(trimmed, "/")?)
+    } catch {
+        NotFound => .None,
+    }
+    match slash {
+        .Some(idx) if idx + 1u64 < trimmed.len() => trimmed[(idx + 1u64)..trimmed.len()].clone(),
+        _ => trimmed.clone(),
+    }
+}
+
+pub fn extract_blob_to_store(
+    blob_file: str,
+    pkg: marrow.core.LockPackage,
+    store_root: str,
+) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let final_dir: str = pkg_store_dir(store_root, pkg)
+    let already: bool = try {
+        std.sys.Fs.exists(final_dir)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if already {
+        return final_dir
+    }
+
+    ensure_dir(store_packages_dir(store_root))?
+    let pid: u32 = CommandRunner.pid()
+    let stage_dir: str = std.path.join(store_packages_dir(store_root), ".tmp-${pkg.name}-${pkg.store_key}-$pid")
+    remove_if_exists(stage_dir)
+    ensure_dir(stage_dir)?
+
+    let asset_name: str = url_basename(pkg.url)
+    let kind: ArchiveKind = detect_archive_kind(asset_name)
+    let extract_res: Result<(), StoreError> = try {
+        match kind {
+            .RawBinary => {
+                let raw_bytes: Vec<u8> = try {
+                    std.sys.Fs.read(blob_file)?
+                } catch {
+                    e => fail io_err(e),
+                }
+                let bin_name: str = if !pkg.bins.is_empty() {
+                    pkg.bins[0].clone()
+                } else {
+                    pkg.name.clone()
+                }
+                let dest_bin: str = std.path.join(stage_dir, bin_name)
+                write_executable_bytes(dest_bin, raw_bytes.view_of())?
+            },
+            .TarGz => run_tar_extract(blob_file, stage_dir, "-xzf", pkg.strip_components)?,
+            .TarXz => run_tar_extract(blob_file, stage_dir, "-xJf", pkg.strip_components)?,
+            .TarBz2 => run_tar_extract(blob_file, stage_dir, "-xjf", pkg.strip_components)?,
+            .Zip => run_zip_extract(blob_file, stage_dir)?,
+        }
+    }
+    if extract_res is .Err(e) {
+        remove_if_exists(stage_dir)
+        fail e
+    }
+
+    // Ensure target bins inside extracted dir are executable
+    for i in 0u64..pkg.bins.len() {
+        let bin_name: str = pkg.bins[i].clone()
+        if find_binary_in_dir(stage_dir, bin_name) is .Some(found_path) {
+            let args: Vec<str> = Vec.new<str>()
+            args.push("+x")
+            args.push(found_path)
+            let _ = try {
+                let _ = CommandRunner.run_capture("chmod", args, "")?
+                true
+            } catch {
+                StoreError.NoProject { .. }
+                | StoreError.UnsupportedShell { .. }
+                | StoreError.ChecksumMismatch { .. }
+                | StoreError.MissingChecksum { .. }
+                | StoreError.DownloadFailed { .. }
+                | StoreError.ExtractFailed { .. }
+                | StoreError.CommandFailed { .. }
+                | StoreError.ScriptNotFound { .. }
+                | StoreError.NotGitRepo { .. }
+                | StoreError.Core { .. }
+                | StoreError.Registry { .. }
+                | StoreError.Io { .. } => false,
+            }
+        }
+    }
+
+    // Atomic rename into final store dir
+    let rename_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(stage_dir, final_dir)?
+    }
+    if rename_res is .Err(e) {
+        // Another concurrent process may have raced us; check if final_dir exists now
+        let now_exists: bool = try {
+            std.sys.Fs.exists(final_dir)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        remove_if_exists(stage_dir)
+        if !now_exists {
+            fail io_err(e)
+        }
+    }
+    final_dir
+}
+
+priv fn run_tar_extract(archive: str, dest_dir: str, flag: str, strip_components: u64) needs { CommandRunner } fails { StoreError } {
+    let args: Vec<str> = Vec.new<str>()
+    args.push(flag.clone())
+    args.push(archive.clone())
+    args.push("-C")
+    args.push(dest_dir.clone())
+    if strip_components > 0u64 {
+        args.push("--strip-components=$strip_components")
+    }
+    let out: RunnerOutput = CommandRunner.run_capture("tar", args, "")?
+    if out.exit_code != 0u8 {
+        // Retry without --strip-components if archive had flat layout
+        if strip_components > 0u64 {
+            let retry_args: Vec<str> = Vec.new<str>()
+            retry_args.push(flag.clone())
+            retry_args.push(archive.clone())
+            retry_args.push("-C")
+            retry_args.push(dest_dir.clone())
+            let retry_out: RunnerOutput = CommandRunner.run_capture("tar", retry_args, "")?
+            if retry_out.exit_code == 0u8 {
+                return
+            }
+            fail StoreError.ExtractFailed { archive: archive.clone(), detail: retry_out.stderr.trim() }
+        }
+        fail StoreError.ExtractFailed { archive: archive.clone(), detail: out.stderr.trim() }
+    }
+}
+
+priv fn run_zip_extract(archive: str, dest_dir: str) needs { CommandRunner } fails { StoreError } {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-q")
+    args.push("-o")
+    args.push(archive.clone())
+    args.push("-d")
+    args.push(dest_dir.clone())
+    let out: RunnerOutput = CommandRunner.run_capture("unzip", args, "")?
+    if out.exit_code != 0u8 {
+        fail StoreError.ExtractFailed { archive: archive.clone(), detail: out.stderr.trim() }
+    }
+}
+
+pub fn find_binary_in_dir(dir: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    // 1. Direct root: <dir>/<bin_name>
+    let direct: str = std.path.join(dir, bin_name)
+    if is_file_or_link(direct) {
+        return .Some(direct)
+    }
+    // 2. Standard bin/: <dir>/bin/<bin_name>
+    let in_bin: str = std.path.join(std.path.join(dir, "bin"), bin_name)
+    if is_file_or_link(in_bin) {
+        return .Some(in_bin)
+    }
+    // 3. One-level nested directory: <dir>/<sub>/<bin_name> or <dir>/<sub>/bin/<bin_name>
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].kind == std.sys.FileKind.Dir {
+            let sub: str = std.path.join(dir, entries[i].name)
+            let c1: str = std.path.join(sub, bin_name)
+            if is_file_or_link(c1) {
+                return .Some(c1)
+            }
+            let c2: str = std.path.join(std.path.join(sub, "bin"), bin_name)
+            if is_file_or_link(c2) {
+                return .Some(c2)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_file_or_link(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st {
+        .Some(s) => s.kind == std.sys.FileKind.File || s.kind == std.sys.FileKind.Symlink,
+        .None => false,
+    }
+}
+
+pub fn compute_bin_dirs(
+    store_root: str,
+    env_key: str,
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    home_dir: str,
+) -> Vec<str> {
+    let dirs: Vec<str> = Vec.new<str>()
+    dirs.push(env_bin_dir(store_root, env_key))
+
+    let expose_node_bins: bool = false
+    let expose_deno_bins: bool = false
+    for i in 0u64..manifest.ecosystems.len() {
+        let eco: marrow.core.EcosystemConfig = manifest.ecosystems[i].clone()
+        if (eco.name == "pnpm" || eco.name == "npm") && eco.enabled && eco.expose_bins {
+            expose_node_bins = true
+        }
+        if eco.name == "deno" && eco.enabled && eco.expose_bins {
+            expose_deno_bins = true
+        }
+    }
+
+    if expose_node_bins && !project_root.is_empty() {
+        dirs.push(std.path.join(std.path.join(project_root, "node_modules"), ".bin"))
+    }
+    if expose_deno_bins {
+        if !project_root.is_empty() {
+            dirs.push(std.path.join(std.path.join(project_root, ".deno"), "bin"))
+        }
+        if !home_dir.is_empty() {
+            dirs.push(std.path.join(std.path.join(home_dir, ".deno"), "bin"))
+        }
+    }
+
+    dirs
+}
+
+pub fn render_script_wrapper(spec: marrow.core.ScriptSpec) -> str {
+    let sh: str = if spec.shell.is_empty() { "sh" } else { spec.shell.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("#!/bin/sh\n")
+    out.push_str("# marrow generated script wrapper: ")
+    out.push_str(spec.name)
+    out.push_str("\n")
+    if !spec.description.is_empty() {
+        out.push_str("# ")
+        out.push_str(spec.description)
+        out.push_str("\n")
+    }
+    out.push_str("exec ")
+    out.push_str(sh)
+    out.push_str(" -c ")
+    out.push_str(sh_single_quote(spec.cmd))
+    out.push_str(" ")
+    out.push_str(sh_single_quote(spec.name))
+    out.push_str(r#" "$@""#)
+    out.push_byte('\n')
+    out.to_str() ?? "#!/bin/sh\n"
+}
+
+@derive(Eq, Show)
+pub struct MaterializedEnv {
+    pub env_key: str,
+    pub env_dir: str,
+    pub bin_dir: str,
+    pub linked_bins: Vec<str>,
+    pub script_bins: Vec<str>,
+    pub bin_dirs: Vec<str>,
+}
+
+pub fn materialize_env(
+    store_root: str,
+    env_key: str,
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    lock: marrow.core.Lockfile,
+    home_dir: str,
+) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    ensure_dir(envs_dir(store_root))?
+    let final_env_dir: str = env_dir(store_root, env_key)
+    let pid: u32 = CommandRunner.pid()
+    let stage_dir: str = std.path.join(envs_dir(store_root), ".tmp-$env_key-$pid")
+    remove_if_exists(stage_dir)
+
+    let stage_bin: str = std.path.join(stage_dir, "bin")
+    ensure_dir(stage_bin)?
+
+    let linked_bins: Vec<str> = Vec.new<str>()
+    let script_bins: Vec<str> = Vec.new<str>()
+
+    // 1. Direct OS symlinks to immutable store executables
+    for i in 0u64..lock.packages.len() {
+        let pkg: marrow.core.LockPackage = lock.packages[i].clone()
+        let pdir: str = pkg_store_dir(store_root, pkg)
+        for j in 0u64..pkg.bins.len() {
+            let bin_name: str = pkg.bins[j].clone()
+            if find_binary_in_dir(pdir, bin_name) is .Some(target_path) {
+                let link_path: str = std.path.join(stage_bin, bin_name)
+                remove_file_if_exists(link_path)
+                try {
+                    std.sys.Fs.symlink(target_path, link_path)?
+                } catch {
+                    e => {
+                        remove_if_exists(stage_dir)
+                        fail io_err(e)
+                    },
+                }
+                linked_bins.push(bin_name)
+            }
+        }
+    }
+
+    // 2. Materialize executable [scripts] wrappers with ZERO prefix
+    for i in 0u64..manifest.scripts.len() {
+        let spec: marrow.core.ScriptSpec = manifest.scripts[i].clone()
+        if spec.name.is_empty() || spec.name.contains("/") || spec.name.contains("..") {
+            continue
+        }
+        let script_path: str = std.path.join(stage_bin, spec.name)
+        let wrapper: str = render_script_wrapper(spec)
+        write_executable_file(script_path, wrapper)?
+        script_bins.push(spec.name)
+    }
+
+    // 3. Pre-render activation scripts for every supported shell
+    let bin_dirs: Vec<str> = compute_bin_dirs(store_root, env_key, project_root, manifest, home_dir)
+    let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
+    for i in 0u64..6u64 {
+        let sh_name: str = shells[i]
+        let script: str = render_activate_script(
+            sh_name,
+            env_key,
+            project_root,
+            bin_dirs.view_of(),
+            manifest.isolation,
+            manifest.env.view_of(),
+        )?
+        let out_path: str = std.path.join(stage_dir, "env.$sh_name")
+        try {
+            std.sys.write_text(out_path, script)?
+        } catch {
+            e => {
+                remove_if_exists(stage_dir)
+                fail io_err(e)
+            },
+        }
+    }
+
+    // 4. Write ready stamp
+    let ready_file: str = std.path.join(stage_dir, "ready")
+    try {
+        std.sys.write_text(ready_file, "env_key=$env_key\nproject_root=$project_root\n")?
+    } catch {
+        e => {
+            remove_if_exists(stage_dir)
+            fail io_err(e)
+        },
+    }
+
+    // 5. Atomic swap into envs/<env-key>
+    remove_if_exists(final_env_dir)
+    try {
+        std.sys.Fs.rename(stage_dir, final_env_dir)?
+    } catch {
+        e => {
+            remove_if_exists(stage_dir)
+            fail io_err(e)
+        },
+    }
+
+    MaterializedEnv {
+        env_key: env_key.clone(),
+        env_dir: final_env_dir,
+        bin_dir: env_bin_dir(store_root, env_key),
+        linked_bins: move linked_bins,
+        script_bins: move script_bins,
+        bin_dirs: move bin_dirs,
+    }
+}
+
+pub fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        let _ = try {
+            std.sys.Fs.remove_tree(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

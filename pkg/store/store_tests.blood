@@ -1,0 +1,382 @@
+namespace marrow.store
+
+test "shell_activate_overlay_strict_and_deactivate" {
+    let bin_dirs: [str; 2] = ["/cache/envs/abc123/bin", "/proj/node_modules/.bin"]
+    let env_vars: [marrow.core.EnvVar; 1] = [marrow.core.EnvVar { key: "APP_ENV", value: "dev's mode" }]
+
+    // Overlay mode with restore
+    let overlay_iso: marrow.core.IsolationConfig = marrow.core.IsolationConfig {
+        mode: marrow.core.IsolationMode.Overlay,
+        restore: true,
+    }
+    let sh_ov: str = render_activate_script("zsh", "abc123", "/proj", bin_dirs, overlay_iso, env_vars)?
+    assert sh_ov.contains("MARROW_PREV_PATH")
+    assert sh_ov.contains(r#"export PATH='/cache/envs/abc123/bin:/proj/node_modules/.bin':"$MARROW_PREV_PATH""#)
+    assert sh_ov.contains("export MARROW_ACTIVE_ENV='abc123'")
+    assert sh_ov.contains("export APP_ENV='dev'\\''s mode'")
+    assert sh_ov.contains("export MARROW_MANAGED_VARS='APP_ENV'")
+
+    // Strict mode isolates PATH away from $MARROW_PREV_PATH
+    let strict_iso: marrow.core.IsolationConfig = marrow.core.IsolationConfig {
+        mode: marrow.core.IsolationMode.Strict,
+        restore: true,
+    }
+    let sh_st: str = render_activate_script("bash", "abc123", "/proj", bin_dirs, strict_iso, env_vars)?
+    assert sh_st.contains("export PATH='/cache/envs/abc123/bin:/proj/node_modules/.bin:/usr/bin:/bin'")
+    assert !sh_st.contains(r#":"$MARROW_PREV_PATH""#)
+
+    // Fish & Nushell & JSON
+    let fish_ov: str = render_activate_script("fish", "abc123", "/proj", bin_dirs, overlay_iso, env_vars)?
+    assert fish_ov.contains(r#"set -gx MARROW_PREV_PATH $PATH"#)
+    assert fish_ov.contains(r#"set -gx PATH '/cache/envs/abc123/bin' '/proj/node_modules/.bin' $MARROW_PREV_PATH"#)
+
+    let nu_st: str = render_activate_script("nu", "abc123", "/proj", bin_dirs, strict_iso, env_vars)?
+    assert nu_st.contains(r#"$env.MARROW_ACTIVE_ENV = "abc123""#)
+    assert nu_st.contains("\"/usr/bin\", \"/bin\"")
+
+    let js: str = render_activate_script("json", "abc123", "/proj", bin_dirs, overlay_iso, env_vars)?
+    assert js.contains("\"active\":true")
+    assert js.contains("\"env_key\":\"abc123\"")
+    assert js.contains("/proj/node_modules/.bin")
+
+    // Deactivation restores PATH and unsets managed vars
+    let deact: str = render_deactivate_script("zsh")?
+    assert deact.contains(r#"export PATH="$MARROW_PREV_PATH""#)
+    assert deact.contains("unset MARROW_PREV_PATH")
+    assert deact.contains("unset MARROW_MANAGED_VARS MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE")
+
+    // Shell hooks
+    assert render_shell_hook("zsh")?.contains("add-zsh-hook chpwd _marrow_hook")
+    assert render_shell_hook("bash")?.contains("PROMPT_COMMAND")
+    assert render_shell_hook("fish")?.contains("--on-variable PWD")
+    assert render_shell_hook("nu")?.contains("hooks.env_change.PWD")
+}
+
+test "archive_kind_and_checksum_file_parsing" {
+    assert detect_archive_kind("ripgrep-14.1.1-aarch64-apple-darwin.tar.gz") == ArchiveKind.TarGz
+    assert detect_archive_kind("tool.tgz") == ArchiveKind.TarGz
+    assert detect_archive_kind("tool.tar.xz") == ArchiveKind.TarXz
+    assert detect_archive_kind("tool.tar.bz2") == ArchiveKind.TarBz2
+    assert detect_archive_kind("tool-windows.zip") == ArchiveKind.Zip
+    assert detect_archive_kind("jq-macos-arm64") == ArchiveKind.RawBinary
+    assert url_basename("https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-macos-arm64") == "jq-macos-arm64"
+
+    let digest: str = marrow.core.sha256_str("payload")
+    let sums: str = "# checksums\n$digest  ripgrep-14.1.1.tar.gz\n0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n"
+    assert parse_checksum_file(sums, "ripgrep-14.1.1.tar.gz") == .Some(digest)
+    assert parse_checksum_file(sums, "missing.tar.gz") == .None
+}
+
+test "materialize_env_symlinks_zero_prefix_scripts_and_warm_activation" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-mat-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let proj_root: str = tmp.join("project")?
+        std.sys.Fs.make_dir_all(proj_root)?
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(proj_root, "node_modules"), ".bin"))?
+
+        let manifest_text: str = """
+[project]
+name = "mat-test"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[packages]
+jq = "1.7.1"
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[env]
+HELLO_MARROW = "yes"
+
+[scripts]
+"lint:format" = "echo formatting"
+dev = { cmd = "echo running-dev", shell = "sh", description = "Dev server" }
+"""
+        std.sys.write_text(std.path.join(proj_root, "marrow.toml"), manifest_text)?
+        let manifest: marrow.core.Manifest = try {
+            marrow.core.parse_manifest(manifest_text)?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+
+        let fake_sha: str = marrow.core.sha256_str("fake-jq-bin")
+        let skey: str = marrow.core.store_key("jq", "1.7.1", "darwin-arm64", fake_sha)
+        let bins: Vec<str> = Vec.new<str>()
+        bins.push("jq")
+        let pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "jq",
+            version: "1.7.1",
+            target: "darwin-arm64",
+            url: "https://example.com/jq-macos-arm64",
+            sha256: fake_sha,
+            source_kind: "github-release",
+            attestation: "none",
+            bins: move bins,
+            strip_components: 0u64,
+            store_key: skey,
+        }
+        let pdir: str = pkg_store_dir(store_root, pkg)
+        std.sys.Fs.make_dir_all(pdir)?
+        write_executable_file(std.path.join(pdir, "jq"), "#!/bin/sh\necho jq-ok\n")?
+
+        let lock_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        lock_pkgs.push(move pkg)
+        let lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move lock_pkgs,
+        }
+        let lock_text: str = marrow.core.serialize_lockfile(lock)
+        std.sys.write_text(std.path.join(proj_root, "marrow.lock"), lock_text)?
+
+        let ekey: str = marrow.core.env_key(manifest_text, lock_text, "darwin-arm64", proj_root)
+        let mat: MaterializedEnv = materialize_env(store_root, ekey, proj_root, manifest, lock, "/tmp/home")?
+
+        // Direct symlink to store binary
+        assert mat.linked_bins.len() == 1u64
+        assert mat.linked_bins[0] == "jq"
+        let link_target: str = std.sys.Fs.read_link(std.path.join(mat.bin_dir, "jq"))?
+        assert link_target.ends_with("/jq")
+
+        // Zero-prefix executable script wrappers materialized in bin/
+        assert mat.script_bins.len() == 2u64
+        let lint_wrapper: str = std.sys.Fs.read_text(std.path.join(mat.bin_dir, "lint:format"))?
+        assert lint_wrapper.starts_with("#!/bin/sh\n")
+        assert lint_wrapper.contains("echo formatting")
+        let dev_wrapper: str = std.sys.Fs.read_text(std.path.join(mat.bin_dir, "dev"))?
+        assert dev_wrapper.contains("echo running-dev")
+
+        // node_modules/.bin exposed for pnpm
+        assert mat.bin_dirs.len() == 2u64
+        assert mat.bin_dirs[1].ends_with("/node_modules/.bin")
+
+        // Ready stamp and pre-rendered activation scripts exist
+        assert std.sys.Fs.exists(env_ready_path(store_root, ekey))?
+        assert std.sys.Fs.exists(env_script_path(store_root, ekey, "zsh"))?
+        assert std.sys.Fs.exists(env_script_path(store_root, ekey, "json"))?
+
+        // Warm activation fast path reads pre-rendered script & deactivate when outside project
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            let act: str = activate_env(proj_root, "zsh", marrow.core.Target.DarwinArm64)?
+            assert act.contains("export MARROW_ACTIVE_ENV='$ekey'")
+            assert act.contains("export HELLO_MARROW='yes'")
+            assert act.contains("node_modules/.bin")
+
+            // Outside project with MARROW_ACTIVE_ENV set -> emits clean deactivate script
+            let outside: str = tmp.join("outside")?
+            std.sys.Fs.make_dir_all(outside)?
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", ekey)
+            let deact: str = activate_env(outside, "zsh", marrow.core.Target.DarwinArm64)?
+            assert deact.contains(r#"export PATH="$MARROW_PREV_PATH""#)
+            assert deact.contains("unset MARROW_MANAGED_VARS")
+        }
+    }
+}
+
+// Mock runner that writes predetermined bytes to curl `-o <dest>` for deterministic SHA-256 tests
+layer FakeDownloadRunner(payload: str): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        if program == "curl" {
+            for i in 0u64..args.len() {
+                if args[i] == "-o" && i + 1u64 < args.len() {
+                    let dest: str = args[i + 1u64]
+                    try {
+                        std.sys.write_text(dest, payload)?
+                    } catch {
+                        e => fail io_err(e),
+                    }
+                    return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+                }
+            }
+        }
+        RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected command" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        0u8
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        99u32
+    }
+}
+
+test "sha256_verification_pass_mismatch_rejection_and_cache_verify" {
+    let good_payload: str = "deterministic-binary-contents"
+    let good_sha: str = marrow.core.sha256_str(good_payload)
+    let bad_sha: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    let urls: [str; 1] = ["https://example.invalid/tool.bin"]
+
+    provide { std.sys.MemFs, std.sys.Env.Test, FakeDownloadRunner(good_payload) } {
+        std.sys.Env.Test.set("MARROW_HOME", "/marrow-store")
+
+        // 1. Mismatch MUST fail AND delete corrupt temp file
+        let mismatch: Result<(str, bool), StoreError> = try fetch_and_verify_blob(
+            "/marrow-store",
+            "tool",
+            urls,
+            bad_sha,
+            .None,
+        )
+        assert mismatch.is_err()
+        assert !std.sys.Fs.exists(blob_path("/marrow-store", bad_sha))?
+        assert !std.sys.Fs.exists(std.path.join(blobs_dir("/marrow-store"), ".tmp-tool-99"))?
+
+        // 2. Valid SHA-256 passes on miss, then hits warm cache on second call
+        let (path1, hit1) = fetch_and_verify_blob("/marrow-store", "tool", urls, good_sha, .None)?
+        assert !hit1
+        assert path1 == blob_path("/marrow-store", good_sha)
+
+        let (path2, hit2) = fetch_and_verify_blob("/marrow-store", "tool", urls, good_sha, .None)?
+        assert hit2
+        assert path2 == path1
+
+        // 3. cache_verify passes on clean blob, catches tampered blob, cache_gc removes it
+        let v1: CacheVerifyReport = cache_verify()
+        assert v1.checked == 1u64
+        assert v1.valid == 1u64
+        assert v1.corrupted.is_empty()
+
+        std.sys.write_text(path1, "tampered!")?
+        let v2: CacheVerifyReport = cache_verify()
+        assert v2.checked == 1u64
+        assert v2.valid == 0u64
+        assert v2.corrupted.len() == 1u64
+
+        let gc: CacheGcReport = cache_gc()
+        assert gc.removed_blobs == 1u64
+        assert !std.sys.Fs.exists(path1)?
+    }
+}
+
+test "install_git_hooks_writes_executable_hooks" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-hooks-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "hook-demo"
+
+[scripts]
+"lint:format" = "dprint check"
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "echo custom-check"
+""")?
+
+        let installed: Vec<str> = install_git_hooks(root)?
+        assert installed.len() == 2u64
+        assert installed[0] == "pre-commit"
+        assert installed[1] == "pre-push"
+
+        let pre_commit: str = std.sys.Fs.read_text(std.path.join(std.path.join(std.path.join(root, ".git"), "hooks"), "pre-commit"))?
+        assert pre_commit.contains("marrow run 'lint:format'")
+        let pre_push: str = std.sys.Fs.read_text(std.path.join(std.path.join(std.path.join(root, ".git"), "hooks"), "pre-push"))?
+        assert pre_push.contains("marrow exec -- sh -c 'echo custom-check'")
+    }
+}
+
+test "lock_and_sync_end_to_end_hermetic_raw_binary" {
+    let bin_body: str = "#!/bin/sh\necho fake-jq-1.7.1\n"
+    let bin_sha: str = marrow.core.sha256_str(bin_body)
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-e2e-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), """
+name = "jq"
+version = "1.7.1"
+tag = "jq-1.7.1"
+description = "JSON processor"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+linux-x86_64 = "jq-linux-amd64"
+
+[sha256]
+darwin-arm64 = "$bin_sha"
+linux-x86_64 = "$bin_sha"
+""")?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "e2e-demo"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "1.7.1"
+
+[env]
+DEMO_MODE = "e2e"
+
+[scripts]
+"lint:format" = "echo formatted"
+""")?
+
+        provide { std.sys.Env.Test, FakeDownloadRunner(bin_body) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            // 1. Offline lock succeeds using pinned recipe sha256
+            let locked: marrow.core.Lockfile = lock_project(root, true, marrow.core.Target.DarwinArm64)?
+            assert locked.packages.len() == 1u64
+            assert locked.packages[0].name == "jq"
+            assert locked.packages[0].sha256 == bin_sha
+            assert std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+
+            // 2. First sync downloads blob, extracts raw binary, and materializes env
+            let rep1: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep1.total_packages == 1u64
+            assert rep1.downloaded == 1u64
+            assert rep1.cache_hits == 0u64
+            assert rep1.linked_bins == 1u64
+            assert rep1.script_wrappers == 1u64
+
+            // 3. Second sync hits store cache with ZERO downloads
+            let rep2: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep2.downloaded == 0u64
+            assert rep2.cache_hits == 1u64
+            assert rep2.env_key == rep1.env_key
+
+            // 4. which_tool resolves both symlinked jq and zero-prefix lint:format script
+            let w_jq: Option<str> = which_tool(root, marrow.core.Target.DarwinArm64, "jq")?
+            assert w_jq.is_some()
+            let w_script: Option<str> = which_tool(root, marrow.core.Target.DarwinArm64, "lint:format")?
+            assert w_script.is_some()
+        }
+    }
+}
+

@@ -1,0 +1,154 @@
+namespace marrow.store
+
+pub fn resolve_store_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("MARROW_HOME") is .Some(mh) {
+        let t: str = mh.trim()
+        if !t.is_empty() {
+            return std.path.normalize(t)
+        }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let t: str = xdg.trim()
+        if !t.is_empty() {
+            return std.path.normalize(std.path.join(t, "marrow"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t: str = home.trim()
+        if !t.is_empty() {
+            return std.path.normalize(std.path.join(std.path.join(t, ".cache"), "marrow"))
+        }
+    }
+    ".marrow-cache"
+}
+
+pub fn blobs_dir(root: str) -> str {
+    std.path.join(std.path.join(root, "blobs"), "sha256")
+}
+
+pub fn blob_path(root: str, sha256: str) -> str {
+    std.path.join(blobs_dir(root), std.text.ascii_lower_str(sha256))
+}
+
+pub fn store_packages_dir(root: str) -> str {
+    std.path.join(root, "store")
+}
+
+pub fn pkg_store_dir(root: str, pkg: marrow.core.LockPackage) -> str {
+    let dir_name: str = "${pkg.name}-${pkg.version}-${pkg.target}-${pkg.store_key}"
+    std.path.join(store_packages_dir(root), dir_name)
+}
+
+pub fn envs_dir(root: str) -> str {
+    std.path.join(root, "envs")
+}
+
+pub fn env_dir(root: str, env_key: str) -> str {
+    std.path.join(envs_dir(root), env_key)
+}
+
+pub fn env_bin_dir(root: str, env_key: str) -> str {
+    std.path.join(env_dir(root, env_key), "bin")
+}
+
+pub fn env_script_path(root: str, env_key: str, shell: str) -> str {
+    std.path.join(env_dir(root, env_key), "env.$shell")
+}
+
+pub fn env_ready_path(root: str, env_key: str) -> str {
+    std.path.join(env_dir(root, env_key), "ready")
+}
+
+pub fn find_project_root(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur: str = std.path.normalize(start_dir)
+    if cur.is_empty() {
+        cur = "."
+    }
+    loop (depth: u64 = 0u64, dir: str = cur) {
+        if depth > 64u64 {
+            break .None
+        }
+        let candidate: str = std.path.join(dir, "marrow.toml")
+        let exists: bool = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            break .Some(dir)
+        }
+        let parent: Option<str> = try {
+            .Some(std.path.parent(dir)?)
+        } catch {
+            NotFound => .None,
+        }
+        match parent {
+            .Some(p) if p != dir => continue(depth + 1u64, p),
+            _ => break .None,
+        }
+    }
+}
+
+pub fn current_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(".")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match resolved {
+        .Some(p) if !p.is_empty() => p,
+        _ => std.sys.Env.var("PWD") ?? ".",
+    }
+}
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+pub fn write_executable_file(path: str, content: str) needs { std.sys.Fs } fails { StoreError } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    // 0o755 == 493
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 493u32)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail io_err(e)
+    }
+    if close_res is .Err(e) {
+        fail io_err(e)
+    }
+}
+
+pub fn write_executable_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 493u32)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail io_err(e)
+    }
+    if close_res is .Err(e) {
+        fail io_err(e)
+    }
+}

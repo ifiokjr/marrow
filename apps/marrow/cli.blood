@@ -1,0 +1,1023 @@
+namespace marrow
+
+pub fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let _ = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn write_stderr(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn help_text() -> str {
+    """
+marrow ${marrow.core.VERSION} - isolated, deterministic project development environments
+
+USAGE:
+  marrow <command> [options]
+
+COMMANDS:
+  init [--template rust|deno|pnpm|minimal]   Create a starter marrow.toml
+  lock [--offline]                           Resolve and write deterministic marrow.lock
+  sync [--from-source]                       Fetch, verify, extract, and materialize env
+  env [--shell sh|zsh|bash|fish|nu|json]     Emit fast activation/deactivation script
+  hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
+  exec -- <cmd...>                           Run a command inside the isolated env
+  run <script> [args...]                     Run a named [scripts] entry in the env
+  which <tool>                               Resolve a binary inside the isolated env
+  status [--json]                            Show current project and env status
+  pkg <list|info|search> [...] [--json]      Inspect package recipes in configured registries
+  cache <status|path|verify|gc> [--json]     Inspect, verify, or clean the content-addressed store
+  hooks install                              Install executable .git/hooks from [hooks]
+  migrate devenv [path]                      Convert a devenv.nix file into starter marrow.toml
+  bench [--iterations N] [--json]            Benchmark manifest/lock parse + env activation
+  doctor [--json]                            Check host target, tools, project, and cache health
+
+OPTIONS:
+  -h, --help                                 Show this help message
+  -V, --version                              Print version information
+
+"""
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    if args.is_empty() {
+        write_stdout(help_text())
+        return 0u8
+    }
+
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = slice_args(args.view_of(), 1u64)
+
+    match cmd {
+        "-h" | "--help" | "help" => {
+            write_stdout(help_text())
+            0u8
+        },
+        "-V" | "--version" | "version" => {
+            write_stdout("marrow ${marrow.core.VERSION}\n")
+            0u8
+        },
+        "init" => cmd_init(rest.view_of()),
+        "lock" => cmd_lock(rest.view_of()),
+        "sync" => cmd_sync(rest.view_of()),
+        "env" => cmd_env(rest.view_of()),
+        "hook" => cmd_hook(rest.view_of()),
+        "exec" => cmd_exec(rest.view_of()),
+        "run" => cmd_run(rest.view_of()),
+        "which" => cmd_which(rest.view_of()),
+        "status" => cmd_status(rest.view_of()),
+        "pkg" => cmd_pkg(rest.view_of()),
+        "cache" => cmd_cache(rest.view_of()),
+        "hooks" => cmd_hooks(rest.view_of()),
+        "migrate" => cmd_migrate(rest.view_of()),
+        "bench" => cmd_bench(rest.view_of()),
+        "doctor" => cmd_doctor(rest.view_of()),
+        other => {
+            write_stderr("error: unknown command '$other' (run `marrow --help`)")
+            2u8
+        },
+    }
+}
+
+priv fn slice_args(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if start >= args.len {
+        return out
+    }
+    for i in start..args.len {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+priv fn format_ms_from_us(us: u64) -> str {
+    let whole: u64 = us / 1000u64
+    let frac: u64 = us % 1000u64
+    let frac_str: str = if frac < 10u64 {
+        "00$frac"
+    } else if frac < 100u64 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    "$whole.$frac_str"
+}
+
+priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let template: str = "minimal"
+    let force: bool = false
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--template" || a == "-t" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --template requires a value (rust, deno, pnpm, minimal)")
+                return 2u8
+            }
+            template = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--template=") {
+            template = a[11..a.len()].clone()
+            i += 1u64
+        } else if a == "--force" || a == "-f" {
+            force = true
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow init [--template rust|deno|pnpm|minimal] [--force]\n")
+            return 0u8
+        } else {
+            write_stderr("error: unexpected argument '$a' for `marrow init`")
+            return 2u8
+        }
+    }
+
+    let cwd: str = marrow.store.current_dir()
+    let dest: str = std.path.join(cwd, "marrow.toml")
+    let exists: bool = try {
+        std.sys.Fs.exists(dest)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists && !force {
+        write_stderr("error: marrow.toml already exists at '$dest' (pass --force to overwrite)")
+        return 1u8
+    }
+
+    let pname: str = try {
+        std.path.file_name(cwd)?
+    } catch {
+        NotFound => "app",
+    }
+    let content: str = try {
+        marrow.core.render_template(template, pname)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 2u8
+        },
+    }
+    try {
+        std.sys.write_text(dest, content)?
+    } catch {
+        e => {
+            write_stderr("error: failed to write '$dest': ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    write_stdout("created $dest (template: $template)\n")
+    0u8
+}
+
+priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let offline: bool = false
+    let target_override: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--offline" {
+            offline = true
+            i += 1u64
+        } else if a == "--target" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --target requires a value")
+                return 2u8
+            }
+            target_override = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow lock [--offline] [--target <triple>]\n")
+            return 0u8
+        } else {
+            write_stderr("error: unexpected argument '$a' for `marrow lock`")
+            return 2u8
+        }
+    }
+
+    let target: marrow.core.Target = match resolve_target_arg(target_override) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
+    }
+
+    let cwd: str = marrow.store.current_dir()
+    let .Some(project_root) = marrow.store.find_project_root(cwd) else {
+        write_stderr("error: no marrow.toml found in '$cwd' or parent directories")
+        return 1u8
+    }
+
+    let lock: marrow.core.Lockfile = try {
+        marrow.store.lock_project(project_root, offline, target)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+    write_stdout("locked ${lock.packages.len()} package(s) for ${lock.target} -> ${std.path.join(project_root, "marrow.lock")}\n")
+    0u8
+}
+
+priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let from_source: bool = false
+    let target_override: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--from-source" {
+            from_source = true
+            i += 1u64
+        } else if a == "--target" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --target requires a value")
+                return 2u8
+            }
+            target_override = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow sync [--from-source] [--target <triple>]\n")
+            return 0u8
+        } else {
+            write_stderr("error: unexpected argument '$a' for `marrow sync`")
+            return 2u8
+        }
+    }
+
+    let target: marrow.core.Target = match resolve_target_arg(target_override) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
+    }
+
+    let cwd: str = marrow.store.current_dir()
+    let .Some(project_root) = marrow.store.find_project_root(cwd) else {
+        write_stderr("error: no marrow.toml found in '$cwd' or parent directories")
+        return 1u8
+    }
+
+    let rep: marrow.store.SyncReport = try {
+        marrow.store.sync_project(project_root, from_source, target)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+    write_stdout("synced ${rep.total_packages} package(s) (downloaded: ${rep.downloaded}, cached: ${rep.cache_hits}, source: ${rep.source_built})\n")
+    write_stdout("env ready: ${rep.env_key} (${rep.linked_bins} bins, ${rep.script_wrappers} scripts) -> ${rep.env_dir}\n")
+    0u8
+}
+
+priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let shell: str = detect_default_shell()
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--shell" || a == "-s" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --shell requires a value (sh, zsh, bash, fish, nu, json)")
+                return 2u8
+            }
+            shell = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--shell=") {
+            shell = a[8..a.len()].clone()
+            i += 1u64
+        } else if a == "--json" {
+            shell = "json"
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow env [--shell sh|zsh|bash|fish|nu|json]\n")
+            return 0u8
+        } else {
+            write_stderr("error: unexpected argument '$a' for `marrow env`")
+            return 2u8
+        }
+    }
+
+    if !marrow.store.is_supported_shell(shell) {
+        write_stderr("error: unsupported shell '$shell' (supported: sh, zsh, bash, fish, nu, json)")
+        return 2u8
+    }
+
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    let script: str = try {
+        marrow.store.activate_env(cwd, shell, target)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+    write_stdout(script)
+    0u8
+}
+
+priv fn detect_default_shell() -> str needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("SHELL") ?? "sh"
+    if raw.ends_with("zsh") {
+        "zsh"
+    } else if raw.ends_with("bash") {
+        "bash"
+    } else if raw.ends_with("fish") {
+        "fish"
+    } else if raw.ends_with("nu") {
+        "nu"
+    } else {
+        "sh"
+    }
+}
+
+priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len != 1u64 {
+        write_stderr("usage: marrow hook <zsh|bash|fish|nu>")
+        return 2u8
+    }
+    let sh: str = args[0]
+    if sh == "-h" || sh == "--help" {
+        write_stdout("usage: marrow hook <zsh|bash|fish|nu>\n")
+        return 0u8
+    }
+    let body: str = try {
+        marrow.store.render_shell_hook(sh)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 2u8
+        },
+    }
+    write_stdout(body)
+    0u8
+}
+
+priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let start: u64 = 0u64
+    if args.len > 0u64 && (args[0] == "-h" || args[0] == "--help") {
+        write_stdout("usage: marrow exec -- <cmd...>\n")
+        return 0u8
+    }
+    if args.len > 0u64 && args[0] == "--" {
+        start = 1u64
+    }
+    if start >= args.len {
+        write_stderr("usage: marrow exec -- <cmd...>")
+        return 2u8
+    }
+    let prog: str = args[start].clone()
+    let prog_args: Vec<str> = slice_args(args, start + 1u64)
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    try {
+        marrow.store.exec_in_env(cwd, target, prog, prog_args)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    if args.len == 0u64 {
+        write_stderr("usage: marrow run <script> [args...]")
+        return 2u8
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        write_stdout("usage: marrow run <script> [args...]\n")
+        return 0u8
+    }
+    let script_name: str = args[0].clone()
+    let extra: Vec<str> = slice_args(args, 1u64)
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    try {
+        marrow.store.run_script(cwd, target, script_name, extra)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len != 1u64 {
+        write_stderr("usage: marrow which <tool>")
+        return 2u8
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        write_stdout("usage: marrow which <tool>\n")
+        return 0u8
+    }
+    let tool: str = args[0]
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    let found: Option<str> = try {
+        marrow.store.which_tool(cwd, target, tool)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+    match found {
+        .Some(p) => {
+            write_stdout("$p\n")
+            0u8
+        },
+        .None => {
+            write_stderr("error: '$tool' not found in marrow environment")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let as_json: bool = false
+    for i in 0u64..args.len {
+        let a: str = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow status [--json]\n")
+            return 0u8
+        } else {
+            write_stderr("error: unexpected argument '$a' for `marrow status`")
+            return 2u8
+        }
+    }
+
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    let st: marrow.store.ProjectStatus = try {
+        marrow.store.project_status(cwd, target)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+
+    if as_json {
+        write_stdout(format_status_json(st))
+    } else if !st.found {
+        write_stdout("project:    none (no marrow.toml found)\n")
+        write_stdout("target:     ${st.target}\n")
+        write_stdout("store:      ${st.store_root}\n")
+    } else {
+        write_stdout("project:    ${st.project_name} (${st.project_root})\n")
+        write_stdout("target:     ${st.target}\n")
+        write_stdout("isolation:  ${st.isolation_mode}\n")
+        write_stdout("env_key:    ${st.env_key} (ready: ${st.env_ready})\n")
+        write_stdout("lockfile:   ${st.has_lockfile}\n")
+        write_stdout("packages:   ${st.package_count}\n")
+        write_stdout("scripts:    ${st.script_count}\n")
+        write_stdout("hooks:      ${st.hook_count}\n")
+        write_stdout("store:      ${st.store_root}\n")
+    }
+    0u8
+}
+
+pub fn format_status_json(st: marrow.store.ProjectStatus) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"found\":")
+    b.push_str(if st.found { "true" } else { "false" })
+    b.push_str(",\"project_root\":")
+    b.push_str(marrow.core.json_str(st.project_root))
+    b.push_str(",\"project_name\":")
+    b.push_str(marrow.core.json_str(st.project_name))
+    b.push_str(",\"target\":")
+    b.push_str(marrow.core.json_str(st.target))
+    b.push_str(",\"isolation_mode\":")
+    b.push_str(marrow.core.json_str(st.isolation_mode))
+    b.push_str(",\"env_key\":")
+    b.push_str(marrow.core.json_str(st.env_key))
+    b.push_str(",\"env_ready\":")
+    b.push_str(if st.env_ready { "true" } else { "false" })
+    b.push_str(",\"has_lockfile\":")
+    b.push_str(if st.has_lockfile { "true" } else { "false" })
+    b.push_str(",\"package_count\":")
+    b.push_u64(st.package_count)
+    b.push_str(",\"script_count\":")
+    b.push_u64(st.script_count)
+    b.push_str(",\"hook_count\":")
+    b.push_u64(st.hook_count)
+    b.push_str(",\"store_root\":")
+    b.push_str(marrow.core.json_str(st.store_root))
+    b.push_str("}\n")
+    b.to_str() ?? "{}\n"
+}
+
+priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    if args.len == 0u64 {
+        write_stderr("usage: marrow pkg <list|info|search> [...] [--json]")
+        return 2u8
+    }
+    let sub: str = args[0]
+    if sub == "-h" || sub == "--help" {
+        write_stdout("usage: marrow pkg <list|info <name>|search <query>> [--json]\n")
+        return 0u8
+    }
+
+    let as_json: bool = false
+    let pos: Vec<str> = Vec.new<str>()
+    for i in 1u64..args.len {
+        if args[i] == "--json" {
+            as_json = true
+        } else {
+            pos.push(args[i].clone())
+        }
+    }
+
+    let cwd: str = marrow.store.current_dir()
+    let proj_root: str = marrow.store.find_project_root(cwd) ?? cwd
+    let manifest_default: str = load_registry_default(proj_root)
+    let dirs: Vec<str> = marrow.registry.discover_registry_dirs(proj_root, manifest_default, marrow.store.CommandRunner.self_path())
+
+    match sub {
+        "list" => {
+            let list: Vec<marrow.registry.Recipe> = try {
+                marrow.registry.list_recipes(dirs.view_of())?
+            } catch {
+                e => {
+                    write_stderr("error: ${e.message()}")
+                    return 1u8
+                },
+            }
+            if as_json {
+                write_stdout(format_recipes_json(list.view_of()))
+            } else if list.is_empty() {
+                write_stdout("no package recipes found (searched: ${std.text.join(dirs, ", ")})\n")
+            } else {
+                for i in 0u64..list.len() {
+                    let r: marrow.registry.Recipe = list[i].clone()
+                    write_stdout("${r.name}  ${r.version}  ${r.description}\n")
+                }
+            }
+            0u8
+        },
+        "search" => {
+            if pos.is_empty() {
+                write_stderr("usage: marrow pkg search <query> [--json]")
+                return 2u8
+            }
+            let query: str = pos[0].clone()
+            let list: Vec<marrow.registry.Recipe> = try {
+                marrow.registry.search_recipes(dirs.view_of(), query)?
+            } catch {
+                e => {
+                    write_stderr("error: ${e.message()}")
+                    return 1u8
+                },
+            }
+            if as_json {
+                write_stdout(format_recipes_json(list.view_of()))
+            } else if list.is_empty() {
+                write_stdout("no packages matched '$query'\n")
+            } else {
+                for i in 0u64..list.len() {
+                    let r: marrow.registry.Recipe = list[i].clone()
+                    write_stdout("${r.name}  ${r.version}  ${r.description}\n")
+                }
+            }
+            0u8
+        },
+        "info" => {
+            if pos.is_empty() {
+                write_stderr("usage: marrow pkg info <name> [--json]")
+                return 2u8
+            }
+            let name: str = pos[0].clone()
+            let r: marrow.registry.Recipe = try {
+                marrow.registry.load_recipe(dirs.view_of(), name)?
+            } catch {
+                e => {
+                    write_stderr("error: ${e.message()}")
+                    return 1u8
+                },
+            }
+            if as_json {
+                write_stdout("${format_recipe_json(r)}\n")
+            } else {
+                write_stdout("name:        ${r.name}\n")
+                write_stdout("version:     ${r.version}\n")
+                write_stdout("description: ${r.description}\n")
+                write_stdout("homepage:    ${r.homepage}\n")
+                write_stdout("license:     ${r.license}\n")
+                write_stdout("repo:        ${r.repo}\n")
+                write_stdout("source_kind: ${r.source_kind}\n")
+                write_stdout("attestation: ${r.attestation}\n")
+                write_stdout("bins:        ${std.text.join(r.bins, ", ")}\n")
+                write_stdout("targets:     ${std.text.join(r.supported_targets(), ", ")}\n")
+            }
+            0u8
+        },
+        other => {
+            write_stderr("error: unknown `pkg` subcommand '$other' (expected list, info, or search)")
+            2u8
+        },
+    }
+}
+
+priv fn load_registry_default(project_root: str) -> str needs { std.sys.Fs } {
+    let mpath: str = std.path.join(project_root, "marrow.toml")
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(mpath)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return "packages" }
+    try {
+        let m: marrow.core.Manifest = marrow.core.parse_manifest(text)?
+        m.registries.default
+    } catch {
+        marrow.core.CoreError.Toml { .. }
+        | marrow.core.CoreError.InvalidManifest { .. }
+        | marrow.core.CoreError.InvalidLockfile { .. }
+        | marrow.core.CoreError.UnsupportedTarget { .. }
+        | marrow.core.CoreError.UnknownTemplate { .. } => "packages",
+    }
+}
+
+priv fn format_recipe_json(r: marrow.registry.Recipe) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"name\":")
+    b.push_str(marrow.core.json_str(r.name))
+    b.push_str(",\"version\":")
+    b.push_str(marrow.core.json_str(r.version))
+    b.push_str(",\"tag\":")
+    b.push_str(marrow.core.json_str(r.tag))
+    b.push_str(",\"description\":")
+    b.push_str(marrow.core.json_str(r.description))
+    b.push_str(",\"homepage\":")
+    b.push_str(marrow.core.json_str(r.homepage))
+    b.push_str(",\"license\":")
+    b.push_str(marrow.core.json_str(r.license))
+    b.push_str(",\"repo\":")
+    b.push_str(marrow.core.json_str(r.repo))
+    b.push_str(",\"source_kind\":")
+    b.push_str(marrow.core.json_str(r.source_kind))
+    b.push_str(",\"attestation\":")
+    b.push_str(marrow.core.json_str(r.attestation))
+    b.push_str(",\"bins\":")
+    b.push_str(marrow.core.json_str_array(r.bins.view_of()))
+    b.push_str(",\"targets\":")
+    b.push_str(marrow.core.json_str_array(r.supported_targets().view_of()))
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn format_recipes_json(list: [marrow.registry.Recipe]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0u64..list.len {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        b.push_str(format_recipe_json(list[i]))
+    }
+    b.push_str("]\n")
+    b.to_str() ?? "[]\n"
+}
+
+priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len == 0u64 {
+        write_stderr("usage: marrow cache <status|path|verify|gc> [--json]")
+        return 2u8
+    }
+    let sub: str = args[0]
+    if sub == "-h" || sub == "--help" {
+        write_stdout("usage: marrow cache <status|path|verify|gc> [--json]\n")
+        return 0u8
+    }
+    let as_json: bool = false
+    for i in 1u64..args.len {
+        if args[i] == "--json" {
+            as_json = true
+        } else {
+            write_stderr("error: unexpected argument '${args[i]}' for `marrow cache $sub`")
+            return 2u8
+        }
+    }
+
+    match sub {
+        "path" => {
+            let root: str = marrow.store.resolve_store_root()
+            if as_json {
+                write_stdout("{\"store_root\":${marrow.core.json_str(root)}}\n")
+            } else {
+                write_stdout("$root\n")
+            }
+            0u8
+        },
+        "status" => {
+            let st: marrow.store.CacheStatus = marrow.store.cache_status()
+            if as_json {
+                write_stdout("{\"store_root\":${marrow.core.json_str(st.store_root)},\"blob_count\":${st.blob_count},\"blob_bytes\":${st.blob_bytes},\"package_count\":${st.package_count},\"env_count\":${st.env_count}}\n")
+            } else {
+                write_stdout("store_root: ${st.store_root}\n")
+                write_stdout("blobs:      ${st.blob_count} (${st.blob_bytes} bytes)\n")
+                write_stdout("packages:   ${st.package_count}\n")
+                write_stdout("envs:       ${st.env_count}\n")
+            }
+            0u8
+        },
+        "verify" => {
+            let rep: marrow.store.CacheVerifyReport = marrow.store.cache_verify()
+            let ok: bool = rep.corrupted.is_empty()
+            if as_json {
+                write_stdout("{\"ok\":${if ok { "true" } else { "false" }},\"store_root\":${marrow.core.json_str(rep.store_root)},\"checked\":${rep.checked},\"valid\":${rep.valid},\"corrupted\":${marrow.core.json_str_array(rep.corrupted.view_of())}}\n")
+            } else {
+                write_stdout("verified ${rep.valid}/${rep.checked} blob(s) in ${rep.store_root}\n")
+                if !ok {
+                    write_stderr("corrupted blobs: ${std.text.join(rep.corrupted, ", ")}")
+                }
+            }
+            if ok { 0u8 } else { 1u8 }
+        },
+        "gc" => {
+            let rep: marrow.store.CacheGcReport = marrow.store.cache_gc()
+            if as_json {
+                write_stdout("{\"store_root\":${marrow.core.json_str(rep.store_root)},\"removed_temps\":${rep.removed_temps},\"removed_envs\":${rep.removed_envs},\"removed_blobs\":${rep.removed_blobs}}\n")
+            } else {
+                write_stdout("gc complete in ${rep.store_root}: removed ${rep.removed_temps} temp(s), ${rep.removed_envs} incomplete env(s), ${rep.removed_blobs} corrupt blob(s)\n")
+            }
+            0u8
+        },
+        other => {
+            write_stderr("error: unknown `cache` subcommand '$other' (expected status, path, verify, or gc)")
+            2u8
+        },
+    }
+}
+
+priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len != 1u64 || args[0] != "install" {
+        if args.len > 0u64 && (args[0] == "-h" || args[0] == "--help") {
+            write_stdout("usage: marrow hooks install\n")
+            return 0u8
+        }
+        write_stderr("usage: marrow hooks install")
+        return 2u8
+    }
+    let cwd: str = marrow.store.current_dir()
+    let installed: Vec<str> = try {
+        marrow.store.install_git_hooks(cwd)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+    if installed.is_empty() {
+        write_stdout("no hooks configured in marrow.toml [hooks]\n")
+    } else {
+        write_stdout("installed ${installed.len()} git hook(s): ${std.text.join(installed, ", ")}\n")
+    }
+    0u8
+}
+
+priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len == 0u64 {
+        write_stderr("usage: marrow migrate devenv [path] [--write]")
+        return 2u8
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        write_stdout("usage: marrow migrate devenv [path] [--write]\n")
+        return 0u8
+    }
+    if args[0] != "devenv" {
+        write_stderr("error: unsupported migration source '${args[0]}' (supported: devenv)")
+        return 2u8
+    }
+
+    let src_path: str = "devenv.nix"
+    let write_out: bool = false
+    for i in 1u64..args.len {
+        let a: str = args[i]
+        if a == "--write" || a == "-w" {
+            write_out = true
+        } else if !a.starts_with("-") {
+            src_path = a.clone()
+        } else {
+            write_stderr("error: unexpected flag '$a' for `marrow migrate devenv`")
+            return 2u8
+        }
+    }
+
+    let nix_text: str = try {
+        std.sys.Fs.read_text(src_path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            write_stderr("error: could not read '$path': ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { at } => {
+            write_stderr("error: '$src_path' is not valid UTF-8 at byte $at")
+            return 1u8
+        },
+    }
+    let converted: str = marrow.core.migrate_devenv(nix_text)
+    if write_out {
+        let cwd: str = marrow.store.current_dir()
+        let dest: str = std.path.join(cwd, "marrow.toml")
+        try {
+            std.sys.write_text(dest, converted)?
+        } catch {
+            e => {
+                write_stderr("error: failed to write '$dest': ${e.kind.message()}")
+                return 1u8
+            },
+        }
+        write_stdout("migrated $src_path -> $dest\n")
+    } else {
+        write_stdout(converted)
+    }
+    0u8
+}
+
+priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let iterations: u64 = 50u64
+    let as_json: bool = false
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--iterations" || a == "-n" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --iterations requires a positive integer")
+                return 2u8
+            }
+            let parsed: Option<u64> = try {
+                .Some(std.text.parse_u64(args[i + 1u64])?)
+            } catch {
+                std.Malformed { .. } | std.Overflow => .None,
+            }
+            let .Some(n) = parsed else {
+                write_stderr("error: invalid --iterations value '${args[i + 1u64]}'")
+                return 2u8
+            }
+            if n == 0u64 {
+                write_stderr("error: --iterations must be >= 1")
+                return 2u8
+            }
+            iterations = n
+            i += 2u64
+        } else if a.starts_with("--iterations=") {
+            let raw: str = a[13..a.len()].clone()
+            let parsed: Option<u64> = try {
+                .Some(std.text.parse_u64(raw)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow => .None,
+            }
+            let .Some(n) = parsed else {
+                write_stderr("error: invalid --iterations value '$raw'")
+                return 2u8
+            }
+            if n == 0u64 {
+                write_stderr("error: --iterations must be >= 1")
+                return 2u8
+            }
+            iterations = n
+            i += 1u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow bench [--iterations N] [--json]\n")
+            return 0u8
+        } else {
+            write_stderr("error: unexpected argument '$a' for `marrow bench`")
+            return 2u8
+        }
+    }
+
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    let rep: marrow.store.BenchReport = try {
+        marrow.store.run_bench(cwd, iterations, target)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+
+    if as_json {
+        write_stdout(format_bench_json(rep))
+    } else {
+        write_stdout("marrow bench (${rep.iterations} iterations, warm_env_hit=${rep.warm_env_hit}, env_key=${rep.env_key})\n")
+        write_stdout("  min: ${rep.min_us} us (${format_ms_from_us(rep.min_us)} ms)\n")
+        write_stdout("  p50: ${rep.p50_us} us (${format_ms_from_us(rep.p50_us)} ms)\n")
+        write_stdout("  p95: ${rep.p95_us} us (${format_ms_from_us(rep.p95_us)} ms)\n")
+        write_stdout("  max: ${rep.max_us} us (${format_ms_from_us(rep.max_us)} ms)\n")
+    }
+    0u8
+}
+
+pub fn format_bench_json(rep: marrow.store.BenchReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"iterations\":")
+    b.push_u64(rep.iterations)
+    b.push_str(",\"warm_env_hit\":")
+    b.push_str(if rep.warm_env_hit { "true" } else { "false" })
+    b.push_str(",\"env_key\":")
+    b.push_str(marrow.core.json_str(rep.env_key))
+    b.push_str(",\"min_us\":")
+    b.push_u64(rep.min_us)
+    b.push_str(",\"p50_us\":")
+    b.push_u64(rep.p50_us)
+    b.push_str(",\"p95_us\":")
+    b.push_u64(rep.p95_us)
+    b.push_str(",\"max_us\":")
+    b.push_u64(rep.max_us)
+    b.push_str(",\"min_ms\":")
+    b.push_str(format_ms_from_us(rep.min_us))
+    b.push_str(",\"p50_ms\":")
+    b.push_str(format_ms_from_us(rep.p50_us))
+    b.push_str(",\"p95_ms\":")
+    b.push_str(format_ms_from_us(rep.p95_us))
+    b.push_str(",\"max_ms\":")
+    b.push_str(format_ms_from_us(rep.max_us))
+    b.push_str(",\"total_us\":")
+    b.push_u64(rep.total_us)
+    b.push_str("}\n")
+    b.to_str() ?? "{}\n"
+}
+
+priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let as_json: bool = false
+    for i in 0u64..args.len {
+        let a: str = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow doctor [--json]\n")
+            return 0u8
+        } else {
+            write_stderr("error: unexpected argument '$a' for `marrow doctor`")
+            return 2u8
+        }
+    }
+
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    let rep: marrow.store.DoctorReport = marrow.store.run_doctor(cwd, target)
+    if as_json {
+        write_stdout(format_doctor_json(rep))
+    } else {
+        write_stdout("marrow doctor (target: ${rep.target})\n")
+        for i in 0u64..rep.checks.len() {
+            let c: marrow.store.DoctorCheck = rep.checks[i].clone()
+            let mark: str = if c.ok { "ok" } else { "FAIL" }
+            write_stdout("  [$mark] ${c.name}: ${c.detail}\n")
+        }
+    }
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+pub fn format_doctor_json(rep: marrow.store.DoctorReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":")
+    b.push_str(if rep.ok { "true" } else { "false" })
+    b.push_str(",\"target\":")
+    b.push_str(marrow.core.json_str(rep.target))
+    b.push_str(",\"store_root\":")
+    b.push_str(marrow.core.json_str(rep.store_root))
+    b.push_str(",\"checks\":[")
+    for i in 0u64..rep.checks.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        let c: marrow.store.DoctorCheck = rep.checks[i].clone()
+        b.push_str("{\"name\":")
+        b.push_str(marrow.core.json_str(c.name))
+        b.push_str(",\"ok\":")
+        b.push_str(if c.ok { "true" } else { "false" })
+        b.push_str(",\"detail\":")
+        b.push_str(marrow.core.json_str(c.detail))
+        b.push_byte('}')
+    }
+    b.push_str("]}\n")
+    b.to_str() ?? "{}\n"
+}
+
+priv fn resolve_target_arg(target_override: Option<str>) -> Result<marrow.core.Target, str> needs { std.sys.Env } {
+    match target_override {
+        .Some(raw) => try {
+            .Ok(marrow.core.Target.parse(raw)?)
+        } catch {
+            e => .Err(e.message()),
+        },
+        .None => .Ok(marrow.core.Target.detect()),
+    }
+}

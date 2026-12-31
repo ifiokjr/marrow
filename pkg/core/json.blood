@@ -1,0 +1,56 @@
+namespace marrow.core
+
+pub fn json_escape(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower_nibble(b >> 4u8))
+            out.push_byte(hex_lower_nibble(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_lower_nibble(v: u8) -> u8 {
+    if v < 10u8 {
+        '0' + v
+    } else {
+        'a' + (v - 10u8)
+    }
+}
+
+pub fn json_str(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+pub fn json_str_array(items: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0u64..items.len {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(json_str(items[i]))
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}

@@ -1,0 +1,308 @@
+namespace marrow.registry
+
+@derive(Eq, Show)
+pub struct SourceBuild {
+    pub kind: str,
+    pub cmd: str,
+}
+
+@derive(Eq, Show)
+pub struct TargetEntry {
+    pub target: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct Recipe {
+    pub name: str,
+    pub version: str,
+    pub tag: str,
+    pub description: str,
+    pub homepage: str,
+    pub license: str,
+    pub repo: str,
+    pub source_kind: str,
+    pub attestation: str,
+    pub checksum_asset: str,
+    pub bins: Vec<str>,
+    pub strip_components: u64,
+    pub mirrors: Vec<str>,
+    pub assets: Vec<TargetEntry>,
+    pub sha256: Vec<TargetEntry>,
+    pub source_build: Option<SourceBuild>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArtifactKind {
+    Prebuilt,
+    SourceBuild,
+}
+
+@derive(Eq, Show)
+pub struct ResolvedArtifact {
+    pub kind: ArtifactKind,
+    pub asset_name: str,
+    pub urls: Vec<str>,
+    pub checksum_url: Option<str>,
+    pub pinned_sha256: Option<str>,
+    pub source_build_kind: str,
+    pub source_build_cmd: str,
+}
+
+pub fn Recipe.asset_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
+    let key: str = target.as_str()
+    for i in 0u64..r.assets.len() {
+        if r.assets[i].target == key {
+            return .Some(r.assets[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Recipe.sha256_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
+    let key: str = target.as_str()
+    for i in 0u64..r.sha256.len() {
+        if r.sha256[i].target == key {
+            let v: str = r.sha256[i].value.trim()
+            if !v.is_empty() {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Recipe.supported_targets(r: Recipe) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..r.assets.len() {
+        out.push(r.assets[i].target.clone())
+    }
+    out
+}
+
+pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError } {
+    let doc: marrow.core.TomlDoc = try {
+        marrow.core.parse_toml(text)?
+    } catch {
+        e => fail RegistryError.Parse { name: hint_name.clone(), message: e.message() },
+    }
+
+    let root: [marrow.core.TomlEntry] = doc.root.view_of()
+    let name: str = marrow.core.entry_str(root, "name") ?? hint_name.clone()
+    let version: str = marrow.core.entry_str(root, "version") ?? ""
+    if name.is_empty() || version.is_empty() {
+        fail RegistryError.Parse { name: hint_name.clone(), message: "recipe must define non-empty 'name' and 'version'" }
+    }
+    let tag: str = marrow.core.entry_str(root, "tag") ?? version.clone()
+    let description: str = marrow.core.entry_str(root, "description") ?? ""
+    let homepage: str = marrow.core.entry_str(root, "homepage") ?? ""
+    let license: str = marrow.core.entry_str(root, "license") ?? ""
+    let repo: str = marrow.core.entry_str(root, "repo") ?? ""
+    let source_kind: str = marrow.core.entry_str(root, "source_kind") ?? "github-release"
+    let attestation: str = marrow.core.entry_str(root, "attestation") ?? "none"
+    let checksum_asset: str = marrow.core.entry_str(root, "checksum_asset") ?? ""
+    let bins: Vec<str> = marrow.core.entry_str_array(root, "bins") ?? default_bins(name)
+    let strip_i: i64 = marrow.core.entry_i64(root, "strip_components") ?? 0i64
+    let strip_components: u64 = if strip_i < 0i64 { 0u64 } else { strip_i.to_u64() }
+    let mirrors: Vec<str> = marrow.core.entry_str_array(root, "mirrors") ?? Vec.new<str>()
+
+    let assets: Vec<TargetEntry> = Vec.new<TargetEntry>()
+    if doc.get_section("assets") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            match sec.entries[i].value {
+                .Str(v) => assets.push(TargetEntry { target: sec.entries[i].key.clone(), value: v.clone() }),
+                _ => fail RegistryError.Parse { name, message: "[assets] values must be strings" },
+            }
+        }
+    }
+
+    let sha256: Vec<TargetEntry> = Vec.new<TargetEntry>()
+    if doc.get_section("sha256") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            match sec.entries[i].value {
+                .Str(v) => sha256.push(TargetEntry { target: sec.entries[i].key.clone(), value: v.clone() }),
+                _ => fail RegistryError.Parse { name, message: "[sha256] values must be hex strings" },
+            }
+        }
+    }
+
+    let source_build: Option<SourceBuild> = .None
+    if doc.get_section("source_build") is .Some(sec) {
+        let sb_entries: [marrow.core.TomlEntry] = sec.entries.view_of()
+        let kind: str = marrow.core.entry_str(sb_entries, "kind") ?? "shell"
+        let cmd: str = marrow.core.entry_str(sb_entries, "cmd") ?? ""
+        if !cmd.is_empty() {
+            source_build = .Some(SourceBuild { kind, cmd })
+        }
+    }
+
+    Recipe {
+        name,
+        version,
+        tag,
+        description,
+        homepage,
+        license,
+        repo,
+        source_kind,
+        attestation,
+        checksum_asset,
+        bins: move bins,
+        strip_components,
+        mirrors: move mirrors,
+        assets: move assets,
+        sha256: move sha256,
+        source_build: move source_build,
+    }
+}
+
+priv fn default_bins(name: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(name.clone())
+    v
+}
+
+pub fn expand_template(tmpl: str, recipe: Recipe, target: marrow.core.Target, version_override: str, asset_name: str) -> str {
+    let ver: str = if version_override.is_empty() || version_override == "latest" {
+        recipe.version.clone()
+    } else {
+        version_override.clone()
+    }
+    let tag: str = if version_override.is_empty() || version_override == "latest" || version_override == recipe.version {
+        recipe.tag.clone()
+    } else {
+        derive_tag(recipe.tag, recipe.version, ver)
+    }
+
+    let s: str = tmpl.replace("{version}", ver)
+    s = s.replace("{tag}", tag)
+    s = s.replace("{target}", target.as_str())
+    s = s.replace("{os}", target.os())
+    s = s.replace("{arch}", target.arch())
+    s = s.replace("{name}", recipe.name)
+    if !asset_name.is_empty() {
+        s = s.replace("{asset}", asset_name)
+    }
+    s
+}
+
+priv fn derive_tag(recipe_tag: str, recipe_version: str, requested_version: str) -> str {
+    if recipe_tag.contains(recipe_version) && !recipe_version.is_empty() {
+        recipe_tag.replace(recipe_version, requested_version)
+    } else {
+        requested_version.clone()
+    }
+}
+
+pub fn resolve_artifact(
+    recipe: Recipe,
+    target: marrow.core.Target,
+    version_override: str,
+    global_mirrors: [str],
+    from_source: bool,
+) -> ResolvedArtifact fails { RegistryError } {
+    let ver: str = if version_override.is_empty() || version_override == "latest" {
+        recipe.version.clone()
+    } else {
+        version_override.clone()
+    }
+    let effective_tag: str = if ver == recipe.version {
+        recipe.tag.clone()
+    } else {
+        derive_tag(recipe.tag, recipe.version, ver)
+    }
+
+    // 1) Prebuilt resolution (unless caller explicitly forces source_build when no prebuilt exists, or forces from_source)
+    if !from_source {
+        if recipe.asset_for(target) is .Some(raw_asset) {
+            let asset_name: str = expand_template(raw_asset, recipe, target, ver, "")
+            let urls: Vec<str> = Vec.new<str>()
+
+            // Order 1: Upstream URL
+            if asset_name.starts_with("http://") || asset_name.starts_with("https://") {
+                urls.push(asset_name.clone())
+            } else if recipe.source_kind == "github-release" && !recipe.repo.is_empty() {
+                urls.push("https://github.com/${recipe.repo}/releases/download/$effective_tag/$asset_name")
+            }
+
+            // Order 2: Recipe-level mirrors
+            for i in 0u64..recipe.mirrors.len() {
+                let expanded: str = expand_mirror_url(recipe.mirrors[i], recipe, target, ver, asset_name)
+                if !expanded.is_empty() {
+                    urls.push(move expanded)
+                }
+            }
+
+            // Order 2b: Manifest-level global mirrors
+            for i in 0u64..global_mirrors.len {
+                let expanded: str = expand_mirror_url(global_mirrors[i], recipe, target, ver, asset_name)
+                if !expanded.is_empty() {
+                    urls.push(move expanded)
+                }
+            }
+
+            let checksum_url: Option<str> = if !recipe.checksum_asset.is_empty() && !recipe.repo.is_empty() {
+                let expanded_cs: str = expand_template(recipe.checksum_asset, recipe, target, ver, asset_name)
+                if expanded_cs.starts_with("http://") || expanded_cs.starts_with("https://") {
+                    .Some(expanded_cs)
+                } else {
+                    .Some("https://github.com/${recipe.repo}/releases/download/$effective_tag/$expanded_cs")
+                }
+            } else {
+                .None
+            }
+
+            let pinned_sha256: Option<str> = if ver == recipe.version {
+                recipe.sha256_for(target)
+            } else {
+                .None
+            }
+
+            return ResolvedArtifact {
+                kind: .Prebuilt,
+                asset_name,
+                urls: move urls,
+                checksum_url,
+                pinned_sha256,
+                source_build_kind: "",
+                source_build_cmd: "",
+            }
+        }
+        fail RegistryError.UnsupportedTarget {
+            name: recipe.name.clone(),
+            target: target.as_str(),
+            has_source_build: recipe.source_build.is_some(),
+        }
+    }
+
+    // Order 3: source_build ONLY when from_source == true
+    if recipe.source_build is .Some(sb) {
+        let cmd: str = expand_template(sb.cmd, recipe, target, ver, "")
+        return ResolvedArtifact {
+            kind: .SourceBuild,
+            asset_name: "",
+            urls: Vec.new<str>(),
+            checksum_url: .None,
+            pinned_sha256: .None,
+            source_build_kind: sb.kind.clone(),
+            source_build_cmd: cmd,
+        }
+    }
+
+    fail RegistryError.UnsupportedTarget {
+        name: recipe.name.clone(),
+        target: target.as_str(),
+        has_source_build: false,
+    }
+}
+
+priv fn expand_mirror_url(tmpl: str, recipe: Recipe, target: marrow.core.Target, ver: str, asset_name: str) -> str {
+    let expanded: str = expand_template(tmpl, recipe, target, ver, asset_name)
+    if tmpl.contains("{asset}") {
+        expanded
+    } else if expanded.ends_with("/") {
+        "$expanded${recipe.name}/$ver/$asset_name"
+    } else {
+        "$expanded/${recipe.name}/$ver/$asset_name"
+    }
+}

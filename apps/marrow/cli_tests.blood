@@ -1,0 +1,96 @@
+namespace marrow
+
+test "cli_version_help_and_usage_exit_codes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        let a_ver: Vec<str> = Vec.new<str>()
+        a_ver.push("--version")
+        let rc_ver: u8 = dispatch(a_ver)
+        assert rc_ver == 0u8
+        let out_ver: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_ver.contains("marrow ${marrow.core.VERSION}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_help: Vec<str> = Vec.new<str>()
+        a_help.push("--help")
+        let rc_help: u8 = dispatch(a_help)
+        assert rc_help == 0u8
+        let out_help: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_help.contains("USAGE:")
+        assert out_help.contains("bench [--iterations N] [--json]")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_bad: Vec<str> = Vec.new<str>()
+        a_bad.push("nonexistent-subcmd")
+        let rc_bad: u8 = dispatch(a_bad)
+        assert rc_bad == 2u8
+        let err_bad: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_bad.contains("unknown command")
+    }
+}
+
+test "cli_hook_status_cache_and_bench_json" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-cache")
+
+        let a_hook: Vec<str> = Vec.new<str>()
+        a_hook.push("hook")
+        a_hook.push("zsh")
+        assert dispatch(a_hook) == 0u8
+        let hook_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert hook_out.contains("add-zsh-hook chpwd _marrow_hook")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_cache: Vec<str> = Vec.new<str>()
+        a_cache.push("cache")
+        a_cache.push("status")
+        a_cache.push("--json")
+        assert dispatch(a_cache) == 0u8
+        let cache_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cache_out.contains("\"store_root\":\"/tmp/marrow-cli-cache\"")
+        assert cache_out.contains("\"blob_count\":0")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_bench: Vec<str> = Vec.new<str>()
+        a_bench.push("bench")
+        a_bench.push("--iterations")
+        a_bench.push("5")
+        a_bench.push("--json")
+        assert dispatch(a_bench) == 0u8
+        let bench_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert bench_out.contains("\"iterations\":5")
+        assert bench_out.contains("\"p50_us\":")
+        assert bench_out.contains("\"p95_ms\":")
+    }
+}
+
+test "cli_status_and_doctor_json_escaping" {
+    let st: marrow.store.ProjectStatus = marrow.store.ProjectStatus {
+        found: true,
+        project_root: "/work/demo",
+        project_name: "demo \"quoted\"",
+        target: "darwin-arm64",
+        isolation_mode: "overlay",
+        env_key: "0123456789abcdef",
+        env_ready: false,
+        has_lockfile: false,
+        package_count: 2u64,
+        script_count: 1u64,
+        hook_count: 1u64,
+        store_root: "/cache/marrow",
+    }
+    let j: str = format_status_json(st)
+    assert j.contains("\"project_name\":\"demo \\\"quoted\\\"\"")
+    assert j.contains("\"package_count\":2")
+
+    let checks: Vec<marrow.store.DoctorCheck> = Vec.new<marrow.store.DoctorCheck>()
+    checks.push(marrow.store.DoctorCheck { name: "target", ok: true, detail: "darwin-arm64" })
+    let d: marrow.store.DoctorReport = marrow.store.DoctorReport {
+        ok: true,
+        target: "darwin-arm64",
+        store_root: "/cache/marrow",
+        checks: move checks,
+    }
+    let dj: str = format_doctor_json(d)
+    assert dj.contains("\"ok\":true")
+    assert dj.contains("\"name\":\"target\"")
+}

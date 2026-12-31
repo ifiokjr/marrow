@@ -1,0 +1,44 @@
+namespace marrow.store
+
+@derive(Eq, Show)
+pub enum StoreError {
+    NoProject { start_dir: str },
+    UnsupportedShell { shell: str },
+    ChecksumMismatch { pkg: str, expected: str, actual: str },
+    MissingChecksum { pkg: str },
+    DownloadFailed { url: str, detail: str },
+    ExtractFailed { archive: str, detail: str },
+    CommandFailed { program: str, code: u8, stderr: str },
+    ScriptNotFound { name: str },
+    NotGitRepo { root: str },
+    Core { detail: str },
+    Registry { detail: str },
+    Io { path: str, detail: str },
+}
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .NoProject { start_dir } => "no marrow.toml found in '$start_dir' or any parent directory",
+        .UnsupportedShell { shell } => "unsupported shell '$shell' (supported: sh, zsh, bash, fish, nu, json)",
+        .ChecksumMismatch { pkg, expected, actual } => "SHA-256 mismatch for '$pkg': expected $expected, got $actual",
+        .MissingChecksum { pkg } => "no pinned SHA-256 available for '$pkg' in offline mode",
+        .DownloadFailed { url, detail } => "download failed for '$url': $detail",
+        .ExtractFailed { archive, detail } => "failed to extract '$archive': $detail",
+        .CommandFailed { program, code, stderr } => {
+            if stderr.is_empty() {
+                "command '$program' failed with exit code $code"
+            } else {
+                "command '$program' failed (exit $code): $stderr"
+            }
+        },
+        .ScriptNotFound { name } => "script '$name' not found in marrow.toml [scripts]",
+        .NotGitRepo { root } => "no .git directory found under '$root'",
+        .Core { detail } => detail.clone(),
+        .Registry { detail } => detail.clone(),
+        .Io { path, detail } => "I/O error at '$path': $detail",
+    }
+}
+
+pub fn io_err(e: std.sys.IoError) -> StoreError {
+    StoreError.Io { path: e.path.clone(), detail: e.kind.message() }
+}

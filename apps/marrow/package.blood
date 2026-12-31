@@ -1,0 +1,10 @@
+Package {
+    name: "marrow"
+    version: "0.1.0"
+    entry: "marrow.main"
+    deps: [
+        Dep { name: "marrow.core", source: .Path { path: "../../pkg/core" } }
+        Dep { name: "marrow.registry", source: .Path { path: "../../pkg/registry" } }
+        Dep { name: "marrow.store", source: .Path { path: "../../pkg/store" } }
+    ]
+}

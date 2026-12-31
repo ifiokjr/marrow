@@ -1,0 +1,77 @@
+namespace marrow.core
+
+@derive(Copy, Eq, Show)
+pub enum Target {
+    DarwinArm64,
+    DarwinX86_64,
+    LinuxX86_64,
+    LinuxArm64,
+    WindowsX86_64,
+}
+
+pub fn Target.detect() -> Target needs { std.sys.Env } {
+    let os: std.os.Os = std.os.target()
+    let arch: Option<std.os.CpuArch> = std.os.host_arch()
+    match os {
+        .MacOs => match arch {
+            .Some(.X86_64) => .DarwinX86_64,
+            _ => .DarwinArm64,
+        },
+        .Linux => match arch {
+            .Some(.Aarch64) => .LinuxArm64,
+            _ => .LinuxX86_64,
+        },
+        .Windows => .WindowsX86_64,
+        .Wasm => .LinuxX86_64,
+    }
+}
+
+pub fn Target.parse(raw: str) -> Target fails { CoreError } {
+    match raw.trim() {
+        "darwin-arm64" => .DarwinArm64,
+        "darwin-x86_64" => .DarwinX86_64,
+        "linux-x86_64" => .LinuxX86_64,
+        "linux-arm64" => .LinuxArm64,
+        "windows-x86_64" => .WindowsX86_64,
+        other => fail CoreError.UnsupportedTarget { target: other },
+    }
+}
+
+pub fn Target.as_str(t: Target) -> str {
+    match t {
+        .DarwinArm64 => "darwin-arm64",
+        .DarwinX86_64 => "darwin-x86_64",
+        .LinuxX86_64 => "linux-x86_64",
+        .LinuxArm64 => "linux-arm64",
+        .WindowsX86_64 => "windows-x86_64",
+    }
+}
+
+pub fn Target.os(t: Target) -> str {
+    match t {
+        .DarwinArm64 | .DarwinX86_64 => "darwin",
+        .LinuxX86_64 | .LinuxArm64 => "linux",
+        .WindowsX86_64 => "windows",
+    }
+}
+
+pub fn Target.arch(t: Target) -> str {
+    match t {
+        .DarwinArm64 | .LinuxArm64 => "arm64",
+        .DarwinX86_64 | .LinuxX86_64 | .WindowsX86_64 => "x86_64",
+    }
+}
+
+pub fn Target.exe_suffix(t: Target) -> str {
+    match t {
+        .WindowsX86_64 => ".exe",
+        _ => "",
+    }
+}
+
+pub fn Target.path_sep(t: Target) -> str {
+    match t {
+        .WindowsX86_64 => ";",
+        _ => ":",
+    }
+}

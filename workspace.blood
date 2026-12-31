@@ -1,0 +1,9 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "pkg/core",
+        "pkg/registry",
+        "pkg/store",
+        "apps/marrow",
+    ]
+}

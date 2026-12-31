@@ -1,0 +1,22 @@
+namespace marrow.core
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Eq, Show)
+pub enum CoreError {
+    Toml { line: u64, message: str },
+    InvalidManifest { message: str },
+    InvalidLockfile { message: str },
+    UnsupportedTarget { target: str },
+    UnknownTemplate { name: str },
+}
+
+pub fn CoreError.message(e: CoreError) -> str {
+    match e {
+        .Toml { line, message } => "TOML parse error at line $line: $message",
+        .InvalidManifest { message } => "invalid marrow.toml: $message",
+        .InvalidLockfile { message } => "invalid marrow.lock: $message",
+        .UnsupportedTarget { target } => "unsupported target '$target'",
+        .UnknownTemplate { name } => "unknown template '$name' (expected rust, deno, pnpm, or minimal)",
+    }
+}
