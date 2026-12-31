@@ -7,67 +7,22 @@ pub struct RustToolchainRequest {
 }
 
 pub fn parse_rust_toolchain(input: str) -> RustToolchainRequest fails { CoreError } {
-    validate_rust_toolchain_structure(input)?
-
-    let doc: TomlDoc = parse_toml(input)?
-    if !doc.root.is_empty() {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "unexpected directives before [toolchain] section in rust-toolchain.toml",
-        }
-    }
-    if doc.sections.len() != 1u64 {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "rust-toolchain.toml must contain exactly one [toolchain] section",
-        }
-    }
-    let .Some(sec) = doc.get_section("toolchain") else {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "missing required [toolchain] section in rust-toolchain.toml",
-        }
-    }
-
-    let entries: [TomlEntry] = sec.entries.view_of()
-    let .Some(channel) = entry_str(entries, "channel") else {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "missing required string key 'channel' in [toolchain]",
-        }
-    }
-    let .Some(profile) = entry_str(entries, "profile") else {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "missing required string key 'profile' in [toolchain]",
-        }
-    }
-
-    validate_dated_nightly(channel)?
-    if profile != "default" {
-        fail CoreError.Toml {
-            line: 1u64,
-            message: "unsupported toolchain profile '$profile' (only explicit profile = \"default\" is supported)",
-        }
-    }
-
-    RustToolchainRequest { channel, profile }
-}
-
-priv fn validate_rust_toolchain_structure(input: str) fails { CoreError } {
     let n: u64 = input.len()
     let pos: u64 = 0u64
     let line: u64 = 1u64
     let saw_toolchain: bool = false
-    let saw_channel: bool = false
-    let saw_profile: bool = false
+    let channel: Option<str> = .None
+    let profile: Option<str> = .None
+    let channel_line: u64 = 1u64
+    let profile_line: u64 = 1u64
 
     while pos < n {
         let eol: u64 = pos
         while eol < n && input.byte(eol) != '\n' {
             eol += 1u64
         }
-        let content_end: u64 = if eol > pos && input.byte(eol - 1u64) == '\r' {
+        let has_lf: bool = eol < n && input.byte(eol) == '\n'
+        let content_end: u64 = if has_lf && eol > pos && input.byte(eol - 1u64) == '\r' {
             eol - 1u64
         } else {
             eol
@@ -83,38 +38,27 @@ priv fn validate_rust_toolchain_structure(input: str) fails { CoreError } {
         }
 
         let cur: u64 = pos
-        skip_line_ws(input, mut cur, content_end)
+        while cur < content_end && (input.byte(cur) == ' ' || input.byte(cur) == '\t') {
+            cur += 1u64
+        }
+
         if cur < content_end && input.byte(cur) != '#' {
+            let raw: str = input[pos..content_end].clone()
             if input.byte(cur) == '[' {
-                cur += 1u64
-                if cur < content_end && input.byte(cur) == '[' {
+                if cur + 1u64 < content_end && input.byte(cur + 1u64) == '[' {
                     fail CoreError.Toml {
                         line,
                         message: "array tables ('[[...]]') are not supported in rust-toolchain.toml",
                     }
                 }
-                let sec_name: str = scan_toolchain_key(input, mut cur, content_end, line)?
-                skip_line_ws(input, mut cur, content_end)
-                if cur < content_end && input.byte(cur) == '.' {
+                let doc: TomlDoc = parse_toml_line(raw, line)?
+                if !doc.root.is_empty() || doc.sections.len() != 1u64 || !doc.sections[0].entries.is_empty() {
                     fail CoreError.Toml {
                         line,
-                        message: "nested or dotted table sections are not supported in rust-toolchain.toml (only [toolchain] is supported)",
+                        message: "expected a single [toolchain] table header in rust-toolchain.toml",
                     }
                 }
-                if cur >= content_end || input.byte(cur) != ']' {
-                    fail CoreError.Toml {
-                        line,
-                        message: "expected ']' to close table header in rust-toolchain.toml",
-                    }
-                }
-                cur += 1u64
-                skip_line_ws(input, mut cur, content_end)
-                if cur < content_end && input.byte(cur) != '#' {
-                    fail CoreError.Toml {
-                        line,
-                        message: "unexpected trailing tokens after table header in rust-toolchain.toml",
-                    }
-                }
+                let sec_name: str = doc.sections[0].name.clone()
                 if sec_name != "toolchain" {
                     fail CoreError.Toml {
                         line,
@@ -135,45 +79,46 @@ priv fn validate_rust_toolchain_structure(input: str) fails { CoreError } {
                         message: "unexpected directive before [toolchain] section in rust-toolchain.toml",
                     }
                 }
-                let key: str = scan_toolchain_key(input, mut cur, content_end, line)?
-                skip_line_ws(input, mut cur, content_end)
-                if cur < content_end && input.byte(cur) == '.' {
+                if raw.contains("\"\"\"") || raw.contains("'''") {
                     fail CoreError.Toml {
                         line,
-                        message: "dotted keys are not supported in rust-toolchain.toml",
+                        message: "multiline strings are not supported in rust-toolchain.toml",
                     }
                 }
-                if cur >= content_end || input.byte(cur) != '=' {
+                let doc: TomlDoc = parse_toml_line(raw, line)?
+                if !doc.sections.is_empty() || doc.root.len() != 1u64 {
                     fail CoreError.Toml {
                         line,
-                        message: "expected '=' after key '$key' in rust-toolchain.toml",
+                        message: "expected a single key = value assignment in [toolchain]",
                     }
                 }
-                cur += 1u64
-                skip_line_ws(input, mut cur, content_end)
-                if cur >= content_end {
-                    fail CoreError.Toml {
+                let key: str = doc.root[0].key.clone()
+                let val: str = match doc.root[0].value {
+                    .Str(s) => s.clone(),
+                    _ => fail CoreError.Toml {
                         line,
-                        message: "missing value for key '$key' in [toolchain]",
-                    }
+                        message: "value for '$key' in [toolchain] must be a single-line quoted string",
+                    },
                 }
 
                 if key == "channel" {
-                    if saw_channel {
+                    if channel.is_some() {
                         fail CoreError.Toml {
                             line,
                             message: "duplicate key 'channel' in [toolchain]",
                         }
                     }
-                    saw_channel = true
+                    channel = .Some(val)
+                    channel_line = line
                 } else if key == "profile" {
-                    if saw_profile {
+                    if profile.is_some() {
                         fail CoreError.Toml {
                             line,
                             message: "duplicate key 'profile' in [toolchain]",
                         }
                     }
-                    saw_profile = true
+                    profile = .Some(val)
+                    profile_line = line
                 } else if key == "targets" || key == "components" {
                     fail CoreError.Toml {
                         line,
@@ -185,32 +130,10 @@ priv fn validate_rust_toolchain_structure(input: str) fails { CoreError } {
                         message: "unexpected key '$key' in [toolchain] (only 'channel' and 'profile' are supported)",
                     }
                 }
-
-                let vb: u8 = input.byte(cur)
-                if vb == '"' {
-                    if cur + 2u64 < content_end && input.byte(cur + 1u64) == '"' && input.byte(cur + 2u64) == '"' {
-                        fail CoreError.Toml {
-                            line,
-                            message: "multiline strings are not supported for '$key' in [toolchain]",
-                        }
-                    }
-                } else if vb == '\'' {
-                    if cur + 2u64 < content_end && input.byte(cur + 1u64) == '\'' && input.byte(cur + 2u64) == '\'' {
-                        fail CoreError.Toml {
-                            line,
-                            message: "multiline literal strings are not supported for '$key' in [toolchain]",
-                        }
-                    }
-                } else {
-                    fail CoreError.Toml {
-                        line,
-                        message: "value for '$key' in [toolchain] must be a single-line quoted string",
-                    }
-                }
             }
         }
 
-        pos = if eol < n { eol + 1u64 } else { n }
+        pos = if has_lf { eol + 1u64 } else { n }
         line += 1u64
     }
 
@@ -220,156 +143,76 @@ priv fn validate_rust_toolchain_structure(input: str) fails { CoreError } {
             message: "missing required [toolchain] section in rust-toolchain.toml",
         }
     }
+    let .Some(ch) = channel else {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "missing required string key 'channel' in [toolchain]",
+        }
+    }
+    let .Some(prof) = profile else {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "missing required string key 'profile' in [toolchain]",
+        }
+    }
+
+    validate_dated_nightly(ch, channel_line)?
+    if prof != "default" {
+        fail CoreError.Toml {
+            line: profile_line,
+            message: "unsupported toolchain profile '$prof' (only explicit profile = \"default\" is supported)",
+        }
+    }
+
+    RustToolchainRequest { channel: ch, profile: prof }
 }
 
-priv fn skip_line_ws(s: str, mut pos: u64, end: u64) {
-    while pos < end {
-        let b: u8 = s.byte(pos)
-        if b == ' ' || b == '\t' {
-            pos += 1u64
-        } else {
-            break
-        }
-    }
-}
-
-priv fn is_toolchain_bare_key_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-}
-
-priv fn scan_toolchain_key(s: str, mut pos: u64, end: u64, line: u64) -> str fails { CoreError } {
-    skip_line_ws(s, mut pos, end)
-    if pos >= end {
-        fail CoreError.Toml { line, message: "unexpected end of line while parsing key" }
-    }
-    let b: u8 = s.byte(pos)
-    if b == '"' {
-        pos += 1u64
-        if pos + 1u64 < end && s.byte(pos) == '"' && s.byte(pos + 1u64) == '"' {
-            fail CoreError.Toml { line, message: "multiline strings are not allowed as keys" }
-        }
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        while pos < end {
-            let c: u8 = s.byte(pos)
-            if c == '"' {
-                pos += 1u64
-                return try {
-                    out.to_str()?
-                } catch {
-                    std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in key" },
-                }
-            }
-            if c == '\\' {
-                pos += 1u64
-                if pos >= end {
-                    fail CoreError.Toml { line, message: "unterminated escape sequence in key" }
-                }
-                let esc: u8 = s.byte(pos)
-                pos += 1u64
-                if esc == '"' {
-                    out.push_byte('"')
-                } else if esc == '\\' {
-                    out.push_byte('\\')
-                } else if esc == 'n' {
-                    out.push_byte('\n')
-                } else if esc == 'r' {
-                    out.push_byte('\r')
-                } else if esc == 't' {
-                    out.push_byte('\t')
-                } else if esc == 'b' {
-                    out.push_byte(8u8)
-                } else if esc == 'f' {
-                    out.push_byte(12u8)
-                } else {
-                    fail CoreError.Toml { line, message: "unsupported escape sequence in key" }
-                }
-            } else {
-                out.push_byte(c)
-                pos += 1u64
-            }
-        }
-        fail CoreError.Toml { line, message: "unterminated quoted key" }
-    }
-    if b == '\'' {
-        pos += 1u64
-        if pos + 1u64 < end && s.byte(pos) == '\'' && s.byte(pos + 1u64) == '\'' {
-            fail CoreError.Toml { line, message: "multiline literal strings are not allowed as keys" }
-        }
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        while pos < end {
-            let c: u8 = s.byte(pos)
-            if c == '\'' {
-                pos += 1u64
-                return try {
-                    out.to_str()?
-                } catch {
-                    std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in literal key" },
-                }
-            }
-            out.push_byte(c)
-            pos += 1u64
-        }
-        fail CoreError.Toml { line, message: "unterminated literal key" }
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    while pos < end && is_toolchain_bare_key_byte(s.byte(pos)) {
-        out.push_byte(s.byte(pos))
-        pos += 1u64
-    }
-    if out.is_empty() {
-        fail CoreError.Toml { line, message: "expected key name" }
-    }
+priv fn parse_toml_line(raw: str, line: u64) -> TomlDoc fails { CoreError } {
     try {
-        out.to_str()?
+        parse_toml(raw)?
     } catch {
-        std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in key" },
+        CoreError.Toml { line: _, message } => fail CoreError.Toml { line, message },
+        other => fail other,
     }
 }
 
-priv fn validate_dated_nightly(channel: str) fails { CoreError } {
+priv fn validate_dated_nightly(channel: str, line: u64) fails { CoreError } {
     if !channel.starts_with("nightly-") || channel.len() != 18u64 {
         if channel.contains("/") || channel.contains("\\") {
             fail CoreError.Toml {
-                line: 1u64,
+                line,
                 message: "toolchain path '$channel' is not supported (expected exact dated nightly-YYYY-MM-DD)",
             }
         }
         fail CoreError.Toml {
-            line: 1u64,
+            line,
             message: "unsupported toolchain channel '$channel' (expected exact dated nightly-YYYY-MM-DD)",
         }
     }
     if channel.byte(12u64) != '-' || channel.byte(15u64) != '-' {
         fail CoreError.Toml {
-            line: 1u64,
+            line,
             message: "invalid nightly channel '$channel' (expected exact dated nightly-YYYY-MM-DD)",
         }
     }
-    let year: u64 = parse_ascii_uint(channel, 8u64, 4u64)?
-    let month: u64 = parse_ascii_uint(channel, 13u64, 2u64)?
-    let day: u64 = parse_ascii_uint(channel, 16u64, 2u64)?
-    if year < 1u64 || month < 1u64 || month > 12u64 {
+    let year: u64 = parse_ascii_uint(channel, 8u64, 4u64, line)?
+    let month: u64 = parse_ascii_uint(channel, 13u64, 2u64, line)?
+    let day: u64 = parse_ascii_uint(channel, 16u64, 2u64, line)?
+    if year < 1u64 || month < 1u64 || month > 12u64 || day < 1u64 || day > days_in_month(year, month) {
         fail CoreError.Toml {
-            line: 1u64,
-            message: "invalid nightly date in channel '$channel': expected a real calendar date (nightly-YYYY-MM-DD)",
-        }
-    }
-    let max_day: u64 = days_in_month(year, month)
-    if day < 1u64 || day > max_day {
-        fail CoreError.Toml {
-            line: 1u64,
+            line,
             message: "invalid nightly date in channel '$channel': expected a real calendar date (nightly-YYYY-MM-DD)",
         }
     }
 }
 
-priv fn parse_ascii_uint(s: str, start: u64, count: u64) -> u64 fails { CoreError } {
+priv fn parse_ascii_uint(s: str, start: u64, count: u64, line: u64) -> u64 fails { CoreError } {
     let val: u64 = 0u64
     for i in start..(start + count) {
         let b: u8 = s.byte(i)
         if b < '0' || b > '9' {
             fail CoreError.Toml {
-                line: 1u64,
+                line,
                 message: "invalid nightly channel '$s' (expected ASCII digits in nightly-YYYY-MM-DD)",
             }
         }
