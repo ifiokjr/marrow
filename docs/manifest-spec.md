@@ -284,7 +284,7 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 
 ### Field Rules
 
-- **Template placeholders**: `{version}` expands to `version`; `{tag}` expands to `tag`. Both are allowed in `[assets]`, `checksum_asset`, and `[source_build].cmd`.
+- **Template placeholders** in `[assets]`, `checksum_asset`, and `[source_build].cmd` use `{version}` for the requested version and `{tag}` for the corresponding release tag. A source build can override the recipe version only if its command includes `{version}` or `{tag}`. In source commands, substituted versions (including overrides used to derive tags) and names must start with an ASCII letter or digit and may then include ASCII letters, digits, `.`, `_`, `+`, and `-`. Tags also allow `@` anywhere and `/` after the first character, as in `@biomejs/biome@2.6.12`.
 - **Supported archive/binary formats**:
   - `.tar.gz` / `.tgz` — extracted with `strip_components` path segments stripped.
   - `.zip` — extracted with `strip_components` path segments stripped.

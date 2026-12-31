@@ -1,0 +1,96 @@
+namespace marrow.registry
+
+priv fn source_fixture(cmd: str, tag: str) -> Recipe fails { RegistryError } {
+    parse_recipe("""
+name = "test_tool"
+version = "1.2.3"
+tag = "$tag"
+[assets]
+linux-arm64 = "tool-{version}.tar.gz"
+[source_build]
+cmd = "$cmd"
+""", "test_tool")?
+}
+
+priv fn source_command(recipe: Recipe, version: str) -> str fails { RegistryError } {
+    let mirrors = Vec.new<str>()
+    let resolved = resolve_artifact(recipe, marrow.core.Target.LinuxArm64, version, mirrors.view_of(), true)?
+    resolved.source_build_cmd
+}
+
+test "source_build_rejects_unsafe_versions_and_derived_tags" {
+    let by_version = source_fixture("install {version}", "v1.2.3")?
+    let by_tag = source_fixture("install --tag {tag}", "v1.2.3")?
+    let invalid: [str; 15] = [
+        "1 --extra", "1\t2", "1\n2", "--help", "-x", "1;2", "1|2", "1&2",
+        "1$$(x)", "1`x`", "1'2", "1\"2", "1*", "1{tag}", "1é",
+    ]
+    for i in 0u64..invalid.len {
+        let version: Result<str, RegistryError> = try source_command(by_version, invalid[i])
+        assert version.is_err()
+        let derived: Result<str, RegistryError> = try source_command(by_tag, invalid[i])
+        assert derived.is_err()
+        let direct = by_tag.clone()
+        direct.tag = invalid[i].clone()
+        let tag: Result<str, RegistryError> = try source_command(direct, "latest")
+        assert tag.is_err()
+    }
+    let empty_tag = source_fixture("install {tag}", "")?
+    let empty: Result<str, RegistryError> = try source_command(empty_tag, "")
+    assert empty.is_err()
+    let bad_tag = source_fixture("install {tag}", "v1.2.3;extra")?
+    let exact: Result<str, RegistryError> = try source_command(bad_tag, "1.2.3")
+    assert exact.is_err()
+    let derived: Result<str, RegistryError> = try source_command(bad_tag, "2.0.0")
+    assert derived.is_err()
+}
+
+test "source_build_checks_only_substituted_fields_and_keeps_prebuilt_resolution" {
+    let recipe = source_fixture("install {name} {version}", "--unused")?
+    assert source_command(recipe, "2.0.0-rc.1+build.4")? == "install test_tool 2.0.0-rc.1+build.4"
+    let unsafe_name = recipe.clone()
+    unsafe_name.name = "tool;extra"
+    let name: Result<str, RegistryError> = try source_command(unsafe_name, "")
+    assert name.is_err()
+    let unsafe_version = recipe.clone()
+    unsafe_version.version = "1;extra"
+    let version: Result<str, RegistryError> = try source_command(unsafe_version, "latest")
+    assert version.is_err()
+    let mirrors = Vec.new<str>()
+    let by_tag = source_fixture("install {tag}", "--option")?
+    let tag: Result<str, RegistryError> = try source_command(by_tag, "")
+    assert tag.is_err()
+    let prebuilt = resolve_artifact(by_tag, marrow.core.Target.LinuxArm64, "", mirrors.view_of(), false)?
+    assert prebuilt.kind == ArtifactKind.Prebuilt
+    assert prebuilt.asset_name == "tool-1.2.3.tar.gz"
+}
+
+test "source_build_fixed_command_requires_recipe_version" {
+    let fixed = source_fixture("build {name} && package", "v1.2.3")?
+    assert source_command(fixed, "")? == "build test_tool && package"
+    assert source_command(fixed, "latest")? == "build test_tool && package"
+    assert source_command(fixed, "1.2.3")? == "build test_tool && package"
+    let other: Result<str, RegistryError> = try source_command(fixed, "2.0.0")
+    assert other.is_err()
+}
+
+test "source_build_catalog_commands_preserve_defaults_and_overrides" {
+    provide { std.sys.Host } {
+        let dirs: [str; 1] = ["packages"]
+        let recipes = list_recipes(dirs)?
+        let count = 0u64
+        let version = "9.8.7-rc.1+build.4"
+        for i in 0u64..recipes.len() {
+            let recipe = recipes[i].clone()
+            if recipe.source_build is .Some(sb) {
+                count += 1u64
+                let expected = sb.cmd.replace("{version}", recipe.version).replace("{tag}", recipe.tag)
+                assert source_command(recipe, "")? == expected
+                assert source_command(recipe, "latest")? == expected
+                assert source_command(recipe, recipe.version)? == expected
+                assert source_command(recipe, version)? == expected.replace(recipe.version, version)
+            }
+        }
+        assert count >= 24u64
+    }
+}
