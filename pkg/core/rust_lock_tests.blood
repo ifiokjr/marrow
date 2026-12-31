@@ -173,10 +173,43 @@ test "rust_lock_rejects_paths_and_ambiguous_archive_urls" {
         "https://example.invalid/C:/a.tar.xz",
         "https://example.invalid/%2fa.tar.xz", "https://example.invalid/a.tar.xz?file=x.tar.xz",
         "https://example.invalid/a.tar.xz#x.tar.xz", "https://example.invalid/x\\\\a.tar.xz",
+        "HTTPS://example.invalid/a.tar.xz", "https://Example.invalid/a.tar.xz",
+        "https://example.invalid:443/a.tar.xz", "https://example.invalid:/a.tar.xz",
+        "https://.example.invalid/a.tar.xz", "https://example..invalid/a.tar.xz",
+        "https://example.invalid./a.tar.xz", "https://-example.invalid/a.tar.xz",
+        "https://example-.invalid/a.tar.xz", "https://ex_ample.invalid/a.tar.xz",
+        "https://127.0.0.1/a.tar.xz", "https://0x7f000001/a.tar.xz", "https://[::1]/a.tar.xz",
+        "https://éxample.invalid/a.tar.xz", "https://example.invalid/díst/a.tar.xz",
+        "https://example.invalid//a.tar.xz", "https://example.invalid/dist//a.tar.xz",
+        "https://example.invalid/./a.tar.xz", "https://example.invalid/%2E%2e/a.tar.xz",
+        "https://example.invalid/a%5Cb.tar.xz", "https://example.invalid/a b.tar.xz",
+        "https://example.invalid/a\\tb.tar.xz", "https://example.invalid/a\\nb.tar.xz",
+        "https://example.invalid/.tar.xz", "https://example.invalid/a.tar.gz", "https://example.tar.xz",
     ]
     for url in bad {
         let malformed: str = text.replace("https://example.invalid/dist/cargo.tar.xz", url)
         let result: Result<Lockfile, CoreError> = try parse_lockfile(malformed)
         assert result.is_err()
     }
+}
+
+test "rust_lock_accepts_canonical_ascii_archives_and_checks_dns_limits" {
+    let valid: Vec<str> = [
+        "https://static.rust-lang.org/dist/2024-02-29/rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz",
+        "https://cdn-2.example.invalid/a.tar.xz",
+        "https://1.example.invalid/v1.0/Rust_1-2.tar.xz",
+    ]
+    for url in valid {
+        assert valid_rust_archive_url(url)
+    }
+    let label: str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz01234567890"
+    assert label.len() == 63u64
+    assert valid_rust_archive_url("https://$label.invalid/a.tar.xz")
+    assert !valid_rust_archive_url("https://x$label.invalid/a.tar.xz")
+    let tail: view str = label[0..61]
+    let host: str = "$label.$label.$label.$tail"
+    assert host.len() == 253u64
+    assert valid_rust_archive_url("https://$host/a.tar.xz")
+    let too_long: str = "$label.$label.$label.x$tail"
+    assert !valid_rust_archive_url("https://$too_long/a.tar.xz")
 }
