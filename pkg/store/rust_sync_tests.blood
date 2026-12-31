@@ -114,3 +114,98 @@ test "rust_sync_offline_shares_name_claims_and_reports_with_packages_and_scripts
         }
     }
 }
+
+test "rust_selection_materializes_and_verifies_only_selected_bins_and_payloads" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-tools-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let target = marrow.core.Target.DarwinArm64
+        let file = "$root/rust-toolchain.toml"
+        let base = "[toolchain]\nchannel = '1.98.0'\nprofile = 'minimal'\n"
+        std.sys.write_text("$root/marrow.toml", RUST_ACTIVATION_PROJECT)?
+        std.sys.Fs.make_dir_all("$store/rust-sysroots")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "old")
+            for input in [base, "${base}components = ['rustfmt']", "${base}components = ['clippy']", RUST_MINIMAL_SELECTION, RUST_FULL_SELECTION] {
+                std.sys.write_text(file, input)?
+                let _ = lock_project(root, true, target)?
+                let dist = marrow.registry.resolve_rust_request(marrow.core.parse_rust_toolchain(input)?, target)?
+                let dest = "$store/rust-sysroots/${rust_sysroot_key(dist)}"
+                let stage = "$store/stage"
+                let full = input == RUST_FULL_SELECTION
+                if full {
+                    make_full_rust_layout(stage, dist.host_triple)?
+                } else {
+                    make_rust_layout(stage, dist.host_triple)?
+                    std.sys.Fs.remove_tree("$stage/share")?
+                    if !input.contains("rustfmt") {
+                        std.sys.Fs.remove("$stage/bin/rustfmt")?
+                        std.sys.Fs.remove("$stage/bin/cargo-fmt")?
+                    }
+                    if !input.contains("clippy") {
+                        std.sys.Fs.remove("$stage/bin/cargo-clippy")?
+                        std.sys.Fs.remove("$stage/bin/clippy-driver")?
+                    }
+                    if input == RUST_MINIMAL_SELECTION {
+                        let lib = "$stage/lib/rustlib/wasm32-unknown-unknown/lib"
+                        std.sys.Fs.make_dir_all(lib)?
+                        std.sys.write_text("$lib/libstd-acdd03ff9e5ac310.rlib", "std")?
+                    }
+                }
+                assert publish_rust_sysroot(stage, dest, dist)?
+                let report = sync_project_offline(root, target)?
+                let bin = "${report.env_dir}/bin"
+                assert project_status(root, target)?.env_ready
+                assert activate_env(root, "sh", target)? == std.sys.Fs.read_text("${report.env_dir}/env.sh")?
+                assert sync_project(root, false, target)? == report
+                for tool in ["rustc", "cargo", "rustdoc"] {
+                    assert std.sys.Fs.read_link("$bin/$tool")? == "$dest/bin/$tool"
+                }
+                for tool in ["cargo-fmt", "rustfmt"] {
+                    assert std.sys.Fs.exists("$bin/$tool")? == input.contains("rustfmt")
+                }
+                for tool in ["cargo-clippy", "clippy-driver"] {
+                    assert std.sys.Fs.exists("$bin/$tool")? == input.contains("clippy")
+                }
+                if full {
+                    assert std.sys.Fs.read_link("$bin/rust-analyzer")? == "$dest/bin/rust-analyzer"
+                    std.sys.Fs.remove("$bin/rust-analyzer")?
+                    std.sys.Fs.symlink("$dest/bin/rustc", "$bin/rust-analyzer")?
+                    assert_rust_activation_refused(root, "reviewed Rust sysroot")?
+                    assert sync_project_offline(root, target)? == report
+                    std.sys.Fs.remove("$dest/lib/rustlib/src/rust/library/core/src/lib.rs")?
+                    assert_rust_activation_refused(root, "lib.rs")?
+                } else {
+                    assert !std.sys.Fs.exists("$bin/rust-analyzer")?
+                    std.sys.Fs.symlink("$dest/bin/rustc", "$bin/rust-analyzer")?
+                    assert_rust_activation_refused(root, "unexpected entries")?
+                }
+            }
+            assert !std.sys.Fs.exists("$store/blobs")?
+        }
+    }
+}
+
+test "rust_selection_rejects_analyzer_collisions_before_environment_publication" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-claims-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let dist = marrow.registry.resolve_rust_request(marrow.core.parse_rust_toolchain(RUST_FULL_SELECTION)?, .DarwinArm64)?
+        std.sys.Fs.make_dir_all("$store/rust-sysroots")?
+        make_full_rust_layout("$store/stage", dist.host_triple)?
+        assert publish_rust_sysroot("$store/stage", "$store/rust-sysroots/${rust_sysroot_key(dist)}", dist)?
+        std.sys.write_text("$root/marrow.toml", "${RUST_PROJECT}[scripts]\nRust-Analyzer = 'false'\n")?
+        std.sys.write_text("$root/rust-toolchain.toml", RUST_FULL_SELECTION)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let _ = lock_project(root, true, .DarwinArm64)?
+            assert_rust_sync_unpublished(root, "case-colliding binary name 'Rust-Analyzer'")?
+            assert !project_status(root, .DarwinArm64)?.env_ready
+        }
+    }
+}

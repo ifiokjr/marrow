@@ -1,7 +1,26 @@
 namespace marrow.store
 
 priv fn rust_sysroot_key(dist: marrow.registry.ResolvedRustDist) -> str {
-    "v1-${dist.channel}-${dist.profile}-${dist.target.as_str()}-${dist.manifest_sha256}"
+    let defaults = marrow.core.rust_default_components()
+    let legacy = dist.profile == "default" && dist.components.len() == defaults.len
+    if legacy {
+        for i in 0u64..defaults.len {
+            if dist.components[i].name != defaults[i] { legacy = false }
+        }
+    }
+    if legacy {
+        return "v1-${dist.channel}-${dist.profile}-${dist.target.as_str()}-${dist.manifest_sha256}"
+    }
+
+    // The resolver emits single-line reviewed IDs in canonical lock order.
+    // Input bytes still bind the lock, but never split identical installations.
+    let identity = std.bytes.Bytes.new()
+    identity.push_str("marrow:rust:v2\n${dist.host_triple}\n${dist.channel}\n${dist.profile}\n${dist.manifest_sha256}\n")
+    for component in dist.components {
+        identity.push_str("${component.name}\n${component.xz_hash}\n")
+    }
+    let bytes = std.bytes.Bytes.into_vec(move identity)
+    "v2-${marrow.core.sha256_bytes(bytes.view_of())}"
 }
 
 priv fn rust_tar_args(
@@ -35,6 +54,10 @@ priv fn rust_require_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
 }
 
 priv fn rust_require_file(path: str, executable: bool) needs { std.sys.Fs } fails { StoreError } {
+    let _ = rust_file_stat(path, executable)?
+}
+
+priv fn rust_file_stat(path: str, executable: bool) -> std.sys.Stat needs { std.sys.Fs } fails { StoreError } {
     let st: std.sys.Stat = try {
         std.sys.Fs.lstat(path)?
     } catch {
@@ -46,22 +69,10 @@ priv fn rust_require_file(path: str, executable: bool) needs { std.sys.Fs } fail
     if executable && !is_valid_script_wrapper_mode(st.mode) {
         fail StoreError.Core { detail: "invalid Rust executable permissions at '$path'" }
     }
+    st
 }
 
-priv fn validate_rust_layout(dir: str, host: str) needs { std.sys.Fs } fails { StoreError } {
-    let dirs: [str; 9] = [
-        "bin", "share", "share/doc", "share/doc/rust", "share/doc/rust/html",
-        "lib", "lib/rustlib", "lib/rustlib/$host", "lib/rustlib/$host/lib",
-    ]
-    for i in 0u64..9u64 {
-        rust_require_dir(std.path.join(dir, dirs[i]))?
-    }
-    let tools: [str; 7] = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
-    for i in 0u64..7u64 {
-        rust_require_file(std.path.join(dir, "bin/${tools[i]}"), true)?
-    }
-    rust_require_file(std.path.join(dir, "share/doc/rust/html/index.html"), false)?
-    let lib: str = std.path.join(dir, "lib/rustlib/$host/lib")
+priv fn rust_host_std(lib: str) -> str needs { std.sys.Fs } fails { StoreError } {
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(lib)?
     } catch {
@@ -70,23 +81,88 @@ priv fn validate_rust_layout(dir: str, host: str) needs { std.sys.Fs } fails { S
     for i in 0u64..entries.len() {
         let name: str = entries[i].name
         if name.starts_with("libstd-") && name.ends_with(".rlib") {
-            rust_require_file(std.path.join(lib, name), false)?
-            return
+            return std.path.join(lib, name)
         }
     }
     fail StoreError.Core { detail: "missing Rust standard library in '$lib'" }
 }
 
-priv fn rust_sysroot_ready(dir: str, key: str, host: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+// Bind local v2 markers to the files checked at publication. Rename preserves
+// these identifiers, but replacing or exchanging two nonempty files does not.
+priv fn rust_sentinel(path: str, executable: bool, mut stamp: std.bytes.Bytes) needs { std.sys.Fs } fails { StoreError } {
+    let st = rust_file_stat(path, executable)?
+    stamp.push_str("${st.inode}:${st.len}\n")
+}
+
+priv fn rust_layout_marker(
+    dir: str,
+    key: str,
+    dist: marrow.registry.ResolvedRustDist,
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let stamp = std.bytes.Bytes.new()
+    rust_require_dir(dir)?
+    rust_require_dir("$dir/bin")?
+    for tool in rust_environment_tools(dist) {
+        rust_sentinel("$dir/bin/$tool", true, mut stamp)?
+    }
+    let lib = "$dir/lib/rustlib"
+    let host = "$lib/${dist.host_triple}"
+    rust_require_dir("$dir/lib")?
+    rust_require_dir(lib)?
+    rust_require_dir(host)?
+    rust_require_dir("$host/lib")?
+    rust_sentinel(rust_host_std("$host/lib")?, false, mut stamp)?
+    for component in dist.components {
+        match component.name {
+            "rust-docs" => {
+                for path in ["share", "share/doc", "share/doc/rust", "share/doc/rust/html"] {
+                    rust_require_dir("$dir/$path")?
+                }
+                rust_sentinel("$dir/share/doc/rust/html/index.html", false, mut stamp)?
+            },
+            "rust-std-wasm32-unknown-unknown" => {
+                let target = "$lib/wasm32-unknown-unknown"
+                rust_require_dir(target)?
+                rust_require_dir("$target/lib")?
+                rust_sentinel("$target/lib/libstd-acdd03ff9e5ac310.rlib", false, mut stamp)?
+            },
+            "rust-std-wasm32-wasip1" => {
+                let target = "$lib/wasm32-wasip1"
+                rust_require_dir(target)?
+                rust_require_dir("$target/lib")?
+                rust_sentinel("$target/lib/libstd-73c61ddb1c879c88.rlib", false, mut stamp)?
+                rust_require_dir("$target/lib/self-contained")?
+                rust_sentinel("$target/lib/self-contained/libc.a", false, mut stamp)?
+            },
+            "rust-src" => {
+                for path in ["src", "src/rust", "src/rust/library", "src/rust/library/core", "src/rust/library/core/src"] {
+                    rust_require_dir("$lib/$path")?
+                }
+                rust_sentinel("$lib/src/rust/library/core/src/lib.rs", false, mut stamp)?
+            },
+            "llvm-tools-preview" => {
+                rust_require_dir("$host/bin")?
+                rust_sentinel("$host/bin/llvm-profdata", true, mut stamp)?
+                rust_sentinel("$host/bin/llvm-cov", true, mut stamp)?
+            },
+            _ => {},
+        }
+    }
+    if key.starts_with("v1-") { return "$key\n" }
+    let bytes = std.bytes.Bytes.into_vec(move stamp)
+    "$key\n${marrow.core.sha256_bytes(bytes.view_of())}\n"
+}
+
+priv fn rust_sysroot_ready(dir: str, key: str, dist: marrow.registry.ResolvedRustDist) -> bool needs { std.sys.Fs } fails { StoreError } {
     if !check_store_pkg_dir_hit(dir, "rust")? {
         return false
     }
     let marker: str = std.path.join(dir, ".marrow-complete")
     rust_require_file(marker, false)?
-    if verify_regular_file_exact(marker, "$key\n", ExpectedFileMode.EnvPrivate).is_none() {
+    let expected = rust_layout_marker(dir, key, dist)?
+    if verify_regular_file_exact(marker, expected, ExpectedFileMode.EnvPrivate).is_none() {
         fail StoreError.Core { detail: "invalid Rust sysroot marker at '$marker'" }
     }
-    validate_rust_layout(dir, host)?
     true
 }
 
@@ -371,20 +447,20 @@ priv fn publish_rust_sysroot(
     dist: marrow.registry.ResolvedRustDist,
 ) -> bool needs { std.sys.Fs } fails { StoreError } {
     let key: str = rust_sysroot_key(dist)
-    validate_rust_layout(stage, dist.host_triple)?
+    let marker = rust_layout_marker(stage, key, dist)?
     try {
-        std.sys.write_text(std.path.join(stage, ".marrow-complete"), "$key\n")?
+        std.sys.write_text(std.path.join(stage, ".marrow-complete"), marker)?
     } catch {
         e => fail io_err(e),
     }
-    if rust_sysroot_ready(dest, key, dist.host_triple)? {
+    if rust_sysroot_ready(dest, key, dist)? {
         return false
     }
     try {
         std.sys.Fs.rename(stage, dest)?
     } catch {
         e => {
-            if rust_sysroot_ready(dest, key, dist.host_triple)? {
+            if rust_sysroot_ready(dest, key, dist)? {
                 return false
             }
             fail io_err(e)
@@ -428,7 +504,7 @@ priv fn prepare_rust_sysroot(
     let parent: str = std.path.join(store_root, "rust-sysroots")
     let dest: str = std.path.join(parent, key)
     prepare_rust_cache_dir(store_root, offline)?
-    if check_store_pkg_dir_hit(parent, "rust")? && rust_sysroot_ready(dest, key, dist.host_triple)? {
+    if check_store_pkg_dir_hit(parent, "rust")? && rust_sysroot_ready(dest, key, dist)? {
         return dest
     }
     prepare_rust_cache_dir(std.path.join(store_root, "blobs"), offline)?

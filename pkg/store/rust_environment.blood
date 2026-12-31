@@ -1,11 +1,27 @@
 namespace marrow.store
 
-priv fn rust_environment_tools() -> [str; 7] {
-    ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
+priv fn rust_environment_tools(dist: marrow.registry.ResolvedRustDist) -> Vec<str> {
+    let tools: Vec<str> = ["cargo", "rustc", "rustdoc"]
+    for component in dist.components {
+        match component.name {
+            "rustfmt-preview" => {
+                tools.push("rustfmt")
+                tools.push("cargo-fmt")
+            },
+            "clippy-preview" => {
+                tools.push("cargo-clippy")
+                tools.push("clippy-driver")
+            },
+            "rust-analyzer-preview" => tools.push("rust-analyzer"),
+            _ => {},
+        }
+    }
+    tools
 }
 
 priv struct PreparedRust {
     sysroot: str,
+    tools: Vec<str>,
     mbx_dir: Option<str>,
 }
 
@@ -80,7 +96,7 @@ pub fn require_rust_environment(
     let parent = std.path.join(store_root, "rust-sysroots")
     let sysroot = std.path.join(parent, key)
     rust_require_dir(parent)?
-    if !rust_sysroot_ready(sysroot, key, dist.host_triple)? {
+    if !rust_sysroot_ready(sysroot, key, dist)? {
         fail StoreError.Core { detail: "missing Rust sysroot '$sysroot'; run `marrow sync` first" }
     }
 
@@ -96,7 +112,8 @@ pub fn require_rust_environment(
             fail StoreError.Core { detail: "invalid mbx Cargo environment '$env'; run `marrow sync` first" }
         }
     }
-    for tool in rust_environment_tools() {
+    let tools = rust_environment_tools(dist)
+    for tool in tools {
         if tool == "cargo" && mbx_dir.is_some() {
             continue
         }
@@ -108,6 +125,22 @@ pub fn require_rust_environment(
         }
         if dest != std.path.join(sysroot, "bin/$tool") || !is_absolute_path(dest) {
             fail StoreError.Core { detail: "expected '$link' to point to the reviewed Rust sysroot '$sysroot'" }
+        }
+    }
+    if lock is .Some(file) {
+        let claimed = claim_env_bins(tools.view_of(), manifest, file)?
+        let listing = try {
+            std.sys.Fs.list_lossless(bin)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if !listing.invalid.is_empty() || listing.entries.len() != claimed.len() {
+            fail StoreError.Core { detail: "unexpected entries in Rust environment '$bin'; run `marrow sync` first" }
+        }
+        for claim in claimed {
+            if !dir_listing_has_exact_name(listing.entries.view_of(), claim.name) {
+                fail StoreError.Core { detail: "missing '${claim.name}' in Rust environment '$bin'; run `marrow sync` first" }
+            }
         }
     }
     let rust_homes: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?

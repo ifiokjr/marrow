@@ -128,11 +128,25 @@ channel = "1.98.0"
 profile = "default"
 ```
 
-Marrow accepts only `1.98.0` and `nightly-2023-10-22` with the explicit `default` profile. Floating channels such as `stable`, partial versions such as `1.98`, paths, and component or target overrides are rejected.
+Both `1.98.0` and `nightly-2023-10-22` support the explicit `default` profile. It includes Cargo, rustc, rustdoc, the host standard library, documentation, rustfmt and Clippy. Floating channels such as `stable`, partial versions such as `1.98` and local paths are rejected.
 
-`marrow lock --offline --target <target>` resolves the reviewed pins for `darwin-arm64`, `darwin-x86_64`, `linux-arm64`, or `linux-x86_64`. The lock records the exact input digest, distribution manifest digest, and archive URLs and digests for rustc, Cargo, the standard library, documentation, rustfmt, and Clippy. The [1.98.0 manifest](https://static.rust-lang.org/dist/2026-08-20/channel-rust-1.98.0.toml) uses the same documentation archive for both Mac targets.
+For `1.98.0` only, you can choose `minimal` and add components or targets to either profile. For example, this installs the compiler, Cargo, rustdoc, the host standard library, formatting and lint tools, and the standard library for WebAssembly.
 
-Run `marrow sync` to install the locked tools. After editing the toolchain file, even a comment, rerun `marrow lock` and `marrow sync`. A verified local installation can be reused with `marrow sync --offline`.
+```toml
+[toolchain]
+channel = "1.98.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+```
+
+- `minimal` starts with `cargo`, `rustc`, `rustdoc` and the host standard library.
+- `components` accepts `cargo`, `rustfmt`, `clippy`, `llvm-tools-preview`, `rust-analyzer` and `rust-src`. Components already included by the profile are installed once. Rustfmt includes `cargo-fmt` and Clippy includes `cargo-clippy` and `clippy-driver`. LLVM tools stay under `lib/rustlib/<host>/bin` in the sysroot.
+- `targets` accepts `wasm32-unknown-unknown` and `wasm32-wasip1`. These are additional compilation targets. The CLI flag `--target` selects the host.
+
+`marrow lock --offline --target <host>` resolves reviewed pins for `darwin-arm64`, `darwin-x86_64`, `linux-arm64` or `linux-x86_64`. The lock records the exact input digest, distribution manifest digest and each selected archive's URL and digest. The [1.98.0 manifest](https://static.rust-lang.org/dist/2026-08-20/channel-rust-1.98.0.toml) uses the same documentation archive for both Mac hosts.
+
+Run `marrow sync` to verify and install the locked archives. After any edit to the toolchain file, rerun `marrow lock` and `marrow sync`. Comments and list order change the input digest but reuse the same installation. Distinct selections have separate sysroots. Activation checks the lock, local tool links and selected files without downloading anything. A complete installation supports `marrow sync --offline` even after the source archives are removed.
 
 #### Rust cache policy
 

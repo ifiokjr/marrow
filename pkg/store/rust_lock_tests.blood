@@ -317,7 +317,7 @@ test "rust_selection_rejects_invalid_fields_stale_input_and_forged_or_omitted_ad
     }
 }
 
-test "rust_selection_refuses_install_and_activation_even_with_populated_v1_sysroots" {
+test "rust_selection_rejects_incomplete_layouts_even_with_a_matching_key" {
     provide { std.sys.Host, CommandRunner.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-rust-selection-")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -337,13 +337,14 @@ test "rust_selection_refuses_install_and_activation_even_with_populated_v1_sysro
                 let dest = "$store/rust-sysroots/$key"
                 make_rust_layout(dest, dist.host_triple)?
                 std.sys.write_text("$dest/.marrow-complete", "$key\n")?
-                assert rust_sysroot_ready(dest, key, dist.host_triple)?
+                assert key.starts_with("v2-")
+                let missing = if input == RUST_MINIMAL_SELECTION { "wasm32-unknown-unknown" } else { "rust-analyzer" }
                 for mode in [SyncMode.Offline, SyncMode.Online, SyncMode.OnlineFromSource] {
                     let result = try sync_project_with_mode(root, mode, target)
                     let .Err(err) = result else { assert false; return }
-                    assert err.message().contains("locking only")
+                    assert err.message().contains(missing)
                 }
-                assert_rust_activation_refused(root, "locking only")?
+                assert_rust_activation_refused(root, "missing offline Rust directory")?
                 assert !std.sys.Fs.exists("$store/envs")?
                 assert std.sys.Fs.read_text("$root/marrow.lock")? == marrow.core.serialize_lockfile(lock)
             }
