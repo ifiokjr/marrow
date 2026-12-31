@@ -248,9 +248,11 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 
 ---
 
-## 4. `marrow.profile.toml` (Tier 2 — User Profile, Planned)
+## 4. `marrow.profile.toml` (Tier 2 — User Profile, Partial)
 
-Lives at `~/.config/marrow/marrow.profile.toml`. Replaces Home Manager for user-level tools, shell configuration, and declarative dotfiles.
+Lives at `$XDG_CONFIG_HOME/marrow/marrow.profile.toml`, falling back to `~/.config/marrow/marrow.profile.toml` (or an explicit path passed to `marrow profile plan [path]`). Currently, only read-only tool planning is implemented; declarative shell and dotfile management are planned, so this is not yet a full Home Manager replacement.
+
+### Supported Example
 
 ```toml
 [profile]
@@ -268,7 +270,21 @@ bat = "0.27.0"
 starship = "1.28.1"
 atuin = "18.30.1"
 gh = "2.108.0"
+```
 
+`marrow profile plan [path] [--target <triple>]` is read-only. It resolves registries strictly from:
+
+1. `MARROW_REGISTRY`, when explicitly set.
+2. `[registries].default` resolved relative to the profile manifest directory (or verbatim when absolute).
+3. A bundled `packages/` directory next to the `marrow` executable (`<exe_dir>/../packages` and `<exe_dir>/packages`).
+
+User profile planning never consults an implicit current project directory or falls back to `./packages` relative to the current working directory. It verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. It performs no network requests, writes no files, and executes no hooks or shell init.
+
+### Planned (Not Yet Supported)
+
+The sections below are rejected with explicit errors today, along with root keys, unknown keys/sections, and invalid or unavailable pins:
+
+```toml
 [env]
 EDITOR = "nvim"
 PAGER = "less -FRX"
@@ -285,7 +301,7 @@ eval "$(atuin init zsh)"
 """
 ```
 
-`marrow profile switch` builds a new immutable generation under `~/.local/state/marrow/profile/gen-<N>`, verifies all packages and file targets, and flips the `current` symlink atomically. `marrow profile rollback` restores `gen-<N-1>` in a single rename.
+`marrow profile switch` (planned) will build a new immutable generation under `~/.local/state/marrow/profile/gen-<N>`, verify all packages and file targets, and flip the `current` symlink atomically. `marrow profile rollback` (planned) will restore `gen-<N-1>` in a single rename.
 
 ---
 
