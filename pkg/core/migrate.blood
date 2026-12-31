@@ -107,6 +107,87 @@ priv fn format_env_issue_msg(raw: str) -> Option<str> {
     .None
 }
 
+@derive(Copy, Eq)
+priv enum ShellIssueKind {
+    Binding,
+    Expr,
+    Interpolation,
+    Predicate,
+    Trailing,
+    Syntax,
+}
+
+priv fn ShellIssueKind.raw_prefix(k: ShellIssueKind) -> str {
+    match k {
+        .Binding => "enterShell-binding:",
+        .Expr => "enterShell-expr:",
+        .Interpolation => "enterShell-interpolation:",
+        .Predicate => "enterShell-predicate:",
+        .Trailing => "enterShell-trailing:",
+        .Syntax => "enterShell-syntax:",
+    }
+}
+
+priv fn format_shell_issue_msg(raw: str) -> Option<str> {
+    let kinds: [ShellIssueKind; 6] = [
+        .Binding,
+        .Expr,
+        .Interpolation,
+        .Predicate,
+        .Trailing,
+        .Syntax,
+    ]
+    let labels: [str; 6] = [
+        "unsupported enterShell binding",
+        "unsupported or unrepresentable enterShell expression",
+        "dynamic interpolation in enterShell",
+        "unsupported enterShell optionalString predicate",
+        "unsupported trailing expression after enterShell",
+        "invalid enterShell syntax",
+    ]
+    for i in 0u64..6u64 {
+        let pfx: str = kinds[i].raw_prefix()
+        if raw.starts_with(pfx) {
+            let line: str = raw[pfx.len()..raw.len()].clone()
+            return .Some("${labels[i]} at line ${line} was not fully captured (manual resolution required)")
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ShellErr {
+    kind: ShellIssueKind,
+    offset: u64,
+}
+
+priv struct ShellHintSegment {
+    cond: PkgCond,
+    text: str,
+}
+
+priv struct EnterShellState {
+    seen: bool,
+    emit_hint: bool,
+    conds: CondSummary,
+    segments: Vec<ShellHintSegment>,
+}
+
+priv fn EnterShellState.new() -> EnterShellState {
+    EnterShellState {
+        seen: false,
+        emit_hint: false,
+        conds: CondSummary.empty(),
+        segments: Vec.new<ShellHintSegment>(),
+    }
+}
+
+priv fn EnterShellState.clear_hint(mut st: EnterShellState) {
+    st.emit_hint = false
+    st.conds = CondSummary.empty()
+    st.segments = Vec.new<ShellHintSegment>()
+}
+
 priv fn format_profile_issue_msg(raw: str) -> Option<str> {
     let kinds: [ProfileIssueKind; 4] = [.Packages, .Env, .Scripts, .EnterShell]
     let attrs: [str; 4] = ["packages", "env", "scripts", "enterShell"]
@@ -158,7 +239,10 @@ pub fn MigrationIssue.message(issue: MigrationIssue) -> str {
                     .Some(msg) => msg,
                     .None => match format_env_issue_msg(issue.raw) {
                         .Some(msg) => msg,
-                        .None => "unsupported packages binding was not evaluated (manual resolution required)",
+                        .None => match format_shell_issue_msg(issue.raw) {
+                            .Some(msg) => msg,
+                            .None => "unsupported packages binding was not evaluated (manual resolution required)",
+                        },
                     },
                 }
             }
@@ -270,7 +354,7 @@ priv fn migrate_devenv_with_pins_opt(
     let scripts: Vec<MigratedScript> = Vec.new<MigratedScript>()
     let diagnostics: Vec<str> = Vec.new<str>()
     let envs: Vec<EnvSlot> = Vec.new<EnvSlot>()
-    let enter_shell: Option<str> = .None
+    let enter_shell: EnterShellState = EnterShellState.new()
     scan_nix_module(nix_text, target, mut conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell)
     let resolved: Vec<PackagePin> = Vec.new<PackagePin>()
     let resolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
@@ -459,13 +543,42 @@ priv fn migrate_devenv_with_pins_opt(
         out.push_str("\n")
     }
 
-    if enter_shell is .Some(shell_hint) {
+    if enter_shell.emit_hint {
         out.push_str("# Hint: original devenv.nix enterShell block (move setup steps into [scripts] or [env]):\n")
-        let lines: Vec<str> = shell_hint.lines()
-        for i in 0u64..lines.len() {
-            let t: str = lines[i].trim()
-            if !t.is_empty() {
-                push3(mut out, "#   ", t, "\n")
+        let has_shell_cond: bool = enter_shell.conds.any()
+        if has_shell_cond {
+            if target is .Some(t) {
+                push3(mut out, "# Target-specific selection for ", t.as_str(), " (cross-target reuse requires review):\n")
+                if enter_shell.conds.darwin_included {
+                    out.push_str("# - stdenv.isDarwin: included\n")
+                }
+                if enter_shell.conds.darwin_skipped {
+                    out.push_str("# - stdenv.isDarwin: skipped\n")
+                }
+                if enter_shell.conds.linux_included {
+                    out.push_str("# - stdenv.isLinux: included\n")
+                }
+                if enter_shell.conds.linux_skipped {
+                    out.push_str("# - stdenv.isLinux: skipped\n")
+                }
+            }
+        }
+        let prev_cond: PkgCond = .Always
+        for i in 0u64..enter_shell.segments.len() {
+            let seg: ShellHintSegment = enter_shell.segments[i].clone()
+            let header_label: str = if has_shell_cond && seg.cond != prev_cond {
+                match seg.cond {
+                    .Always => "# Common (all targets):\n",
+                    _ => match target {
+                        .Some(t) => cat3("# From ", seg.cond.label(), cat3(" (included for ", t.as_str(), "):\n")),
+                        .None => "",
+                    },
+                }
+            } else {
+                ""
+            }
+            if push_hint_lines(mut out, seg.text, header_label) {
+                prev_cond = seg.cond
             }
         }
     }
@@ -534,7 +647,7 @@ priv fn scan_nix_module(
     mut scripts: Vec<MigratedScript>,
     mut diagnostics: Vec<str>,
     mut envs: Vec<EnvSlot>,
-    mut enter_shell: Option<str>,
+    mut enter_shell: EnterShellState,
 ) {
     let n: u64 = nix_text.len()
     let pos: u64 = 0u64
@@ -653,24 +766,10 @@ priv fn scan_nix_module(
             if ident == "enterShell" && can_be_binding && is_profile_top_level {
                 let after_ident: u64 = pos
                 if consume_nix_assign(nix_text, mut pos) {
-                    skip_nix_ws_and_comments(nix_text, mut pos)
-                    if is_nix_string_start(nix_text, pos) {
-                        match parse_nix_string(nix_text, mut pos, true) {
-                            .Literal(body) => {
-                                if enter_shell is .None {
-                                    enter_shell = .Some(body)
-                                }
-                            },
-                            _ => {},
-                        }
-                        skip_nix_ws_and_comments(nix_text, mut pos)
-                        if pos < n && nix_text.byte(pos) == ';' {
-                            pos += 1u64
-                        }
-                        prev_sig = ';'
-                        config_prefix = false
-                        continue
-                    }
+                    parse_nix_enter_shell(nix_text, mut pos, ident_start, target, mut line_cursor, mut enter_shell, mut out)
+                    prev_sig = ';'
+                    config_prefix = false
+                    continue
                 }
                 pos = after_ident
             }
@@ -1217,6 +1316,222 @@ priv fn apply_env_binding(
     }
 }
 
+priv fn push_shell_issue(mut out: Vec<ExtractedPkgToken>, kind: ShellIssueKind, line: u64) {
+    let pfx: str = kind.raw_prefix()
+    out.push(ExtractedPkgToken {
+        raw: "${pfx}${line}",
+        mapped: "",
+        kind: .UnsupportedBinding,
+        cond: .Always,
+    })
+}
+
+priv fn push_hint_lines(mut out: std.bytes.Bytes, text: str, header: str) -> bool {
+    let n: u64 = text.len()
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    let wrote: bool = false
+    while i <= n {
+        let at_end: bool = i == n
+        let is_eol: bool = !at_end && (text.byte(i) == '\n' || text.byte(i) == '\r')
+        if at_end || is_eol {
+            let t: str = text[line_start..i].trim()
+            if !t.is_empty() {
+                if !wrote && !header.is_empty() {
+                    out.push_str(header)
+                }
+                push3(mut out, "#   ", t, "\n")
+                wrote = true
+            }
+            if !at_end && text.byte(i) == '\r' && i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+                i += 1u64
+            }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    wrote
+}
+
+priv fn consume_nix_plus(s: str, mut pos: u64) -> bool {
+    let saved: u64 = pos
+    skip_nix_ws_and_comments(s, mut pos)
+    let n: u64 = s.len()
+    if pos < n && s.byte(pos) == '+' && !(pos + 1u64 < n && s.byte(pos + 1u64) == '+') {
+        pos += 1u64
+        return true
+    }
+    pos = saved
+    false
+}
+
+priv fn parse_nix_enter_shell(
+    s: str,
+    mut pos: u64,
+    ident_start: u64,
+    target: Option<Target>,
+    mut line_cursor: LineCursor,
+    mut enter_shell: EnterShellState,
+    mut out: Vec<ExtractedPkgToken>,
+) {
+    if enter_shell.seen {
+        enter_shell.clear_hint()
+        push_shell_issue(mut out, .Binding, line_cursor.line_at(s, ident_start))
+        skip_nix_binding_rhs(s, mut pos)
+        return
+    }
+    enter_shell.seen = true
+
+    let conds: CondSummary = CondSummary.empty()
+    let segments: Vec<ShellHintSegment> = Vec.new<ShellHintSegment>()
+    let err: Option<ShellErr> = .None
+    let n: u64 = s.len()
+
+    let ok: bool = parse_shell_concat_expr(s, mut pos, target, true, .Always, 0u64, mut conds, mut segments, mut err)
+    if ok {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || s.byte(pos) == '}' {
+            enter_shell.emit_hint = true
+            enter_shell.conds = conds
+            enter_shell.segments = move segments
+            return
+        }
+        if s.byte(pos) == ';' {
+            pos += 1u64
+            enter_shell.emit_hint = true
+            enter_shell.conds = conds
+            enter_shell.segments = move segments
+            return
+        }
+        err = .Some(ShellErr { kind: .Trailing, offset: pos })
+    }
+
+    let issue: ShellErr = err ?? ShellErr { kind: .Expr, offset: pos }
+    push_shell_issue(mut out, issue.kind, line_cursor.line_at(s, issue.offset))
+    skip_nix_binding_rhs(s, mut pos)
+}
+
+priv fn parse_shell_concat_expr(
+    s: str,
+    mut pos: u64,
+    target: Option<Target>,
+    active: bool,
+    cond: PkgCond,
+    depth: u64,
+    mut conds: CondSummary,
+    mut segments: Vec<ShellHintSegment>,
+    mut err: Option<ShellErr>,
+) -> bool {
+    if !parse_shell_operand(s, mut pos, target, active, cond, depth, mut conds, mut segments, mut err) {
+        return false
+    }
+    while consume_nix_plus(s, mut pos) {
+        if !parse_shell_operand(s, mut pos, target, active, cond, depth, mut conds, mut segments, mut err) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_shell_operand(
+    s: str,
+    mut pos: u64,
+    target: Option<Target>,
+    active: bool,
+    cond: PkgCond,
+    depth: u64,
+    mut conds: CondSummary,
+    mut segments: Vec<ShellHintSegment>,
+    mut err: Option<ShellErr>,
+) -> bool {
+    let n: u64 = s.len()
+    skip_nix_ws_and_comments(s, mut pos)
+    if depth > 16u64 {
+        err = .Some(ShellErr { kind: .Syntax, offset: pos })
+        return false
+    }
+    if pos >= n {
+        err = .Some(ShellErr { kind: .Syntax, offset: pos })
+        return false
+    }
+    let b: u8 = s.byte(pos)
+    if b == ';' || b == '}' || b == ')' {
+        err = .Some(ShellErr { kind: .Syntax, offset: pos })
+        return false
+    }
+    if b == '(' {
+        let open_pos: u64 = pos
+        pos += 1u64
+        if !parse_shell_concat_expr(s, mut pos, target, active, cond, depth + 1u64, mut conds, mut segments, mut err) {
+            return false
+        }
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || s.byte(pos) != ')' {
+            err = .Some(ShellErr { kind: .Syntax, offset: open_pos })
+            return false
+        }
+        pos += 1u64
+        return true
+    }
+    if is_nix_string_start(s, pos) {
+        let str_pos: u64 = pos
+        match parse_nix_string(s, mut pos, false) {
+            .Literal(body) => {
+                if !is_representable_env_value(body) {
+                    err = .Some(ShellErr { kind: .Expr, offset: str_pos })
+                    return false
+                }
+                if active {
+                    segments.push(ShellHintSegment { cond, text: move body })
+                }
+                return true
+            },
+            .Interpolated(_) => {
+                err = .Some(ShellErr { kind: .Interpolation, offset: str_pos })
+                return false
+            },
+            .Expr(_) => {
+                err = .Some(ShellErr { kind: .Syntax, offset: str_pos })
+                return false
+            },
+        }
+    }
+    if is_lib_fn_prefix(s, mut pos, "optionalString") {
+        skip_nix_ws_and_comments(s, mut pos)
+        let pred_pos: u64 = pos
+        let .Some(pred_cond) = parse_optionals_predicate(s, mut pos) else {
+            err = .Some(ShellErr { kind: .Predicate, offset: pred_pos })
+            return false
+        }
+        let .Some(t) = target else {
+            err = .Some(ShellErr { kind: .Predicate, offset: pred_pos })
+            return false
+        }
+        let os_match: bool = match pred_cond {
+            .Darwin => t.os() == "darwin",
+            .Linux => t.os() == "linux",
+            .Always => false,
+        }
+        let child_active: bool = active && os_match
+        let next_conds: CondSummary = CondSummary {
+            darwin_included: conds.darwin_included,
+            darwin_skipped: conds.darwin_skipped,
+            linux_included: conds.linux_included,
+            linux_skipped: conds.linux_skipped,
+        }
+        if active {
+            next_conds.record(pred_cond, os_match)
+        }
+        if !parse_shell_operand(s, mut pos, target, child_active, pred_cond, depth + 1u64, mut next_conds, mut segments, mut err) {
+            return false
+        }
+        conds = next_conds
+        return true
+    }
+    err = .Some(ShellErr { kind: .Expr, offset: pos })
+    false
+}
+
 priv fn parse_packages_binding_rhs(
     s: str,
     mut pos: u64,
@@ -1319,7 +1634,7 @@ priv fn parse_packages_operand(
         pos += 1u64
         return parse_packages_list_body(s, mut pos, mut out, active, cond)
     }
-    if is_optionals_prefix(s, mut pos) {
+    if is_lib_fn_prefix(s, mut pos, "optionals") {
         let .Some(pred_cond) = parse_optionals_predicate(s, mut pos) else {
             return false
         }
@@ -1354,14 +1669,14 @@ priv fn parse_packages_operand(
     false
 }
 
-priv fn is_optionals_prefix(s: str, mut pos: u64) -> bool {
+priv fn is_lib_fn_prefix(s: str, mut pos: u64, fn_name: str) -> bool {
     let saved: u64 = pos
     let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
     if dyn_hint is .None {
-        if segs.len() == 2u64 && segs[0] == "lib" && segs[1] == "optionals" {
+        if segs.len() == 2u64 && segs[0] == "lib" && segs[1] == fn_name {
             return true
         }
-        if segs.len() == 3u64 && segs[0] == "pkgs" && segs[1] == "lib" && segs[2] == "optionals" {
+        if segs.len() == 3u64 && segs[0] == "pkgs" && segs[1] == "lib" && segs[2] == fn_name {
             return true
         }
     }
