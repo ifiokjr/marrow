@@ -1438,16 +1438,13 @@ priv fn activate_env_with_mode(
     render_project_activation(snap, manifest)?
 }
 
-priv fn render_project_activation(snap: SnapshotTarget, manifest: marrow.core.Manifest) -> str needs { std.sys.Env } fails { StoreError } {
+priv fn render_project_activation(snap: SnapshotTarget, manifest: marrow.core.Manifest) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
     let bin_dirs: Vec<str> = compute_bin_dirs(snap.store_root, snap.env_key, snap.project_root, manifest, home_dir)
-    render_activate_script(
-        snap.shell,
-        snap.env_key,
-        snap.project_root,
+    render_activation_for_shell(
+        snap,
         bin_dirs.view_of(),
-        manifest.isolation,
-        manifest.env.view_of(),
+        manifest,
     )?
 }
 
@@ -1456,7 +1453,12 @@ pub fn build_child_env(
     env_key: str,
     manifest: marrow.core.Manifest,
     store_root: str,
-) -> std.sys.EnvMap needs { std.sys.Env } fails { StoreError } {
+) -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let (env_vars, unsets) = build_activation_env_plan(store_root, project_root, manifest)?
+    if manifest.rust_toolchain.is_some() {
+        let rust_homes: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
+        verify_rust_home_dirs(rust_homes, store_root)?
+    }
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
     let bin_dirs: Vec<str> = compute_bin_dirs(store_root, env_key, project_root, manifest, home_dir)
     let cur_path: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
@@ -1473,12 +1475,15 @@ pub fn build_child_env(
     env_map = set_env_var(move env_map, "MARROW_PROJECT_ROOT", project_root)?
     env_map = set_env_var(move env_map, "MARROW_ISOLATION_MODE", manifest.isolation.mode.as_str())?
 
-    for i in 0u64..manifest.env.len() {
+    for i in 0u64..unsets.len() {
+        env_map = env_map.unset(unsets[i])
+    }
+    for i in 0u64..env_vars.len() {
         // As in shell activation, keep the reviewed toolchain first for scripts.
-        if manifest.rust_toolchain.is_some() && manifest.env[i].key == "PATH" {
+        if manifest.rust_toolchain.is_some() && env_vars[i].key == "PATH" {
             continue
         }
-        env_map = set_env_var(move env_map, manifest.env[i].key, manifest.env[i].value)?
+        env_map = set_env_var(move env_map, env_vars[i].key, env_vars[i].value)?
     }
     env_map
 }

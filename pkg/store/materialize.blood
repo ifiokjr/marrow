@@ -599,6 +599,8 @@ priv fn materialize_prepared_env(
 
     if sysroot.is_some() {
         let _ = check_store_pkg_dir_hit(envs_dir(store_root), "rust")?
+        let rust_homes: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
+        ensure_rust_home_dirs(rust_homes, store_root)?
     }
     let final_env_dir: str = env_dir(store_root, env_key)
     if verify_existing_env(final_env_dir, plan) {
@@ -699,13 +701,16 @@ priv fn build_materialize_plan(
     let shell_files: Vec<PlannedFile> = Vec.with_capacity<PlannedFile>(6u64)
     for i in 0u64..6u64 {
         let sh_name: str = shells[i]
-        let script: str = render_activate_script(
-            sh_name,
-            env_key,
-            project_root,
+        let snap: SnapshotTarget = SnapshotTarget {
+            store_root: store_root.clone(),
+            env_key: env_key.clone(),
+            project_root: project_root.clone(),
+            shell: sh_name.clone(),
+        }
+        let script: str = render_activation_for_shell(
+            snap,
             bin_dirs.view_of(),
-            manifest.isolation,
-            manifest.env.view_of(),
+            manifest,
         )?
         shell_files.push(PlannedFile {
             name: "env.$sh_name",

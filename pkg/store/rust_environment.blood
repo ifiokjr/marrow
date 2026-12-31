@@ -20,6 +20,7 @@ pub fn require_rust_environment(
     rust_require_dir(store_root)?
     rust_require_dir(envs_dir(store_root))?
     rust_require_dir(env_dir(store_root, env_key))?
+    validate_rust_manifest_env(manifest.env.view_of())?
     let ready: str = "env_key=$env_key\nproject_root=$project_root\n"
     if verify_regular_file_exact(env_ready_path(store_root, env_key), ready, .EnvPrivate).is_none() {
         fail StoreError.Core { detail: "Rust environment '$env_key' is not synced; run `marrow sync` first" }
@@ -47,6 +48,8 @@ pub fn require_rust_environment(
             fail StoreError.Core { detail: "expected '$link' to point to the reviewed Rust sysroot '$sysroot'" }
         }
     }
+    let rust_homes: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
+    verify_rust_home_dirs(rust_homes, store_root)?
 }
 
 priv fn load_rust_snapshot(
