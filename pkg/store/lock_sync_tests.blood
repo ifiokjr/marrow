@@ -1757,3 +1757,120 @@ jq = "1.8.2"
         }
     }
 }
+
+test "repo_less_official_dist_locks_via_absolute_checksum_without_artifact_download" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-norepo-cs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let lock_path: str = std.path.join(root, "marrow.lock")
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        let expected_sha: str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let cs_url: str = "https://dist.example/v2.0.0/tool-darwin-arm64.tar.gz.sha256"
+        std.sys.write_text(std.path.join(reg_dir, "tool.toml"), """
+name = "tool"
+version = "1.0.0"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["tool"]
+
+[assets]
+darwin-arm64 = "https://dist.example/v{version}/tool-darwin-arm64.tar.gz"
+""")?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "norepo-dist"
+
+[registries]
+default = "packages"
+
+[packages]
+tool = "2.0.0"
+""")?
+
+        // 1. Matching SHA succeeds via {asset}.sha256 with ZERO artifact downloads
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(
+                cs_url,
+                0u8,
+                "$expected_sha  tool-darwin-arm64.tar.gz\n",
+                false,
+                "",
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let locked: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert locked.packages.len() == 1u64
+            assert locked.packages[0].version == "2.0.0"
+            assert locked.packages[0].url == "https://dist.example/v2.0.0/tool-darwin-arm64.tar.gz"
+            assert locked.packages[0].sha256 == expected_sha
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 2. Non-matching checksum entry fails visibly with ZERO artifact downloads
+        remove_file_if_exists(lock_path)
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(
+                cs_url,
+                0u8,
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  wrong-asset.tar.gz\n",
+                false,
+                "",
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let r_mismatch: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, marrow.core.Target.DarwinArm64)
+            assert r_mismatch.is_err()
+            if r_mismatch is .Err(e) {
+                let msg: str = e.message()
+                assert msg.contains("no unique valid SHA-256 entry for 'tool' ('tool-darwin-arm64.tar.gz')")
+                assert !msg.contains("unexpected artifact download")
+            }
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 3. Explicit templated {version} checksum URL without repo succeeds with ZERO artifact downloads
+        let sum_url: str = "https://dist.example/v2.0.0/SHASUMS256.txt"
+        std.sys.write_text(std.path.join(reg_dir, "tool.toml"), """
+name = "tool"
+version = "1.0.0"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "https://dist.example/v{version}/SHASUMS256.txt"
+bins = ["tool"]
+
+[assets]
+darwin-arm64 = "https://dist.example/v{version}/tool-darwin-arm64.tar.gz"
+""")?
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(
+                sum_url,
+                0u8,
+                "$expected_sha  tool-darwin-arm64.tar.gz\n",
+                false,
+                "",
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let locked_sum: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert locked_sum.packages.len() == 1u64
+            assert locked_sum.packages[0].sha256 == expected_sha
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+    }
+}
