@@ -1,0 +1,29 @@
+name = "taplo"
+version = "0.10.0"
+tag = "0.10.0"
+description = "A TOML formatter, linter, and toolkit written in Rust"
+homepage = "https://taplo.tamasfe.dev"
+license = "MIT"
+repo = "tamasfe/taplo"
+source_kind = "github-release"
+attestation = "none"
+checksum_asset = ""
+bins = ["taplo"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "taplo-darwin-aarch64.gz"
+linux-x86_64 = "taplo-linux-x86_64.gz"
+linux-arm64 = "taplo-linux-aarch64.gz"
+windows-x86_64 = "taplo-windows-x86_64.zip"
+
+[sha256]
+darwin-arm64 = "713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d"
+linux-x86_64 = "8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156"
+linux-arm64 = "033681d01eec8376c3fd38fa3703c79316f5e14bb013d859943b60a07bccdcc3"
+windows-x86_64 = "1615eed140039bd58e7089109883b1c434de5d6de8f64a993e6e8c80ca57bdf9"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --locked --git https://github.com/tamasfe/taplo --tag {tag} taplo-cli"

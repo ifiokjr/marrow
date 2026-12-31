@@ -1,0 +1,29 @@
+name = "actionlint"
+version = "1.7.12"
+tag = "v1.7.12"
+description = "Static checker for GitHub Actions workflow files"
+homepage = "https://rhysd.github.io/actionlint/"
+license = "MIT"
+repo = "rhysd/actionlint"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = "actionlint_{version}_checksums.txt"
+bins = ["actionlint"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "actionlint_{version}_darwin_arm64.tar.gz"
+linux-x86_64 = "actionlint_{version}_linux_amd64.tar.gz"
+linux-arm64 = "actionlint_{version}_linux_arm64.tar.gz"
+windows-x86_64 = "actionlint_{version}_windows_amd64.zip"
+
+[sha256]
+darwin-arm64 = "aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f"
+linux-x86_64 = "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+linux-arm64 = "325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
+windows-x86_64 = "6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9"
+
+[source_build]
+kind = "go"
+cmd = "go install github.com/rhysd/actionlint/cmd/actionlint@{tag}"

@@ -1,0 +1,50 @@
+[project]
+name = "deno-project"
+description = "Deno TypeScript service with formatting, JSON tooling, and CI checks"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+deno = "2.9.10"
+dprint = "0.67.2"
+jq = "1.8.2"
+ripgrep = "16.0.0"
+shfmt = "3.15.0"
+actionlint = "1.7.12"
+mdt = "0.9.11"
+
+[ecosystems.pnpm]
+enabled = false
+expose_bins = false
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = true
+expose_bins = true
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+DENO_NO_UPDATE_CHECK = "1"
+LOG_LEVEL = "debug"
+
+[scripts]
+dev = { cmd = "deno task dev", shell = "sh", description = "Run Deno development server with watch mode" }
+test = { cmd = "deno test --allow-read --allow-env", shell = "sh", description = "Run Deno test suite" }
+"lint:format" = { cmd = "deno fmt --check && dprint check", shell = "sh", description = "Verify TypeScript and config formatting" }
+"lint:docs" = { cmd = "mdt check", shell = "sh", description = "Check synchronized markdown documentation" }
+"lint:ci" = { cmd = "actionlint", shell = "sh", description = "Lint GitHub Actions workflow files" }
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"

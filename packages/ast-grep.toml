@@ -1,0 +1,29 @@
+name = "ast-grep"
+version = "0.51.4"
+tag = "0.51.4"
+description = "CLI tool for code structural search, lint, and rewriting"
+homepage = "https://ast-grep.github.io/"
+license = "MIT"
+repo = "ast-grep/ast-grep"
+source_kind = "github-release"
+attestation = "none"
+checksum_asset = ""
+bins = ["ast-grep", "sg"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "app-aarch64-apple-darwin.zip"
+linux-x86_64 = "app-x86_64-unknown-linux-musl.zip"
+linux-arm64 = "app-aarch64-unknown-linux-musl.zip"
+windows-x86_64 = "app-x86_64-pc-windows-msvc.zip"
+
+[sha256]
+darwin-arm64 = "84f40ecf1732d4c3adf62a1a5e4b4d02f825f05cf82acdfcd71a85e7100fea2c"
+linux-x86_64 = "10a99323a6318be293dcbc3e4b796a51594153251e0731befe07d6242044b88a"
+linux-arm64 = "dd80e9d76ba86a3e4fe038eeaeec1d97392d29db158a69cd1dc2d5e0768d9c48"
+windows-x86_64 = "815abb95d923b4468dc5cae419b8e5af337de2622711cff51545539294114295"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --locked --git https://github.com/ast-grep/ast-grep --tag {tag} ast-grep"

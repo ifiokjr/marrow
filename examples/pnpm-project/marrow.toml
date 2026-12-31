@@ -1,0 +1,50 @@
+[project]
+name = "pnpm-project"
+description = "TypeScript monorepo managed with pnpm, Biome, and zero-prefix scripts"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+pnpm = "12.31.0"
+biome = "2.6.12"
+jq = "1.8.2"
+ripgrep = "16.0.0"
+fd = "10.5.2"
+ast-grep = "0.51.4"
+gitleaks = "8.30.1"
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+NODE_ENV = "development"
+PNPM_HOME = ".cache/pnpm"
+
+[scripts]
+dev = { cmd = "pnpm run dev", shell = "sh", description = "Start monorepo dev server" }
+build = { cmd = "pnpm -r build", shell = "sh", description = "Build all workspace packages" }
+test = { cmd = "pnpm -r test", shell = "sh", description = "Run all workspace test suites" }
+"lint:format" = { cmd = "biome check .", shell = "sh", description = "Run Biome formatter and linter" }
+"lint:secrets" = { cmd = "gitleaks detect --no-git", shell = "sh", description = "Scan working tree for secrets" }
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"

@@ -1,0 +1,30 @@
+[registry]
+name = "marrow-core"
+description = "Starter Marrow package catalog backed by verified upstream GitHub releases"
+schema_version = 1
+
+[packages]
+"ripgrep" = { version = "16.0.0", manifest = "ripgrep.toml" }
+"fd" = { version = "10.5.2", manifest = "fd.toml" }
+"bat" = { version = "0.27.0", manifest = "bat.toml" }
+"jq" = { version = "1.8.2", manifest = "jq.toml" }
+"ast-grep" = { version = "0.51.4", manifest = "ast-grep.toml" }
+"hyperfine" = { version = "2.0.0", manifest = "hyperfine.toml" }
+"dprint" = { version = "0.67.2", manifest = "dprint.toml" }
+"gitleaks" = { version = "8.30.1", manifest = "gitleaks.toml" }
+"shfmt" = { version = "3.15.0", manifest = "shfmt.toml" }
+"taplo" = { version = "0.10.0", manifest = "taplo.toml" }
+"actionlint" = { version = "1.7.12", manifest = "actionlint.toml" }
+"zizmor" = { version = "1.34.0", manifest = "zizmor.toml" }
+"gh" = { version = "2.108.0", manifest = "gh.toml" }
+"biome" = { version = "2.6.12", manifest = "biome.toml" }
+"deno" = { version = "2.9.10", manifest = "deno.toml" }
+"bun" = { version = "1.5.0", manifest = "bun.toml" }
+"pnpm" = { version = "12.31.0", manifest = "pnpm.toml" }
+"uv" = { version = "0.14.0", manifest = "uv.toml" }
+"starship" = { version = "1.28.1", manifest = "starship.toml" }
+"atuin" = { version = "18.30.1", manifest = "atuin.toml" }
+"cargo-nextest" = { version = "0.9.155", manifest = "cargo-nextest.toml" }
+"mdt" = { version = "0.9.11", manifest = "mdt.toml" }
+"monosecret" = { version = "0.5.5", manifest = "monosecret.toml" }
+"monostyle" = { version = "0.3.29", manifest = "monostyle.toml" }
