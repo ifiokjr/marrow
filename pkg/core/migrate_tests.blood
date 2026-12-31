@@ -327,3 +327,116 @@ test "migrate_ignores_scripts_inside_comments_and_strings_and_diagnoses_all_unsu
     assert m.find_script("fake3") is .None
     assert migrated.contains("[scripts]\n# Skipped unsupported Nix expression for scripts (myExternalScripts)")
 }
+
+test "migrate_handles_multibyte_utf8_in_scripts_and_truncated_diagnostics" {
+    let nix: str = r#"
+{ pkgs, ... }: {
+  scripts = {
+    "utf8:heredoc" = {
+      exec = ''
+        cat <<'EOF'
+        ✓ check step one
+        → run step two
+        é accented line
+        🚀 launch ready
+        EOF
+      '';
+      description = "Verify multibyte symbols → ok";
+    };
+
+    "utf8:lines" = {
+      exec = ''
+        ✓ check step one
+        → run step two
+        echo "done — ✓"
+      '';
+    };
+
+    "utf8:snippet" = mkSyntheticHelper "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa — ✓ → 🚀 overflow";
+  };
+}
+"#
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+
+    assert m.scripts.len() == 2u64
+
+    let .Some(s_hd) = m.find_script("utf8:heredoc") else { assert false; return }
+    assert s_hd.shell == "sh"
+    assert s_hd.description == "Verify multibyte symbols → ok"
+    assert s_hd.cmd.contains("✓ check step one")
+    assert s_hd.cmd.contains("→ run step two")
+    assert s_hd.cmd.contains("é accented line")
+    assert s_hd.cmd.contains("🚀 launch ready")
+
+    let .Some(s_utf8) = m.find_script("utf8:lines") else { assert false; return }
+    assert s_utf8.shell == "sh"
+    assert s_utf8.cmd == "✓ check step one && → run step two && echo \"done — ✓\""
+
+    assert m.find_script("utf8:snippet") is .None
+    assert migrated.contains("# Skipped script 'utf8:snippet': unsupported Nix expression (")
+    assert migrated.contains("...)")
+}
+
+test "migrate_selects_bash_for_default_process_substitution_and_preserves_explicit_shell" {
+    let nix: str = r#"
+{ pkgs, ... }: {
+  scripts = {
+    "proc:in" = {
+      exec = ''
+        while IFS= read -r item; do
+          echo "$item"
+        done < <(printf 'a\nb\n')
+      '';
+      description = "Default DevEnv script using input process substitution";
+    };
+
+    "proc:out" = {
+      exec = "printf 'ok\n' | tee >(cat >/dev/null)";
+    };
+
+    "explicit:sh" = {
+      binary = "sh";
+      exec = "diff <(echo a) <(echo b)";
+    };
+
+    "explicit:zsh" = {
+      binary = "zsh";
+      exec = "diff <(echo a) <(echo b)";
+    };
+
+    "plain:posix" = {
+      exec = "echo ok";
+    };
+  };
+
+  scripts."proc:dotted".exec = "diff <(echo a) <(echo b)";
+}
+"#
+    let migrated: str = migrate_devenv(nix)
+    let m: Manifest = parse_manifest(migrated)?
+
+    assert m.scripts.len() == 6u64
+
+    let .Some(s_in) = m.find_script("proc:in") else { assert false; return }
+    assert s_in.shell == "bash"
+    assert s_in.description == "Default DevEnv script using input process substitution"
+    assert s_in.cmd.contains("< <(printf 'a\\nb\\n')")
+
+    let .Some(s_out) = m.find_script("proc:out") else { assert false; return }
+    assert s_out.shell == "bash"
+    assert s_out.cmd.contains(">(cat >/dev/null)")
+
+    let .Some(s_dotted) = m.find_script("proc:dotted") else { assert false; return }
+    assert s_dotted.shell == "bash"
+    assert s_dotted.cmd == "diff <(echo a) <(echo b)"
+
+    let .Some(s_sh) = m.find_script("explicit:sh") else { assert false; return }
+    assert s_sh.shell == "sh"
+
+    let .Some(s_zsh) = m.find_script("explicit:zsh") else { assert false; return }
+    assert s_zsh.shell == "zsh"
+
+    let .Some(s_plain) = m.find_script("plain:posix") else { assert false; return }
+    assert s_plain.shell == "sh"
+}
