@@ -786,7 +786,7 @@ pub fn render_report_markdown(rep: ComparisonReport) -> str {
         out.push_str("  - base (${sc.base.count}): `[${format_samples_ms(sc.base.samples_us.view_of())}]`\n")
         out.push_str("  - head (${sc.head.count}): `[${format_samples_ms(sc.head.samples_us.view_of())}]`\n")
     }
-    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline fixture. Every warmup and measured invocation verifies exit code 0 and expected activation/output markers before recording elapsed monotonic time.\n")
+    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline warm/activation fixture and separate 8-tool cold-sync fixture (fresh empty store and controlled child-only PATH with fail-closed local fake curl per sample). Every warmup and measured invocation verifies exit code 0 and expected counts/output/materialized artifacts outside the timed window.\n")
     out.push_str("\n</details>\n")
 
     out.to_str() ?? ""
@@ -1054,6 +1054,28 @@ dev = "tool-05"
 }
 
 pub fn run_comparison(cfg: BenchConfig) -> ComparisonReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let self_bin: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail PerfError.Io { path: "self_path", detail: e.kind.message() },
+    }
+    run_comparison_with_fake_curl(cfg, self_bin, COLD_SYNC_DELAY_MS)?
+}
+
+pub struct ComparisonRuntime {
+    pub base_bin: str,
+    pub head_bin: str,
+    pub work_root: str,
+    pub fake_curl_bin: str,
+    pub cold_delay_ms: u64,
+    pub timeout_ns: u64,
+}
+
+pub fn run_comparison_with_fake_curl(
+    cfg: BenchConfig,
+    fake_curl_bin: str,
+    cold_delay_ms: u64,
+) -> ComparisonReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
     let base_bin: str = resolve_existing_path(cfg.base_bin)?
     let head_bin: str = resolve_existing_path(cfg.head_bin)?
     ensure_regular_file(base_bin)?
@@ -1069,8 +1091,16 @@ pub fn run_comparison(cfg: BenchConfig) -> ComparisonReport needs { std.sys.Fs, 
             e => fail PerfError.Io { path: "TMPDIR", detail: e.kind.message() },
         }
         let work_root: str = td.path()
+        let rt: ComparisonRuntime = ComparisonRuntime {
+            base_bin: move base_bin,
+            head_bin: move head_bin,
+            work_root,
+            fake_curl_bin: fake_curl_bin.clone(),
+            cold_delay_ms,
+            timeout_ns,
+        }
         let res: Result<ComparisonReport, PerfError> = try {
-            run_comparison_in_workdir(cfg, base_bin, head_bin, work_root, timeout_ns)?
+            run_comparison_in_workdir(cfg, rt)?
         }
         if cfg.keep_workdir {
             let _ = std.r#test.TempDir.keep(move td)
@@ -1084,17 +1114,26 @@ pub fn run_comparison(cfg: BenchConfig) -> ComparisonReport needs { std.sys.Fs, 
     } else {
         ensure_dir(cfg.workdir)?
         let work_root: str = resolve_existing_path(cfg.workdir)?
-        run_comparison_in_workdir(cfg, base_bin, head_bin, work_root, timeout_ns)?
+        let rt: ComparisonRuntime = ComparisonRuntime {
+            base_bin: move base_bin,
+            head_bin: move head_bin,
+            work_root,
+            fake_curl_bin: fake_curl_bin.clone(),
+            cold_delay_ms,
+            timeout_ns,
+        }
+        run_comparison_in_workdir(cfg, rt)?
     }
 }
 
 priv fn run_comparison_in_workdir(
     cfg: BenchConfig,
-    base_bin: str,
-    head_bin: str,
-    work_root: str,
-    timeout_ns: u64,
+    rt: ComparisonRuntime,
 ) -> ComparisonReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let base_bin: str = rt.base_bin.clone()
+    let head_bin: str = rt.head_bin.clone()
+    let work_root: str = rt.work_root.clone()
+    let timeout_ns: u64 = rt.timeout_ns
     let fixture: FixturePaths = create_fixture(std.path.join(work_root, "fixture"))?
 
     // 1. Lock once offline using base binary, then verify head binary can also lock cleanly
@@ -1143,7 +1182,7 @@ priv fn run_comparison_in_workdir(
     // 3. Measure binary footprint (raw + gzip-6) for both sides.
     let size_metrics: Vec<SizeMetricResult> = measure_binary_sizes(base_bin, head_bin, cfg.thresholds)?
 
-    // 4. Interleaved paired timing across all scenarios, verifying outputs on every iteration.
+    // 4. Interleaved paired timing across the 6 existing warm/activation scenarios, verifying outputs on every iteration.
     let specs: Vec<ScenarioSpec> = default_scenarios()
     let scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
     for i in 0u64..specs.len() {
@@ -1157,6 +1196,10 @@ priv fn run_comparison_in_workdir(
         )?
         scenarios.push(move sc)
     }
+
+    // 5. Seventh independent cold-sync comparison on its own exclusively owned 8-pinned-tools fixture.
+    let cold_sc: ScenarioResult = run_cold_sync_in_workdir(cfg, rt)?
+    scenarios.push(move cold_sc)
 
     let resolved_cfg: BenchConfig = cfg.clone()
     resolved_cfg.base_bin = base_bin.clone()

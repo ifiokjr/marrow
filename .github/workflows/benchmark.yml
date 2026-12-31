@@ -274,7 +274,9 @@ jobs:
             .schema_version == 1
             and .status == "ok"
             and .verification_ok == true
-            and .summary.scenario_count == 6
+            and .summary.scenario_count == 7
+            and (.scenarios | length) == 7
+            and ([.scenarios[].name] | index("cold_sync") != null)
             and .summary.size_metric_count == 2
             and .summary.total_regressions == 0
             and .summary.invalid_count == 0
