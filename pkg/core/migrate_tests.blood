@@ -2404,15 +2404,16 @@ in
     assert !bad_res.manifest.contains("PATH")
     assert !bad_res.manifest.contains("MARROW_PREV")
     assert !bad_res.manifest.contains("toString")
+    assert !bad_res.manifest.contains("GOOD_AFTER")
+    assert !bad_res.manifest.contains("after-ok")
     let bm: Manifest = parse_manifest(bad_res.manifest)?
     assert bm.packages.len() == 1u64 && bm.packages[0].name == "jq"
     assert bm.scripts.len() == 1u64 && bm.scripts[0].name == "after"
-    assert bm.env.len() == 5u64
+    assert bm.env.len() == 4u64
     assert bm.env[0].key == "GOOD_BEFORE"
     assert bm.env[1].key == "OK_IN_LINUX"
     assert bm.env[2].key == "PLAIN_BASE"
     assert bm.env[3].key == "PAREN_BASE"
-    assert bm.env[4].key == "GOOD_AFTER"
 
     // Inactive branch dynamic/interpolated entries emit static diagnostics without leaking or poisoning active keys
     let inactive_bad: str = r#"{ pkgs, lib, ... }: {
@@ -2434,15 +2435,178 @@ in
     assert ibm.env.len() == 1u64
     assert ibm.env[0].key == "SAFE_KEY" && ibm.env[0].value == "safe-darwin"
 
-    // Missing closing brace inside overlay emits env-binding without leaking
+    // Missing closing brace inside overlay emits env-binding, preserves base, and does NOT publish unclosed conditional entries
     let unclosed_ov: MigrationResult = migrate_devenv_with_pins_for_target(
-        "env = {\n  BASE = \"ok\";\n} // lib.optionalAttrs stdenv.isLinux {\n  UNCLOSED = \"u\";\n",
+        "env = {\n  BASE = \"ok\";\n} // lib.optionalAttrs stdenv.isLinux {\n  UNCLOSED = \"must-not-export\";\n",
         pins.view_of(),
         Target.LinuxX86_64,
     )
     assert unclosed_ov.unresolved.len() == 1u64
     assert unclosed_ov.unresolved[0].raw == "env-binding:3"
+    assert !unclosed_ov.manifest.contains("UNCLOSED")
+    assert !unclosed_ov.manifest.contains("must-not-export")
     let uom: Manifest = parse_manifest(unclosed_ov.manifest)?
-    assert uom.env.len() == 2u64
-    assert uom.env[0].key == "BASE" && uom.env[1].key == "UNCLOSED"
+    assert uom.env.len() == 1u64
+    assert uom.env[0].key == "BASE" && uom.env[0].value == "ok"
+
+    // Missing closing paren around conditional overlay must not publish conditional entries
+    let unclosed_paren: MigrationResult = migrate_devenv_with_pins_for_target(
+        "env = {\n  BASE = \"ok\";\n} // (lib.optionalAttrs stdenv.isLinux {\n  NO_PAREN = \"must-not-export\";\n};\nscripts.keep.exec = \"echo ok\";\n",
+        pins.view_of(),
+        Target.LinuxX86_64,
+    )
+    assert unclosed_paren.unresolved.len() == 1u64
+    assert unclosed_paren.unresolved[0].raw == "env-binding:3"
+    assert !unclosed_paren.manifest.contains("NO_PAREN")
+    assert !unclosed_paren.manifest.contains("must-not-export")
+    let upm: Manifest = parse_manifest(unclosed_paren.manifest)?
+    assert upm.env.len() == 1u64 && upm.env[0].key == "BASE"
+    assert upm.scripts.len() == 1u64 && upm.scripts[0].name == "keep"
+
+    // Trailing unsupported // { ... } override suppresses uncertain conditional values without leaking
+    let trail_override: MigrationResult = migrate_devenv_with_pins_for_target(
+        "env = lib.optionalAttrs stdenv.isLinux {\n  MODE = \"bad\";\n} // {\n  MODE = \"right\";\n};\npackages = with pkgs; [ jq ];\nscripts.keep.exec = \"echo ok\";\n",
+        pins.view_of(),
+        Target.LinuxX86_64,
+    )
+    assert trail_override.unresolved.len() == 1u64
+    assert trail_override.unresolved[0].raw == "env-trailing:3"
+    assert !trail_override.manifest.contains("MODE")
+    assert !trail_override.manifest.contains("bad")
+    assert !trail_override.manifest.contains("right")
+    let tom: Manifest = parse_manifest(trail_override.manifest)?
+    assert tom.env.is_empty()
+    assert tom.packages.len() == 1u64 && tom.packages[0].name == "jq"
+    assert tom.scripts.len() == 1u64 && tom.scripts[0].name == "keep"
+
+    // Inactive trailing unsupported // { ... } override also leaks nothing
+    let trail_inactive: MigrationResult = migrate_devenv_with_pins_for_target(
+        "env = lib.optionalAttrs stdenv.isLinux {\n  MODE = \"bad\";\n} // {\n  MODE = \"right\";\n};\n",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert trail_inactive.unresolved.len() == 1u64
+    assert trail_inactive.unresolved[0].raw == "env-trailing:3"
+    assert !trail_inactive.manifest.contains("MODE")
+    assert !trail_inactive.manifest.contains("bad")
+    assert !trail_inactive.manifest.contains("right")
+    let _ = parse_manifest(trail_inactive.manifest)?
+}
+
+test "migrate_env_target_host_platform_predicates_and_let_body" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    // hostPlatform.isDarwin / isLinux with base literals and dynamic sibling across OSes
+    let hp_nix: str = r#"{ pkgs, lib, ... }: {
+  env = {
+    BASE = "base-ok";
+  } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+    A = "a";
+    DYNAMIC = "${pkgs.example}";
+  };
+  env = lib.optionalAttrs stdenv.hostPlatform.isLinux {
+    LINUX_HP = "linux-hp-ok";
+  };
+  packages = with pkgs; [ jq ];
+  scripts.after.exec = "echo kept";
+}
+"#
+    let hp_darwin: MigrationResult = migrate_devenv_with_pins_for_target(hp_nix, pins.view_of(), Target.DarwinArm64)
+    assert hp_darwin.unresolved.len() == 1u64
+    assert hp_darwin.unresolved[0].raw == "env-interpolation:6"
+    assert !hp_darwin.unresolved[0].message().contains("example")
+    assert !hp_darwin.unresolved[0].message().contains("DYNAMIC")
+    assert !hp_darwin.manifest.contains("DYNAMIC")
+    assert !hp_darwin.manifest.contains("example")
+    assert !hp_darwin.manifest.contains("LINUX_HP")
+    assert !hp_darwin.manifest.contains("linux-hp-ok")
+    assert hp_darwin.manifest.contains("# - stdenv.isDarwin: included")
+    assert hp_darwin.manifest.contains("# - stdenv.isLinux: skipped")
+    let hdm: Manifest = parse_manifest(hp_darwin.manifest)?
+    assert hdm.env.len() == 2u64
+    assert hdm.env[0].key == "BASE" && hdm.env[0].value == "base-ok"
+    assert hdm.env[1].key == "A" && hdm.env[1].value == "a"
+    assert hdm.packages.len() == 1u64 && hdm.packages[0].name == "jq"
+    assert hdm.scripts.len() == 1u64 && hdm.scripts[0].name == "after"
+
+    let hp_linux: MigrationResult = migrate_devenv_with_pins_for_target(hp_nix, pins.view_of(), Target.LinuxX86_64)
+    assert hp_linux.unresolved.len() == 1u64
+    assert hp_linux.unresolved[0].raw == "env-interpolation:6"
+    assert !hp_linux.manifest.contains("DYNAMIC")
+    assert !hp_linux.manifest.contains("example")
+    assert !hp_linux.manifest.contains("A = \"a\"")
+    assert hp_linux.manifest.contains("# - stdenv.isDarwin: skipped")
+    assert hp_linux.manifest.contains("# - stdenv.isLinux: included")
+    let hlm: Manifest = parse_manifest(hp_linux.manifest)?
+    assert hlm.env.len() == 2u64
+    assert hlm.env[0].key == "BASE" && hlm.env[0].value == "base-ok"
+    assert hlm.env[1].key == "LINUX_HP" && hlm.env[1].value == "linux-hp-ok"
+    assert hlm.packages.len() == 1u64 && hlm.packages[0].name == "jq"
+    assert hlm.scripts.len() == 1u64 && hlm.scripts[0].name == "after"
+
+    // Windows skips both hostPlatform predicates
+    let hp_win: MigrationResult = migrate_devenv_with_pins_for_target(hp_nix, pins.view_of(), Target.WindowsX86_64)
+    assert hp_win.unresolved.len() == 1u64
+    assert hp_win.unresolved[0].raw == "env-interpolation:6"
+    assert !hp_win.manifest.contains("LINUX_HP")
+    assert !hp_win.manifest.contains("DYNAMIC")
+    let hwm: Manifest = parse_manifest(hp_win.manifest)?
+    assert hwm.env.len() == 1u64 && hwm.env[0].key == "BASE"
+
+    // Reject buildPlatform, targetPlatform, lookalikes, dynamic segments, and let ... in { ... } body
+    let reject_nix: str = r#"{ pkgs, lib, ... }: {
+  env = {
+    KEEP = "ok";
+  } // lib.optionalAttrs pkgs.stdenv.buildPlatform.isDarwin {
+    SECRET_BP = "bp-val";
+  };
+  env = lib.optionalAttrs stdenv.targetPlatform.isLinux {
+    SECRET_TP = "tp-val";
+  };
+  env = lib.optionalAttrs pkgs.stdenv.hostPlatform.isWindows {
+    SECRET_WIN = "win-val";
+  };
+  env = lib.optionalAttrs other.stdenv.hostPlatform.isDarwin {
+    SECRET_OTHER = "other-val";
+  };
+  env = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin.extra {
+    SECRET_EXTRA = "extra-val";
+  };
+  env = lib.optionalAttrs pkgs.stdenv.${dynPlat}.isDarwin {
+    SECRET_DYN = "dyn-val";
+  };
+  env = lib.optionalAttrs pkgs.stdenv.isLinux (let x = "secret-let"; in {
+    SECRET_LET = x;
+  });
+  packages = with pkgs; [ jq ];
+  scripts.done.exec = "echo done";
+}
+"#
+    let rr: MigrationResult = migrate_devenv_with_pins_for_target(reject_nix, pins.view_of(), Target.LinuxX86_64)
+    let expected: [str; 7] = [
+        "env-binding:4",
+        "env-binding:7",
+        "env-binding:10",
+        "env-binding:13",
+        "env-binding:16",
+        "env-binding:19",
+        "env-binding:22",
+    ]
+    assert rr.unresolved.len() == 7u64
+    for i in 0u64..7u64 {
+        assert rr.unresolved[i].kind == UnresolvedKind.UnsupportedBinding
+        assert rr.unresolved[i].raw == expected[i]
+        assert !rr.unresolved[i].message().contains("secret")
+        assert !rr.unresolved[i].message().contains("SECRET")
+    }
+    assert !rr.manifest.contains("SECRET_")
+    assert !rr.manifest.contains("secret-let")
+    assert !rr.manifest.contains("buildPlatform")
+    assert !rr.manifest.contains("targetPlatform")
+    assert !rr.manifest.contains("dynPlat")
+    let rm: Manifest = parse_manifest(rr.manifest)?
+    assert rm.env.len() == 1u64 && rm.env[0].key == "KEEP" && rm.env[0].value == "ok"
+    assert rm.packages.len() == 1u64 && rm.packages[0].name == "jq"
+    assert rm.scripts.len() == 1u64 && rm.scripts[0].name == "done"
 }
