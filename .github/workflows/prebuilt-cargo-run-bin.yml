@@ -10,6 +10,9 @@ permissions: {}
 
 env:
   CRATE_VERSION: "1.7.5"
+  NOTICES_FILE: THIRD-PARTY-NOTICES.txt
+  LINUX_NOTICES_SHA256: ec644e02dffea20803f80a3b295ad313cf8251000ba641b6d1d3031c4bb2fba6
+  DARWIN_NOTICES_SHA256: c33246b441f1a04d84a922f8e51a217b854f321f9e754130802d23524d3bb526
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -62,6 +65,7 @@ jobs:
               echo "- Source SHA-256: \`${crate_sha:-not-run}\` (pin: \`${CRATE_SHA256}\`)"
               echo "- Cargo.lock SHA-256: \`${lock_sha:-not-run}\` (pin: \`${CARGO_LOCK_SHA256}\`)"
               echo "- License: \`${LICENSE_FILE}\` SHA-256 \`${license_sha:-not-run}\`"
+              echo "- Registry notices: \`${NOTICES_FILE}\` SHA-256 \`${notices_sha:-not-run}\`"
               echo "- Rust: \`${RUST_TOOLCHAIN}\` (\`${rustc_ver:-not-run}\`, \`${cargo_ver:-not-run}\`, host \`${rust_host:-not-run}\`)"
               echo "- Binary SHA-256: \`${bin_sha:-not-run}\` (\`${file_out:-not-run}\`)"
               echo "- Archive: \`${archive_name:-not-built}\` SHA-256 \`${archive_sha:-not-run}\`"
@@ -74,8 +78,12 @@ jobs:
           trap finish EXIT
 
           case "${TARGET}" in
-            linux-x86_64) expected_os="Linux" expected_s="Linux" expected_m="x86_64" expected_host="x86_64-unknown-linux-gnu" ;;
-            darwin-arm64) expected_os="macOS" expected_s="Darwin" expected_m="arm64" expected_host="aarch64-apple-darwin" ;;
+            linux-x86_64)
+              expected_os="Linux" expected_s="Linux" expected_m="x86_64" expected_host="x86_64-unknown-linux-gnu"
+              rust_target=x86_64-unknown-linux-musl expected_notices="${LINUX_NOTICES_SHA256}" ;;
+            darwin-arm64)
+              expected_os="macOS" expected_s="Darwin" expected_m="arm64" expected_host="aarch64-apple-darwin"
+              rust_target="${expected_host}" expected_notices="${DARWIN_NOTICES_SHA256}" ;;
             *) echo "::error::Unsupported target: ${TARGET}"; exit 1 ;;
           esac
           [[ "${RUNNER_OS}" == "${expected_os}" && "${uname_s}" == "${expected_s}" && "${uname_m}" == "${expected_m}" ]] || {
@@ -108,44 +116,93 @@ jobs:
 
           if [[ "${TARGET}" == linux-x86_64 ]]; then
             # Keep the GNU host toolchain, but avoid a runtime dependency on the runner's glibc.
-            rust_target=x86_64-unknown-linux-musl
             rustup target add --toolchain "${RUST_TOOLCHAIN}" "${rust_target}"
-            (cd "${src}" && cargo fetch --locked && cargo build --frozen --release --target "${rust_target}" --bin "${BIN_NAME}")
+          fi
+          (cd "${src}" && cargo fetch --locked)
+
+          # Use the binary's normal dependency graph, not every package in Cargo.lock.
+          stage="${workdir}/stage" out="${workdir}/out" extract="${workdir}/extract" corrupt="${workdir}/corrupt"
+          (
+            export LC_ALL=C
+            cd "${src}"
+            cargo tree --frozen --target "${rust_target}" --edges normal --prefix none --format '{p}' |
+              awk -v root="${CRATE_NAME}" -v version="v${CRATE_VERSION}" '
+                NR == 1 { if ($1 != root || $2 != version) exit 1; next }
+                $1 !~ /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/ || $2 !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { exit 1 }
+                NF != 2 && !(NF == 3 && ($3 == "(proc-macro)" || $3 == "(*)")) { exit 1 }
+                { print $1 "-" substr($2, 2) }
+                END { if (NR < 2) exit 1 }
+              ' | sort -u > "${workdir}/deps" || { echo "::error::Invalid Cargo dependency tree" >&2; exit 1; }
+
+            # This locked fetch populates exactly one registry in the private Cargo home.
+            shopt -s nullglob dotglob
+            registries=("${CARGO_HOME}"/registry/src/*)
+            [[ ${#registries[@]} -eq 1 && -d "${registries[0]}" && ! -L "${registries[0]}" ]] || {
+              echo "::error::Expected one registry source directory" >&2; exit 1; }
+            cd "${registries[0]}"
+            while IFS= read -r dep; do
+              [[ -d "${dep}" && ! -L "${dep}" ]] || { echo "::error::Invalid source for ${dep}" >&2; exit 1; }
+              files=("${dep}"/{LICENSE,COPYRIGHT,COPYING,NOTICE,UNLICENSE}*)
+              [[ ${#files[@]} -gt 0 ]] || { echo "::error::Missing notices for ${dep}" >&2; exit 1; }
+              for path in "${files[@]}"; do
+                [[ "${path##*/}" =~ ^[a-zA-Z0-9._-]+$ &&
+                   "$(find "${path}" -maxdepth 0 -type f -links 1 -size +0c)" == "${path}" ]] || {
+                  echo "::error::Invalid notice for ${dep}" >&2; exit 1; }
+                printf '%s\n' "${path}"
+              done
+            done < "${workdir}/deps" > "${workdir}/notice-paths"
+            sort "${workdir}/notice-paths" | while IFS= read -r path; do
+              printf '=== %s ===\n' "${path}"
+              cat "${path}"
+              printf '\n'
+            done
+          ) > "${stage}/${NOTICES_FILE}"
+          notices_sha="$(shasum -a 256 "${stage}/${NOTICES_FILE}" | awk '{print $1}')"
+          [[ "${notices_sha}" == "${expected_notices}" ]] || { echo "::error::Registry notices mismatch: ${notices_sha}"; exit 1; }
+
+          if [[ "${TARGET}" == linux-x86_64 ]]; then
+            (cd "${src}" && cargo build --frozen --release --target "${rust_target}" --bin "${BIN_NAME}")
             bin="${src}/target/${rust_target}/release/${BIN_NAME}"
           else
-            (cd "${src}" && cargo fetch --locked && cargo build --frozen --release --bin "${BIN_NAME}")
+            (cd "${src}" && cargo build --frozen --release --bin "${BIN_NAME}")
             bin="${src}/target/release/${BIN_NAME}"
           fi
           [[ -f "${bin}" && ! -L "${bin}" && -x "${bin}" ]] || { echo "::error::Missing executable ${BIN_NAME}"; exit 1; }
           bin_sha="$(shasum -a 256 "${bin}" | awk '{print $1}')"
 
-          stage="${workdir}/stage" out="${workdir}/out" extract="${workdir}/extract" corrupt="${workdir}/corrupt"
           cp "${src}/${LICENSE_FILE}" "${stage}/${LICENSE_FILE}"
           cp "${bin}" "${stage}/${BIN_NAME}"
-          chmod 0644 "${stage}/${LICENSE_FILE}"; chmod 0755 "${stage}/${BIN_NAME}"
-          TZ=UTC touch -t 197001010000.00 "${stage}/${LICENSE_FILE}" "${stage}/${BIN_NAME}"
+          members=("${LICENSE_FILE}" "${NOTICES_FILE}" "${BIN_NAME}")
+          (
+            cd "${stage}"
+            chmod 0644 "${LICENSE_FILE}" "${NOTICES_FILE}"
+            chmod 0755 "${BIN_NAME}"
+            TZ=UTC touch -t 197001010000.00 "${members[@]}"
+          )
 
           archive_name="${CRATE_NAME}-${CRATE_VERSION}-${TARGET}.tar.gz"
           checksum_name="${archive_name}.sha256"
           archive="${out}/${archive_name}"
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            LC_ALL=C TZ=UTC tar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+            LC_ALL=C TZ=UTC tar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${members[@]}" | gzip -n > "${archive}"
           elif command -v gtar >/dev/null 2>&1; then
-            LC_ALL=C TZ=UTC gtar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+            LC_ALL=C TZ=UTC gtar --format=ustar --sort=name --mtime='@0' --owner=:0 --group=:0 --numeric-owner -C "${stage}" -cf - "${members[@]}" | gzip -n > "${archive}"
           else
-            LC_ALL=C TZ=UTC COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs --no-acls --no-fflags --no-mac-metadata --uid=0 --gid=0 --uname='' --gname='' --numeric-owner -C "${stage}" -cf - "${LICENSE_FILE}" "${BIN_NAME}" | gzip -n > "${archive}"
+            LC_ALL=C TZ=UTC COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs --no-acls --no-fflags --no-mac-metadata --uid=0 --gid=0 --uname='' --gname='' --numeric-owner -C "${stage}" -cf - "${members[@]}" | gzip -n > "${archive}"
           fi
 
           archive_sha="$(shasum -a 256 "${archive}" | awk '{print $1}')"
           printf '%s  %s\n' "${archive_sha}" "${archive_name}" > "${out}/${checksum_name}"
           (cd "${out}" && shasum -a 256 -c "${checksum_name}")
-          [[ "$(tar -tzf "${archive}" | tr '\n' ' ' | sed 's/ $//')" == "${LICENSE_FILE} ${BIN_NAME}" ]] || { echo "::error::Unexpected archive entries"; exit 1; }
+          [[ "$(tar -tzf "${archive}" | tr '\n' ' ' | sed 's/ $//')" == "${members[*]}" ]] || { echo "::error::Unexpected archive entries"; exit 1; }
           TZ=UTC tar -tvzf "${archive}"
 
           tar -xzf "${archive}" -C "${extract}"
-          [[ "$(find "${extract}" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" == "${LICENSE_FILE} ${BIN_NAME}" ]] || {
+          [[ "$(find "${extract}" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" == "${members[*]}" ]] || {
             echo "::error::Unexpected extracted entries"; exit 1; }
           cmp -s "${src}/${LICENSE_FILE}" "${extract}/${LICENSE_FILE}"
+          [[ "$(shasum -a 256 "${extract}/${NOTICES_FILE}" | awk '{print $1}')" == "${expected_notices}" ]] || {
+            echo "::error::Extracted notices hash mismatch"; exit 1; }
           [[ "$(shasum -a 256 "${extract}/${BIN_NAME}" | awk '{print $1}')" == "${bin_sha}" ]] || { echo "::error::Extracted binary hash mismatch"; exit 1; }
           file_out="$(file "${extract}/${BIN_NAME}")"
           case "${TARGET}" in
@@ -229,8 +286,14 @@ jobs:
               done
               # Compare the entire sidecar without following paths supplied by it.
               sha256sum "${archive}" | cmp - "${archive}.sha256"
-              tar -tzf "${archive}" | cmp - <(printf 'LICENSE\ncargo-bin\n')
-              tar -tvzf "${archive}" | awk '{print $1}' | cmp - <(printf '%s\n' -rw-r--r-- -rwxr-xr-x)
+              tar -tzf "${archive}" | cmp - <(printf '%s\n' LICENSE "${NOTICES_FILE}" cargo-bin)
+              tar -tvzf "${archive}" | awk '{print $1}' | cmp - <(printf '%s\n' -rw-r--r-- -rw-r--r-- -rwxr-xr-x)
+              case "${target}" in
+                linux-x86_64) expected_notices="${LINUX_NOTICES_SHA256}" ;;
+                darwin-arm64) expected_notices="${DARWIN_NOTICES_SHA256}" ;;
+              esac
+              notices_sha="$(tar -xOzf "${archive}" "${NOTICES_FILE}" | sha256sum | awk '{print $1}')"
+              [[ "${notices_sha}" == "${expected_notices}" ]] || { echo "::error::Archived notices hash mismatch"; exit 1; }
 
               # Inspect only as data. readelf needs a seekable file.
               bin="$(mktemp)"
