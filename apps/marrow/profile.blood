@@ -1,0 +1,471 @@
+namespace marrow
+
+pub struct ProfileManifest {
+    pub name: str,
+    pub shell: str,
+    pub registries: marrow.core.RegistriesConfig,
+    pub packages: Vec<marrow.core.PackageSpec>,
+}
+
+pub struct ProfilePlan {
+    pub output: str,
+    pub cached_count: u64,
+    pub download_count: u64,
+}
+
+const PROFILE_USAGE: str = "usage: marrow profile plan [path] [--target <triple>]"
+
+pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    if args.len == 0u64 {
+        write_stderr(PROFILE_USAGE)
+        return 2u8
+    }
+    let sub: str = args[0]
+    if sub == "-h" || sub == "--help" {
+        write_stdout(join_strs([PROFILE_USAGE, "\n"]))
+        return 0u8
+    }
+    if sub != "plan" {
+        return fail_profile(join_strs(["unknown `profile` subcommand '", sub.clone(), "' (supported: plan)"]), 2u8)
+    }
+
+    let explicit_path: Option<str> = .None
+    let target_override: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--target" {
+            if i + 1u64 >= args.len {
+                return fail_profile("--target requires a value", 2u8)
+            }
+            target_override = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--target=") {
+            target_override = .Some(a[9..a.len()].clone())
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            write_stdout(join_strs([PROFILE_USAGE, "\n"]))
+            return 0u8
+        } else if a.starts_with("-") {
+            return fail_profile(join_strs(["unexpected flag '", a.clone(), "' for `marrow profile plan`"]), 2u8)
+        } else if explicit_path.is_none() {
+            explicit_path = .Some(a.clone())
+            i += 1u64
+        } else {
+            return fail_profile(join_strs(["unexpected extra argument '", a.clone(), "' for `marrow profile plan`"]), 2u8)
+        }
+    }
+
+    let target: marrow.core.Target = match resolve_target_arg(target_override) {
+        .Ok(t) => t,
+        .Err(msg) => return fail_profile(msg, 2u8),
+    }
+
+    let profile_path: str = match resolve_profile_path(explicit_path) {
+        .Ok(p) => p,
+        .Err(msg) => return fail_profile(msg, 1u8),
+    }
+
+    let plan: ProfilePlan = match build_profile_plan(profile_path, target) {
+        .Ok(p) => p,
+        .Err(msg) => return fail_profile(msg, 1u8),
+    }
+
+    write_stdout(plan.output)
+    0u8
+}
+
+priv fn fail_profile(msg: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    write_stderr(join_strs(["error: ", msg.clone()]))
+    code
+}
+
+pub fn resolve_profile_path(explicit: Option<str>) -> Result<str, str> needs { std.sys.Env } {
+    if explicit is .Some(p) {
+        if p.trim().is_empty() {
+            return .Err("profile path must not be empty")
+        }
+        return .Ok(p.clone())
+    }
+    let raw: str = ""
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let t: str = xdg.trim()
+        if !t.is_empty() {
+            raw = std.path.join(t, "marrow/marrow.profile.toml")
+        }
+    }
+    if raw.is_empty() {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let t: str = home.trim()
+            if !t.is_empty() {
+                raw = std.path.join(t, ".config/marrow/marrow.profile.toml")
+            }
+        }
+    }
+    if raw.is_empty() {
+        return .Err("could not resolve default profile path: set XDG_CONFIG_HOME or HOME, or pass an explicit path")
+    }
+    .Ok(std.path.normalize(raw))
+}
+
+pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
+    let doc: marrow.core.TomlDoc = try {
+        marrow.core.parse_toml(text)?
+    } catch {
+        e => return .Err(e.message()),
+    }
+
+    if !doc.root.is_empty() {
+        return .Err(join_strs(["unsupported root key '", doc.root[0].key.clone(), "' in marrow.profile.toml"]))
+    }
+
+    let name: str = ""
+    let shell: str = ""
+    let reg_default: str = "packages"
+    let reg_mirrors: Vec<str> = Vec.new<str>()
+    let packages: Vec<marrow.core.PackageSpec> = Vec.new<marrow.core.PackageSpec>()
+
+    for i in 0u64..doc.sections.len() {
+        let sname: str = doc.sections[i].name
+        let entries: [marrow.core.TomlEntry] = doc.sections[i].entries.view_of()
+        let err: Option<str> = if sname == "profile" {
+            parse_profile_section(entries, mut name, mut shell)
+        } else if sname == "registries" {
+            parse_registries_section(entries, mut reg_default, mut reg_mirrors)
+        } else if sname == "packages" {
+            parse_packages_section(entries, mut packages)
+        } else {
+            let suffix: str = if sname == "env" || sname.starts_with("env.") {
+                "]' in marrow.profile.toml: [env] is not supported yet"
+            } else if sname == "files" || sname.starts_with("files.") {
+                "]' in marrow.profile.toml: [files] is not supported yet"
+            } else if sname == "shell" || sname.starts_with("shell.") {
+                "]' in marrow.profile.toml: [shell.init] is not supported yet"
+            } else {
+                "]' in marrow.profile.toml"
+            }
+            .Some(join_strs(["unsupported section '[", sname.clone(), suffix]))
+        }
+        if err is .Some(msg) {
+            return .Err(msg)
+        }
+    }
+
+    sort_packages(mut packages)
+
+    .Ok(ProfileManifest {
+        name,
+        shell,
+        registries: marrow.core.RegistriesConfig { default: reg_default, mirrors: move reg_mirrors },
+        packages: move packages,
+    })
+}
+
+priv fn parse_profile_section(
+    entries: [marrow.core.TomlEntry],
+    mut name: str,
+    mut shell: str,
+) -> Option<str> {
+    for j in 0u64..entries.len {
+        let k: str = entries[j].key
+        if k == "name" {
+            match entries[j].value {
+                .Str(v) => {
+                    let t: str = v.trim()
+                    if t.is_empty() {
+                        return .Some("[profile].name must not be empty")
+                    }
+                    name = t
+                },
+                _ => return .Some("[profile].name must be a string"),
+            }
+        } else if k == "shell" {
+            match entries[j].value {
+                .Str(v) => {
+                    let t: str = v.trim()
+                    if !is_ascii_ident(t, false, false, false) {
+                        return .Some(join_strs(["invalid [profile].shell '", t, "'"]))
+                    }
+                    shell = t
+                },
+                _ => return .Some("[profile].shell must be a string"),
+            }
+        } else {
+            return .Some(join_strs(["unsupported key '", k.clone(), "' in [profile]"]))
+        }
+    }
+    .None
+}
+
+priv fn parse_registries_section(
+    entries: [marrow.core.TomlEntry],
+    mut reg_default: str,
+    mut reg_mirrors: Vec<str>,
+) -> Option<str> {
+    for j in 0u64..entries.len {
+        let k: str = entries[j].key
+        if k == "default" {
+            match entries[j].value {
+                .Str(v) => {
+                    let t: str = v.trim()
+                    if t.is_empty() {
+                        return .Some("[registries].default must not be empty")
+                    }
+                    reg_default = t
+                },
+                _ => return .Some("[registries].default must be a string"),
+            }
+        } else if k == "mirrors" {
+            match entries[j].value {
+                .Array(items) => {
+                    let parsed: Vec<str> = Vec.new<str>()
+                    for m in 0u64..items.len() {
+                        match items[m] {
+                            .Str(mv) => {
+                                let mt: str = mv.trim()
+                                if mt.is_empty() {
+                                    return .Some("[registries].mirrors entries must not be empty")
+                                }
+                                parsed.push(mt)
+                            },
+                            _ => return .Some("[registries].mirrors must contain only strings"),
+                        }
+                    }
+                    reg_mirrors = move parsed
+                },
+                _ => return .Some("[registries].mirrors must be an array of strings"),
+            }
+        } else {
+            return .Some(join_strs(["unsupported key '", k.clone(), "' in [registries]"]))
+        }
+    }
+    .None
+}
+
+priv fn parse_packages_section(
+    entries: [marrow.core.TomlEntry],
+    mut packages: Vec<marrow.core.PackageSpec>,
+) -> Option<str> {
+    for j in 0u64..entries.len {
+        let pkg_name: str = entries[j].key
+        if pkg_name.is_empty() || pkg_name.byte(0u64) == '.' || !is_ascii_ident(pkg_name, true, true, false) {
+            return .Some(join_strs(["invalid package name '", pkg_name.clone(), "' in [packages]"]))
+        }
+        match entries[j].value {
+            .Str(ver) => {
+                let vt: str = ver.trim()
+                if is_floating_version(vt) || !is_ascii_ident(vt, true, true, true) {
+                    return .Some(join_strs(["invalid pin '", ver.clone(), "' for package '", pkg_name.clone(), "' (expected exact version string)"]))
+                }
+                packages.push(marrow.core.PackageSpec { name: pkg_name.clone(), version: vt, from_source: false })
+            },
+            _ => return .Some(join_strs(["invalid pin for package '", pkg_name.clone(), "' (expected exact version string)"])),
+        }
+    }
+    .None
+}
+
+pub fn build_profile_plan(
+    profile_path: str,
+    target: marrow.core.Target,
+) -> Result<ProfilePlan, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
+    let text: str = try {
+        std.sys.Fs.read_text(profile_path)?
+    } catch {
+        std.sys.IoError { path, kind } => return .Err(join_strs(["could not read profile '", path, "': ", kind.message()])),
+        std.Malformed { at } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_strs(mut b, ["profile '", profile_path.clone(), "' is not valid UTF-8 at byte "])
+            b.push_u64(at)
+            return .Err(b.to_str() ?? "invalid UTF-8 in profile")
+        },
+    }
+
+    let profile: ProfileManifest = match parse_profile(text) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(msg),
+    }
+
+    let manifest_dir: str = manifest_parent_dir(profile_path)
+    let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
+        manifest_dir,
+        profile.registries.default,
+        marrow.store.CommandRunner.self_path(),
+    )
+    let store_root: str = marrow.store.resolve_store_root()
+    let store_pkgs_dir: str = marrow.store.store_packages_dir(store_root)
+    let target_str: str = target.as_str()
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cached_count: u64 = 0u64
+    let download_count: u64 = 0u64
+
+    for i in 0u64..profile.packages.len() {
+        let is_cached: bool = match plan_single_package(
+            reg_dirs.view_of(),
+            profile.registries.mirrors.view_of(),
+            store_root,
+            store_pkgs_dir,
+            target,
+            target_str,
+            profile.packages[i],
+            mut body,
+        ) {
+            .Ok(c) => c,
+            .Err(msg) => return .Err(msg),
+        }
+        if is_cached {
+            cached_count += 1u64
+        } else {
+            download_count += 1u64
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if profile.name.is_empty() {
+        push_strs(mut out, ["profile:    ", profile_path.clone(), "\n"])
+    } else {
+        push_strs(mut out, ["profile:    ", profile.name, " (", profile_path.clone(), ")\n"])
+    }
+    if !profile.shell.is_empty() {
+        push_strs(mut out, ["shell:      ", profile.shell, "\n"])
+    }
+    push_strs(mut out, ["target:     ", target_str, "\nstore:      ", store_root, "\npackages:   "])
+    out.push_u64(profile.packages.len())
+    push_strs(mut out, [" (cached: "])
+    out.push_u64(cached_count)
+    push_strs(mut out, [", download: "])
+    out.push_u64(download_count)
+    push_strs(mut out, [")\n", body.to_str() ?? ""])
+
+    .Ok(ProfilePlan {
+        output: out.to_str() ?? "",
+        cached_count,
+        download_count,
+    })
+}
+
+priv fn plan_single_package(
+    reg_dirs: [str],
+    mirrors: [str],
+    store_root: str,
+    store_pkgs_dir: str,
+    target: marrow.core.Target,
+    target_str: str,
+    pin: marrow.core.PackageSpec,
+    mut body: std.bytes.Bytes,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let recipe: marrow.registry.Recipe = try {
+        marrow.registry.load_recipe(reg_dirs, pin.name)?
+    } catch {
+        e => return .Err(e.message()),
+    }
+
+    if recipe.name != pin.name {
+        return .Err(join_strs(["recipe name mismatch for pin '", pin.name.clone(), "': recipe declares '", recipe.name.clone(), "'"]))
+    }
+    if recipe.version != pin.version {
+        return .Err(join_strs(["package '", pin.name.clone(), "' pinned to '", pin.version.clone(), "', but registry recipe provides '", recipe.version.clone(), "'"]))
+    }
+
+    let resolved: marrow.registry.ResolvedArtifact = try {
+        marrow.registry.resolve_artifact(recipe, target, pin.version, mirrors, false)?
+    } catch {
+        e => return .Err(e.message()),
+    }
+
+    let raw_sha: str = match resolved.pinned_sha256 {
+        .Some(s) => s,
+        .None => "",
+    }
+    let pkg_err: str = if raw_sha.is_empty() {
+        " has no pinned SHA-256 for target '"
+    } else if !marrow.core.is_valid_sha256_hex(raw_sha) {
+        " has invalid SHA-256 metadata for target '"
+    } else if resolved.urls.is_empty() {
+        " has no download URL for target '"
+    } else {
+        ""
+    }
+    if !pkg_err.is_empty() {
+        return .Err(join_strs(["package '", pin.name.clone(), "' ", pin.version.clone(), pkg_err, target_str.clone(), "'"]))
+    }
+
+    let sha: str = std.text.ascii_lower_str(raw_sha)
+    let skey: str = marrow.core.store_key(recipe.name, pin.version, target_str, sha)
+    let pdir: str = std.path.join(store_pkgs_dir, join_strs([recipe.name.clone(), "-", pin.version.clone(), "-", target_str.clone(), "-", skey]))
+    let bpath: str = marrow.store.blob_path(store_root, sha)
+
+    let state: str = "download"
+    let is_cached: bool = false
+    if path_exists(pdir) {
+        state = "cached (store)"
+        is_cached = true
+    } else if path_exists(bpath) {
+        state = "cached (blob)"
+        is_cached = true
+    }
+
+    push_strs(mut body, ["  ", recipe.name.clone(), "  ", pin.version.clone(), "  ", state, "  sha256:", sha, "\n"])
+    .Ok(is_cached)
+}
+
+priv fn sort_packages(mut packages: Vec<marrow.core.PackageSpec>) {
+    let i: u64 = 1u64
+    while i < packages.len() {
+        let j: u64 = i
+        while j > 0u64 && std.text.cmp(packages[j - 1u64].name, packages[j].name) == Ordering.Greater {
+            packages.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn manifest_parent_dir(profile_path: str) -> str {
+    let p: str = try {
+        std.path.parent(profile_path)?
+    } catch {
+        NotFound => ".",
+    }
+    if p.is_empty() { "." } else { p }
+}
+
+priv fn is_ascii_ident(s: str, allow_upper: bool, allow_dot: bool, allow_plus: bool) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+            || (allow_upper && c >= 'A' && c <= 'Z')
+            || (allow_dot && c == '.')
+            || (allow_plus && c == '+')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_floating_version(ver: str) -> bool {
+    std.text.eq_ignore_ascii_case(ver, "latest")
+        || std.text.eq_ignore_ascii_case(ver, "any")
+        || std.text.eq_ignore_ascii_case(ver, "head")
+        || std.text.eq_ignore_ascii_case(ver, "main")
+}
+
+priv fn push_strs(mut b: std.bytes.Bytes, parts: [str]) {
+    for i in 0u64..parts.len {
+        b.push_str(parts[i])
+    }
+}
+
+priv fn join_strs(parts: [str]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_strs(mut b, parts)
+    b.to_str() ?? ""
+}
