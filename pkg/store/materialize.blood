@@ -27,15 +27,59 @@ pub fn detect_archive_kind(filename: str) -> ArchiveKind {
     }
 }
 
-pub fn url_basename(url: str) -> str {
-    let trimmed: str = url.clone()
-    let q_pos: Option<u64> = try {
-        .Some(trimmed.find("?")?)
-    } catch {
-        NotFound => .None,
+priv fn starts_with_ascii_case(s: str, prefix: str) -> bool {
+    let plen: u64 = prefix.len()
+    if s.len() < plen {
+        return false
     }
-    if q_pos is .Some(q) {
-        trimmed = trimmed[0..q].clone()
+    for i in 0u64..plen {
+        let a: u8 = s.byte(i)
+        let b: u8 = prefix.byte(i)
+        let la: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_https_url(s: str) -> bool {
+    starts_with_ascii_case(s, "https://")
+}
+
+priv fn is_http_url(s: str) -> bool {
+    starts_with_ascii_case(s, "http://")
+}
+
+pub fn url_basename(url: str) -> str {
+    let end: u64 = for i in 0u64..url.len() {
+        let ch: u8 = url.byte(i)
+        if ch == '?' || ch == '#' {
+            break i
+        }
+    } else {
+        url.len()
+    }
+    let trimmed: str = url[0..end].clone()
+    let scheme_end: u64 = if is_https_url(trimmed) {
+        8u64
+    } else if is_http_url(trimmed) {
+        7u64
+    } else {
+        0u64
+    }
+    if scheme_end > 0u64 {
+        let has_path: bool = for i in scheme_end..trimmed.len() {
+            if trimmed.byte(i) == '/' {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_path {
+            return ""
+        }
     }
     let slash: Option<u64> = try {
         .Some(std.text.rfind(trimmed, "/")?)
@@ -44,7 +88,8 @@ pub fn url_basename(url: str) -> str {
     }
     match slash {
         .Some(idx) if idx + 1u64 < trimmed.len() => trimmed[(idx + 1u64)..trimmed.len()].clone(),
-        _ => trimmed.clone(),
+        .Some(_) => "",
+        .None => trimmed,
     }
 }
 
