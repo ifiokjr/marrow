@@ -1,0 +1,226 @@
+namespace marrow
+
+@derive(Copy, Eq, Show)
+pub enum DepsManager {
+    Npm,
+    Pnpm,
+    Deno,
+}
+
+pub fn DepsManager.as_str(m: DepsManager) -> str {
+    match m {
+        .Npm => "npm",
+        .Pnpm => "pnpm",
+        .Deno => "deno",
+    }
+}
+
+pub fn DepsManager.parse(raw: str) -> Option<DepsManager> {
+    match raw {
+        "npm" => .Some(.Npm),
+        "pnpm" => .Some(.Pnpm),
+        "deno" => .Some(.Deno),
+        _ => .None,
+    }
+}
+
+pub fn DepsManager.lockfiles(m: DepsManager) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match m {
+        .Npm => {
+            out.push("package-lock.json")
+            out.push("npm-shrinkwrap.json")
+        },
+        .Pnpm => {
+            out.push("pnpm-lock.yaml")
+        },
+        .Deno => {
+            out.push("deno.lock")
+        },
+    }
+    out
+}
+
+pub fn DepsManager.install_args(m: DepsManager) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match m {
+        .Npm => {
+            out.push("ci")
+            out.push("--ignore-scripts")
+            out.push("--no-audit")
+            out.push("--no-fund")
+        },
+        .Pnpm => {
+            out.push("install")
+            out.push("--frozen-lockfile")
+            out.push("--ignore-scripts")
+        },
+        .Deno => {
+            out.push("install")
+            out.push("--frozen")
+        },
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct DepsPlan {
+    pub manager: DepsManager,
+    pub project_root: str,
+    pub env_key: str,
+    pub env_bin_dir: str,
+    pub manager_path: str,
+    pub lockfile_path: str,
+    pub args: Vec<str>,
+}
+
+pub fn enabled_deps_managers(manifest: marrow.core.Manifest) -> Vec<DepsManager> {
+    let out: Vec<DepsManager> = Vec.new<DepsManager>()
+    let candidates: [DepsManager; 3] = [.Npm, .Pnpm, .Deno]
+    for i in 0u64..3u64 {
+        let m: DepsManager = candidates[i]
+        if manifest.ecosystem(m.as_str()) is .Some(eco) {
+            if eco.enabled {
+                out.push(m)
+            }
+        }
+    }
+    out
+}
+
+pub fn select_deps_manager(manifest: marrow.core.Manifest, explicit: Option<DepsManager>) -> Result<DepsManager, str> {
+    let enabled: Vec<DepsManager> = enabled_deps_managers(manifest)
+    match explicit {
+        .Some(choice) => {
+            for i in 0u64..enabled.len() {
+                if enabled[i] == choice {
+                    return .Ok(choice)
+                }
+            }
+            let name: str = choice.as_str()
+            .Err("ecosystem '$name' is not enabled in marrow.toml [ecosystems.$name]")
+        },
+        .None => {
+            if enabled.is_empty() {
+                .Err("no supported dependency ecosystem (npm, pnpm, deno) is enabled in marrow.toml [ecosystems]")
+            } else if enabled.len() == 1u64 {
+                .Ok(enabled[0])
+            } else {
+                let names: Vec<str> = Vec.new<str>()
+                for i in 0u64..enabled.len() {
+                    names.push(enabled[i].as_str())
+                }
+                .Err("multiple dependency ecosystems enabled (${std.text.join(names, ", ")}); specify one with `marrow deps <npm|pnpm|deno>`")
+            }
+        },
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_file_or_link(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st {
+        .Some(s) => (s.kind == std.sys.FileKind.File || s.kind == std.sys.FileKind.Symlink) && path_exists(path),
+        .None => false,
+    }
+}
+
+priv fn find_lockfile(project_root: str, manager: DepsManager) -> Result<str, str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = manager.lockfiles()
+    for i in 0u64..candidates.len() {
+        let p: str = std.path.join(project_root, candidates[i])
+        if is_file_or_link(p) {
+            return .Ok(p)
+        }
+    }
+    .Err("frozen lockfile not found in project root '$project_root' (expected ${std.text.join(candidates, " or ")})")
+}
+
+priv fn prepare_deps(
+    cwd: str,
+    target: marrow.core.Target,
+    explicit: Option<DepsManager>,
+) -> Result<(DepsPlan, marrow.core.Manifest, str), str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(project_root) = marrow.store.find_project_root(cwd) else {
+        return .Err("no marrow.toml found in '$cwd' or parent directories")
+    }
+
+    let loaded: Result<(str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), marrow.store.StoreError> = try {
+        marrow.store.load_project_files(project_root)?
+    }
+    let (manifest_text, manifest, lock_text, _) = match loaded {
+        .Ok(tuple) => move tuple,
+        .Err(e) => return .Err(e.message()),
+    }
+
+    let manager: DepsManager = select_deps_manager(manifest, explicit)?
+    let store_root: str = marrow.store.resolve_store_root()
+    let env_key: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let ready_file: str = marrow.store.env_ready_path(store_root, env_key)
+    if !path_exists(ready_file) {
+        return .Err("environment '$env_key' is not synced; run `marrow sync` first")
+    }
+
+    let bin_dir: str = marrow.store.env_bin_dir(store_root, env_key)
+    let manager_name: str = manager.as_str()
+    let manager_path: str = std.path.join(bin_dir, manager_name)
+    if !is_file_or_link(manager_path) {
+        return .Err("pinned '$manager_name' binary not found in synced environment bin '$bin_dir' (no ambient fallback); add it to [packages] and run `marrow sync`")
+    }
+
+    let lockfile_path: str = find_lockfile(project_root, manager)?
+    let plan: DepsPlan = DepsPlan {
+        manager,
+        project_root,
+        env_key,
+        env_bin_dir: bin_dir,
+        manager_path,
+        lockfile_path,
+        args: manager.install_args(),
+    }
+    .Ok((move plan, move manifest, store_root))
+}
+
+pub fn run_deps(
+    cwd: str,
+    target: marrow.core.Target,
+    explicit: Option<DepsManager>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_deps(cwd, target, explicit)
+    let (plan, manifest, store_root) = match prepared {
+        .Ok(tuple) => move tuple,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 1u8
+        },
+    }
+
+    let env_map: std.sys.EnvMap = try {
+        marrow.store.build_child_env(plan.project_root, plan.env_key, manifest, store_root)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+
+    try {
+        marrow.store.CommandRunner.run_inherit(plan.manager_path, plan.args, plan.project_root, .Some(move env_map))?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            1u8
+        },
+    }
+}

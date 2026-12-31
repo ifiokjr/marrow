@@ -1,0 +1,284 @@
+namespace marrow
+
+// Mock runner that validates exact program, args, cwd, and returns a configured exit status
+layer RecordingDepsRunner(
+    expected_program: str,
+    expected_args: str,
+    expected_cwd: str,
+    exit_code: u8,
+): marrow.store.CommandRunner {
+    fn run_capture(program: str, _args: Vec<str>, _cwd: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 127u8, stderr: "unexpected capture" }
+    }
+
+    fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
+        if program != expected_program {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "expected program '$expected_program', got '$program'",
+            }
+        }
+        let joined: str = std.text.join(args, " ")
+        if joined != expected_args {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "expected args '$expected_args', got '$joined'",
+            }
+        }
+        if cwd != expected_cwd {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "expected cwd '$expected_cwd', got '$cwd'",
+            }
+        }
+        let .Some(env_map) = env else {
+            fail marrow.store.StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "expected child env map",
+            }
+        }
+        let _ = env_map
+        exit_code
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        7u32
+    }
+}
+
+priv fn setup_synced_env_fixture(
+    store_root: str,
+    project_root: str,
+    manifest_text: str,
+    target: marrow.core.Target,
+    manager_bin: str,
+    lockfile_name: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(project_root)?
+    std.sys.write_text(std.path.join(project_root, "marrow.toml"), manifest_text)?
+    if !lockfile_name.is_empty() {
+        std.sys.write_text(std.path.join(project_root, lockfile_name), "lock")?
+    }
+    let ekey: str = marrow.core.env_key(manifest_text, "", target.as_str(), project_root)
+    let edir: str = marrow.store.env_dir(store_root, ekey)
+    let bdir: str = marrow.store.env_bin_dir(store_root, ekey)
+    std.sys.Fs.make_dir_all(bdir)?
+    std.sys.write_text(marrow.store.env_ready_path(store_root, ekey), "ready\n")?
+    if !manager_bin.is_empty() {
+        std.sys.write_text(std.path.join(bdir, manager_bin), "#!/bin/sh\n")?
+    }
+    edir
+}
+
+test "deps_command_selection_and_usage_errors" {
+    let none_manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest("""
+[project]
+name = "none"
+
+[ecosystems.rust]
+enabled = true
+""")?
+    } catch {
+        e => fail marrow.store.StoreError.Core { detail: e.message() },
+    }
+    assert select_deps_manager(none_manifest, .None).is_err()
+    assert select_deps_manager(none_manifest, .Some(.Npm)).is_err()
+
+    let multi_manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest("""
+[project]
+name = "multi"
+
+[ecosystems.npm]
+enabled = true
+
+[ecosystems.pnpm]
+enabled = true
+
+[ecosystems.deno]
+enabled = false
+""")?
+    } catch {
+        e => fail marrow.store.StoreError.Core { detail: e.message() },
+    }
+    let multi_err: Result<DepsManager, str> = select_deps_manager(multi_manifest, .None)
+    assert multi_err.is_err()
+    match multi_err {
+        .Err(msg) => {
+            assert msg.contains("npm, pnpm")
+        },
+        .Ok(_) => assert false,
+    }
+    assert select_deps_manager(multi_manifest, .Some(.Npm)) == .Ok(.Npm)
+    assert select_deps_manager(multi_manifest, .Some(.Pnpm)) == .Ok(.Pnpm)
+    assert select_deps_manager(multi_manifest, .Some(.Deno)).is_err()
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        let a_help: Vec<str> = Vec.new<str>()
+        a_help.push("deps")
+        a_help.push("--help")
+        assert dispatch(a_help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm|pnpm|deno]")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_bad: Vec<str> = Vec.new<str>()
+        a_bad.push("deps")
+        a_bad.push("yarn")
+        assert dispatch(a_bad) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown dependency manager 'yarn'")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_extra: Vec<str> = Vec.new<str>()
+        a_extra.push("deps")
+        a_extra.push("npm")
+        a_extra.push("--allow-scripts")
+        assert dispatch(a_extra) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: marrow deps [npm|pnpm|deno]")
+    }
+}
+
+test "deps_command_args_and_project_root_cwd_for_all_managers" {
+    let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+    let store_root: str = "/cache/marrow"
+
+    // 1. npm from subdirectory, exit status 42 passed through
+    let npm_root: str = "/work/npm-app"
+    let npm_sub: str = "/work/npm-app/packages/web"
+    let npm_manifest: str = """
+[project]
+name = "npm-app"
+
+[ecosystems.npm]
+enabled = true
+"""
+    let npm_ekey: str = marrow.core.env_key(npm_manifest, "", target.as_str(), npm_root)
+    let npm_bin: str = std.path.join(marrow.store.env_bin_dir(store_root, npm_ekey), "npm")
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        RecordingDepsRunner(npm_bin, "ci --ignore-scripts --no-audit --no-fund", npm_root, 42u8),
+    } {
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        let _ = setup_synced_env_fixture(store_root, npm_root, npm_manifest, target, "npm", "package-lock.json")?
+        std.sys.Fs.make_dir_all(npm_sub)?
+        let rc: u8 = run_deps(npm_sub, target, .None)
+        assert rc == 42u8
+    }
+
+    // 2. pnpm explicit selection when multiple enabled
+    let pnpm_root: str = "/work/pnpm-app"
+    let pnpm_sub: str = "/work/pnpm-app/apps/api"
+    let pnpm_manifest: str = """
+[project]
+name = "pnpm-app"
+
+[ecosystems.npm]
+enabled = true
+
+[ecosystems.pnpm]
+enabled = true
+"""
+    let pnpm_ekey: str = marrow.core.env_key(pnpm_manifest, "", target.as_str(), pnpm_root)
+    let pnpm_bin: str = std.path.join(marrow.store.env_bin_dir(store_root, pnpm_ekey), "pnpm")
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        RecordingDepsRunner(pnpm_bin, "install --frozen-lockfile --ignore-scripts", pnpm_root, 0u8),
+    } {
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        let _ = setup_synced_env_fixture(store_root, pnpm_root, pnpm_manifest, target, "pnpm", "pnpm-lock.yaml")?
+        std.sys.Fs.make_dir_all(pnpm_sub)?
+        let rc: u8 = run_deps(pnpm_sub, target, .Some(.Pnpm))
+        assert rc == 0u8
+    }
+
+    // 3. deno auto-selected, frozen without --allow-scripts
+    let deno_root: str = "/work/deno-app"
+    let deno_manifest: str = """
+[project]
+name = "deno-app"
+
+[ecosystems.deno]
+enabled = true
+"""
+    let deno_ekey: str = marrow.core.env_key(deno_manifest, "", target.as_str(), deno_root)
+    let deno_bin: str = std.path.join(marrow.store.env_bin_dir(store_root, deno_ekey), "deno")
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        RecordingDepsRunner(deno_bin, "install --frozen", deno_root, 7u8),
+    } {
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        let _ = setup_synced_env_fixture(store_root, deno_root, deno_manifest, target, "deno", "deno.lock")?
+        let rc: u8 = run_deps(deno_root, target, .None)
+        assert rc == 7u8
+    }
+}
+
+test "deps_requires_synced_env_pinned_manager_and_lockfile" {
+    let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+    let store_root: str = "/cache/marrow"
+    let root: str = "/work/check"
+    let manifest: str = """
+[project]
+name = "check"
+
+[ecosystems.npm]
+enabled = true
+"""
+
+    // 1. Unsynced environment
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest)?
+        std.sys.write_text(std.path.join(root, "package-lock.json"), "{}")?
+        assert run_deps(root, target, .None) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not synced")
+    }
+
+    // 2. Synced env but missing pinned manager (no ambient fallback)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        std.sys.Env.Test.set("PATH", "/ambient/bin:/usr/bin:/bin")
+        std.sys.Fs.make_dir_all("/ambient/bin")?
+        std.sys.write_text("/ambient/bin/npm", "#!/bin/sh\n")?
+        let _ = setup_synced_env_fixture(store_root, root, manifest, target, "", "package-lock.json")?
+        assert run_deps(root, target, .None) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no ambient fallback")
+    }
+
+    // 3. Synced env and pinned manager but missing frozen lockfile
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        let _ = setup_synced_env_fixture(store_root, root, manifest, target, "npm", "")?
+        assert run_deps(root, target, .None) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("package-lock.json")
+    }
+
+    // 4. npm-shrinkwrap.json accepted as frozen lockfile
+    let ekey: str = marrow.core.env_key(manifest, "", target.as_str(), root)
+    let npm_bin: str = std.path.join(marrow.store.env_bin_dir(store_root, ekey), "npm")
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        RecordingDepsRunner(npm_bin, "ci --ignore-scripts --no-audit --no-fund", root, 0u8),
+    } {
+        std.sys.Env.Test.set("MARROW_HOME", store_root)
+        let _ = setup_synced_env_fixture(store_root, root, manifest, target, "npm", "npm-shrinkwrap.json")?
+        assert run_deps(root, target, .None) == 0u8
+    }
+}

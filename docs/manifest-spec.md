@@ -104,6 +104,12 @@ Controls language-ecosystem binary exposure and integration inside the materiali
 | `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
 | `[ecosystems.rust]` | `enabled: bool` | Configures Cargo/Rust environment integration (`CARGO_HOME` / workspace target ergonomics without overriding `mbx` if active). |
 
+`marrow deps [npm|pnpm|deno]` runs frozen dependency installation explicitly from the project root using the pinned manager in the synced environment's `bin/` (no ambient fallback, no automatic install on `cd` or `sync`). When no manager argument is given, exactly one of `npm`, `pnpm`, or `deno` must be enabled. It executes:
+
+- `npm ci --ignore-scripts --no-audit --no-fund` (requires `package-lock.json` or `npm-shrinkwrap.json`)
+- `pnpm install --frozen-lockfile --ignore-scripts` (requires `pnpm-lock.yaml`)
+- `deno install --frozen` (requires `deno.lock`, without granting scripts)
+
 #### `[env]`
 Flat map of `KEY = "value"` string pairs exported when the environment is active and restored/unset on exit when `isolation.restore = true`.
 
