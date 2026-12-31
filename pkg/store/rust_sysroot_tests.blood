@@ -1,0 +1,162 @@
+namespace marrow.store
+
+priv fn try_rust_sysroot(root: str) -> Result<str, StoreError> needs { std.sys.Fs, CommandRunner } {
+    try prepare_rust_sysroot_offline(root, "nightly-2023-10-22", "default", marrow.core.Target.DarwinArm64)
+}
+
+priv fn make_rust_layout(dir: str, host: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/bin")?
+    let tools: [str; 7] = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
+    for i in 0u64..7u64 {
+        write_executable_file("$dir/bin/${tools[i]}", "fixture")?
+    }
+    std.sys.Fs.make_dir_all("$dir/lib/rustlib/$host/lib")?
+    std.sys.write_text("$dir/lib/rustlib/$host/lib/libstd-fixture.rlib", "std")?
+    std.sys.Fs.make_dir_all("$dir/share/doc/rust/html")?
+    std.sys.write_text("$dir/share/doc/rust/html/index.html", "docs")?
+}
+
+test "rust_sysroot_rejects_unreviewed_identities_before_store_access" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rust-id-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.join("absent")?
+        let channel: Result<str, StoreError> = try prepare_rust_sysroot_offline(root, "../nightly", "default", .DarwinArm64)
+        let profile: Result<str, StoreError> = try prepare_rust_sysroot_offline(root, "nightly-2023-10-22", "../default", .DarwinArm64)
+        let host: Result<str, StoreError> = try prepare_rust_sysroot_offline(root, "nightly-2023-10-22", "default", .WindowsX86_64)
+        for err in [channel, profile, host] {
+            let .Err(StoreError.Registry { .. }) = err else { assert false }
+        }
+        assert !std.sys.Fs.exists(root)?
+    }
+}
+
+test "rust_sysroot_selects_only_reviewed_payloads_and_binds_host_and_manifest" {
+    let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+    let linux = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .LinuxArm64)?
+    assert rust_sysroot_key(dist) != rust_sysroot_key(linux)
+    assert rust_sysroot_key(dist).contains(dist.manifest_sha256)
+    let host: str = "aarch64-apple-darwin"
+    let members: [str; 6] = [
+        "rustc-nightly-$host/rustc",
+        "cargo-nightly-$host/cargo",
+        "rust-std-nightly-$host/rust-std-$host",
+        "rust-docs-nightly-$host/rust-docs",
+        "rustfmt-nightly-$host/rustfmt-preview",
+        "clippy-nightly-$host/clippy-preview",
+    ]
+    for i in 0u64..6u64 {
+        let args = rust_tar_args(dist.components[i], host, "cache: path", "stage path")
+        let expected: [str; 10] = [
+            "-xpf", "./cache: path", "-C", "stage path", "--no-same-owner", "--strip-components",
+            "2", "--exclude", "${members[i]}/manifest.in", members[i].clone(),
+        ]
+        assert args.len() == 10u64
+        for j in 0u64..10u64 {
+            assert args[j] == expected[j]
+        }
+    }
+}
+
+test "rust_sysroot_refuses_missing_corrupt_and_linked_inputs_and_cleans_only_its_stage" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rust-cache-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.path()
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let parent: str = "$root/rust-sysroots"
+        let foreign: str = "$parent/.other-stage"
+        std.sys.Fs.make_dir_all(foreign)?
+        std.sys.write_text("$foreign/keep", "other")?
+        std.sys.Fs.make_dir_all(blobs_dir(root))?
+        let blob: str = blob_path(root, dist.components[0].xz_hash)
+        let missing = try_rust_sysroot(root)
+        assert missing.is_err()
+        std.sys.write_text(blob, "corrupt")?
+        match try_rust_sysroot(root) {
+            .Err(e) => assert e.message().contains("SHA-256 mismatch"),
+            .Ok(_) => assert false,
+        }
+        assert std.sys.Fs.read_text(blob)? == "corrupt"
+        std.sys.Fs.remove(blob)?
+        std.sys.Fs.symlink("$foreign/keep", blob)?
+        match try_rust_sysroot(root) {
+            .Err(e) => assert e.message().contains("without links"),
+            .Ok(_) => assert false,
+        }
+        std.sys.Fs.remove(blob)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$foreign/keep"), std.path.OsPath.from_str(blob))?
+        match try_rust_sysroot(root) {
+            .Err(e) => assert e.message().contains("without links"),
+            .Ok(_) => assert false,
+        }
+        assert std.sys.Fs.list(parent)?.len() == 1u64
+        assert std.sys.Fs.read_text("$foreign/keep")? == "other"
+        assert !std.sys.Fs.exists("$parent/${rust_sysroot_key(dist)}")?
+    }
+}
+
+test "rust_sysroot_publishes_only_complete_stages_and_reuses_a_valid_winner_without_blobs" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rust-stage-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.path()
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let parent: str = "$root/rust-sysroots"
+        let dest: str = "$parent/${rust_sysroot_key(dist)}"
+        let stage: str = "$parent/.stage"
+        make_rust_layout(stage, dist.host_triple)?
+        std.sys.Fs.remove("$stage/bin/cargo-clippy")?
+        let incomplete: Result<bool, StoreError> = try publish_rust_sysroot(stage, dest, dist)
+        assert incomplete.is_err()
+        assert !std.sys.Fs.exists(dest)?
+        assert !std.sys.Fs.exists("$stage/.marrow-complete")?
+        write_executable_file("$stage/bin/cargo-clippy", "winner")?
+        assert publish_rust_sysroot(stage, dest, dist)?
+        assert !std.sys.Fs.exists(stage)?
+        assert prepare_rust_sysroot_offline(root, dist.channel, dist.profile, dist.target)? == dest
+        make_rust_layout(stage, dist.host_triple)?
+        assert !publish_rust_sysroot(stage, dest, dist)?
+        assert std.sys.Fs.read_text("$dest/bin/cargo-clippy")? == "winner"
+        std.sys.write_text("$dest/.marrow-complete", "wrong identity\n")?
+        let damaged: Result<bool, StoreError> = try publish_rust_sysroot(stage, dest, dist)
+        assert damaged.is_err()
+        assert try_rust_sysroot(root).is_err()
+        assert std.sys.Fs.read_text("$dest/.marrow-complete")? == "wrong identity\n"
+    }
+}
+
+test "rust_sysroot_warm_validation_rejects_links_bad_modes_and_missing_layout" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rust-warm-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.path()
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let key: str = rust_sysroot_key(dist)
+        let dest: str = "$root/rust-sysroots/$key"
+        make_rust_layout(dest, dist.host_triple)?
+        assert try_rust_sysroot(root).is_err()
+        std.sys.write_text("$root/marker", "$key\n")?
+        std.sys.Fs.symlink("$root/marker", "$dest/.marrow-complete")?
+        assert try_rust_sysroot(root).is_err()
+        std.sys.Fs.remove("$dest/.marrow-complete")?
+        std.sys.Fs.rename("$root/marker", "$dest/.marrow-complete")?
+        assert try_rust_sysroot(root).is_ok()
+        for path in ["bin/rustc", "bin", "share/doc", "lib/rustlib", "share/doc/rust/html/index.html", "lib/rustlib/${dist.host_triple}/lib/libstd-fixture.rlib"] {
+            let file: str = "$dest/$path"
+            std.sys.Fs.rename(file, "$root/saved")?
+            assert try_rust_sysroot(root).is_err()
+            std.sys.Fs.symlink("$root/saved", file)?
+            assert try_rust_sysroot(root).is_err()
+            std.sys.Fs.remove(file)?
+            std.sys.Fs.rename("$root/saved", file)?
+        }
+        test_set_path_mode("$dest/bin/rustfmt", 420u32)?
+        assert try_rust_sysroot(root).is_err()
+        test_set_path_mode("$dest/bin/rustfmt", 493u32)?
+        assert try_rust_sysroot(root).is_ok()
+        std.sys.Fs.rename(dest, "$root/real")?
+        std.sys.Fs.symlink("$root/real", dest)?
+        assert try_rust_sysroot(root).is_err()
+    }
+}
