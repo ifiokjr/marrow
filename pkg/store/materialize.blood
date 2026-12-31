@@ -93,7 +93,7 @@ pub fn url_basename(url: str) -> str {
     }
 }
 
-priv struct ClaimedBin {
+pub struct ClaimedBin {
     name: str,
     lower_name: str,
     owner: str,
@@ -138,7 +138,7 @@ priv fn is_valid_bin_name(name: str) -> bool {
     true
 }
 
-priv fn validate_bin_name(owner: str, name: str) fails { StoreError } {
+pub fn validate_bin_name(owner: str, name: str) fails { StoreError } {
     if !is_valid_bin_name(name) {
         fail StoreError.Core {
             detail: "invalid binary name '$name' in $owner: must be a single path component without '/', '\\', '.', '..', or control characters",
@@ -174,7 +174,7 @@ priv fn resolve_single_bin_name(pkg: marrow.core.LockPackage) -> str fails { Sto
     bin_name
 }
 
-priv fn claim_bin_name(mut claimed: Vec<ClaimedBin>, name: str, owner: str) fails { StoreError } {
+pub fn claim_bin_name(mut claimed: Vec<ClaimedBin>, name: str, owner: str) fails { StoreError } {
     let lower: str = std.text.ascii_lower_str(name)
     for i in 0u64..claimed.len() {
         if claimed[i].name == name {
