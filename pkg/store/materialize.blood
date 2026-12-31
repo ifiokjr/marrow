@@ -107,14 +107,31 @@ priv struct PlannedLink {
 
 priv struct PlannedScript {
     name: str,
-    spec: marrow.core.ScriptSpec,
+    wrapper: str,
+}
+
+priv struct PlannedFile {
+    name: str,
+    content: str,
+}
+
+priv struct MaterializePlan {
+    planned_links: Vec<PlannedLink>,
+    planned_scripts: Vec<PlannedScript>,
+    bin_dirs: Vec<str>,
+    shell_files: Vec<PlannedFile>,
+    ready_text: str,
+}
+
+@derive(Copy, Eq)
+priv enum ExpectedFileMode {
+    EnvPrivate,
+    ScriptWrapper,
 }
 
 priv struct StageContext {
     store_root: str,
     env_key: str,
-    project_root: str,
-    home_dir: str,
     stage_dir: str,
     stage_bin: str,
     final_env_dir: str,
@@ -555,8 +572,23 @@ pub fn materialize_env(
     lock: marrow.core.Lockfile,
     home_dir: str,
 ) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
-    ensure_dir(envs_dir(store_root))?
+    // 1. Validate all planned tools, script names, collisions, and render artifacts once before touching disk
+    let plan: MaterializePlan = build_materialize_plan(
+        store_root,
+        env_key,
+        project_root,
+        manifest,
+        lock,
+        home_dir,
+    )?
+
     let final_env_dir: str = env_dir(store_root, env_key)
+    if verify_existing_env(final_env_dir, plan) {
+        return materialized_env_from_plan(store_root, env_key, move final_env_dir, move plan)
+    }
+
+    // 2. Cold or repair path: stage atomically with durable writes (unchanged cold semantics)
+    ensure_dir(envs_dir(store_root))?
     let pid: u32 = CommandRunner.pid()
     let stage_dir: str = std.path.join(envs_dir(store_root), ".tmp-$env_key-$pid")
     remove_if_exists(stage_dir)
@@ -565,15 +597,13 @@ pub fn materialize_env(
     let ctx: StageContext = StageContext {
         store_root: store_root.clone(),
         env_key: env_key.clone(),
-        project_root: project_root.clone(),
-        home_dir: home_dir.clone(),
         stage_dir: stage_dir.clone(),
         stage_bin,
         final_env_dir,
     }
 
     let stage_res: Result<MaterializedEnv, StoreError> = try {
-        materialize_env_into_stage(ctx, manifest, lock)?
+        materialize_plan_into_stage(ctx, move plan)?
     }
     match stage_res {
         .Ok(mat) => mat,
@@ -584,19 +614,21 @@ pub fn materialize_env(
     }
 }
 
-priv fn materialize_env_into_stage(
-    ctx: StageContext,
+priv fn build_materialize_plan(
+    store_root: str,
+    env_key: str,
+    project_root: str,
     manifest: marrow.core.Manifest,
     lock: marrow.core.Lockfile,
-) -> MaterializedEnv needs { std.sys.Fs } fails { StoreError } {
-    // 1. Validate all package bins and scripts, resolve targets, and reject collisions before writing
+    home_dir: str,
+) -> MaterializePlan needs { std.sys.Fs } fails { StoreError } {
     let claimed: Vec<ClaimedBin> = Vec.new<ClaimedBin>()
     let planned_links: Vec<PlannedLink> = Vec.new<PlannedLink>()
     let planned_scripts: Vec<PlannedScript> = Vec.new<PlannedScript>()
 
     for i in 0u64..lock.packages.len() {
         let pkg: marrow.core.LockPackage = lock.packages[i].clone()
-        let pdir: str = pkg_store_dir(ctx.store_root, pkg)
+        let pdir: str = pkg_store_dir(store_root, pkg)
         let owner: str = "package '${pkg.name}'"
         for j in 0u64..pkg.bins.len() {
             let bin_name: str = pkg.bins[j].clone()
@@ -624,19 +656,343 @@ priv fn materialize_env_into_stage(
         validate_script_name(spec.name)?
         let owner: str = "script '${spec.name}'"
         claim_bin_name(mut claimed, spec.name, owner)?
+        let wrapper: str = render_script_wrapper(spec)
         planned_scripts.push(PlannedScript {
             name: spec.name.clone(),
-            spec,
+            wrapper,
         })
     }
 
-    // 2. Populate staged bin/ directory using exclusive creation (never replacing or truncating symlinks)
-    ensure_dir(ctx.stage_bin)?
-    let linked_bins: Vec<str> = Vec.new<str>()
-    let script_bins: Vec<str> = Vec.new<str>()
+    let bin_dirs: Vec<str> = compute_bin_dirs(store_root, env_key, project_root, manifest, home_dir)
+    let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
+    let shell_files: Vec<PlannedFile> = Vec.with_capacity<PlannedFile>(6u64)
+    for i in 0u64..6u64 {
+        let sh_name: str = shells[i]
+        let script: str = render_activate_script(
+            sh_name,
+            env_key,
+            project_root,
+            bin_dirs.view_of(),
+            manifest.isolation,
+            manifest.env.view_of(),
+        )?
+        shell_files.push(PlannedFile {
+            name: "env.$sh_name",
+            content: script,
+        })
+    }
 
-    for i in 0u64..planned_links.len() {
-        let link: PlannedLink = planned_links[i].clone()
+    let ready_text: str = "env_key=$env_key\nproject_root=$project_root\n"
+
+    MaterializePlan {
+        planned_links: move planned_links,
+        planned_scripts: move planned_scripts,
+        bin_dirs: move bin_dirs,
+        shell_files: move shell_files,
+        ready_text,
+    }
+}
+
+priv fn materialized_env_from_plan(
+    store_root: str,
+    env_key: str,
+    move final_env_dir: str,
+    move plan: MaterializePlan,
+) -> MaterializedEnv {
+    let linked_bins: Vec<str> = Vec.with_capacity<str>(plan.planned_links.len())
+    for i in 0u64..plan.planned_links.len() {
+        linked_bins.push(plan.planned_links[i].name.clone())
+    }
+    let script_bins: Vec<str> = Vec.with_capacity<str>(plan.planned_scripts.len())
+    for i in 0u64..plan.planned_scripts.len() {
+        script_bins.push(plan.planned_scripts[i].name.clone())
+    }
+    MaterializedEnv {
+        env_key: env_key.clone(),
+        env_dir: final_env_dir,
+        bin_dir: env_bin_dir(store_root, env_key),
+        linked_bins: move linked_bins,
+        script_bins: move script_bins,
+        bin_dirs: move plan.bin_dirs,
+    }
+}
+
+priv fn is_unix_target() -> bool {
+    match std.os.target() {
+        .Linux | .MacOs => true,
+        .Windows | .Wasm => false,
+    }
+}
+
+priv fn is_valid_env_file_mode(mode: u16) -> bool {
+    let perm: u16 = mode & 0x0fffu16 // 0o7777
+    // Reject mode 000, special bits (0o7000), execute bits (0o0100), and any group/other access (0o0077).
+    // Require owner read (0o0400). Accepts 0o600 (default from write_text) and 0o400.
+    (perm & 0x0e7fu16) == 0u16 && (perm & 0x0100u16) != 0u16
+}
+
+priv fn is_valid_script_wrapper_mode(mode: u16) -> bool {
+    let perm: u16 = mode & 0x0fffu16 // 0o7777
+    // Reject special bits (0o7000) and group/other write bits (0o0022).
+    // Require owner read + execute (0o0500) so /bin/sh can read and execute the wrapper (also rejects 0000).
+    (perm & 0x0e12u16) == 0u16 && (perm & 0x0140u16) == 0x0140u16
+}
+
+priv fn is_valid_env_dir_mode(mode: u16) -> bool {
+    let perm: u16 = mode & 0x0fffu16 // 0o7777
+    // Reject world-writable (0o0002), setuid (0o4000), and missing owner rwx (0o0700, incl. 0000).
+    // Allows group-write (0o0020 under Linux UPG umask 0002) and inherited setgid (0o2000).
+    (perm & 0x0802u16) == 0u16 && (perm & 0x01c0u16) == 0x01c0u16
+}
+
+priv fn file_mode_matches(mode: u16, expected: ExpectedFileMode) -> bool {
+    match expected {
+        .EnvPrivate => is_valid_env_file_mode(mode),
+        .ScriptWrapper => is_valid_script_wrapper_mode(mode),
+    }
+}
+
+priv fn dir_listing_has_exact_name(entries: [std.sys.DirEntry], expected: str) -> bool {
+    for i in 0u64..entries.len {
+        if entries[i].name == expected {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_eq_str(buf: [u8], expected: str) -> bool {
+    if buf.len != expected.len() {
+        return false
+    }
+    for i in 0u64..buf.len {
+        if buf[i] != expected.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn verify_regular_file_exact(
+    path: str,
+    expected_text: str,
+    expected_mode: ExpectedFileMode,
+) -> Option<bool> needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    }
+    let .Ok(fd) = fd_res else {
+        return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .None
+    }
+
+    let is_native_posix: bool = is_unix_target() && std.sys.Fs.native_fd(fd).is_some()
+    if is_native_posix && !file_mode_matches(st.mode, expected_mode) {
+        return .None
+    }
+
+    let expected_len: u64 = expected_text.len()
+    if st.len != expected_len {
+        return .None
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expected_len + 1u64)
+    while buf.len() <= expected_len {
+        let remaining: u64 = (expected_len + 1u64) - buf.len()
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, buf.len(), remaining, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    if !bytes_eq_str(buf.view_of(), expected_text) {
+        return .None
+    }
+    .Some(is_native_posix)
+}
+
+priv fn env_listing_matches_plan(listing: std.os.DirListing, plan: MaterializePlan) -> bool {
+    if !listing.invalid.is_empty() {
+        return false
+    }
+    if listing.entries.len() != (2u64 + plan.shell_files.len()) {
+        return false
+    }
+    if !dir_listing_has_exact_name(listing.entries.view_of(), "bin") {
+        return false
+    }
+    if !dir_listing_has_exact_name(listing.entries.view_of(), "ready") {
+        return false
+    }
+    for i in 0u64..plan.shell_files.len() {
+        if !dir_listing_has_exact_name(listing.entries.view_of(), plan.shell_files[i].name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bin_listing_matches_plan(listing: std.os.DirListing, plan: MaterializePlan) -> bool {
+    if !listing.invalid.is_empty() {
+        return false
+    }
+    let expected_bin_count: u64 = plan.planned_links.len() + plan.planned_scripts.len()
+    if listing.entries.len() != expected_bin_count {
+        return false
+    }
+    for i in 0u64..plan.planned_links.len() {
+        if !dir_listing_has_exact_name(listing.entries.view_of(), plan.planned_links[i].name) {
+            return false
+        }
+    }
+    for i in 0u64..plan.planned_scripts.len() {
+        if !dir_listing_has_exact_name(listing.entries.view_of(), plan.planned_scripts[i].name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn verify_existing_env(
+    final_env_dir: str,
+    plan: MaterializePlan,
+) -> bool needs { std.sys.Fs } {
+    // 1. Verify final_env_dir is a real directory with exact on-disk leaf name (never following a planted symlink)
+    let env_st: std.sys.Stat = try {
+        std.sys.Fs.lstat(final_env_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if env_st.kind != std.sys.FileKind.Dir {
+        return false
+    }
+    let parent_dir: str = try {
+        std.path.parent(final_env_dir)?
+    } catch {
+        NotFound => return false,
+    }
+    let expected_leaf: str = try {
+        std.path.file_name(final_env_dir)?
+    } catch {
+        NotFound => return false,
+    }
+    let parent_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !dir_listing_has_exact_name(parent_entries.view_of(), expected_leaf) {
+        return false
+    }
+
+    // 2. Verify final_env_dir has exact expected entry names, count, casing, and zero non-UTF8 entries
+    let env_listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(final_env_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !env_listing_matches_plan(env_listing, plan) {
+        return false
+    }
+
+    // 3. Verify ready stamp (no symlink follow, strict mode, size check before read, exact bytes)
+    let ready_path: str = std.path.join(final_env_dir, "ready")
+    let .Some(is_native_posix) = verify_regular_file_exact(
+        ready_path,
+        plan.ready_text,
+        ExpectedFileMode.EnvPrivate,
+    ) else {
+        return false
+    }
+
+    // 4. Verify bin/ is a real directory with exact expected entry names, count, casing, and zero non-UTF8 entries
+    let final_bin_dir: str = std.path.join(final_env_dir, "bin")
+    let bin_st: std.sys.Stat = try {
+        std.sys.Fs.lstat(final_bin_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if bin_st.kind != std.sys.FileKind.Dir {
+        return false
+    }
+    if is_native_posix {
+        if !is_valid_env_dir_mode(env_st.mode) || !is_valid_env_dir_mode(bin_st.mode) {
+            return false
+        }
+    }
+
+    let bin_listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(final_bin_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !bin_listing_matches_plan(bin_listing, plan) {
+        return false
+    }
+
+    // 5. Verify all 6 shell activation snapshots (no symlink follow, strict mode, size check, exact bytes)
+    for i in 0u64..plan.shell_files.len() {
+        let sf_path: str = std.path.join(final_env_dir, plan.shell_files[i].name)
+        if verify_regular_file_exact(sf_path, plan.shell_files[i].content, ExpectedFileMode.EnvPrivate).is_none() {
+            return false
+        }
+    }
+
+    // 6. Verify every planned package bin is a real symlink pointing to the exact resolved store binary path
+    for i in 0u64..plan.planned_links.len() {
+        let link_path: str = std.path.join(final_bin_dir, plan.planned_links[i].name)
+        let st: std.sys.Stat = try {
+            std.sys.Fs.lstat(link_path)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if st.kind != std.sys.FileKind.Symlink {
+            return false
+        }
+        let actual_target: str = try {
+            std.sys.Fs.read_link(link_path)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if actual_target != plan.planned_links[i].target_path {
+            return false
+        }
+    }
+
+    // 7. Verify every planned script wrapper (real regular file, safe executable mode, size check, exact bytes)
+    for i in 0u64..plan.planned_scripts.len() {
+        let script_path: str = std.path.join(final_bin_dir, plan.planned_scripts[i].name)
+        if verify_regular_file_exact(script_path, plan.planned_scripts[i].wrapper, ExpectedFileMode.ScriptWrapper).is_none() {
+            return false
+        }
+    }
+
+    true
+}
+
+priv fn materialize_plan_into_stage(
+    ctx: StageContext,
+    move plan: MaterializePlan,
+) -> MaterializedEnv needs { std.sys.Fs } fails { StoreError } {
+    // 1. Populate staged bin/ directory using exclusive creation (never replacing or truncating symlinks)
+    ensure_dir(ctx.stage_bin)?
+    let linked_bins: Vec<str> = Vec.with_capacity<str>(plan.planned_links.len())
+    let script_bins: Vec<str> = Vec.with_capacity<str>(plan.planned_scripts.len())
+
+    for i in 0u64..plan.planned_links.len() {
+        let link: PlannedLink = plan.planned_links[i].clone()
         let link_path: str = std.path.join(ctx.stage_bin, link.name)
         try {
             std.sys.Fs.symlink(link.target_path, link_path)?
@@ -651,11 +1007,10 @@ priv fn materialize_env_into_stage(
         linked_bins.push(link.name)
     }
 
-    for i in 0u64..planned_scripts.len() {
-        let script: PlannedScript = planned_scripts[i].clone()
+    for i in 0u64..plan.planned_scripts.len() {
+        let script: PlannedScript = plan.planned_scripts[i].clone()
         let script_path: str = std.path.join(ctx.stage_bin, script.name)
-        let wrapper: str = render_script_wrapper(script.spec)
-        let script_bytes: Vec<u8> = std.bytes.of_str(wrapper)
+        let script_bytes: Vec<u8> = std.bytes.of_str(script.wrapper)
         try {
             write_new_executable_bytes_io(script_path, script_bytes.view_of())?
         } catch {
@@ -669,36 +1024,25 @@ priv fn materialize_env_into_stage(
         script_bins.push(script.name)
     }
 
-    // 3. Pre-render activation scripts for every supported shell
-    let bin_dirs: Vec<str> = compute_bin_dirs(ctx.store_root, ctx.env_key, ctx.project_root, manifest, ctx.home_dir)
-    let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
-    for i in 0u64..6u64 {
-        let sh_name: str = shells[i]
-        let script: str = render_activate_script(
-            sh_name,
-            ctx.env_key,
-            ctx.project_root,
-            bin_dirs.view_of(),
-            manifest.isolation,
-            manifest.env.view_of(),
-        )?
-        let out_path: str = std.path.join(ctx.stage_dir, "env.$sh_name")
+    // 2. Write pre-rendered activation scripts for every supported shell (durable atomic writes)
+    for i in 0u64..plan.shell_files.len() {
+        let out_path: str = std.path.join(ctx.stage_dir, plan.shell_files[i].name)
         try {
-            std.sys.write_text(out_path, script)?
+            std.sys.write_text(out_path, plan.shell_files[i].content)?
         } catch {
             e => fail io_err(e),
         }
     }
 
-    // 4. Write ready stamp
+    // 3. Write ready stamp (durable atomic write)
     let ready_file: str = std.path.join(ctx.stage_dir, "ready")
     try {
-        std.sys.write_text(ready_file, "env_key=${ctx.env_key}\nproject_root=${ctx.project_root}\n")?
+        std.sys.write_text(ready_file, plan.ready_text)?
     } catch {
         e => fail io_err(e),
     }
 
-    // 5. Atomic swap into envs/<env-key>
+    // 4. Atomic swap into envs/<env-key>
     remove_if_exists(ctx.final_env_dir)
     try {
         std.sys.Fs.rename(ctx.stage_dir, ctx.final_env_dir)?
@@ -712,7 +1056,7 @@ priv fn materialize_env_into_stage(
         bin_dir: env_bin_dir(ctx.store_root, ctx.env_key),
         linked_bins: move linked_bins,
         script_bins: move script_bins,
-        bin_dirs: move bin_dirs,
+        bin_dirs: move plan.bin_dirs,
     }
 }
 
