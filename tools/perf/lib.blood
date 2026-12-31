@@ -1,0 +1,1807 @@
+namespace marrow.perf
+
+pub const SCHEMA_VERSION: u64 = 1u64
+pub const DEFAULT_ITERATIONS: u64 = 21u64
+pub const DEFAULT_WARMUP: u64 = 3u64
+pub const DEFAULT_REL_THRESHOLD_PCT_X100: u64 = 1500u64 // 15.00%
+pub const DEFAULT_ABS_THRESHOLD_US: u64 = 1500u64 // 1.500 ms
+pub const DEFAULT_SIZE_REL_THRESHOLD_PCT_X100: u64 = 500u64 // 5.00%
+pub const DEFAULT_SIZE_ABS_THRESHOLD_BYTES: u64 = 16384u64 // 16 KiB
+pub const DEFAULT_TIMEOUT_MS: u64 = 30000u64 // 30 s per child command
+
+@derive(Eq, Show)
+pub enum PerfError {
+    InvalidArg { detail: str },
+    VerificationFailed { detail: str },
+    CommandFailed { detail: str },
+    InvalidData { detail: str },
+    Io { path: str, detail: str },
+}
+
+pub fn PerfError.message(e: PerfError) -> str {
+    match e {
+        .InvalidArg { detail } => "invalid argument: $detail",
+        .VerificationFailed { detail } => "verification failed: $detail",
+        .CommandFailed { detail } => "command failed: $detail",
+        .InvalidData { detail } => "invalid benchmark data: $detail",
+        .Io { path, detail } => "io error at '$path': $detail",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GateStatus {
+    Ok,
+    Improvement,
+    Regression,
+    Invalid,
+}
+
+pub fn GateStatus.as_str(s: GateStatus) -> str {
+    match s {
+        .Ok => "neutral",
+        .Improvement => "improvement",
+        .Regression => "regression",
+        .Invalid => "invalid",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Thresholds {
+    pub latency_rel_pct_x100: u64 = DEFAULT_REL_THRESHOLD_PCT_X100,
+    pub latency_abs_us: u64 = DEFAULT_ABS_THRESHOLD_US,
+    pub size_rel_pct_x100: u64 = DEFAULT_SIZE_REL_THRESHOLD_PCT_X100,
+    pub size_abs_bytes: u64 = DEFAULT_SIZE_ABS_THRESHOLD_BYTES,
+}
+
+@derive(Eq, Show)
+pub struct BenchConfig {
+    pub base_bin: str = "",
+    pub head_bin: str = "",
+    pub base_label: str = "base",
+    pub head_label: str = "head",
+    pub blood_version: str = "",
+    pub iterations: u64 = DEFAULT_ITERATIONS,
+    pub warmup: u64 = DEFAULT_WARMUP,
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+    pub thresholds: Thresholds = Thresholds {},
+    pub json_out: str = "",
+    pub markdown_out: str = "",
+    pub workdir: str = "",
+    pub keep_workdir: bool = false,
+    pub fail_on_regression: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct SampleStats {
+    pub count: u64,
+    pub min_us: u64,
+    pub median_us: u64,
+    pub mean_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
+    pub samples_us: Vec<u64>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LatencyEval {
+    pub delta_us: i64,
+    pub delta_pct_x100: i64,
+    pub min_delta_us: i64,
+    pub min_delta_pct_x100: i64,
+    pub status: GateStatus,
+}
+
+@derive(Eq, Show)
+pub struct ScenarioResult {
+    pub name: str,
+    pub description: str,
+    pub base: SampleStats,
+    pub head: SampleStats,
+    pub delta_us: i64,
+    pub delta_pct_x100: i64,
+    pub min_delta_us: i64,
+    pub min_delta_pct_x100: i64,
+    pub status: GateStatus,
+}
+
+@derive(Eq, Show)
+pub struct SizeMetricResult {
+    pub name: str,
+    pub base_bytes: u64,
+    pub head_bytes: u64,
+    pub delta_bytes: i64,
+    pub delta_pct_x100: i64,
+    pub status: GateStatus,
+}
+
+@derive(Eq, Show)
+pub struct ComparisonReport {
+    pub schema_version: u64,
+    pub status: str,
+    pub verification_ok: bool,
+    pub blood_version: str,
+    pub host_target: str,
+    pub base_label: str,
+    pub head_label: str,
+    pub base_bin: str,
+    pub head_bin: str,
+    pub iterations: u64,
+    pub warmup: u64,
+    pub thresholds: Thresholds,
+    pub scenarios: Vec<ScenarioResult>,
+    pub size_metrics: Vec<SizeMetricResult>,
+    pub latency_regressions: u64,
+    pub size_regressions: u64,
+    pub invalid_count: u64,
+    pub total_regressions: u64,
+    pub improvements: u64,
+    pub failure_reasons: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct FixturePaths {
+    pub root: str,
+    pub project_dir: str,
+    pub outside_dir: str,
+    pub home_base: str,
+    pub home_head: str,
+    pub expected_pkg_count: u64,
+    pub expected_script_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct VerifiedSide {
+    pub label: str,
+    pub bin_path: str,
+    pub marrow_home: str,
+    pub env_key: str,
+    pub version_line: str,
+}
+
+@derive(Eq, Show)
+priv struct ScenarioSpec {
+    pub name: str,
+    pub description: str,
+    pub kind: ScenarioKind,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScenarioKind {
+    WarmEnvZsh,
+    WarmEnvJson,
+    CachedToolExec,
+    CachedScriptRun,
+    ShellActivateAndExec,
+    WarmSyncNoop,
+}
+
+@derive(Eq, Show)
+priv struct ChildSpec {
+    pub program: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub env: Vec<str>,
+    pub timeout_ns: u64,
+}
+
+pub fn host_target_triple() -> str needs { std.sys.Env } {
+    let os: std.os.Os = std.os.target()
+    let arch: Option<std.os.CpuArch> = std.os.host_arch()
+    match os {
+        .MacOs => match arch {
+            .Some(.X86_64) => "darwin-x86_64",
+            _ => "darwin-arm64",
+        },
+        .Linux => match arch {
+            .Some(.Aarch64) => "linux-arm64",
+            _ => "linux-x86_64",
+        },
+        .Windows => "windows-x86_64",
+        .Wasm => "linux-x86_64",
+    }
+}
+
+/// Parses an unsigned decimal value with up to `decimals` fractional digits into a scaled u64.
+/// Example: `parse_scaled_u64("15.5", 2)` -> `1550`, `parse_scaled_u64("1.5", 3)` -> `1500`.
+pub fn parse_scaled_u64(raw: str, decimals: u64) -> u64 fails { PerfError } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        fail PerfError.InvalidArg { detail: "empty numeric value" }
+    }
+    let scale: u64 = pow10_u64(decimals)
+    let dot_pos: Option<u64> = try {
+        .Some(trimmed.find(".")?)
+    } catch {
+        NotFound => .None,
+    }
+    match dot_pos {
+        .None => {
+            let whole: u64 = parse_u64_strict(trimmed)?
+            if whole > (std.u64.MAX / scale) {
+                fail PerfError.InvalidArg { detail: "numeric value '$trimmed' overflows" }
+            }
+            whole * scale
+        },
+        .Some(idx) => {
+            let int_part: str = trimmed[0..idx].clone()
+            let frac_part: str = trimmed[(idx + 1u64)..trimmed.len()].clone()
+            if frac_part.contains(".") {
+                fail PerfError.InvalidArg { detail: "invalid decimal value '$trimmed'" }
+            }
+            if int_part.is_empty() && frac_part.is_empty() {
+                fail PerfError.InvalidArg { detail: "invalid decimal value '$trimmed'" }
+            }
+            if frac_part.len() > decimals {
+                fail PerfError.InvalidArg { detail: "too many decimal places in '$trimmed' (max $decimals)" }
+            }
+            let whole: u64 = if int_part.is_empty() { 0u64 } else { parse_u64_strict(int_part)? }
+            let frac: u64 = if frac_part.is_empty() {
+                0u64
+            } else {
+                let raw_frac: u64 = parse_u64_strict(frac_part)?
+                let pad: u64 = decimals - frac_part.len()
+                raw_frac * pow10_u64(pad)
+            }
+            if whole > (std.u64.MAX / scale) {
+                fail PerfError.InvalidArg { detail: "numeric value '$trimmed' overflows" }
+            }
+            let scaled_whole: u64 = whole * scale
+            if scaled_whole > (std.u64.MAX - frac) {
+                fail PerfError.InvalidArg { detail: "numeric value '$trimmed' overflows" }
+            }
+            scaled_whole + frac
+        },
+    }
+}
+
+pub fn parse_u64_strict(raw: str) -> u64 fails { PerfError } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        fail PerfError.InvalidArg { detail: "empty integer value" }
+    }
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < '0' || b > '9' {
+            fail PerfError.InvalidArg { detail: "invalid unsigned integer '$trimmed'" }
+        }
+    }
+    try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } | std.Overflow => fail PerfError.InvalidArg { detail: "invalid unsigned integer '$trimmed'" },
+    }
+}
+
+priv fn pow10_u64(exp: u64) -> u64 {
+    let res: u64 = 1u64
+    for _i in 0u64..exp {
+        res *= 10u64
+    }
+    res
+}
+
+pub fn compute_stats(samples_us: [u64]) -> SampleStats fails { PerfError } {
+    if samples_us.len == 0u64 {
+        fail PerfError.InvalidData { detail: "cannot compute stats over zero samples" }
+    }
+    let sorted: Vec<u64> = samples_us.to_vec()
+    sorted.sort()
+
+    let count: u64 = sorted.len()
+    let min_us: u64 = sorted[0u64]
+    let max_us: u64 = sorted[count - 1u64]
+
+    let sum: u64 = 0u64
+    for i in 0u64..count {
+        sum += sorted[i]
+    }
+    let mean_us: u64 = (sum + (count / 2u64)) / count
+
+    let mid: u64 = count / 2u64
+    let median_us: u64 = if (count % 2u64) == 1u64 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1u64] + sorted[mid]) / 2u64
+    }
+
+    // Nearest-rank p95: ceil(0.95 * N) - 1
+    let p95_rank: u64 = ((count * 95u64) + 99u64) / 100u64
+    let p95_idx: u64 = if p95_rank == 0u64 {
+        0u64
+    } else if p95_rank >= count {
+        count - 1u64
+    } else {
+        p95_rank - 1u64
+    }
+    let p95_us: u64 = sorted[p95_idx]
+
+    SampleStats {
+        count,
+        min_us,
+        median_us,
+        mean_us,
+        p95_us,
+        max_us,
+        samples_us: move sorted,
+    }
+}
+
+/// Evaluates a latency change between baseline and candidate distributions.
+///
+/// A regression requires BOTH `median` AND `min` to exceed BOTH the relative (`rel_pct_x100 / 100 %`)
+/// and absolute (`abs_us`) thresholds simultaneously:
+/// - Requiring relative AND absolute prevents tiny sub-millisecond changes from triggering large % swings.
+/// - Requiring both median AND min filters out both upper-tail shared-runner scheduling stalls (where
+///   min stays flat) and single lucky baseline outliers (where median stays flat), while catching every
+///   genuine systematic slowdown.
+pub fn evaluate_latency(
+    base: SampleStats,
+    head: SampleStats,
+    thresholds: Thresholds,
+) -> LatencyEval {
+    let rel: u64 = thresholds.latency_rel_pct_x100
+    let abs: u64 = thresholds.latency_abs_us
+
+    let (med_delta, med_pct, med_status) = evaluate_single_latency(base.median_us, head.median_us, rel, abs)
+    let (min_delta, min_pct, min_status) = evaluate_single_latency(base.min_us, head.min_us, rel, abs)
+
+    let status: GateStatus = if med_status == GateStatus.Regression && min_status == GateStatus.Regression {
+        GateStatus.Regression
+    } else if med_status == GateStatus.Improvement && min_status == GateStatus.Improvement {
+        GateStatus.Improvement
+    } else {
+        GateStatus.Ok
+    }
+
+    LatencyEval {
+        delta_us: med_delta,
+        delta_pct_x100: med_pct,
+        min_delta_us: min_delta,
+        min_delta_pct_x100: min_pct,
+        status,
+    }
+}
+
+priv fn evaluate_single_latency(
+    base_us: u64,
+    head_us: u64,
+    rel_pct_x100: u64,
+    abs_us: u64,
+) -> (i64, i64, GateStatus) {
+    let delta_us: i64 = head_us.to_i64() - base_us.to_i64()
+    if base_us == 0u64 {
+        if head_us > abs_us {
+            return (delta_us, 10000i64, GateStatus.Regression)
+        }
+        return (delta_us, 0i64, GateStatus.Ok)
+    }
+
+    let pct_x100: i64 = signed_pct_x100(delta_us, base_us)
+    if delta_us > 0i64 {
+        let pos: u64 = delta_us.to_u64()
+        if pos > abs_us && exceeds_rel_pct_x100(pos, base_us, rel_pct_x100) {
+            return (delta_us, pct_x100, GateStatus.Regression)
+        }
+        return (delta_us, pct_x100, GateStatus.Ok)
+    }
+    if delta_us < 0i64 {
+        let mag: u64 = (-delta_us).to_u64()
+        if mag > abs_us && exceeds_rel_pct_x100(mag, base_us, rel_pct_x100) {
+            return (delta_us, pct_x100, GateStatus.Improvement)
+        }
+        return (delta_us, pct_x100, GateStatus.Ok)
+    }
+    (0i64, 0i64, GateStatus.Ok)
+}
+
+/// Evaluates binary size delta with BOTH relative AND absolute thresholds.
+/// Fails closed with `GateStatus.Invalid` if either binary size is zero.
+pub fn evaluate_size(
+    base_bytes: u64,
+    head_bytes: u64,
+    rel_pct_x100: u64,
+    abs_bytes: u64,
+) -> (i64, i64, GateStatus) {
+    let delta: i64 = head_bytes.to_i64() - base_bytes.to_i64()
+    if base_bytes == 0u64 || head_bytes == 0u64 {
+        return (delta, 0i64, GateStatus.Invalid)
+    }
+    let pct_x100: i64 = signed_pct_x100(delta, base_bytes)
+    if delta > 0i64 {
+        let pos: u64 = delta.to_u64()
+        if pos > abs_bytes && exceeds_rel_pct_x100(pos, base_bytes, rel_pct_x100) {
+            return (delta, pct_x100, GateStatus.Regression)
+        }
+        return (delta, pct_x100, GateStatus.Ok)
+    }
+    if delta < 0i64 {
+        let mag: u64 = (-delta).to_u64()
+        if mag > abs_bytes && exceeds_rel_pct_x100(mag, base_bytes, rel_pct_x100) {
+            return (delta, pct_x100, GateStatus.Improvement)
+        }
+        return (delta, pct_x100, GateStatus.Ok)
+    }
+    (0i64, 0i64, GateStatus.Ok)
+}
+
+priv fn exceeds_rel_pct_x100(mag: u64, base: u64, rel_pct_x100: u64) -> bool {
+    if base == 0u64 {
+        return mag > 0u64
+    }
+    // Check mag / base > rel_pct_x100 / 10000 without overflow.
+    if mag <= (std.u64.MAX / 10000u64) && base <= (std.u64.MAX / (rel_pct_x100 + 1u64)) {
+        return (mag * 10000u64) > (base * rel_pct_x100)
+    }
+    let ratio_x100: f64 = (mag.to_f64() * 10000.0) / base.to_f64()
+    ratio_x100 > rel_pct_x100.to_f64()
+}
+
+priv fn signed_pct_x100(delta: i64, base: u64) -> i64 {
+    if base == 0u64 || delta == 0i64 {
+        return 0i64
+    }
+    let neg: bool = delta < 0i64
+    let mag: u64 = if neg { (-delta).to_u64() } else { delta.to_u64() }
+    let rounded: u64 = if mag <= (std.u64.MAX / 10000u64) {
+        ((mag * 10000u64) + (base / 2u64)) / base
+    } else {
+        (((mag.to_f64() * 10000.0) / base.to_f64()) + 0.5).to_u64()
+    }
+    if neg {
+        -(rounded.to_i64())
+    } else {
+        rounded.to_i64()
+    }
+}
+
+pub fn aggregate_report(
+    cfg: BenchConfig,
+    host_target: str,
+    verification_ok: bool,
+    move scenarios: Vec<ScenarioResult>,
+    move size_metrics: Vec<SizeMetricResult>,
+    move extra_failures: Vec<str>,
+) -> ComparisonReport {
+    let latency_regressions: u64 = 0u64
+    let size_regressions: u64 = 0u64
+    let invalid_count: u64 = 0u64
+    let improvements: u64 = 0u64
+    let failure_reasons: Vec<str> = move extra_failures
+
+    if !verification_ok {
+        invalid_count += 1u64
+        failure_reasons.push("pre-benchmark activation and output verification failed")
+    }
+    if scenarios.is_empty() {
+        invalid_count += 1u64
+        failure_reasons.push("no benchmark scenarios were recorded")
+    }
+    if size_metrics.is_empty() {
+        invalid_count += 1u64
+        failure_reasons.push("no binary size metrics were recorded")
+    }
+
+    for i in 0u64..scenarios.len() {
+        let sc: ScenarioResult = scenarios[i].clone()
+        if sc.base.count == 0u64 || sc.head.count == 0u64 {
+            invalid_count += 1u64
+            failure_reasons.push("scenario '${sc.name}' has missing samples")
+        }
+        match sc.status {
+            .Regression => {
+                latency_regressions += 1u64
+                failure_reasons.push(
+                    "latency regression in '${sc.name}': median ${format_ms_from_us(sc.base.median_us)}ms -> ${format_ms_from_us(sc.head.median_us)}ms (${format_signed_ms_from_us(sc.delta_us)}ms, ${format_signed_pct_x100(sc.delta_pct_x100)}%), min ${format_ms_from_us(sc.base.min_us)}ms -> ${format_ms_from_us(sc.head.min_us)}ms (${format_signed_ms_from_us(sc.min_delta_us)}ms, ${format_signed_pct_x100(sc.min_delta_pct_x100)}%)",
+                )
+            },
+            .Improvement => improvements += 1u64,
+            .Invalid => {
+                invalid_count += 1u64
+                failure_reasons.push("invalid latency result in '${sc.name}'")
+            },
+            .Ok => {},
+        }
+    }
+
+    for i in 0u64..size_metrics.len() {
+        let m: SizeMetricResult = size_metrics[i].clone()
+        match m.status {
+            .Regression => {
+                size_regressions += 1u64
+                failure_reasons.push(
+                    "binary size regression in '${m.name}': ${format_bytes(m.base_bytes)} -> ${format_bytes(m.head_bytes)} (${format_signed_bytes(m.delta_bytes)}, ${format_signed_pct_x100(m.delta_pct_x100)}%)",
+                )
+            },
+            .Improvement => improvements += 1u64,
+            .Invalid => {
+                invalid_count += 1u64
+                failure_reasons.push("invalid size metric '${m.name}' (zero bytes)")
+            },
+            .Ok => {},
+        }
+    }
+
+    let total_regressions: u64 = latency_regressions + size_regressions
+    let status: str = if invalid_count > 0u64 || !verification_ok {
+        "invalid"
+    } else if total_regressions > 0u64 {
+        "regression"
+    } else {
+        "ok"
+    }
+
+    ComparisonReport {
+        schema_version: SCHEMA_VERSION,
+        status,
+        verification_ok,
+        blood_version: cfg.blood_version.clone(),
+        host_target: host_target.clone(),
+        base_label: cfg.base_label.clone(),
+        head_label: cfg.head_label.clone(),
+        base_bin: cfg.base_bin.clone(),
+        head_bin: cfg.head_bin.clone(),
+        iterations: cfg.iterations,
+        warmup: cfg.warmup,
+        thresholds: cfg.thresholds,
+        scenarios: move scenarios,
+        size_metrics: move size_metrics,
+        latency_regressions,
+        size_regressions,
+        invalid_count,
+        total_regressions,
+        improvements,
+        failure_reasons: move failure_reasons,
+    }
+}
+
+pub fn format_ms_from_us(us: u64) -> str {
+    let whole: u64 = us / 1000u64
+    let frac: u64 = us % 1000u64
+    let frac_str: str = if frac < 10u64 {
+        "00$frac"
+    } else if frac < 100u64 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    "$whole.$frac_str"
+}
+
+pub fn format_signed_ms_from_us(delta_us: i64) -> str {
+    if delta_us > 0i64 {
+        "+${format_ms_from_us(delta_us.to_u64())}"
+    } else if delta_us < 0i64 {
+        "-${format_ms_from_us((-delta_us).to_u64())}"
+    } else {
+        "0.000"
+    }
+}
+
+pub fn format_pct_x100(pct_x100: u64) -> str {
+    let whole: u64 = pct_x100 / 100u64
+    let frac: u64 = pct_x100 % 100u64
+    let frac_str: str = if frac < 10u64 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    "$whole.$frac_str"
+}
+
+pub fn format_signed_pct_x100(pct_x100: i64) -> str {
+    if pct_x100 > 0i64 {
+        "+${format_pct_x100(pct_x100.to_u64())}"
+    } else if pct_x100 < 0i64 {
+        "-${format_pct_x100((-pct_x100).to_u64())}"
+    } else {
+        "0.00"
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes >= 1048576u64 {
+        let mib_x100: u64 = ((bytes * 100u64) + 524288u64) / 1048576u64
+        "${format_pct_x100(mib_x100)} MiB"
+    } else if bytes >= 1024u64 {
+        let kib_x100: u64 = ((bytes * 100u64) + 512u64) / 1024u64
+        "${format_pct_x100(kib_x100)} KiB"
+    } else {
+        "$bytes B"
+    }
+}
+
+pub fn format_signed_bytes(delta: i64) -> str {
+    if delta > 0i64 {
+        "+${format_bytes(delta.to_u64())}"
+    } else if delta < 0i64 {
+        "-${format_bytes((-delta).to_u64())}"
+    } else {
+        "0 B"
+    }
+}
+
+pub fn render_report_json(rep: ComparisonReport) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(4096u64)
+    w.begin_object()
+    w.field_u64("schema_version", rep.schema_version)
+    w.field_str("status", rep.status)
+    w.field_bool("verification_ok", rep.verification_ok)
+    w.field_str("blood_version", rep.blood_version)
+    w.field_str("host_target", rep.host_target)
+    w.field_str("base_label", rep.base_label)
+    w.field_str("head_label", rep.head_label)
+    w.field_str("base_bin", rep.base_bin)
+    w.field_str("head_bin", rep.head_bin)
+    w.field_u64("iterations", rep.iterations)
+    w.field_u64("warmup", rep.warmup)
+
+    w.key("thresholds")
+    w.begin_object()
+    w.field_str("latency_relative_pct", format_pct_x100(rep.thresholds.latency_rel_pct_x100))
+    w.field_u64("latency_relative_pct_x100", rep.thresholds.latency_rel_pct_x100)
+    w.field_str("latency_absolute_ms", format_ms_from_us(rep.thresholds.latency_abs_us))
+    w.field_u64("latency_absolute_us", rep.thresholds.latency_abs_us)
+    w.field_str("size_relative_pct", format_pct_x100(rep.thresholds.size_rel_pct_x100))
+    w.field_u64("size_relative_pct_x100", rep.thresholds.size_rel_pct_x100)
+    w.field_u64("size_absolute_bytes", rep.thresholds.size_abs_bytes)
+    w.end_object()
+
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("scenario_count", rep.scenarios.len())
+    w.field_u64("size_metric_count", rep.size_metrics.len())
+    w.field_u64("latency_regressions", rep.latency_regressions)
+    w.field_u64("size_regressions", rep.size_regressions)
+    w.field_u64("invalid_count", rep.invalid_count)
+    w.field_u64("total_regressions", rep.total_regressions)
+    w.field_u64("improvements", rep.improvements)
+    w.end_object()
+
+    w.key("scenarios")
+    w.begin_array()
+    for i in 0u64..rep.scenarios.len() {
+        let sc: ScenarioResult = rep.scenarios[i].clone()
+        w.begin_object()
+        w.field_str("name", sc.name)
+        w.field_str("description", sc.description)
+        w.field_str("status", sc.status.as_str())
+        w.field_i64("delta_us", sc.delta_us)
+        w.field_str("delta_ms", format_signed_ms_from_us(sc.delta_us))
+        w.field_i64("delta_pct_x100", sc.delta_pct_x100)
+        w.field_str("delta_pct", format_signed_pct_x100(sc.delta_pct_x100))
+        w.field_i64("min_delta_us", sc.min_delta_us)
+        w.field_str("min_delta_ms", format_signed_ms_from_us(sc.min_delta_us))
+        w.field_i64("min_delta_pct_x100", sc.min_delta_pct_x100)
+        w.field_str("min_delta_pct", format_signed_pct_x100(sc.min_delta_pct_x100))
+        write_sample_stats_json(mut w, "base", sc.base)
+        write_sample_stats_json(mut w, "head", sc.head)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("size_metrics")
+    w.begin_array()
+    for i in 0u64..rep.size_metrics.len() {
+        let m: SizeMetricResult = rep.size_metrics[i].clone()
+        w.begin_object()
+        w.field_str("name", m.name)
+        w.field_str("status", m.status.as_str())
+        w.field_u64("base_bytes", m.base_bytes)
+        w.field_u64("head_bytes", m.head_bytes)
+        w.field_i64("delta_bytes", m.delta_bytes)
+        w.field_i64("delta_pct_x100", m.delta_pct_x100)
+        w.field_str("delta_pct", format_signed_pct_x100(m.delta_pct_x100))
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("failure_reasons")
+    w.begin_array()
+    for i in 0u64..rep.failure_reasons.len() {
+        w.str(rep.failure_reasons[i])
+    }
+    w.end_array()
+
+    w.end_object()
+    let raw: str = w.finish()
+    "$raw\n"
+}
+
+priv fn write_sample_stats_json(mut w: std.json.Writer, key: str, stats: SampleStats) {
+    w.key(key)
+    w.begin_object()
+    w.field_u64("count", stats.count)
+    w.field_u64("min_us", stats.min_us)
+    w.field_u64("median_us", stats.median_us)
+    w.field_u64("mean_us", stats.mean_us)
+    w.field_u64("p95_us", stats.p95_us)
+    w.field_u64("max_us", stats.max_us)
+    w.field_str("min_ms", format_ms_from_us(stats.min_us))
+    w.field_str("median_ms", format_ms_from_us(stats.median_us))
+    w.field_str("mean_ms", format_ms_from_us(stats.mean_us))
+    w.field_str("p95_ms", format_ms_from_us(stats.p95_us))
+    w.field_str("max_ms", format_ms_from_us(stats.max_us))
+    w.key("samples_us")
+    w.begin_array()
+    for i in 0u64..stats.samples_us.len() {
+        w.u64(stats.samples_us[i])
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn render_report_markdown(rep: ComparisonReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("## Marrow Performance Gate\n\n")
+
+    if rep.status == "ok" {
+        if rep.improvements > 0u64 {
+            out.push_str("PASS: **No regressions** (${rep.improvements} improvement(s), 0 regressions, activation & output verification passed).\n\n")
+        } else {
+            out.push_str("PASS: **No regressions** (0 regressions, activation & output verification passed).\n\n")
+        }
+    } else if rep.status == "regression" {
+        out.push_str("FAIL: **${rep.total_regressions} regression(s) detected** (latency: ${rep.latency_regressions}, binary size: ${rep.size_regressions}).\n\n")
+    } else {
+        out.push_str("FAIL: **Invalid benchmark run** (${rep.invalid_count} invalid check(s); gate fails closed).\n\n")
+    }
+
+    out.push_str("- Base: `${rep.base_label}`\n")
+    out.push_str("- Head: `${rep.head_label}`\n")
+    if !rep.blood_version.is_empty() {
+        out.push_str("- Blood toolchain: `${rep.blood_version}`\n")
+    }
+    out.push_str("- Host target: `${rep.host_target}`\n")
+    out.push_str("- Samples: ${rep.iterations} measured + ${rep.warmup} warmup per side (interleaved alternating pairs)\n")
+    out.push_str("- Latency regression threshold: `> +${format_pct_x100(rep.thresholds.latency_rel_pct_x100)}%` **AND** `> +${format_ms_from_us(rep.thresholds.latency_abs_us)} ms` on **both** `median` and `min`\n")
+    out.push_str("- Binary size regression threshold: `> +${format_pct_x100(rep.thresholds.size_rel_pct_x100)}%` **AND** `> +${format_bytes(rep.thresholds.size_abs_bytes)}` (`${rep.thresholds.size_abs_bytes} B`)\n\n")
+
+    out.push_str("### Latency (end-to-end CLI processes)\n\n")
+    out.push_str("| Scenario | Base median | Head median | Δ median | Base min / p95 | Head min / p95 | Δ min | Status |\n")
+    out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
+    for i in 0u64..rep.scenarios.len() {
+        let sc: ScenarioResult = rep.scenarios[i].clone()
+        out.push_str("| `${sc.name}` | ${format_ms_from_us(sc.base.median_us)} ms | ${format_ms_from_us(sc.head.median_us)} ms | ${format_signed_ms_from_us(sc.delta_us)} ms (${format_signed_pct_x100(sc.delta_pct_x100)}%) | ${format_ms_from_us(sc.base.min_us)} / ${format_ms_from_us(sc.base.p95_us)} ms | ${format_ms_from_us(sc.head.min_us)} / ${format_ms_from_us(sc.head.p95_us)} ms | ${format_signed_ms_from_us(sc.min_delta_us)} ms (${format_signed_pct_x100(sc.min_delta_pct_x100)}%) | ${status_label(sc.status)} |\n")
+    }
+
+    out.push_str("\n### Binary Footprint\n\n")
+    out.push_str("| Metric | Base | Head | Delta | Delta (%) | Status |\n")
+    out.push_str("| --- | ---: | ---: | ---: | ---: | --- |\n")
+    for i in 0u64..rep.size_metrics.len() {
+        let m: SizeMetricResult = rep.size_metrics[i].clone()
+        out.push_str("| `${m.name}` | ${format_bytes(m.base_bytes)} (${m.base_bytes} B) | ${format_bytes(m.head_bytes)} (${m.head_bytes} B) | ${format_signed_bytes(m.delta_bytes)} | ${format_signed_pct_x100(m.delta_pct_x100)}% | ${status_label(m.status)} |\n")
+    }
+
+    if !rep.failure_reasons.is_empty() {
+        out.push_str("\n### Gate Failures\n\n")
+        for i in 0u64..rep.failure_reasons.len() {
+            out.push_str("- ${rep.failure_reasons[i]}\n")
+        }
+    }
+
+    out.push_str("\n<details>\n<summary>Sorted samples (ms) and methodology</summary>\n\n")
+    for i in 0u64..rep.scenarios.len() {
+        let sc: ScenarioResult = rep.scenarios[i].clone()
+        out.push_str("- `${sc.name}` (${sc.description}):\n")
+        out.push_str("  - base (${sc.base.count}): `[${format_samples_ms(sc.base.samples_us.view_of())}]`\n")
+        out.push_str("  - head (${sc.head.count}): `[${format_samples_ms(sc.head.samples_us.view_of())}]`\n")
+    }
+    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline fixture. Every warmup and measured invocation verifies exit code 0 and expected activation/output markers before recording elapsed monotonic time.\n")
+    out.push_str("\n</details>\n")
+
+    out.to_str() ?? ""
+}
+
+priv fn status_label(s: GateStatus) -> str {
+    match s {
+        .Ok => "neutral",
+        .Improvement => "improvement",
+        .Regression => "REGRESSION",
+        .Invalid => "INVALID",
+    }
+}
+
+priv fn format_samples_ms(samples_us: [u64]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..samples_us.len {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(format_ms_from_us(samples_us[i]))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_compare_args(args: [str]) -> BenchConfig fails { PerfError } {
+    let cfg: BenchConfig = BenchConfig {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--base-bin" {
+            cfg.base_bin = require_next_arg(args, i, "--base-bin")?
+            i += 2u64
+        } else if a == "--head-bin" {
+            cfg.head_bin = require_next_arg(args, i, "--head-bin")?
+            i += 2u64
+        } else if a == "--base-label" {
+            cfg.base_label = require_next_arg(args, i, "--base-label")?
+            i += 2u64
+        } else if a == "--head-label" {
+            cfg.head_label = require_next_arg(args, i, "--head-label")?
+            i += 2u64
+        } else if a == "--blood-version" {
+            cfg.blood_version = require_next_arg(args, i, "--blood-version")?
+            i += 2u64
+        } else if a == "--iterations" {
+            let v: str = require_next_arg(args, i, "--iterations")?
+            cfg.iterations = parse_u64_strict(v)?
+            i += 2u64
+        } else if a == "--warmup" {
+            let v: str = require_next_arg(args, i, "--warmup")?
+            cfg.warmup = parse_u64_strict(v)?
+            i += 2u64
+        } else if a == "--timeout-ms" {
+            let v: str = require_next_arg(args, i, "--timeout-ms")?
+            cfg.timeout_ms = parse_u64_strict(v)?
+            i += 2u64
+        } else if a == "--relative-threshold-pct" {
+            let v: str = require_next_arg(args, i, "--relative-threshold-pct")?
+            cfg.thresholds.latency_rel_pct_x100 = parse_scaled_u64(v, 2u64)?
+            i += 2u64
+        } else if a == "--absolute-threshold-ms" {
+            let v: str = require_next_arg(args, i, "--absolute-threshold-ms")?
+            cfg.thresholds.latency_abs_us = parse_scaled_u64(v, 3u64)?
+            i += 2u64
+        } else if a == "--size-relative-threshold-pct" {
+            let v: str = require_next_arg(args, i, "--size-relative-threshold-pct")?
+            cfg.thresholds.size_rel_pct_x100 = parse_scaled_u64(v, 2u64)?
+            i += 2u64
+        } else if a == "--size-absolute-threshold-bytes" {
+            let v: str = require_next_arg(args, i, "--size-absolute-threshold-bytes")?
+            cfg.thresholds.size_abs_bytes = parse_u64_strict(v)?
+            i += 2u64
+        } else if a == "--json-out" {
+            cfg.json_out = require_next_arg(args, i, "--json-out")?
+            i += 2u64
+        } else if a == "--markdown-out" {
+            cfg.markdown_out = require_next_arg(args, i, "--markdown-out")?
+            i += 2u64
+        } else if a == "--workdir" {
+            cfg.workdir = require_next_arg(args, i, "--workdir")?
+            i += 2u64
+        } else if a == "--keep-workdir" {
+            cfg.keep_workdir = true
+            i += 1u64
+        } else if a == "--fail-on-regression" {
+            cfg.fail_on_regression = true
+            i += 1u64
+        } else {
+            fail PerfError.InvalidArg { detail: "unknown option '$a'" }
+        }
+    }
+
+    if cfg.base_bin.trim().is_empty() {
+        fail PerfError.InvalidArg { detail: "--base-bin is required" }
+    }
+    if cfg.head_bin.trim().is_empty() {
+        fail PerfError.InvalidArg { detail: "--head-bin is required" }
+    }
+    if cfg.iterations == 0u64 {
+        fail PerfError.InvalidArg { detail: "--iterations must be >= 1" }
+    }
+    if cfg.timeout_ms == 0u64 {
+        fail PerfError.InvalidArg { detail: "--timeout-ms must be >= 1" }
+    }
+    cfg
+}
+
+priv fn require_next_arg(args: [str], index: u64, flag: str) -> str fails { PerfError } {
+    if index + 1u64 >= args.len {
+        fail PerfError.InvalidArg { detail: "$flag requires a value" }
+    }
+    args[index + 1u64].clone()
+}
+
+pub fn create_fixture(root_dir: str) -> FixturePaths needs { std.sys.Fs } fails { PerfError } {
+    ensure_dir(root_dir)?
+    let canonical_root: str = resolve_existing_path(root_dir)?
+    let project_dir: str = std.path.join(canonical_root, "project")
+    let outside_dir: str = std.path.join(canonical_root, "outside")
+    let registry_dir: str = std.path.join(project_dir, "registry")
+    let eco_bin_dir: str = std.path.join(std.path.join(project_dir, "node_modules"), ".bin")
+    let home_base: str = std.path.join(canonical_root, "home-base")
+    let home_head: str = std.path.join(canonical_root, "home-head")
+
+    ensure_dir(registry_dir)?
+    ensure_dir(eco_bin_dir)?
+    ensure_dir(outside_dir)?
+    ensure_dir(std.path.join(std.path.join(home_base, "blobs"), "sha256"))?
+    ensure_dir(std.path.join(std.path.join(home_head, "blobs"), "sha256"))?
+
+    // Ecosystem binary exposed via [ecosystems.pnpm] expose_bins = true
+    write_exec_text(
+        std.path.join(eco_bin_dir, "eco-probe"),
+        r#"#!/bin/sh
+printf 'eco-ok env=%s\n' "${MARROW_BENCH_ENV:-}"
+"#,
+    )?
+
+    let pkg_names: [str; 8] = [
+        "benchtool",
+        "tool-02",
+        "tool-03",
+        "tool-04",
+        "tool-05",
+        "tool-06",
+        "tool-07",
+        "tool-08",
+    ]
+
+    for i in 0u64..8u64 {
+        let name: str = pkg_names[i]
+        let payload: str = if name == "benchtool" {
+            r#"#!/bin/sh
+printf 'benchtool-ok env=%s active=%s arg=%s\n' "${MARROW_BENCH_ENV:-}" "${MARROW_ACTIVE_ENV:-}" "${1:-}"
+"#
+        } else {
+            "#!/bin/sh\nprintf '%s-ok\\n' '$name'\n"
+        }
+        let payload_bytes: Vec<u8> = std.bytes.of_str(payload)
+        let digest: [u8; 32] = std.crypto.sha256(payload_bytes.view_of())
+        let sha_hex: str = std.enc.hex_32(digest)
+
+        let recipe_text: str = """
+name = "$name"
+version = "1.0.0"
+tag = "v1.0.0"
+description = "Deterministic offline benchmark fixture tool ($name)"
+repo = "marrow-bench/$name"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["$name"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "$name-darwin-arm64"
+darwin-x86_64 = "$name-darwin-x86_64"
+linux-x86_64 = "$name-linux-x86_64"
+linux-arm64 = "$name-linux-arm64"
+windows-x86_64 = "$name-windows-x86_64"
+
+[sha256]
+darwin-arm64 = "$sha_hex"
+darwin-x86_64 = "$sha_hex"
+linux-x86_64 = "$sha_hex"
+linux-arm64 = "$sha_hex"
+windows-x86_64 = "$sha_hex"
+"""
+        write_text_file(std.path.join(registry_dir, "$name.toml"), recipe_text)?
+
+        // Pre-seed identical content-addressed blobs into both isolated MARROW_HOME stores
+        // so sync runs completely offline with zero network calls.
+        let base_blob: str = std.path.join(std.path.join(std.path.join(home_base, "blobs"), "sha256"), sha_hex)
+        let head_blob: str = std.path.join(std.path.join(std.path.join(home_head, "blobs"), "sha256"), sha_hex)
+        write_bytes_file(base_blob, payload_bytes.view_of())?
+        write_bytes_file(head_blob, payload_bytes.view_of())?
+    }
+
+    let manifest_text: str = r#"[project]
+name = "marrow-perf-fixture"
+description = "Deterministic offline benchmark fixture for Marrow CI performance gate"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "registry"
+mirrors = []
+
+[packages]
+benchtool = "1.0.0"
+tool-02 = "1.0.0"
+tool-03 = "1.0.0"
+tool-04 = "1.0.0"
+tool-05 = "1.0.0"
+tool-06 = "1.0.0"
+tool-07 = "1.0.0"
+tool-08 = "1.0.0"
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+MARROW_BENCH_ENV = "perf-fixture-v1"
+NODE_ENV = "development"
+APP_TIER = "benchmark"
+FEATURE_FLAGS = "strict-cache,zero-prefix"
+LOG_FORMAT = "json"
+
+[scripts]
+"bench:probe" = { cmd = "benchtool \"script:$1\"", shell = "sh", description = "Execute cached tool through zero-prefix script" }
+"lint:format" = { cmd = "tool-02", shell = "sh", description = "Format check placeholder" }
+test = "tool-03"
+build = "tool-04"
+dev = "tool-05"
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+"#
+    write_text_file(std.path.join(project_dir, "marrow.toml"), manifest_text)?
+
+    FixturePaths {
+        root: canonical_root,
+        project_dir,
+        outside_dir,
+        home_base,
+        home_head,
+        expected_pkg_count: 8u64,
+        expected_script_count: 5u64,
+    }
+}
+
+pub fn run_comparison(cfg: BenchConfig) -> ComparisonReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let base_bin: str = resolve_existing_path(cfg.base_bin)?
+    let head_bin: str = resolve_existing_path(cfg.head_bin)?
+    ensure_regular_file(base_bin)?
+    ensure_regular_file(head_bin)?
+
+    let timeout_ns: u64 = cfg.timeout_ms * 1000000u64
+
+    // Prepare isolated workdir outside the repository checkout.
+    if cfg.workdir.trim().is_empty() {
+        let td: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow-perf-")?
+        } catch {
+            e => fail PerfError.Io { path: "TMPDIR", detail: e.kind.message() },
+        }
+        let work_root: str = td.path()
+        let res: Result<ComparisonReport, PerfError> = try {
+            run_comparison_in_workdir(cfg, base_bin, head_bin, work_root, timeout_ns)?
+        }
+        if cfg.keep_workdir {
+            let _ = std.r#test.TempDir.keep(move td)
+        } else {
+            std.r#test.TempDir.close_quiet(move td)
+        }
+        match res {
+            .Ok(rep) => rep,
+            .Err(e) => fail e,
+        }
+    } else {
+        ensure_dir(cfg.workdir)?
+        let work_root: str = resolve_existing_path(cfg.workdir)?
+        run_comparison_in_workdir(cfg, base_bin, head_bin, work_root, timeout_ns)?
+    }
+}
+
+priv fn run_comparison_in_workdir(
+    cfg: BenchConfig,
+    base_bin: str,
+    head_bin: str,
+    work_root: str,
+    timeout_ns: u64,
+) -> ComparisonReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let fixture: FixturePaths = create_fixture(std.path.join(work_root, "fixture"))?
+
+    // 1. Lock once offline using base binary, then verify head binary can also lock cleanly
+    //    on an isolated copy before both sync against the exact same shared project fixture.
+    let lock_base_env: Vec<str> = clean_child_env(fixture.home_base, fixture.root)
+    let lock_out: std.sys.Output = run_checked(ChildSpec {
+        program: base_bin.clone(),
+        args: vec2("lock", "--offline"),
+        cwd: fixture.project_dir.clone(),
+        env: lock_base_env,
+        timeout_ns,
+    })?
+    if !lock_out.stdout.contains("locked 8 package(s)") {
+        fail PerfError.VerificationFailed { detail: "base `marrow lock --offline` output unexpected: ${lock_out.stdout.trim()}" }
+    }
+
+    // Verify head binary also produces a valid offline lock on an identical fixture copy.
+    let head_lock_check: FixturePaths = create_fixture(std.path.join(work_root, "head-lock-verify"))?
+    let head_lock_out: std.sys.Output = run_checked(ChildSpec {
+        program: head_bin.clone(),
+        args: vec2("lock", "--offline"),
+        cwd: head_lock_check.project_dir.clone(),
+        env: clean_child_env(head_lock_check.home_head, head_lock_check.root),
+        timeout_ns,
+    })?
+    if !head_lock_out.stdout.contains("locked 8 package(s)") {
+        fail PerfError.VerificationFailed { detail: "head `marrow lock --offline` output unexpected: ${head_lock_out.stdout.trim()}" }
+    }
+
+    // 2. Sync & verify full activation, execution, and deactivation for BOTH binaries on the exact same fixture.
+    let base_side: VerifiedSide = prepare_and_verify_side(
+        cfg.base_label,
+        base_bin,
+        fixture,
+        fixture.home_base,
+        timeout_ns,
+    )?
+    let head_side: VerifiedSide = prepare_and_verify_side(
+        cfg.head_label,
+        head_bin,
+        fixture,
+        fixture.home_head,
+        timeout_ns,
+    )?
+
+    // 3. Measure binary footprint (raw + gzip-6) for both sides.
+    let size_metrics: Vec<SizeMetricResult> = measure_binary_sizes(base_bin, head_bin, cfg.thresholds)?
+
+    // 4. Interleaved paired timing across all scenarios, verifying outputs on every iteration.
+    let specs: Vec<ScenarioSpec> = default_scenarios()
+    let scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
+    for i in 0u64..specs.len() {
+        let sc: ScenarioResult = run_interleaved_scenario(
+            specs[i].clone(),
+            fixture,
+            base_side,
+            head_side,
+            cfg,
+            timeout_ns,
+        )?
+        scenarios.push(move sc)
+    }
+
+    let resolved_cfg: BenchConfig = cfg.clone()
+    resolved_cfg.base_bin = base_bin.clone()
+    resolved_cfg.head_bin = head_bin.clone()
+
+    let report: ComparisonReport = aggregate_report(
+        resolved_cfg,
+        host_target_triple(),
+        true,
+        move scenarios,
+        move size_metrics,
+        Vec.new<str>(),
+    )
+
+    if !cfg.json_out.trim().is_empty() {
+        write_text_with_parents(cfg.json_out, render_report_json(report))?
+    }
+    if !cfg.markdown_out.trim().is_empty() {
+        write_text_with_parents(cfg.markdown_out, render_report_markdown(report))?
+    }
+
+    report
+}
+
+priv fn default_scenarios() -> Vec<ScenarioSpec> {
+    let list: Vec<ScenarioSpec> = Vec.new<ScenarioSpec>()
+    list.push(ScenarioSpec {
+        name: "warm_env_zsh",
+        description: "actual `marrow env --shell zsh` CLI process on warm cached env",
+        kind: .WarmEnvZsh,
+    })
+    list.push(ScenarioSpec {
+        name: "warm_env_json",
+        description: "actual `marrow env --shell json` CLI process on warm cached env",
+        kind: .WarmEnvJson,
+    })
+    list.push(ScenarioSpec {
+        name: "cached_tool_exec",
+        description: "actual `marrow exec -- benchtool probe` invoking cached symlinked store tool",
+        kind: .CachedToolExec,
+    })
+    list.push(ScenarioSpec {
+        name: "cached_script_run",
+        description: "actual `marrow run bench:probe arg1` invoking cached script + symlinked tool",
+        kind: .CachedScriptRun,
+    })
+    list.push(ScenarioSpec {
+        name: "shell_activate_and_exec",
+        description: "POSIX `eval \"$(marrow env --shell sh)\"` followed by zero-prefix cached tool and script execution",
+        kind: .ShellActivateAndExec,
+    })
+    list.push(ScenarioSpec {
+        name: "warm_sync_noop",
+        description: "actual `marrow sync` CLI process when blobs, store packages, and env are already cached",
+        kind: .WarmSyncNoop,
+    })
+    list
+}
+
+priv fn prepare_and_verify_side(
+    label: str,
+    bin_path: str,
+    fixture: FixturePaths,
+    marrow_home: str,
+    timeout_ns: u64,
+) -> VerifiedSide needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let env_vars: Vec<str> = clean_child_env(marrow_home, fixture.root)
+
+    // 1. Version check
+    let ver_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec1("--version"),
+        cwd: fixture.project_dir.clone(),
+        env: env_vars.clone(),
+        timeout_ns,
+    })?
+    let version_line: str = ver_out.stdout.trim()
+    if !version_line.starts_with("marrow ") {
+        fail PerfError.VerificationFailed { detail: "[$label] unexpected `--version` output: '$version_line'" }
+    }
+
+    // 2. Sync offline (must have 0 downloads, 8 cache hits)
+    let sync_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec1("sync"),
+        cwd: fixture.project_dir.clone(),
+        env: env_vars.clone(),
+        timeout_ns,
+    })?
+    if !sync_out.stdout.contains("synced 8 package(s) (downloaded: 0, cached: 8, source: 0)") {
+        fail PerfError.VerificationFailed { detail: "[$label] unexpected offline sync output: ${sync_out.stdout.trim()}" }
+    }
+    if !sync_out.stdout.contains("(8 bins, 5 scripts)") {
+        fail PerfError.VerificationFailed { detail: "[$label] sync did not materialize expected 8 bins and 5 scripts: ${sync_out.stdout.trim()}" }
+    }
+
+    // 3. Status JSON check & env_key extraction
+    let status_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec2("status", "--json"),
+        cwd: fixture.project_dir.clone(),
+        env: env_vars.clone(),
+        timeout_ns,
+    })?
+    let status_doc: std.json.Value = try {
+        std.json.Value.parse(status_out.stdout)?
+    } catch {
+        e => fail PerfError.VerificationFailed { detail: "[$label] `status --json` invalid JSON (expected ${e.expected} at byte ${e.at})" },
+    }
+    let found_ok: bool = json_field_bool(status_doc, "found") ?? false
+    let ready_ok: bool = json_field_bool(status_doc, "env_ready") ?? false
+    let lock_ok: bool = json_field_bool(status_doc, "has_lockfile") ?? false
+    let pkg_count: u64 = json_field_u64(status_doc, "package_count") ?? 0u64
+    let script_count: u64 = json_field_u64(status_doc, "script_count") ?? 0u64
+    let env_key: str = json_field_str(status_doc, "env_key") ?? ""
+    if !found_ok || !ready_ok || !lock_ok || pkg_count != fixture.expected_pkg_count || script_count != fixture.expected_script_count || env_key.len() < 8u64 {
+        fail PerfError.VerificationFailed { detail: "[$label] `status --json` verification failed: ${status_out.stdout.trim()}" }
+    }
+
+    // 4. Verify `which` resolves symlinked store binary and zero-prefix script wrapper
+    let env_bin: str = std.path.join(std.path.join(std.path.join(marrow_home, "envs"), env_key), "bin")
+    let expected_tool_path: str = std.path.join(env_bin, "benchtool")
+    let expected_script_path: str = std.path.join(env_bin, "bench:probe")
+
+    let which_tool_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec2("which", "benchtool"),
+        cwd: fixture.project_dir.clone(),
+        env: env_vars.clone(),
+        timeout_ns,
+    })?
+    if which_tool_out.stdout.trim() != expected_tool_path {
+        fail PerfError.VerificationFailed { detail: "[$label] `which benchtool` returned '${which_tool_out.stdout.trim()}', expected '$expected_tool_path'" }
+    }
+    let tool_lstat: std.sys.Stat = try {
+        std.sys.Fs.lstat(expected_tool_path)?
+    } catch {
+        e => fail PerfError.Io { path: expected_tool_path, detail: e.kind.message() },
+    }
+    if tool_lstat.kind != std.sys.FileKind.Symlink {
+        fail PerfError.VerificationFailed { detail: "[$label] cached tool '$expected_tool_path' is not a direct OS symlink" }
+    }
+
+    let which_script_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec2("which", "bench:probe"),
+        cwd: fixture.project_dir.clone(),
+        env: env_vars.clone(),
+        timeout_ns,
+    })?
+    if which_script_out.stdout.trim() != expected_script_path {
+        fail PerfError.VerificationFailed { detail: "[$label] `which bench:probe` returned '${which_script_out.stdout.trim()}', expected '$expected_script_path'" }
+    }
+
+    // 5. Verify `env --shell json` parses and carries declared env + env_key
+    let env_json_out: std.sys.Output = run_checked(ChildSpec {
+        program: bin_path.clone(),
+        args: vec3("env", "--shell", "json"),
+        cwd: fixture.project_dir.clone(),
+        env: env_vars.clone(),
+        timeout_ns,
+    })?
+    let env_doc: std.json.Value = try {
+        std.json.Value.parse(env_json_out.stdout)?
+    } catch {
+        e => fail PerfError.VerificationFailed { detail: "[$label] `env --shell json` invalid JSON (expected ${e.expected} at byte ${e.at})" },
+    }
+    let env_active: bool = json_field_bool(env_doc, "active") ?? false
+    let env_doc_key: str = json_field_str(env_doc, "env_key") ?? ""
+    if !env_active || env_doc_key != env_key {
+        fail PerfError.VerificationFailed { detail: "[$label] `env --shell json` mismatch: ${env_json_out.stdout.trim()}" }
+    }
+
+    // 6. Verify full POSIX activation -> zero-prefix tool/script/ecosystem execution -> clean deactivation
+    let lifecycle_script: str = r#"set -eu
+orig_path="$PATH"
+eval "$("$1" env --shell sh)"
+[ "${MARROW_ACTIVE_ENV:-}" = "$2" ]
+[ "${MARROW_PROJECT_ROOT:-}" = "$3" ]
+[ "${MARROW_BENCH_ENV:-}" = "perf-fixture-v1" ]
+[ "${NODE_ENV:-}" = "development" ]
+[ "$(command -v benchtool)" = "$4" ]
+[ "$(command -v bench:probe)" = "$5" ]
+[ "$(command -v eco-probe)" = "$3/node_modules/.bin/eco-probe" ]
+t_out="$(benchtool verify)"
+s_out="$(bench:probe verify)"
+e_out="$(eco-probe)"
+cd "$6"
+eval "$("$1" env --shell sh)"
+[ -z "${MARROW_ACTIVE_ENV:-}" ]
+[ -z "${MARROW_BENCH_ENV:-}" ]
+[ "$PATH" = "$orig_path" ]
+if command -v benchtool >/dev/null 2>&1; then
+  echo "benchtool leaked after deactivation" >&2
+  exit 9
+fi
+printf '%s\n%s\n%s\nLIFECYCLE_OK\n' "$t_out" "$s_out" "$e_out"
+"#
+    let sh_args: Vec<str> = Vec.new<str>()
+    sh_args.push("-c")
+    sh_args.push(lifecycle_script)
+    sh_args.push("marrow-perf-verify")
+    sh_args.push(bin_path.clone())
+    sh_args.push(env_key.clone())
+    sh_args.push(fixture.project_dir.clone())
+    sh_args.push(expected_tool_path.clone())
+    sh_args.push(expected_script_path.clone())
+    sh_args.push(fixture.outside_dir.clone())
+
+    let life_out: std.sys.Output = run_checked(ChildSpec {
+        program: "/bin/sh",
+        args: move sh_args,
+        cwd: fixture.project_dir.clone(),
+        env: env_vars.clone(),
+        timeout_ns,
+    })?
+    let expected_life: str = "benchtool-ok env=perf-fixture-v1 active=$env_key arg=verify\nbenchtool-ok env=perf-fixture-v1 active=$env_key arg=script:verify\neco-ok env=perf-fixture-v1\nLIFECYCLE_OK\n"
+    if life_out.stdout != expected_life {
+        fail PerfError.VerificationFailed { detail: "[$label] shell activation/deactivation lifecycle mismatch:\nexpected:\n$expected_life\nactual:\n${life_out.stdout}" }
+    }
+
+    VerifiedSide {
+        label: label.clone(),
+        bin_path: bin_path.clone(),
+        marrow_home: marrow_home.clone(),
+        env_key,
+        version_line,
+    }
+}
+
+priv fn measure_binary_sizes(
+    base_bin: str,
+    head_bin: str,
+    thresholds: Thresholds,
+) -> Vec<SizeMetricResult> needs { std.sys.Fs } fails { PerfError } {
+    let base_raw: Vec<u8> = read_bytes_file(base_bin)?
+    let head_raw: Vec<u8> = read_bytes_file(head_bin)?
+    let base_bytes: u64 = base_raw.len()
+    let head_bytes: u64 = head_raw.len()
+
+    let base_gz: Vec<u8> = std.compress.gzip.compress_level(base_raw.view_of(), 6u8)
+    let head_gz: Vec<u8> = std.compress.gzip.compress_level(head_raw.view_of(), 6u8)
+    let base_gz_bytes: u64 = base_gz.len()
+    let head_gz_bytes: u64 = head_gz.len()
+
+    let (raw_delta, raw_pct, raw_status) = evaluate_size(
+        base_bytes,
+        head_bytes,
+        thresholds.size_rel_pct_x100,
+        thresholds.size_abs_bytes,
+    )
+    let (gz_delta, gz_pct, gz_status) = evaluate_size(
+        base_gz_bytes,
+        head_gz_bytes,
+        thresholds.size_rel_pct_x100,
+        thresholds.size_abs_bytes,
+    )
+
+    let metrics: Vec<SizeMetricResult> = Vec.new<SizeMetricResult>()
+    metrics.push(SizeMetricResult {
+        name: "binary_bytes",
+        base_bytes,
+        head_bytes,
+        delta_bytes: raw_delta,
+        delta_pct_x100: raw_pct,
+        status: raw_status,
+    })
+    metrics.push(SizeMetricResult {
+        name: "binary_gzip_bytes",
+        base_bytes: base_gz_bytes,
+        head_bytes: head_gz_bytes,
+        delta_bytes: gz_delta,
+        delta_pct_x100: gz_pct,
+        status: gz_status,
+    })
+    metrics
+}
+
+priv fn run_interleaved_scenario(
+    spec: ScenarioSpec,
+    fixture: FixturePaths,
+    base_side: VerifiedSide,
+    head_side: VerifiedSide,
+    cfg: BenchConfig,
+    timeout_ns: u64,
+) -> ScenarioResult needs { std.sys.Process } fails { PerfError } {
+    let base_cmd: ChildSpec = build_scenario_command(spec.kind, fixture, base_side, timeout_ns)
+    let head_cmd: ChildSpec = build_scenario_command(spec.kind, fixture, head_side, timeout_ns)
+
+    // Interleaved warmup pairs (verified every run)
+    for w in 0u64..cfg.warmup {
+        if (w % 2u64) == 0u64 {
+            let _ = time_and_verify_once(spec.kind, base_side, base_cmd)?
+            let _ = time_and_verify_once(spec.kind, head_side, head_cmd)?
+        } else {
+            let _ = time_and_verify_once(spec.kind, head_side, head_cmd)?
+            let _ = time_and_verify_once(spec.kind, base_side, base_cmd)?
+        }
+    }
+
+    // Interleaved alternating measured pairs
+    let base_samples: Vec<u64> = Vec.with_capacity<u64>(cfg.iterations)
+    let head_samples: Vec<u64> = Vec.with_capacity<u64>(cfg.iterations)
+    for i in 0u64..cfg.iterations {
+        if (i % 2u64) == 0u64 {
+            base_samples.push(time_and_verify_once(spec.kind, base_side, base_cmd)?)
+            head_samples.push(time_and_verify_once(spec.kind, head_side, head_cmd)?)
+        } else {
+            head_samples.push(time_and_verify_once(spec.kind, head_side, head_cmd)?)
+            base_samples.push(time_and_verify_once(spec.kind, base_side, base_cmd)?)
+        }
+    }
+
+    let base_stats: SampleStats = compute_stats(base_samples.view_of())?
+    let head_stats: SampleStats = compute_stats(head_samples.view_of())?
+    let eval: LatencyEval = evaluate_latency(base_stats, head_stats, cfg.thresholds)
+
+    ScenarioResult {
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        base: move base_stats,
+        head: move head_stats,
+        delta_us: eval.delta_us,
+        delta_pct_x100: eval.delta_pct_x100,
+        min_delta_us: eval.min_delta_us,
+        min_delta_pct_x100: eval.min_delta_pct_x100,
+        status: eval.status,
+    }
+}
+
+priv fn build_scenario_command(
+    kind: ScenarioKind,
+    fixture: FixturePaths,
+    side: VerifiedSide,
+    timeout_ns: u64,
+) -> ChildSpec {
+    let env_vars: Vec<str> = clean_child_env(side.marrow_home, fixture.root)
+    match kind {
+        .WarmEnvZsh => ChildSpec {
+            program: side.bin_path.clone(),
+            args: vec3("env", "--shell", "zsh"),
+            cwd: fixture.project_dir.clone(),
+            env: move env_vars,
+            timeout_ns,
+        },
+        .WarmEnvJson => ChildSpec {
+            program: side.bin_path.clone(),
+            args: vec3("env", "--shell", "json"),
+            cwd: fixture.project_dir.clone(),
+            env: move env_vars,
+            timeout_ns,
+        },
+        .CachedToolExec => {
+            let args: Vec<str> = Vec.new<str>()
+            args.push("exec")
+            args.push("--")
+            args.push("benchtool")
+            args.push("probe")
+            ChildSpec {
+                program: side.bin_path.clone(),
+                args: move args,
+                cwd: fixture.project_dir.clone(),
+                env: move env_vars,
+                timeout_ns,
+            }
+        },
+        .CachedScriptRun => ChildSpec {
+            program: side.bin_path.clone(),
+            args: vec3("run", "bench:probe", "arg1"),
+            cwd: fixture.project_dir.clone(),
+            env: move env_vars,
+            timeout_ns,
+        },
+        .ShellActivateAndExec => {
+            let args: Vec<str> = Vec.new<str>()
+            args.push("-c")
+            args.push(r#"eval "$("$1" env --shell sh)" && benchtool direct && bench:probe sh-arg"#)
+            args.push("marrow-perf-shell")
+            args.push(side.bin_path.clone())
+            ChildSpec {
+                program: "/bin/sh",
+                args: move args,
+                cwd: fixture.project_dir.clone(),
+                env: move env_vars,
+                timeout_ns,
+            }
+        },
+        .WarmSyncNoop => ChildSpec {
+            program: side.bin_path.clone(),
+            args: vec1("sync"),
+            cwd: fixture.project_dir.clone(),
+            env: move env_vars,
+            timeout_ns,
+        },
+    }
+}
+
+priv fn time_and_verify_once(
+    kind: ScenarioKind,
+    side: VerifiedSide,
+    spec: ChildSpec,
+) -> u64 needs { std.sys.Process } fails { PerfError } {
+    let cmd: std.sys.Command = std.sys.Command {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: spec.cwd.clone(),
+        env: .Some(spec.env.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: spec.timeout_ns,
+    }
+    let t0: u64 = std.perf.now_ns()
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail PerfError.CommandFailed { detail: "[${side.label}] '${spec.program}' failed to run: ${e.kind.message()}" },
+    }
+    let t1: u64 = std.perf.now_ns()
+
+    match out.status {
+        .Code { code } if code == 0u8 => {},
+        .Code { code } => fail PerfError.CommandFailed { detail: "[${side.label}] '${spec.program}' exited $code: ${out.stderr.trim()}" },
+        .Signal { number } => fail PerfError.CommandFailed { detail: "[${side.label}] '${spec.program}' killed by signal $number" },
+        .Unknown => fail PerfError.CommandFailed { detail: "[${side.label}] '${spec.program}' ended with unknown status" },
+    }
+
+    verify_scenario_output(kind, side, out.stdout)?
+
+    let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    elapsed_ns / 1000u64
+}
+
+priv fn verify_scenario_output(kind: ScenarioKind, side: VerifiedSide, stdout: str) fails { PerfError } {
+    match kind {
+        .WarmEnvZsh => {
+            if !stdout.contains("export MARROW_ACTIVE_ENV='${side.env_key}'") || !stdout.contains("export MARROW_BENCH_ENV='perf-fixture-v1'") {
+                fail PerfError.VerificationFailed { detail: "[${side.label}] warm_env_zsh output missing activation markers" }
+            }
+        },
+        .WarmEnvJson => {
+            if !stdout.contains("\"active\":true") || !stdout.contains("\"env_key\":\"${side.env_key}\"") || !stdout.contains("\"MARROW_BENCH_ENV\":\"perf-fixture-v1\"") {
+                fail PerfError.VerificationFailed { detail: "[${side.label}] warm_env_json output missing activation markers" }
+            }
+        },
+        .CachedToolExec => {
+            let want: str = "benchtool-ok env=perf-fixture-v1 active=${side.env_key} arg=probe\n"
+            if stdout != want {
+                fail PerfError.VerificationFailed { detail: "[${side.label}] cached_tool_exec output mismatch: got '${stdout.trim()}', want '${want.trim()}'" }
+            }
+        },
+        .CachedScriptRun => {
+            let want: str = "benchtool-ok env=perf-fixture-v1 active=${side.env_key} arg=script:arg1\n"
+            if stdout != want {
+                fail PerfError.VerificationFailed { detail: "[${side.label}] cached_script_run output mismatch: got '${stdout.trim()}', want '${want.trim()}'" }
+            }
+        },
+        .ShellActivateAndExec => {
+            let want: str = "benchtool-ok env=perf-fixture-v1 active=${side.env_key} arg=direct\nbenchtool-ok env=perf-fixture-v1 active=${side.env_key} arg=script:sh-arg\n"
+            if stdout != want {
+                fail PerfError.VerificationFailed { detail: "[${side.label}] shell_activate_and_exec output mismatch: got '${stdout.trim()}'" }
+            }
+        },
+        .WarmSyncNoop => {
+            if !stdout.contains("synced 8 package(s) (downloaded: 0, cached: 8, source: 0)") || !stdout.contains("env ready: ${side.env_key}") {
+                fail PerfError.VerificationFailed { detail: "[${side.label}] warm_sync_noop output mismatch: got '${stdout.trim()}'" }
+            }
+        },
+    }
+}
+
+priv fn run_checked(spec: ChildSpec) -> std.sys.Output needs { std.sys.Process } fails { PerfError } {
+    let cmd: std.sys.Command = std.sys.Command {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: spec.cwd.clone(),
+        env: .Some(spec.env.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: spec.timeout_ns,
+    }
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail PerfError.CommandFailed { detail: "'${spec.program}' failed to spawn: ${e.kind.message()}" },
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => out,
+        .Code { code } => fail PerfError.CommandFailed { detail: "'${spec.program}' exited $code: ${out.stderr.trim()}" },
+        .Signal { number } => fail PerfError.CommandFailed { detail: "'${spec.program}' killed by signal $number" },
+        .Unknown => fail PerfError.CommandFailed { detail: "'${spec.program}' ended with unknown status" },
+    }
+}
+
+priv fn clean_child_env(marrow_home: str, fake_home: str) -> Vec<str> {
+    let env: Vec<str> = Vec.new<str>()
+    env.push("PATH=/usr/bin:/bin")
+    env.push("HOME=$fake_home")
+    env.push("MARROW_HOME=$marrow_home")
+    env.push("SHELL=/bin/sh")
+    env.push("LC_ALL=C")
+    env
+}
+
+priv fn vec1(a: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v
+}
+
+priv fn vec2(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+priv fn vec3(a: str, b: str, c: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v
+}
+
+priv fn json_field_bool(doc: std.json.Value, key: str) -> Option<bool> {
+    if doc.get_view(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+priv fn json_field_u64(doc: std.json.Value, key: str) -> Option<u64> {
+    if doc.get_view(key) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn json_field_str(doc: std.json.Value, key: str) -> Option<str> {
+    if doc.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { PerfError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn resolve_existing_path(path: str) -> str needs { std.sys.Fs } fails { PerfError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn ensure_regular_file(path: str) needs { std.sys.Fs } fails { PerfError } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail PerfError.InvalidArg { detail: "binary path '$path' is not a regular file" }
+    }
+    if st.len == 0u64 {
+        fail PerfError.InvalidArg { detail: "binary path '$path' is empty (0 bytes)" }
+    }
+}
+
+priv fn read_bytes_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { PerfError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { PerfError } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+pub fn write_report_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        write_text_with_parents(path, text)?
+        true
+    } catch {
+        PerfError.InvalidArg { .. }
+        | PerfError.VerificationFailed { .. }
+        | PerfError.CommandFailed { .. }
+        | PerfError.InvalidData { .. }
+        | PerfError.Io { .. } => false,
+    }
+}
+
+priv fn write_text_with_parents(path: str, text: str) needs { std.sys.Fs } fails { PerfError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            ensure_dir(parent)?
+        }
+    }
+    write_text_file(path, text)?
+}
+
+priv fn write_bytes_file(path: str, data: [u8]) needs { std.sys.Fs } fails { PerfError } {
+    try {
+        std.sys.Fs.write(path, data.to_vec())?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn write_exec_text(path: str, content: str) needs { std.sys.Fs } fails { PerfError } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    // 0o755 == 493
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 493u32)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
+    }
+    if close_res is .Err(e) {
+        fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
+    }
+}

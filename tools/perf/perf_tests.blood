@@ -1,0 +1,318 @@
+namespace marrow.perf
+
+test "parse_scaled_u64_exact_and_rejects_invalid" {
+    assert parse_scaled_u64("15", 2u64)? == 1500u64
+    assert parse_scaled_u64("15.5", 2u64)? == 1550u64
+    assert parse_scaled_u64("15.25", 2u64)? == 1525u64
+    assert parse_scaled_u64("0.05", 2u64)? == 5u64
+    assert parse_scaled_u64("1.5", 3u64)? == 1500u64
+    assert parse_scaled_u64("2", 3u64)? == 2000u64
+    assert parse_scaled_u64("0.250", 3u64)? == 250u64
+
+    let bad_empty: Result<u64, PerfError> = try parse_scaled_u64("", 2u64)
+    assert bad_empty.is_err()
+    let bad_neg: Result<u64, PerfError> = try parse_scaled_u64("-1.5", 2u64)
+    assert bad_neg.is_err()
+    let bad_prec: Result<u64, PerfError> = try parse_scaled_u64("1.234", 2u64)
+    assert bad_prec.is_err()
+    let bad_dots: Result<u64, PerfError> = try parse_scaled_u64("1.2.3", 2u64)
+    assert bad_dots.is_err()
+}
+
+test "compute_stats_odd_even_and_empty_fail_closed" {
+    let odd: [u64; 5] = [5000u64, 1000u64, 3000u64, 2000u64, 4000u64]
+    let st_odd: SampleStats = compute_stats(odd)?
+    assert st_odd.count == 5u64
+    assert st_odd.min_us == 1000u64
+    assert st_odd.median_us == 3000u64
+    assert st_odd.mean_us == 3000u64
+    assert st_odd.p95_us == 5000u64
+    assert st_odd.max_us == 5000u64
+    assert st_odd.samples_us[0] == 1000u64
+    assert st_odd.samples_us[4] == 5000u64
+
+    let even: [u64; 4] = [4000u64, 1000u64, 2000u64, 3000u64]
+    let st_even: SampleStats = compute_stats(even)?
+    assert st_even.median_us == 2500u64
+    assert st_even.mean_us == 2500u64
+
+    let empty: Vec<u64> = Vec.new<u64>()
+    let err_empty: Result<SampleStats, PerfError> = try compute_stats(empty.view_of())
+    assert err_empty.is_err()
+}
+
+test "evaluate_latency_requires_both_relative_and_absolute_and_dual_stats" {
+    // Threshold: > +15.00% AND > +1.500 ms (1500 us) on both median and min
+    let th: Thresholds = Thresholds {
+        latency_rel_pct_x100: 1500u64,
+        latency_abs_us: 1500u64,
+        size_rel_pct_x100: 500u64,
+        size_abs_bytes: 16384u64,
+    }
+
+    // 1. Relative exceeded (+50%) but absolute below floor (+1.000 ms <= 1.500 ms) -> neutral
+    let b1: SampleStats = compute_stats([2000u64, 2000u64, 2000u64])?
+    let h1: SampleStats = compute_stats([3000u64, 3000u64, 3000u64])?
+    let e1: LatencyEval = evaluate_latency(b1, h1, th)
+    assert e1.delta_us == 1000i64
+    assert e1.delta_pct_x100 == 5000i64
+    assert e1.status == GateStatus.Ok
+
+    // 2. Absolute exceeded (+2.000 ms > 1.500 ms) but relative below threshold (+10% <= 15%) -> neutral
+    let b2: SampleStats = compute_stats([20000u64, 20000u64, 20000u64])?
+    let h2: SampleStats = compute_stats([22000u64, 22000u64, 22000u64])?
+    let e2: LatencyEval = evaluate_latency(b2, h2, th)
+    assert e2.delta_us == 2000i64
+    assert e2.delta_pct_x100 == 1000i64
+    assert e2.status == GateStatus.Ok
+
+    // 3. Shared-runner upper-tail stall: median spikes (+50%, +3ms) while min stays flat -> neutral
+    let b3: SampleStats = compute_stats([3000u64, 6000u64, 8000u64])?
+    let h3: SampleStats = compute_stats([3000u64, 9000u64, 15000u64])?
+    let e3: LatencyEval = evaluate_latency(b3, h3, th)
+    assert e3.status == GateStatus.Ok
+
+    // 4. Single lucky base min outlier: min jumps (+25%, +2.5ms) while median stays flat -> neutral
+    let b4: SampleStats = compute_stats([10000u64, 20000u64, 22000u64])?
+    let h4: SampleStats = compute_stats([12500u64, 20500u64, 22500u64])?
+    let e4: LatencyEval = evaluate_latency(b4, h4, th)
+    assert e4.status == GateStatus.Ok
+
+    // 5. Genuine slowdown: BOTH median and min exceed BOTH +15% AND +1.5ms -> REGRESSION
+    let b5: SampleStats = compute_stats([9000u64, 10000u64, 11000u64])?
+    let h5: SampleStats = compute_stats([11500u64, 12500u64, 13500u64])?
+    let e5: LatencyEval = evaluate_latency(b5, h5, th)
+    assert e5.delta_us == 2500i64
+    assert e5.delta_pct_x100 == 2500i64
+    assert e5.min_delta_us == 2500i64
+    assert e5.status == GateStatus.Regression
+
+    // 6. Exact boundary (+15.00% and +1.500 ms) is NOT strictly greater -> neutral
+    let b6: SampleStats = compute_stats([10000u64, 10000u64, 10000u64])?
+    let h6: SampleStats = compute_stats([11500u64, 11500u64, 11500u64])?
+    let e6: LatencyEval = evaluate_latency(b6, h6, th)
+    assert e6.status == GateStatus.Ok
+
+    // 7. Improvement exceeding both thresholds on median and min -> Improvement
+    let b7: SampleStats = compute_stats([10000u64, 10000u64, 10000u64])?
+    let h7: SampleStats = compute_stats([7500u64, 7500u64, 7500u64])?
+    let e7: LatencyEval = evaluate_latency(b7, h7, th)
+    assert e7.delta_us == -2500i64
+    assert e7.delta_pct_x100 == -2500i64
+    assert e7.status == GateStatus.Improvement
+
+    // 8. Zero baseline with head > abs -> fail-closed Regression
+    let b8: SampleStats = compute_stats([0u64, 0u64, 0u64])?
+    let h8: SampleStats = compute_stats([2000u64, 2000u64, 2000u64])?
+    let e8: LatencyEval = evaluate_latency(b8, h8, th)
+    assert e8.status == GateStatus.Regression
+}
+
+test "evaluate_size_requires_both_thresholds_and_rejects_zero" {
+    // Threshold: > +5.00% AND > +16384 bytes
+    let rel: u64 = 500u64
+    let abs: u64 = 16384u64
+
+    // Small binary: +10% (+10000 B) below 16 KiB floor -> neutral
+    let (_, _, s1) = evaluate_size(100000u64, 110000u64, rel, abs)
+    assert s1 == GateStatus.Ok
+
+    // 1 MiB binary: +20 KiB (+1.95%) below 5% -> neutral
+    let (_, _, s2) = evaluate_size(1048576u64, 1069056u64, rel, abs)
+    assert s2 == GateStatus.Ok
+
+    // 1 MiB binary: +64 KiB (+6.10% AND > 16 KiB) -> REGRESSION
+    let (d3, p3, s3) = evaluate_size(1048576u64, 1114112u64, rel, abs)
+    assert d3 == 65536i64
+    assert p3 == 625i64
+    assert s3 == GateStatus.Regression
+
+    // Zero bytes on either side -> Invalid (fail closed)
+    let (_, _, s4) = evaluate_size(0u64, 1000000u64, rel, abs)
+    assert s4 == GateStatus.Invalid
+    let (_, _, s5) = evaluate_size(1000000u64, 0u64, rel, abs)
+    assert s5 == GateStatus.Invalid
+}
+
+test "aggregate_report_json_and_markdown_fail_closed_states" {
+    let base_vals: [u64; 3] = [2000u64, 2100u64, 2200u64]
+    let head_slow: [u64; 3] = [12000u64, 12100u64, 12200u64]
+    let base_st: SampleStats = compute_stats(base_vals)?
+    let head_st: SampleStats = compute_stats(head_slow)?
+    let eval: LatencyEval = evaluate_latency(base_st, head_st, Thresholds {})
+    assert eval.status == GateStatus.Regression
+
+    let scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
+    scenarios.push(ScenarioResult {
+        name: "warm_env_zsh",
+        description: "warm env test",
+        base: move base_st,
+        head: move head_st,
+        delta_us: eval.delta_us,
+        delta_pct_x100: eval.delta_pct_x100,
+        min_delta_us: eval.min_delta_us,
+        min_delta_pct_x100: eval.min_delta_pct_x100,
+        status: eval.status,
+    })
+
+    let sizes: Vec<SizeMetricResult> = Vec.new<SizeMetricResult>()
+    sizes.push(SizeMetricResult {
+        name: "binary_bytes",
+        base_bytes: 1000000u64,
+        head_bytes: 1000000u64,
+        delta_bytes: 0i64,
+        delta_pct_x100: 0i64,
+        status: GateStatus.Ok,
+    })
+
+    let cfg: BenchConfig = BenchConfig {
+        base_bin: "/tmp/base",
+        head_bin: "/tmp/head",
+        base_label: "base:abc1234",
+        head_label: "head:def5678",
+        blood_version: "blood 0.0.28",
+        iterations: 3u64,
+        warmup: 1u64,
+        fail_on_regression: true,
+    }
+    let rep: ComparisonReport = aggregate_report(
+        cfg,
+        "linux-x86_64",
+        true,
+        move scenarios,
+        move sizes,
+        Vec.new<str>(),
+    )
+    assert rep.status == "regression"
+    assert rep.latency_regressions == 1u64
+    assert rep.size_regressions == 0u64
+    assert rep.total_regressions == 1u64
+    assert rep.failure_reasons.len() == 1u64
+
+    // Verify rendered JSON parses cleanly and carries samples + binary size
+    let json_text: str = render_report_json(rep)
+    let doc: std.json.Value = std.json.Value.parse(json_text)?
+    assert doc.get_view("status").is_some()
+    assert json_text.contains("\"status\":\"regression\"")
+    assert json_text.contains("\"samples_us\":[2000,2100,2200]")
+    assert json_text.contains("\"binary_bytes\"")
+
+    let md: str = render_report_markdown(rep)
+    assert md.contains("FAIL:")
+    assert md.contains("warm_env_zsh")
+    assert md.contains("binary_bytes")
+    assert md.contains("REGRESSION")
+
+    // Empty scenarios fail closed as "invalid"
+    let invalid_rep: ComparisonReport = aggregate_report(
+        BenchConfig { base_bin: "/a", head_bin: "/b" },
+        "linux-x86_64",
+        true,
+        Vec.new<ScenarioResult>(),
+        Vec.new<SizeMetricResult>(),
+        Vec.new<str>(),
+    )
+    assert invalid_rep.status == "invalid"
+    assert invalid_rep.invalid_count >= 2u64
+}
+
+test "parse_compare_args_validates_required_and_bounds" {
+    let ok_args: Vec<str> = Vec.new<str>()
+    ok_args.push("--base-bin")
+    ok_args.push("/tmp/base")
+    ok_args.push("--head-bin")
+    ok_args.push("/tmp/head")
+    ok_args.push("--iterations")
+    ok_args.push("9")
+    ok_args.push("--warmup")
+    ok_args.push("2")
+    ok_args.push("--relative-threshold-pct")
+    ok_args.push("12.5")
+    ok_args.push("--absolute-threshold-ms")
+    ok_args.push("2.25")
+    ok_args.push("--fail-on-regression")
+    let parsed: BenchConfig = parse_compare_args(ok_args.view_of())?
+    assert parsed.base_bin == "/tmp/base"
+    assert parsed.head_bin == "/tmp/head"
+    assert parsed.iterations == 9u64
+    assert parsed.warmup == 2u64
+    assert parsed.thresholds.latency_rel_pct_x100 == 1250u64
+    assert parsed.thresholds.latency_abs_us == 2250u64
+    assert parsed.fail_on_regression
+
+    // Zero iterations rejected fail-closed
+    let bad_args: Vec<str> = Vec.new<str>()
+    bad_args.push("--base-bin")
+    bad_args.push("/tmp/base")
+    bad_args.push("--head-bin")
+    bad_args.push("/tmp/head")
+    bad_args.push("--iterations")
+    bad_args.push("0")
+    let bad_res: Result<BenchConfig, PerfError> = try parse_compare_args(bad_args.view_of())
+    assert bad_res.is_err()
+}
+
+test "create_fixture_writes_manifest_recipes_and_matching_blobs" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-perf-fix-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let fix: FixturePaths = create_fixture(tmp.path())?
+        assert fix.expected_pkg_count == 8u64
+        assert fix.expected_script_count == 5u64
+        assert std.sys.Fs.exists(std.path.join(fix.project_dir, "marrow.toml"))?
+        assert std.sys.Fs.exists(std.path.join(std.path.join(fix.project_dir, "registry"), "benchtool.toml"))?
+        assert std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(fix.project_dir, "node_modules"), ".bin"), "eco-probe"))?
+
+        // Verify pre-seeded blobs exist in both home-base and home-head and match SHA-256 filenames
+        let base_blobs_dir: str = std.path.join(std.path.join(fix.home_base, "blobs"), "sha256")
+        let head_blobs_dir: str = std.path.join(std.path.join(fix.home_head, "blobs"), "sha256")
+        let base_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(base_blobs_dir)?
+        let head_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(head_blobs_dir)?
+        assert base_entries.len() == 8u64
+        assert head_entries.len() == 8u64
+
+        for i in 0u64..base_entries.len() {
+            let name: str = base_entries[i].name.clone()
+            let data: Vec<u8> = std.sys.Fs.read(std.path.join(base_blobs_dir, name))?
+            let digest: [u8; 32] = std.crypto.sha256(data.view_of())
+            assert std.enc.hex_32(digest) == name
+        }
+    }
+}
+
+test "dispatch_fails_closed_and_writes_invalid_report_on_missing_binary" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-perf-fail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let json_out: str = tmp.join("out.json")?
+        let md_out: str = tmp.join("out.md")?
+        let missing_bin: str = tmp.join("does-not-exist")?
+
+        let args: Vec<str> = Vec.new<str>()
+        args.push("compare")
+        args.push("--base-bin")
+        args.push(missing_bin.clone())
+        args.push("--head-bin")
+        args.push(missing_bin)
+        args.push("--json-out")
+        args.push(json_out.clone())
+        args.push("--markdown-out")
+        args.push(md_out.clone())
+        args.push("--fail-on-regression")
+
+        let rc: u8 = dispatch(args)
+        assert rc == 1u8
+
+        let json_text: str = std.sys.Fs.read_text(json_out)?
+        let doc: std.json.Value = std.json.Value.parse(json_text)?
+        assert doc.get_view("status").is_some()
+        assert json_text.contains("\"status\":\"invalid\"")
+        assert json_text.contains("\"verification_ok\":false")
+
+        let md_text: str = std.sys.Fs.read_text(md_out)?
+        assert md_text.contains("FAIL: **Invalid benchmark run**")
+    }
+}
+
