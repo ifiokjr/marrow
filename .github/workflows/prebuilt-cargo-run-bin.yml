@@ -1,4 +1,4 @@
-name: Prebuilt cargo-run-bin Proof
+name: Prebuilt cargo-run-bin
 
 on:
   pull_request:
@@ -8,13 +8,16 @@ on:
 
 permissions: {}
 
+env:
+  CRATE_VERSION: "1.7.5"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  proof:
-    name: Proof (${{ matrix.target }})
+  build:
+    name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     permissions: {}
@@ -31,7 +34,6 @@ jobs:
         shell: bash
         env:
           CRATE_NAME: cargo-run-bin
-          CRATE_VERSION: "1.7.5"
           CRATE_URL: https://static.crates.io/crates/cargo-run-bin/cargo-run-bin-1.7.5.crate
           CRATE_SHA256: 1ba4ea665f68a2042470ec6e27a36755783ebd3367b90bec2fb100f9d5012fd8
           CARGO_LOCK_SHA256: 98bfb22827e022f2255d3745ddd9ca3bf0579637da3f3eb20b02e1a9aa4c81f8
@@ -54,8 +56,8 @@ jobs:
           finish() {
             rc=$?
             {
-              echo "### Prebuilt \`${CRATE_NAME} ${CRATE_VERSION}\` Proof (${TARGET})"
-              echo "CI-only proof; no claim of full reproducibility or license review."
+              echo "### Prebuilt \`${CRATE_NAME} ${CRATE_VERSION}\` (${TARGET})"
+              echo "Build checks do not establish full reproducibility or license review."
               echo "- Platform: \`${RUNNER_OS}\` / \`${RUNNER_ARCH:-unknown}\` (\`${uname_s} ${uname_r} ${uname_m}\`)"
               echo "- Source SHA-256: \`${crate_sha:-not-run}\` (pin: \`${CRATE_SHA256}\`)"
               echo "- Cargo.lock SHA-256: \`${lock_sha:-not-run}\` (pin: \`${CARGO_LOCK_SHA256}\`)"
@@ -153,3 +155,98 @@ jobs:
           fi
           corruption_rejected="yes"
           echo "Verified ${archive_name}: ${version_out} (${file_out}), corruption rejected"
+
+          # Keep only the verified pair outside the EXIT trap's scratch directory.
+          mkdir "${RUNNER_TEMP}/verified"
+          mv "${archive}" "${out}/${checksum_name}" "${RUNNER_TEMP}/verified/"
+
+      - name: Retain archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-run-bin-${{ env.CRATE_VERSION }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/verified/cargo-run-bin-${{ env.CRATE_VERSION }}-${{ matrix.target }}.tar.gz
+            ${{ runner.temp }}/verified/cargo-run-bin-${{ env.CRATE_VERSION }}-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  attest:
+    name: Attest and verify both archives
+    needs: build
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'ifiokjr/marrow' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      # No checkout or cross-run token. Keep each target in its own directory.
+      - name: Download Linux artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-run-bin-${{ env.CRATE_VERSION }}-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: linux-x86_64
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-run-bin-${{ env.CRATE_VERSION }}-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: darwin-arm64
+
+      - name: Validate both artifacts before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          for target in linux-x86_64 darwin-arm64; do
+            (
+              echo "Checking ${target}"
+              [[ -d "${target}" && ! -L "${target}" ]]
+              cd "${target}"
+              archive="cargo-run-bin-${CRATE_VERSION}-${target}.tar.gz"
+              entries=(*)
+              [[ ${#entries[@]} -eq 2 ]]
+              for path in "${archive}" "${archive}.sha256"; do
+                [[ -f "${path}" && ! -L "${path}" && -s "${path}" ]]
+              done
+              # Compare the entire sidecar without following paths supplied by it.
+              sha256sum "${archive}" | cmp - "${archive}.sha256"
+              tar -tzf "${archive}" | cmp - <(printf 'LICENSE\ncargo-bin\n')
+              tar -tvzf "${archive}" | awk '{print $1}' | cmp - <(printf '%s\n' -rw-r--r-- -rwxr-xr-x)
+
+              # Inspect the binary as data. Drain the stream after file reads its prefix.
+              kind="$(tar -xOzf "${archive}" cargo-bin | { file -b -; cat >/dev/null; })"
+              case "${target}:${kind}" in
+                linux-x86_64:ELF\ 64-bit*x86-64*|darwin-arm64:Mach-O\ 64-bit*arm64*) ;;
+                *) echo "::error::Unexpected binary format for ${target}"; exit 1 ;;
+              esac
+            )
+          done
+
+      - name: Generate build provenance
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          create-storage-record: false
+          subject-path: |
+            linux-x86_64/cargo-run-bin-${{ env.CRATE_VERSION }}-linux-x86_64.tar.gz
+            darwin-arm64/cargo-run-bin-${{ env.CRATE_VERSION }}-darwin-arm64.tar.gz
+
+      - name: Verify the new provenance for each archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          [[ -s "${BUNDLE}" ]]
+          for target in linux-x86_64 darwin-arm64; do
+            gh attestation verify "${target}/cargo-run-bin-${CRATE_VERSION}-${target}.tar.gz" \
+              --bundle "${BUNDLE}" --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/prebuilt-cargo-run-bin.yml" \
+              --source-ref refs/heads/main --source-digest "${GITHUB_SHA}" --deny-self-hosted-runners
+          done
