@@ -1216,6 +1216,548 @@ nocsum = "2.0.0"
     }
 }
 
+priv fn append_cmd_log(log_file: str, line: str) needs { std.sys.Fs } {
+    let prev: str = read_cmd_log(log_file)
+    let _ = try {
+        std.sys.write_text(log_file, "$prev$line\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_cmd_log(log_file: str) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(log_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    text_opt ?? ""
+}
+
+priv fn clear_cmd_log(log_file: str) needs { std.sys.Fs } {
+    remove_file_if_exists(log_file)
+}
+
+layer RecordingOfflineRunner(log_file: str, tar_bin_name: str, tar_bin_body: str): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        let joined: str = std.text.join(args, " ")
+        append_cmd_log(log_file, "capture:$program:$joined")
+        if program == "chmod" {
+            return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        if program == "tar" && !tar_bin_name.is_empty() {
+            for i in 0u64..args.len() {
+                if args[i] == "-C" && i + 1u64 < args.len() {
+                    let dest_dir: str = args[i + 1u64]
+                    write_executable_file(std.path.join(dest_dir, tar_bin_name), tar_bin_body)?
+                    return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+                }
+            }
+        }
+        fail StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden command in offline test: $program $joined",
+        }
+    }
+
+    fn run_capture_stdin(program: str, args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        let joined: str = std.text.join(args, " ")
+        append_cmd_log(log_file, "capture_stdin:$program:$joined")
+        fail StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden command with stdin in offline test: $program $joined",
+        }
+    }
+
+    fn run_inherit(program: str, args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        let joined: str = std.text.join(args, " ")
+        append_cmd_log(log_file, "inherit:$program:$joined")
+        fail StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden inherit command in offline test: $program $joined",
+        }
+    }
+
+    fn self_path() -> str {
+        "/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        88u32
+    }
+}
+
+test "offline_sync_store_hit_verified_blob_corrupt_blob_and_cache_miss" {
+    let jq_bin: str = "#!/bin/sh\necho jq-offline-1.8.2\n"
+    let jq_sha: str = marrow.core.sha256_str(jq_bin)
+    let jq_skey: str = marrow.core.store_key("jq", "1.8.2", "darwin-arm64", jq_sha)
+
+    let rg_archive: str = "synthetic-tar-gz-bytes-for-ripgrep-16.0.0"
+    let rg_sha: str = marrow.core.sha256_str(rg_archive)
+    let rg_skey: str = marrow.core.store_key("ripgrep", "16.0.0", "darwin-arm64", rg_sha)
+    let rg_bin_body: str = "#!/bin/sh\necho rg-16.0.0\n"
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-offline-sync-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let log_file: str = tmp.join("cmds.log")?
+
+        let manifest_jq: str = """
+[project]
+name = "offline-sync-demo"
+
+[packages]
+jq = "1.8.2"
+"""
+        let lock_jq: str = """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64"
+sha256 = "$jq_sha"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+store_key = "$jq_skey"
+"""
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_jq)?
+        std.sys.write_text(std.path.join(root, "marrow.lock"), lock_jq)?
+
+        let jq_store_dir: str = std.path.join(store_packages_dir(cache_dir), "jq-1.8.2-darwin-arm64-$jq_skey")
+        let jq_blob_file: str = blob_path(cache_dir, jq_sha)
+
+        provide { std.sys.Env.Test, RecordingOfflineRunner(log_file, "rg", rg_bin_body) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            // 1. Offline miss (neither store nor blob exists): fails naming package, zero commands
+            clear_cmd_log(log_file)
+            let miss_res: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert miss_res.is_err()
+            if miss_res is .Err(e) {
+                let msg: str = e.message()
+                assert msg.contains("jq")
+                assert msg.contains("offline")
+            }
+            assert read_cmd_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(jq_store_dir)?
+
+            // 2. Corrupt cached blob: rejected BEFORE extraction in offline AND online sync, zero commands
+            std.sys.Fs.make_dir_all(blobs_dir(cache_dir))?
+            std.sys.write_text(jq_blob_file, "corrupted-payload-bytes")?
+            clear_cmd_log(log_file)
+            let corrupt_off: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert corrupt_off.is_err()
+            if corrupt_off is .Err(e) {
+                let msg: str = e.message()
+                assert msg.contains("jq")
+                assert msg.contains("SHA-256 mismatch")
+            }
+            assert read_cmd_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(jq_store_dir)?
+
+            // Online sync and fetch_and_verify_blob must ALSO never extract unverified cache bytes
+            clear_cmd_log(log_file)
+            let corrupt_on: Result<SyncReport, StoreError> = try sync_project(root, false, marrow.core.Target.DarwinArm64)
+            assert corrupt_on.is_err()
+            if corrupt_on is .Err(e) {
+                assert e.message().contains("jq")
+                assert e.message().contains("SHA-256 mismatch")
+            }
+            assert read_cmd_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(jq_store_dir)?
+
+            let urls: [str; 1] = ["https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64"]
+            let fetch_corrupt: Result<(str, bool), StoreError> = try fetch_and_verify_blob(cache_dir, "jq", urls, jq_sha, .None)
+            assert fetch_corrupt.is_err()
+            assert read_cmd_log(log_file).is_empty()
+
+            // 3. Non-regular-file cached blob (symlink and directory) rejected before extraction
+            remove_file_if_exists(jq_blob_file)
+            let decoys: str = tmp.join("decoy-blob")?
+            std.sys.write_text(decoys, jq_bin)?
+            std.sys.Fs.symlink(decoys, jq_blob_file)?
+            clear_cmd_log(log_file)
+            let sym_res: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert sym_res.is_err()
+            if sym_res is .Err(e) {
+                assert e.message().contains("jq")
+                assert e.message().contains("regular file")
+            }
+            assert read_cmd_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(jq_store_dir)?
+
+            remove_file_if_exists(jq_blob_file)
+            std.sys.Fs.make_dir_all(jq_blob_file)?
+            clear_cmd_log(log_file)
+            let dir_res: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert dir_res.is_err()
+            if dir_res is .Err(e) {
+                assert e.message().contains("jq")
+            }
+            assert read_cmd_log(log_file).is_empty()
+            remove_if_exists(jq_blob_file)
+
+            // 4. Valid cached raw-binary blob: verified and extracted locally with zero curl/sh
+            std.sys.write_text(jq_blob_file, jq_bin)?
+            clear_cmd_log(log_file)
+            let rep_blob: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep_blob.total_packages == 1u64
+            assert rep_blob.downloaded == 0u64
+            assert rep_blob.cache_hits == 1u64
+            assert rep_blob.source_built == 0u64
+            assert rep_blob.linked_bins == 1u64
+            let log_blob: str = read_cmd_log(log_file)
+            assert !log_blob.contains("curl")
+            assert !log_blob.contains("capture:sh:")
+            assert std.sys.Fs.exists(std.path.join(jq_store_dir, "jq"))?
+
+            // 5. Warm installed-store sync succeeds EVEN with cached blob removed (proving no rehash/blob read) and ZERO commands
+            remove_file_if_exists(jq_blob_file)
+            clear_cmd_log(log_file)
+            let rep_warm: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep_warm.total_packages == 1u64
+            assert rep_warm.downloaded == 0u64
+            assert rep_warm.cache_hits == 1u64
+            assert rep_warm.source_built == 0u64
+            assert rep_warm.env_key == rep_blob.env_key
+            assert read_cmd_log(log_file).is_empty()
+            let st_warm: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st_warm.env_ready
+            assert st_warm.env_key == rep_warm.env_key
+
+            // 6. Archive (.tar.gz) cached blob: corrupt rejected BEFORE tar; valid verified + extracted locally; warm sync skips tar/rehash
+            let manifest_rg: str = """
+[project]
+name = "offline-archive-demo"
+
+[packages]
+ripgrep = "16.0.0"
+"""
+            let lock_rg: str = """
+version = 1
+target = "darwin-arm64"
+
+[package.ripgrep]
+name = "ripgrep"
+version = "16.0.0"
+target = "darwin-arm64"
+url = "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-aarch64-apple-darwin.tar.gz"
+sha256 = "$rg_sha"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["rg"]
+strip_components = 1
+store_key = "$rg_skey"
+"""
+            std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_rg)?
+            std.sys.write_text(std.path.join(root, "marrow.lock"), lock_rg)?
+
+            let rg_blob_file: str = blob_path(cache_dir, rg_sha)
+            let rg_store_dir: str = std.path.join(store_packages_dir(cache_dir), "ripgrep-16.0.0-darwin-arm64-$rg_skey")
+
+            std.sys.write_text(rg_blob_file, "tampered-archive-bytes")?
+            clear_cmd_log(log_file)
+            let rg_bad: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert rg_bad.is_err()
+            if rg_bad is .Err(e) {
+                assert e.message().contains("ripgrep")
+                assert e.message().contains("SHA-256 mismatch")
+            }
+            assert read_cmd_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(rg_store_dir)?
+
+            std.sys.write_text(rg_blob_file, rg_archive)?
+            clear_cmd_log(log_file)
+            let rg_ok: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rg_ok.total_packages == 1u64
+            assert rg_ok.downloaded == 0u64
+            assert rg_ok.cache_hits == 1u64
+            assert rg_ok.linked_bins == 1u64
+            let rg_log: str = read_cmd_log(log_file)
+            assert rg_log.contains("capture:tar:")
+            assert !rg_log.contains("curl")
+            assert !rg_log.contains("capture:sh:")
+
+            // Second warm sync for archive package runs ZERO commands even if blob is removed
+            remove_file_if_exists(rg_blob_file)
+            clear_cmd_log(log_file)
+            let rg_warm: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rg_warm.cache_hits == 1u64
+            assert rg_warm.downloaded == 0u64
+            assert read_cmd_log(log_file).is_empty()
+        }
+    }
+}
+
+test "offline_sync_lock_resolution_and_manifest_source_rejection" {
+    let jq_old_bin: str = "#!/bin/sh\necho jq-1.7.1\n"
+    let jq_old_sha: str = marrow.core.sha256_str(jq_old_bin)
+    let jq_old_skey: str = marrow.core.store_key("jq", "1.7.1", "darwin-arm64", jq_old_sha)
+    let jq_new_bin: str = "#!/bin/sh\necho jq-1.8.2\n"
+    let jq_new_sha: str = marrow.core.sha256_str(jq_new_bin)
+    let rg_bin: str = "#!/bin/sh\necho rg-16.0.0\n"
+    let rg_sha: str = marrow.core.sha256_str(rg_bin)
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-offline-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store-root")?
+        let log_file: str = tmp.join("cmds.log")?
+        let reg_dir: str = std.path.join(root, "packages")
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(blobs_dir(cache_dir))?
+
+        std.sys.write_text(std.path.join(reg_dir, "jq.toml"), """
+name = "jq"
+version = "1.8.2"
+tag = "jq-1.8.2"
+description = "JSON processor"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+
+[sha256]
+darwin-arm64 = "$jq_new_sha"
+
+[source_build]
+kind = "shell"
+cmd = "build-jq-from-source-{version}"
+""")?
+
+        std.sys.write_text(std.path.join(reg_dir, "ripgrep.toml"), """
+name = "ripgrep"
+version = "16.0.0"
+tag = "16.0.0"
+description = "ripgrep"
+repo = "BurntSushi/ripgrep"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["rg"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "rg-macos-arm64"
+
+[sha256]
+darwin-arm64 = "$rg_sha"
+""")?
+
+        // Recipe without [sha256] but with checksum_asset + mirrors to verify zero remote fallback
+        std.sys.write_text(std.path.join(reg_dir, "unpinned.toml"), """
+name = "unpinned"
+version = "1.0.0"
+tag = "v1.0.0"
+description = "Tool without pinned sha256"
+repo = "example/unpinned"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "SHA256SUMS.txt"
+bins = ["unpinned"]
+strip_components = 0
+mirrors = ["https://mirror.example.invalid/"]
+
+[assets]
+darwin-arm64 = "unpinned-macos-arm64"
+""")?
+
+        provide { std.sys.Env.Test, RecordingOfflineRunner(log_file, "", "") } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            // 1. Missing lock + missing checksum (even with checksum_asset & mirrors): fails offline without writing lock or running commands
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-lock-test"
+
+[registries]
+default = "packages"
+mirrors = ["https://global-mirror.example.invalid/"]
+
+[packages]
+unpinned = "1.0.0"
+""")?
+            clear_cmd_log(log_file)
+            let no_sha_res: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert no_sha_res.is_err()
+            if no_sha_res is .Err(e) {
+                assert e.message().contains("unpinned")
+                assert e.message().contains("offline")
+            }
+            assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+            assert read_cmd_log(log_file).is_empty()
+
+            // 2. Missing lock + valid local registry sha256 + absent store/blob: fails naming package, does NOT write lock, zero commands
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-lock-test"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "1.8.2"
+""")?
+            clear_cmd_log(log_file)
+            let cold_miss: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert cold_miss.is_err()
+            if cold_miss is .Err(e) {
+                assert e.message().contains("jq")
+            }
+            assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+            assert read_cmd_log(log_file).is_empty()
+
+            // 3. Missing lock + valid local registry sha256 + cached blob: resolves lock offline, extracts blob, writes marrow.lock
+            std.sys.write_text(blob_path(cache_dir, jq_new_sha), jq_new_bin)?
+            clear_cmd_log(log_file)
+            let cold_ok: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert cold_ok.total_packages == 1u64
+            assert cold_ok.downloaded == 0u64
+            assert cold_ok.cache_hits == 1u64
+            assert std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+            assert !read_cmd_log(log_file).contains("curl")
+            assert !read_cmd_log(log_file).contains("capture:sh:")
+            let st_cold: ProjectStatus = project_status(root, marrow.core.Target.DarwinArm64)?
+            assert st_cold.env_ready
+            assert st_cold.env_key == cold_ok.env_key
+
+            // 4. Stale lock: preserve existing verified jq 1.7.1 pin for `jq = "latest"` while adding ripgrep = "16.0.0" from local registry
+            let jq_old_dir: str = std.path.join(store_packages_dir(cache_dir), "jq-1.7.1-darwin-arm64-$jq_old_skey")
+            std.sys.Fs.make_dir_all(jq_old_dir)?
+            write_executable_file(std.path.join(jq_old_dir, "jq"), jq_old_bin)?
+            std.sys.write_text(blob_path(cache_dir, rg_sha), rg_bin)?
+            std.sys.write_text(std.path.join(root, "marrow.lock"), """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.7.1"
+target = "darwin-arm64"
+url = "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-macos-arm64"
+sha256 = "$jq_old_sha"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["jq"]
+strip_components = 0
+store_key = "$jq_old_skey"
+""")?
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-lock-test"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "latest"
+ripgrep = "16.0.0"
+""")?
+            clear_cmd_log(log_file)
+            let stale_ok: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert stale_ok.total_packages == 2u64
+            assert stale_ok.downloaded == 0u64
+            assert stale_ok.cache_hits == 2u64
+            assert !read_cmd_log(log_file).contains("curl")
+            assert !read_cmd_log(log_file).contains("capture:sh:")
+            let updated_lock_text: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let updated_lock: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(updated_lock_text)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert updated_lock.find_package("jq") is .Some(jq_u) && jq_u.version == "1.7.1" && jq_u.sha256 == jq_old_sha
+            assert updated_lock.find_package("ripgrep") is .Some(rg_u) && rg_u.version == "16.0.0" && rg_u.sha256 == rg_sha
+
+            // 5. Manifest source request (`from_source = true`) rejected offline without mutating lock or running commands
+            let sb_cmd: str = "build-jq-from-source-1.8.2"
+            let sb_sha: str = marrow.core.sha256_str("source-build:jq:1.8.2:$sb_cmd")
+            let sb_skey: str = marrow.core.store_key("jq", "1.8.2", "darwin-arm64", sb_sha)
+            let sb_lock_text: str = """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "$sb_cmd"
+sha256 = "$sb_sha"
+source_kind = "source-build"
+attestation = "none"
+bins = ["jq"]
+strip_components = 0
+store_key = "$sb_skey"
+"""
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-lock-test"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = { version = "1.8.2", from_source = true }
+""")?
+            std.sys.write_text(std.path.join(root, "marrow.lock"), sb_lock_text)?
+            clear_cmd_log(log_file)
+            let src_req_res: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert src_req_res.is_err()
+            if src_req_res is .Err(e) {
+                assert e.message().contains("jq")
+                assert e.message().contains("source")
+            }
+            assert std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))? == sb_lock_text
+            assert read_cmd_log(log_file).is_empty()
+
+            // 6. Stale source-build lock entry with prebuilt manifest re-locks offline to prebuilt without running source command
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "offline-lock-test"
+
+[registries]
+default = "packages"
+
+[packages]
+jq = "1.8.2"
+""")?
+            clear_cmd_log(log_file)
+            let prebuilt_ok: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert prebuilt_ok.total_packages == 1u64
+            assert prebuilt_ok.source_built == 0u64
+            assert prebuilt_ok.downloaded == 0u64
+            assert !read_cmd_log(log_file).contains("curl")
+            assert !read_cmd_log(log_file).contains("capture:sh:")
+            let fixed_lock_text: str = std.sys.Fs.read_text(std.path.join(root, "marrow.lock"))?
+            let fixed_lock: marrow.core.Lockfile = try {
+                marrow.core.parse_lockfile(fixed_lock_text)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+            assert fixed_lock.packages[0].source_kind == "github-release"
+        }
+    }
+}
+
 test "repo_less_official_dist_locks_via_absolute_checksum_without_artifact_download" {
     provide { std.sys.Host } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-norepo-cs-")?

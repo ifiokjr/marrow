@@ -24,7 +24,7 @@ USAGE:
 COMMANDS:
   init [--template rust|deno|pnpm|minimal]   Create a starter marrow.toml
   lock [--offline]                           Resolve and write deterministic marrow.lock
-  sync [--from-source]                       Fetch, verify, extract, and materialize env
+  sync [--offline] [--from-source]           Fetch, verify, extract, and materialize env
   deps [npm|pnpm|deno]                       Install frozen lockfile deps with pinned manager
   env [--shell <shell>] [--synced-only]      Emit fast activation/deactivation script
   hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
@@ -230,12 +230,16 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 }
 
 priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let offline: bool = false
     let from_source: bool = false
     let target_override: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len {
         let a: str = args[i]
-        if a == "--from-source" {
+        if a == "--offline" {
+            offline = true
+            i += 1u64
+        } else if a == "--from-source" {
             from_source = true
             i += 1u64
         } else if a == "--target" {
@@ -246,12 +250,17 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             target_override = .Some(args[i + 1u64].clone())
             i += 2u64
         } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow sync [--from-source] [--target <triple>]\n")
+            write_stdout("usage: marrow sync [--offline] [--from-source] [--target <triple>]\n")
             return 0u8
         } else {
             write_stderr("error: unexpected argument '$a' for `marrow sync`")
             return 2u8
         }
+    }
+
+    if offline && from_source {
+        write_stderr("error: --offline cannot be combined with --from-source")
+        return 2u8
     }
 
     let target: marrow.core.Target = match resolve_target_arg(target_override) {
@@ -269,7 +278,11 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     }
 
     let rep: marrow.store.SyncReport = try {
-        marrow.store.sync_project(project_root, from_source, target)?
+        if offline {
+            marrow.store.sync_project_offline(project_root, target)?
+        } else {
+            marrow.store.sync_project(project_root, from_source, target)?
+        }
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
