@@ -92,25 +92,20 @@ Each higher tier composes downward cleanly:
 
 ## 4. Artifact Sourcing & Trust Hierarchy
 
-Marrow prioritizes fast, SHA-256-verified prebuilt binaries over local compilation, with three artifact sourcing paths:
+Marrow prioritizes fast, SHA-256-verified prebuilt binaries over local compilation, with three sourcing paths (see [manifest-spec.md](manifest-spec.md#2-marrowlock-deterministic-lockfile) for the exact digest-resolution and offline rules):
 
 1. **Tier 1 — Upstream GitHub Releases (Default & Preferred)**
-   - Packages are fetched directly from the upstream project's official GitHub Releases (`source_kind = "github-release"`) over HTTPS (`curl --proto =https --proto-redir =https`, sending `GITHUB_TOKEN` only to `github.com`/`api.github.com` on port 443).
-   - **What is enforced at runtime today**:
-     1. **Sync / prebuilt extraction (`pkg/store/ops.blood`)**: When a package is not already present in `store/` as a real directory (not a symlink), Marrow verifies the cached or downloaded blob's 64-hex SHA-256 digest (case-insensitive) against `marrow.lock` before extraction. A mismatch aborts and discards temporary downloads without extracting. Warm store hits skip blob reads, rehashing, and network requests.
-     2. **Lock digest resolution (`resolve_package_sha256` in `pkg/store/ops.blood`)**: In order, `marrow lock` uses: (a) the recipe's `[sha256]` for the target only when the requested version matches `recipe.version`; (b) a unique existing `marrow.lock` entry with matching `name`, `version`, `target`, `source_kind` (not `source-build`), primary `url`, and valid 64-hex `sha256`; (c) in online mode, `checksum_asset` when set (independent of the `attestation` field) to parse a unique valid SHA-256 matching the asset basename (or a single bare hash). For absolute-URL assets, checksum fetch/parse failure fails closed; for non-URL release filenames, it falls back to step (d); (d) in online mode, downloading the artifact to a temp file, computing its SHA-256 locally, and saving it to `blobs/sha256/<digest>`. Unpinned version overrides cannot use the recipe's `[sha256]`, so they obtain digests via (b), (c), or (d).
-     3. **Offline limits**: `--offline` performs no network requests and rejects missing digests in `lock`, source builds (`--from-source` or `from_source = true`), and missing/corrupt blobs in `sync` (when the package is not already installed as a real `store/` directory).
-   - **Metadata vs. planned policy (NOT enforced at runtime)**:
-     - The `attestation` field (`"github-provenance"`, `"checksum"`, or `"none"`) is **metadata only**: parsed from recipes (`pkg/registry/recipe.blood`), copied into `marrow.lock`, and printed by `marrow pkg info`. Marrow does **not** currently verify GitHub Artifact Attestations, Sigstore signatures, or SLSA provenance at runtime, and does **not** cross-check pinned `[sha256]`/lock digests against `checksum_asset`.
-   - **Trusted inputs**: Users must review and trust `marrow.toml` (including `[registries]` and `from_source = true`), configured package recipes (`packages/<name>.toml`), committed `marrow.lock`, and upstream HTTPS endpoints—especially when locking without an existing pin or falling back to download-and-hash.
+   - Fetched over HTTPS (`curl --proto =https --proto-redir =https`). `GITHUB_TOKEN` is sent only to `github.com` / `api.github.com` on port 443.
+   - During `sync`, prebuilt artifacts missing from `store/` must match the 64-hex SHA-256 digest in `marrow.lock` before extraction. Warm real `store/` directories are reused without reading or rehashing cached blobs.
+   - **Metadata only**: `attestation` (`"github-provenance"`, `"checksum"`, or `"none"`) is stored and displayed by `marrow pkg info`, not enforced at runtime. GitHub Artifact Attestation, Sigstore, and SLSA provenance verification are planned, not implemented.
+   - **Trusted inputs**: Review `marrow.toml`, package recipes (`packages/<name>.toml`), committed `marrow.lock`, and upstream HTTPS endpoints (especially when locking without an existing pin or falling back to download-and-hash).
 2. **Tier 2 — Ecosystem-Maintained & Mirrored GitHub Releases**
    - Configured via `[registries]` (`default` + `mirrors`) and per-package `mirrors`.
-   - Used for tools that do not publish prebuilt binaries on all target triples, corporate air-gapped mirrors, or Bloodline-maintained binary builds.
-   - During `sync`, mirrors must still match the exact SHA-256 digest pinned in `marrow.lock` before extraction. (During `lock`, mirrors are tried if upstream download fails during the download-and-hash fallback.)
+   - During `sync`, mirrors must still match the SHA-256 digest in `marrow.lock` before extraction. During `lock`, mirrors are tried if upstream download fails during the download-and-hash fallback.
 3. **Tier 3 — Explicit Opt-In `--from-source` Secondary Path**
-   - Each package manifest may declare a `[source_build]` recipe (`kind = "cargo" | "go" | "make" | "zig" | ...` and exact pinned `cmd` referencing `{tag}`).
-   - Marrow **never** silently falls back to compiling from source on a missing binary or network error. Source builds run only when explicitly requested via `marrow sync --from-source` or per-package `from_source = true` in `marrow.toml` (incompatible with `--offline`).
-   - Source-build lock entries record `source_kind = "source-build"`, `attestation = "none"`, and a synthetic `sha256` derived from `sha256("source-build:<name>:<version>:<cmd>")`. Before executing `sh -c <cmd>`, `sync` verifies the lockfile command still matches the resolved recipe `[source_build].cmd`; built store outputs are not content-hashed afterward.
+   - Packages may declare a `[source_build]` recipe (`kind` and `cmd` referencing `{tag}`).
+   - Marrow never silently falls back to building from source. Source builds run only when explicitly requested with `marrow sync --from-source` or per-package `from_source = true` in `marrow.toml` (refused by `marrow sync --offline`).
+   - Source-build lock entries record a synthetic `sha256` and `attestation = "none"`; `sync` verifies the lock command still matches the recipe before running `sh -c <cmd>`, and outputs are not content-hashed afterward.
 
 ---
 
