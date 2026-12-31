@@ -1519,6 +1519,7 @@ pub fn cache_gc() -> CacheGcReport needs { std.sys.Fs, std.sys.Env } {
     removed_temps += remove_temp_entries(blobs_dir(root))
     removed_temps += remove_temp_entries(store_packages_dir(root))
     removed_temps += remove_temp_entries(envs_dir(root))
+    removed_temps += gc_rust_stages(root) ?? 0u64
 
     // Remove incomplete envs missing a ready stamp
     let env_entries: Vec<std.sys.DirEntry> = try {

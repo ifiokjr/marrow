@@ -181,23 +181,27 @@ pub fn prepare_rust_sysroot_offline(
     rust_require_dir(std.path.join(store_root, "blobs"))?
     rust_require_dir(blobs_dir(store_root))?
     ensure_dir(parent)?
-    rust_require_dir(parent)?
-    let (pid, nonce) = std.sys.Fs.temp_seed(key)
-    let stage: str = std.os.temp_name(parent, key, pid, nonce)
-    try {
-        std.sys.Fs.create_dir_mode(stage, 448u32)? // exclusive, 0700
+    let lock = try {
+        lock_rust_stages(parent, .Shared)?
     } catch {
         e => fail io_err(e),
     }
-    let result: Result<bool, StoreError> = try {
-        extract_rust_components(store_root, stage, dist)?
-        publish_rust_sysroot(stage, dest, dist)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (pid, nonce) = std.sys.Fs.temp_seed(key)
+    let name = rust_stage_name(pid, nonce)
+    let scratch = std.path.join(parent, name)
+    try {
+        std.sys.Fs.create_dir_mode(scratch, 448u32)? // exclusive, 0700
+    } catch {
+        e => fail io_err(e),
     }
-    if result is .Ok(true) {
-        return dest
+    let result: Result<(), StoreError> = try {
+        let stage = init_rust_stage(scratch, name)?
+        extract_rust_components(store_root, stage, dist)?
+        let _ = publish_rust_sysroot(stage, dest, dist)?
     }
     try {
-        std.sys.Fs.remove_tree(stage)?
+        std.sys.Fs.remove_tree(scratch)?
     } catch {
         e => fail io_err(e),
     }
@@ -205,4 +209,144 @@ pub fn prepare_rust_sysroot_offline(
         fail e
     }
     dest
+}
+
+priv const RUST_STAGE_PREFIX: str = ".marrow-rust-stage-v1-"
+
+priv fn rust_stage_name(pid: i32, nonce: u64) -> str {
+    "$RUST_STAGE_PREFIX$pid-$nonce"
+}
+
+// Keep the ownership marker outside the tree renamed into place. Even a
+// crash between writing .marrow-complete and publishing is collectible.
+priv fn init_rust_stage(scratch: str, name: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let stage = std.path.join(scratch, "sysroot")
+    try {
+        std.sys.write_text("$scratch/.marrow-stage", "$name\n")?
+        std.sys.Fs.create_dir_mode(stage, 448u32)?
+    } catch {
+        e => fail io_err(e),
+    }
+    stage
+}
+
+// Lock the directory itself so there is no separate lock file to create,
+// replace or unlink. Closing the descriptor releases the whole-file lock.
+priv fn lock_rust_stages(parent: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(parent)?.kind != .Dir {
+        fail std.sys.io(.NotDir, parent)
+    }
+    let fd = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let held = std.sys.Fs.stat_fd(fd)?
+    if held.kind != .Dir || held.file_id().is_none() {
+        fail std.sys.io(.Invalid, parent)
+    }
+    std.sys.Fs.lock(fd, mode)?
+    let path = std.sys.Fs.lstat(parent)?
+    if path.kind != .Dir || path.file_id() != held.file_id() {
+        fail std.sys.io(.Invalid, parent)
+    }
+    move fd
+}
+
+// The PID and nonce identify a private stage, never whether it is live.
+// Pre-lock .<key>.blood-tmp-* writers must remain invisible to this GC.
+priv fn is_rust_stage_name(name: str) -> bool {
+    if !name.starts_with(RUST_STAGE_PREFIX) {
+        return false
+    }
+    try {
+        let suffix = std.text.split_once(name[RUST_STAGE_PREFIX.len()..name.len()], "-")?
+        let pid = std.num.parse_i32(suffix.before)?
+        let nonce = std.num.parse_u64(suffix.after)?
+        pid > 0 && name == rust_stage_name(pid, nonce)
+    } catch {
+        NotFound | std.Malformed { .. } | std.Overflow => false,
+    }
+}
+
+priv fn private_rust_dir(st: std.sys.Stat) -> bool {
+    st.kind == .Dir && (st.mode & 0x0fffu16) == 448u16 // 0700
+}
+
+priv fn remove_abandoned_rust_stage(parent: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let scratch = std.path.join(parent, name)
+    if !private_rust_dir(std.sys.Fs.lstat(scratch)?) {
+        return false
+    }
+    let marker = "$scratch/.marrow-stage"
+    let st = std.sys.Fs.lstat(marker)?
+    if st.kind != .File || st.nlink != 1u64 || verify_regular_file_exact(marker, "$name\n", .EnvPrivate).is_none() {
+        return false
+    }
+    let listing = std.sys.Fs.list_lossless(scratch)?
+    if !listing.invalid.is_empty() {
+        return false
+    }
+    let has_payload = false
+    for i in 0u64..listing.entries.len() {
+        match listing.entries[i].name {
+            ".marrow-stage" => {},
+            "sysroot" => has_payload = true,
+            _ => return false,
+        }
+    }
+    if has_payload {
+        let stage = "$scratch/sysroot"
+        if !private_rust_dir(std.sys.Fs.lstat(stage)?) {
+            return false
+        }
+        // remove_tree unlinks nested symlinks without traversing them.
+        std.sys.Fs.remove_tree(stage)?
+    }
+    std.sys.Fs.remove(marker)?
+    std.sys.Fs.remove(scratch)?
+    true
+}
+
+priv fn safe_rust_gc_root(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_unix_target() || root.is_empty() || root == "." || std.path.is_root(root) {
+        return false
+    }
+    let parts = std.text.split(root, "/")
+    let path: str = if std.path.is_abs(root) { "/" } else { "." }
+    for i in 0u64..parts.len() {
+        if parts[i].is_empty() {
+            continue
+        }
+        if parts[i] == ".." || parts[i] == "." {
+            return false
+        }
+        path = std.path.join(path, parts[i])
+        let st = std.sys.Fs.lstat(path)?
+        // A sticky temporary ancestor may contain a private store. The store
+        // itself must not be writable by everyone.
+        let sticky_ancestor = i + 1u64 < parts.len() && (st.mode & 512u16) != 0u16
+        if st.kind != .Dir || ((st.mode & 2u16) != 0u16 && !sticky_ancestor) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gc_rust_stages(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !safe_rust_gc_root(root)? {
+        return 0u64
+    }
+    let parent = std.path.join(root, "rust-sysroots")
+    let lock = lock_rust_stages(parent, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (std.sys.Fs.stat_fd(lock)?.mode & 2u16) != 0u16 {
+        return 0u64
+    }
+    let entries = std.sys.Fs.list(parent)?
+    let removed = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if is_rust_stage_name(name) && (remove_abandoned_rust_stage(parent, name) ?? false) {
+            removed += 1u64
+        }
+    }
+    removed
 }
