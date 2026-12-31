@@ -28,3 +28,4 @@ schema_version = 1
 "mdt" = { version = "0.9.11", manifest = "mdt.toml" }
 "monosecret" = { version = "0.5.5", manifest = "monosecret.toml" }
 "monostyle" = { version = "0.3.29", manifest = "monostyle.toml" }
+"blood" = { version = "0.0.28", manifest = "blood.toml" }

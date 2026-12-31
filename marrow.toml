@@ -11,6 +11,7 @@ default = "packages"
 mirrors = []
 
 [packages]
+blood = "0.0.28"
 dprint = "0.67.2"
 gitleaks = "8.30.1"
 hyperfine = "2.0.0"
@@ -39,7 +40,7 @@ MARROW_REGISTRY = "packages"
 check = "blood check"
 lint = "blood lint"
 test = "blood test"
-build = "blood build marrow.main -o target/marrow"
+build = "mkdir -p target && blood build marrow.main -o target/marrow"
 bench = "./target/marrow bench --iterations 100"
 
 [hooks]
