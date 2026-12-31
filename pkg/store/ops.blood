@@ -793,6 +793,85 @@ priv fn ensure_reg_dirs(
     dirs
 }
 
+priv enum MissedSyncStep {
+    BlobReady { pkg_idx: u64, blob_path: str },
+    DownloadedOwner { pkg_idx: u64, task_idx: u64 },
+    SharedDownload { pkg_idx: u64, task_idx: u64 },
+    SourceBuild { pkg_idx: u64, pdir: str },
+}
+
+priv fn find_download_task_by_hash(tasks: [BlobDownloadTask], expected_lower: str) -> Option<u64> {
+    for i in 0u64..tasks.len {
+        if tasks[i].expected_lower == expected_lower {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collect_prebuilt_urls(
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    target: marrow.core.Target,
+    pkg: marrow.core.LockPackage,
+    mut reg_dirs_cache: Option<Vec<str>>,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, CommandRunner } {
+    let urls: Vec<str> = Vec.new<str>()
+    if !pkg.url.is_empty() {
+        urls.push(pkg.url.clone())
+    }
+    // Append mirrors from recipe/manifest if available
+    let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
+    let maybe_recipe: Option<marrow.registry.Recipe> = try {
+        .Some(marrow.registry.load_recipe(reg_dirs.view_of(), pkg.name)?)
+    } catch {
+        marrow.registry.RegistryError.Parse { .. }
+        | marrow.registry.RegistryError.NotFound { .. }
+        | marrow.registry.RegistryError.UnsupportedTarget { .. }
+        | marrow.registry.RegistryError.Io { .. } => .None,
+    }
+    if maybe_recipe is .Some(recipe) {
+        let resolved_opt: Option<marrow.registry.ResolvedArtifact> = try {
+            .Some(marrow.registry.resolve_artifact(
+                recipe,
+                target,
+                pkg.version,
+                manifest.registries.mirrors.view_of(),
+                false,
+            )?)
+        } catch {
+            marrow.registry.RegistryError.Parse { .. }
+            | marrow.registry.RegistryError.NotFound { .. }
+            | marrow.registry.RegistryError.UnsupportedTarget { .. }
+            | marrow.registry.RegistryError.Io { .. } => .None,
+        }
+        if resolved_opt is .Some(res) {
+            for u_idx in 0u64..res.urls.len() {
+                let cand: str = res.urls[u_idx].clone()
+                if !urls.contains(cand) {
+                    urls.push(move cand)
+                }
+            }
+        }
+    }
+    urls
+}
+
+priv fn download_single_blob_task(
+    task: BlobDownloadTask,
+    github_token: Option<str>,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    remove_file_if_exists(task.tmp_file)
+    let dl_res: Result<(), StoreError> = try {
+        download_from_ordered_urls(task.urls.view_of(), task.tmp_file, github_token)?
+    }
+    if dl_res is .Err(e) {
+        remove_file_if_exists(task.tmp_file)
+        fail e
+    }
+    verify_and_publish_blob_task(task)?
+}
+
 priv fn sync_project_with_mode(
     project_root: str,
     mode: SyncMode,
@@ -842,86 +921,156 @@ priv fn sync_project_with_mode(
     let cache_hits: u64 = 0u64
     let source_built: u64 = 0u64
 
-    for i in 0u64..lock.packages.len() {
-        let pkg: marrow.core.LockPackage = lock.packages[i].clone()
-        if offline && pkg.source_kind == "source-build" {
-            fail StoreError.Core {
-                detail: "offline sync cannot build package '${pkg.name}' from source",
+    if offline {
+        for i in 0u64..lock.packages.len() {
+            let pkg: marrow.core.LockPackage = lock.packages[i].clone()
+            if pkg.source_kind == "source-build" {
+                fail StoreError.Core {
+                    detail: "offline sync cannot build package '${pkg.name}' from source",
+                }
             }
-        }
 
-        let pdir: str = pkg_store_dir(store_root, pkg)
-        if check_store_pkg_dir_hit(pdir, pkg.name)? {
-            cache_hits += 1u64
-            continue
-        }
+            let pdir: str = pkg_store_dir(store_root, pkg)
+            if check_store_pkg_dir_hit(pdir, pkg.name)? {
+                cache_hits += 1u64
+                continue
+            }
 
-        if offline {
             let no_urls: Vec<str> = Vec.new<str>()
             let _ = prepare_prebuilt_package(store_root, pkg, no_urls.view_of(), true, .None)?
             cache_hits += 1u64
-            continue
+        }
+    } else {
+        let missed_indices: Vec<u64> = Vec.new<u64>()
+        for i in 0u64..lock.packages.len() {
+            let pdir: str = pkg_store_dir(store_root, lock.packages[i])
+            if check_store_pkg_dir_hit(pdir, lock.packages[i].name)? {
+                cache_hits += 1u64
+            } else {
+                missed_indices.push(i)
+            }
         }
 
-        if pkg.source_kind == "source-build" {
-            if !source_build_requested_for(manifest, pkg.name, from_source) {
-                fail StoreError.Core {
-                    detail: "refusing to run source-build command for '${pkg.name}' without explicit from_source opt-in",
+        if !missed_indices.is_empty() {
+            let plan_steps: Vec<MissedSyncStep> = Vec.with_capacity<MissedSyncStep>(missed_indices.len())
+            let verified_hashes: Vec<str> = Vec.new<str>()
+            let download_tasks: Vec<BlobDownloadTask> = Vec.new<BlobDownloadTask>()
+            let bdir: str = blobs_dir(store_root)
+            let pid_opt: Option<u32> = .None
+
+            for m_idx in 0u64..missed_indices.len() {
+                let pkg_idx: u64 = missed_indices[m_idx]
+                let pkg: marrow.core.LockPackage = lock.packages[pkg_idx].clone()
+
+                if pkg.source_kind == "source-build" {
+                    if !source_build_requested_for(manifest, pkg.name, from_source) {
+                        fail StoreError.Core {
+                            detail: "refusing to run source-build command for '${pkg.name}' without explicit from_source opt-in",
+                        }
+                    }
+                    let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
+                    verify_source_build_cmd(reg_dirs.view_of(), manifest, target, pkg)?
+                    plan_steps.push(MissedSyncStep.SourceBuild {
+                        pkg_idx,
+                        pdir: pkg_store_dir(store_root, pkg),
+                    })
+                    continue
                 }
-            }
-            let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
-            verify_source_build_cmd(reg_dirs.view_of(), manifest, target, pkg)?
-            run_source_build(pkg, pdir)?
-            source_built += 1u64
-            continue
-        }
 
-        let urls: Vec<str> = Vec.new<str>()
-        if !pkg.url.is_empty() {
-            urls.push(pkg.url.clone())
-        }
-        // Append mirrors from recipe/manifest if available
-        let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
-        let maybe_recipe: Option<marrow.registry.Recipe> = try {
-            .Some(marrow.registry.load_recipe(reg_dirs.view_of(), pkg.name)?)
-        } catch {
-            marrow.registry.RegistryError.Parse { .. }
-            | marrow.registry.RegistryError.NotFound { .. }
-            | marrow.registry.RegistryError.UnsupportedTarget { .. }
-            | marrow.registry.RegistryError.Io { .. } => .None,
-        }
-        if maybe_recipe is .Some(recipe) {
-            let resolved_opt: Option<marrow.registry.ResolvedArtifact> = try {
-                .Some(marrow.registry.resolve_artifact(
-                    recipe,
+                let trimmed_sha: str = pkg.sha256.trim()
+                if !marrow.core.is_valid_sha256_hex(trimmed_sha) {
+                    fail StoreError.Core {
+                        detail: "invalid expected SHA-256 digest for package '${pkg.name}'",
+                    }
+                }
+                let expected_lower: str = std.text.ascii_lower_str(trimmed_sha)
+
+                if verified_hashes.contains(expected_lower) {
+                    plan_steps.push(MissedSyncStep.BlobReady {
+                        pkg_idx,
+                        blob_path: blob_path(store_root, expected_lower),
+                    })
+                    continue
+                }
+
+                if find_download_task_by_hash(download_tasks.view_of(), expected_lower) is .Some(task_idx) {
+                    plan_steps.push(MissedSyncStep.SharedDownload { pkg_idx, task_idx })
+                    continue
+                }
+
+                if verify_cached_blob(store_root, pkg.name, pkg.sha256)? is .Some(bpath) {
+                    verified_hashes.push(expected_lower)
+                    plan_steps.push(MissedSyncStep.BlobReady { pkg_idx, blob_path: bpath })
+                    continue
+                }
+
+                let urls: Vec<str> = collect_prebuilt_urls(
+                    project_root,
+                    manifest,
                     target,
-                    pkg.version,
-                    manifest.registries.mirrors.view_of(),
-                    false,
-                )?)
-            } catch {
-                marrow.registry.RegistryError.Parse { .. }
-                | marrow.registry.RegistryError.NotFound { .. }
-                | marrow.registry.RegistryError.UnsupportedTarget { .. }
-                | marrow.registry.RegistryError.Io { .. } => .None,
+                    pkg,
+                    mut reg_dirs_cache,
+                )
+                let pid: u32 = match pid_opt {
+                    .Some(p) => p,
+                    .None => {
+                        let p: u32 = CommandRunner.pid()
+                        pid_opt = .Some(p)
+                        p
+                    },
+                }
+                let task_idx: u64 = download_tasks.len()
+                let short_sha: str = expected_lower[0..16].clone()
+                let tmp_file: str = std.path.join(bdir, ".tmp-dl-$pid-$task_idx-$short_sha")
+                let dest_blob: str = blob_path(store_root, expected_lower)
+                download_tasks.push(BlobDownloadTask {
+                    pkg_name: pkg.name.clone(),
+                    expected_sha256: pkg.sha256.clone(),
+                    expected_lower,
+                    dest_blob,
+                    tmp_file,
+                    urls: move urls,
+                })
+                plan_steps.push(MissedSyncStep.DownloadedOwner { pkg_idx, task_idx })
             }
-            if resolved_opt is .Some(res) {
-                for u_idx in 0u64..res.urls.len() {
-                    let cand: str = res.urls[u_idx].clone()
-                    if !urls.contains(cand) {
-                        urls.push(move cand)
+
+            if download_tasks.len() == 1u64 {
+                ensure_dir(bdir)?
+                download_single_blob_task(download_tasks[0], github_token)?
+            } else if download_tasks.len() >= 2u64 {
+                ensure_dir(bdir)?
+                let handled: bool = CommandRunner.download_blobs_batch(
+                    download_tasks,
+                    github_token,
+                    MAX_CONCURRENT_DOWNLOADS,
+                )?
+                if !handled {
+                    for t_idx in 0u64..download_tasks.len() {
+                        download_single_blob_task(download_tasks[t_idx], github_token)?
                     }
                 }
             }
-        }
 
-        match prepare_prebuilt_package(store_root, pkg, urls.view_of(), false, github_token)? {
-            .StoreHit | .BlobRestored => {
-                cache_hits += 1u64
-            },
-            .Downloaded => {
-                downloaded += 1u64
-            },
+            for s_idx in 0u64..plan_steps.len() {
+                match plan_steps[s_idx] {
+                    .BlobReady { pkg_idx, blob_path: bpath } => {
+                        let _ = extract_blob_to_store(bpath, lock.packages[pkg_idx], store_root)?
+                        cache_hits += 1u64
+                    },
+                    .DownloadedOwner { pkg_idx, task_idx } => {
+                        let _ = extract_blob_to_store(download_tasks[task_idx].dest_blob, lock.packages[pkg_idx], store_root)?
+                        downloaded += 1u64
+                    },
+                    .SharedDownload { pkg_idx, task_idx } => {
+                        let _ = extract_blob_to_store(download_tasks[task_idx].dest_blob, lock.packages[pkg_idx], store_root)?
+                        cache_hits += 1u64
+                    },
+                    .SourceBuild { pkg_idx, pdir } => {
+                        run_source_build(lock.packages[pkg_idx], pdir)?
+                        source_built += 1u64
+                    },
+                }
+            }
         }
     }
 

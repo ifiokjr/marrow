@@ -351,6 +351,10 @@ layer FakeDownloadRunner(payload: str): CommandRunner needs { std.sys.Fs } {
         0u8
     }
 
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
     fn self_path() -> str {
         "/bin/marrow"
     }
@@ -558,6 +562,10 @@ layer MissingUnzipRunner: CommandRunner needs { std.sys.Fs } {
         0u8
     }
 
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
     fn self_path() -> str {
         "/bin/marrow"
     }
@@ -628,6 +636,10 @@ layer RecordingCurlRunner: CommandRunner needs { std.sys.Fs } {
         0u8
     }
 
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
     fn self_path() -> str {
         "/bin/marrow"
     }
@@ -648,6 +660,10 @@ layer FailingCurlRunner(exit_code: u8, stderr_body: str): CommandRunner {
 
     fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
         0u8
+    }
+
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
     }
 
     fn self_path() -> str {
