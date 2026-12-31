@@ -1,0 +1,10 @@
+{
+  "name": "marrow-npm-example",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "dependencies": {
+    "hello-local": "file:./local-dep"
+  }
+}
