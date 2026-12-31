@@ -1,0 +1,27 @@
+namespace marrow.store
+
+// Only the reviewed distribution supplies URLs. Check every existing blob
+// before starting any transfers, even when earlier components are missing.
+priv fn download_missing_rust_archives(
+    store_root: str,
+    components: [marrow.registry.RustDistComponent],
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let tasks = Vec.new<BlobDownloadTask>()
+    for i in 0u64..components.len {
+        let component = components[i]
+        let hash = component.xz_hash
+        if verify_cached_blob(store_root, component.name, hash)? is .Some(path) {
+            rust_require_file(path, false)?
+            continue
+        }
+        tasks.push(BlobDownloadTask {
+            pkg_name: component.name.clone(),
+            expected_sha256: hash.clone(),
+            expected_lower: hash.clone(),
+            dest_blob: blob_path(store_root, hash),
+            tmp_file: "",
+            urls: [component.url.clone()],
+        })
+    }
+    run_blob_download_tasks(blobs_dir(store_root), mut tasks, .None)?
+}

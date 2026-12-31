@@ -1,0 +1,73 @@
+namespace marrow.store
+
+test "rust_download_only_fetches_missing_archives_and_checks_all_hits_first" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-subset-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store = tmp.path()
+        let log = "$store/commands"
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let blobs = blobs_dir(store)
+        std.sys.Fs.make_dir_all(blobs)?
+        // Small fixture payloads stand in for the reviewed archives.
+        for i in 0u64..dist.components.len() {
+            let payload = "fixture-$i"
+            let hash = marrow.core.sha256_str(payload)
+            dist.components[i].xz_hash = hash.clone()
+            if i != 1u64 {
+                std.sys.write_text(blob_path(store, hash), payload)?
+            }
+        }
+        let last = blob_path(store, dist.components[5].xz_hash)
+        std.sys.write_text(last, "corrupt")?
+        provide { CountingModeRunner(log, "fixture-1") } {
+            let bad: Result<(), StoreError> = try download_missing_rust_archives(store, dist.components.view_of())
+            let .Err(e) = bad else { assert false; return }
+            assert e.message().contains("SHA-256 mismatch")
+            assert std.sys.Fs.read_text(last)? == "corrupt"
+            assert !std.sys.Fs.exists(log)?
+            std.sys.write_text(last, "fixture-5")?
+            download_missing_rust_archives(store, dist.components.view_of())?
+            assert std.sys.Fs.read_text(blob_path(store, dist.components[1].xz_hash))? == "fixture-1"
+            download_missing_rust_archives(store, dist.components.view_of())?
+            assert std.sys.Fs.read_text(log)? == "serial:curl\n"
+            assert std.sys.Fs.list(blobs)?.len() == 6u64
+        }
+    }
+}
+
+test "rust_download_failed_and_corrupt_transfers_leave_no_ready_state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-download-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let target = marrow.core.Target.DarwinArm64
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", target)?
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            provide { RecordingOfflineRunner("$root/commands", "", "") } {
+                let _ = lock_project(root, true, target)?
+                let failed: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+                let .Err(e) = failed else { assert false; return }
+                assert e.message().contains(dist.components[0].url)
+                assert std.sys.Fs.list(blobs_dir(store))?.is_empty()
+                assert !project_status(root, target)?.env_ready
+            }
+            provide { CountingModeRunner("$root/batch", "bad archive") } {
+                assert_rust_sync_unpublished(root, dist.components[0].xz_hash)?
+                assert !std.sys.Fs.exists("$root/batch")?
+                let corrupt: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+                let .Err(StoreError.ChecksumMismatch { pkg, expected, .. }) = corrupt else { assert false; return }
+                assert pkg == "rustc" && expected == dist.components[0].xz_hash
+                assert std.sys.Fs.read_text("$root/batch")? == "batch:count=6:max=4\nserial:curl\n"
+                assert std.sys.Fs.list(blobs_dir(store))?.is_empty()
+                assert !std.sys.Fs.exists("$store/rust-sysroots/${rust_sysroot_key(dist)}")?
+                assert !std.sys.Fs.exists("$store/envs")?
+                assert !project_status(root, target)?.env_ready
+            }
+        }
+    }
+}

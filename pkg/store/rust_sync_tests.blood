@@ -37,6 +37,10 @@ test "rust_sync_offline_retries_after_cache_failures_and_reuses_only_reviewed_to
             assert publish_rust_sysroot("$root/stage", dest, dist)?
             std.sys.Fs.rename("$dest/bin/rustdoc", "$root/saved")?
             assert_rust_sync_unpublished(root, "rustdoc")?
+            let damaged: Result<SyncReport, StoreError> = try sync_project(root, false, target)
+            let .Err(e) = damaged else { assert false; return }
+            assert e.message().contains("rustdoc")
+            assert !project_status(root, target)?.env_ready
             std.sys.Fs.rename("$root/saved", "$dest/bin/rustdoc")?
 
             let report = sync_project_offline(root, target)?
@@ -44,6 +48,8 @@ test "rust_sync_offline_retries_after_cache_failures_and_reuses_only_reviewed_to
             assert report.cache_hits == 0u64 && report.source_built == 0u64
             assert report.linked_bins == 7u64 && report.script_wrappers == 0u64
             assert sync_project_offline(root, target)? == report
+            assert sync_project(root, false, target)? == report
+            assert !std.sys.Fs.exists("$store/blobs")?
             let bin = "${report.env_dir}/bin"
             assert std.sys.Fs.list(bin)?.len() == 7u64
             for tool in ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"] {
@@ -95,6 +101,7 @@ test "rust_sync_offline_shares_name_claims_and_reports_with_packages_and_scripts
             let report = sync_project_offline(root, target)?
             assert report.total_packages == 1u64 && report.cache_hits == 1u64
             assert report.linked_bins == 8u64 && report.script_wrappers == 1u64
+            assert sync_project(root, false, target)? == report
             assert std.sys.Fs.read_link("${report.env_dir}/bin/helper")? == "$dir/helper"
             assert project_status(root, target)?.env_ready
 
