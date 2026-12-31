@@ -106,6 +106,13 @@ jobs:
           [[ "${rustc_ver}" == "rustc ${RUST_TOOLCHAIN} "* && "${cargo_ver}" == "cargo ${RUST_TOOLCHAIN} "* && "${rust_host}" == "${expected_host}" ]] || {
             echo "::error::Toolchain mismatch: ${rustc_ver} / ${cargo_ver} / ${rust_host}"; exit 1; }
 
+          # Cargo and rustc can use different spellings of a symlinked runner temp directory.
+          physical_workdir="$(cd "${workdir}" && pwd -P)"
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${workdir}=/cargo-build"
+          if [[ "${physical_workdir}" != "${workdir}" ]]; then
+            CARGO_ENCODED_RUSTFLAGS+=$'\x1f'"--remap-path-prefix=${physical_workdir}=/cargo-build"
+          fi
+
           if [[ "${TARGET}" == linux-x86_64 ]]; then
             # Keep the GNU host toolchain, but avoid a runtime dependency on the runner's glibc.
             rust_target=x86_64-unknown-linux-musl
@@ -117,6 +124,11 @@ jobs:
             bin="${src}/target/release/${BIN_NAME}"
           fi
           [[ -f "${bin}" && ! -L "${bin}" && -x "${bin}" ]] || { echo "::error::Missing executable ${BIN_NAME}"; exit 1; }
+          if LC_ALL=C grep -aF 'prebuilt-cargo-run-bin.' "${bin}" >/dev/null; then
+            echo "::error::Build directory leaked into ${BIN_NAME}"; exit 1
+          elif [[ $? -ne 1 ]]; then
+            echo "::error::Could not scan ${BIN_NAME} for build paths"; exit 1
+          fi
           bin_sha="$(shasum -a 256 "${bin}" | awk '{print $1}')"
 
           stage="${workdir}/stage" out="${workdir}/out" extract="${workdir}/extract" corrupt="${workdir}/corrupt"
