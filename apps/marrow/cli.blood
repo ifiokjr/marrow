@@ -25,6 +25,7 @@ COMMANDS:
   init [--template rust|deno|pnpm|minimal]   Create a starter marrow.toml
   lock [--offline]                           Resolve and write deterministic marrow.lock
   sync [--from-source]                       Fetch, verify, extract, and materialize env
+  deps [npm|pnpm|deno]                       Install frozen lockfile deps with pinned manager
   env [--shell <shell>] [--synced-only]      Emit fast activation/deactivation script
   hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
   exec -- <cmd...>                           Run a command inside the isolated env
@@ -66,6 +67,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         "init" => cmd_init(rest.view_of()),
         "lock" => cmd_lock(rest.view_of()),
         "sync" => cmd_sync(rest.view_of()),
+        "deps" => cmd_deps(rest.view_of()),
         "env" => cmd_env(rest.view_of()),
         "hook" => cmd_hook(rest.view_of()),
         "exec" => cmd_exec(rest.view_of()),
@@ -275,6 +277,33 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     write_stdout("synced ${rep.total_packages} package(s) (downloaded: ${rep.downloaded}, cached: ${rep.cache_hits}, source: ${rep.source_built})\n")
     write_stdout("env ready: ${rep.env_key} (${rep.linked_bins} bins, ${rep.script_wrappers} scripts) -> ${rep.env_dir}\n")
     0u8
+}
+
+priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    if args.len > 1u64 {
+        write_stderr("usage: marrow deps [npm|pnpm|deno]")
+        return 2u8
+    }
+    let explicit: Option<DepsManager> = .None
+    if args.len == 1u64 {
+        let a: str = args[0]
+        if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow deps [npm|pnpm|deno]\n")
+            return 0u8
+        }
+        match DepsManager.parse(a) {
+            .Some(m) => {
+                explicit = .Some(m)
+            },
+            .None => {
+                write_stderr("error: unknown dependency manager '$a' (expected npm, pnpm, or deno)")
+                return 2u8
+            },
+        }
+    }
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    run_deps(cwd, target, explicit)
 }
 
 priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {

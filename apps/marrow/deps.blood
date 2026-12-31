@@ -1,0 +1,421 @@
+namespace marrow
+
+@derive(Copy, Eq, Show)
+pub enum DepsManager {
+    Npm,
+    Pnpm,
+    Deno,
+}
+
+priv fn DepsManager.as_str(m: DepsManager) -> str {
+    match m {
+        .Npm => "npm",
+        .Pnpm => "pnpm",
+        .Deno => "deno",
+    }
+}
+
+pub fn DepsManager.parse(raw: str) -> Option<DepsManager> {
+    match raw {
+        "npm" => .Some(.Npm),
+        "pnpm" => .Some(.Pnpm),
+        "deno" => .Some(.Deno),
+        _ => .None,
+    }
+}
+
+priv fn DepsManager.lockfiles(m: DepsManager) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match m {
+        .Npm => {
+            out.push("package-lock.json")
+            out.push("npm-shrinkwrap.json")
+        },
+        .Pnpm => {
+            out.push("pnpm-lock.yaml")
+        },
+        .Deno => {
+            out.push("deno.lock")
+        },
+    }
+    out
+}
+
+priv fn DepsManager.install_args(m: DepsManager) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match m {
+        .Npm => {
+            out.push("ci")
+            out.push("--ignore-scripts")
+            out.push("--no-audit")
+            out.push("--no-fund")
+        },
+        .Pnpm => {
+            out.push("install")
+            out.push("--frozen-lockfile")
+            out.push("--ignore-scripts")
+        },
+        .Deno => {
+            out.push("install")
+            out.push("--frozen")
+        },
+    }
+    out
+}
+
+priv struct DepsPlan {
+    project_root: str,
+    env_key: str,
+    program_path: str,
+    args: Vec<str>,
+    path_env: str,
+}
+
+priv fn enabled_deps_managers(manifest: marrow.core.Manifest) -> Vec<DepsManager> {
+    let out: Vec<DepsManager> = Vec.new<DepsManager>()
+    let candidates: [DepsManager; 3] = [.Npm, .Pnpm, .Deno]
+    for i in 0u64..3u64 {
+        let m: DepsManager = candidates[i]
+        if manifest.ecosystem(m.as_str()) is .Some(eco) {
+            if eco.enabled {
+                out.push(m)
+            }
+        }
+    }
+    out
+}
+
+priv fn select_deps_manager(manifest: marrow.core.Manifest, explicit: Option<DepsManager>) -> Result<DepsManager, str> {
+    let enabled: Vec<DepsManager> = enabled_deps_managers(manifest)
+    match explicit {
+        .Some(choice) => {
+            for i in 0u64..enabled.len() {
+                if enabled[i] == choice {
+                    return .Ok(choice)
+                }
+            }
+            let name: str = choice.as_str()
+            .Err("ecosystem '$name' is not enabled in marrow.toml [ecosystems.$name]")
+        },
+        .None => {
+            if enabled.is_empty() {
+                .Err("no supported dependency ecosystem (npm, pnpm, deno) is enabled in marrow.toml [ecosystems]")
+            } else if enabled.len() == 1u64 {
+                .Ok(enabled[0])
+            } else {
+                let names: Vec<str> = Vec.new<str>()
+                for i in 0u64..enabled.len() {
+                    names.push(enabled[i].as_str())
+                }
+                .Err("multiple dependency ecosystems enabled (${std.text.join(names, ", ")}); specify one with `marrow deps <npm|pnpm|deno>`")
+            }
+        },
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn stat_path(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn is_file_or_link(path: str) -> bool needs { std.sys.Fs } {
+    match stat_path(path) {
+        .Some(s) => (s.kind == std.sys.FileKind.File || s.kind == std.sys.FileKind.Symlink) && path_exists(path),
+        .None => false,
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_path(path) {
+        .Some(s) => s.kind == std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+priv fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    match stat_path(path) {
+        .Some(s) => s.kind == std.sys.FileKind.Symlink,
+        .None => false,
+    }
+}
+
+priv fn resolve_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn is_path_within_dir(path: str, dir: str) -> bool {
+    let norm_path: str = std.path.normalize(path)
+    let norm_dir: str = std.path.normalize(dir)
+    if norm_dir.is_empty() {
+        return false
+    }
+    if norm_dir == "/" {
+        return norm_path.starts_with("/") && norm_path != "/"
+    }
+    let prefix: str = "$norm_dir/"
+    norm_path.starts_with(prefix)
+}
+
+priv fn parent_or_self(path: str) -> str {
+    try {
+        std.path.parent(path)?
+    } catch {
+        NotFound => ".",
+    }
+}
+
+priv fn build_safe_path(primary_bin_dir: str, secondary_bin_dir: Option<str>) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    parts.push(primary_bin_dir.clone())
+    if secondary_bin_dir is .Some(sec) {
+        if sec != primary_bin_dir {
+            parts.push(sec.clone())
+        }
+    }
+    parts.push("/usr/bin")
+    parts.push("/bin")
+    std.text.join(parts, ":")
+}
+
+priv fn pkg_provides_bin(pkg: marrow.core.LockPackage, bin_name: str) -> bool {
+    for i in 0u64..pkg.bins.len() {
+        if pkg.bins[i] == bin_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_manifest_package(manifest: marrow.core.Manifest, name: str) -> Option<marrow.core.PackageSpec> {
+    for i in 0u64..manifest.packages.len() {
+        if manifest.packages[i].name == name {
+            return .Some(manifest.packages[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_locked_provider(
+    lock: marrow.core.Lockfile,
+    target: marrow.core.Target,
+    bin_name: str,
+) -> Result<marrow.core.LockPackage, str> {
+    let target_str: str = target.as_str()
+    let found: Option<marrow.core.LockPackage> = .None
+    for i in 0u64..lock.packages.len() {
+        let pkg: marrow.core.LockPackage = lock.packages[i].clone()
+        if !pkg_provides_bin(pkg, bin_name) {
+            continue
+        }
+        if pkg.target != target_str {
+            return .Err("marrow.lock package '${pkg.name}' provides '$bin_name' for target '${pkg.target}', expected '$target_str'")
+        }
+        if found is .Some(prev) {
+            return .Err("multiple marrow.lock packages provide '$bin_name' ('${prev.name}' and '${pkg.name}')")
+        }
+        found = .Some(move pkg)
+    }
+    match found {
+        .Some(pkg) => .Ok(move pkg),
+        .None => .Err("no marrow.lock entry provides pinned '$bin_name' for target '$target_str' (no ambient fallback); add it to [packages] and run `marrow lock && marrow sync`"),
+    }
+}
+
+priv fn resolve_locked_executable(
+    store_root: str,
+    bin_dir: str,
+    manifest: marrow.core.Manifest,
+    lock: marrow.core.Lockfile,
+    target: marrow.core.Target,
+    bin_name: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if manifest.find_script(bin_name).is_some() {
+        return .Err("project script '$bin_name' shadows pinned executable '$bin_name'; rename the script and re-sync")
+    }
+
+    let pkg: marrow.core.LockPackage = find_locked_provider(lock, target, bin_name)?
+
+    let .Some(spec) = find_manifest_package(manifest, pkg.name) else {
+        return .Err("marrow.lock package '${pkg.name}' providing '$bin_name' is not declared in marrow.toml [packages]; run `marrow lock && marrow sync`")
+    }
+    if !spec.version.is_empty() && spec.version != "latest" && spec.version != pkg.version {
+        return .Err("marrow.lock package '${pkg.name}' version '${pkg.version}' does not match marrow.toml '${spec.version}'; run `marrow lock && marrow sync`")
+    }
+    if !marrow.core.is_valid_sha256_hex(pkg.sha256) {
+        return .Err("marrow.lock package '${pkg.name}' providing '$bin_name' has an invalid sha256 digest")
+    }
+    let expected_store_key: str = marrow.core.store_key(pkg.name, pkg.version, pkg.target, pkg.sha256)
+    if pkg.store_key != expected_store_key {
+        return .Err("marrow.lock package '${pkg.name}' providing '$bin_name' has a mismatched store_key")
+    }
+
+    let pdir: str = marrow.store.pkg_store_dir(store_root, pkg)
+    let .Some(store_bin) = marrow.store.find_binary_in_dir(pdir, bin_name) else {
+        return .Err("pinned '$bin_name' binary from package '${pkg.name}' not found in store '$pdir'; run `marrow sync` first")
+    }
+    let .Some(resolved_pdir) = resolve_path(pdir) else {
+        return .Err("cannot resolve store directory '$pdir' for pinned '$bin_name'")
+    }
+    let .Some(resolved_store_bin) = resolve_path(store_bin) else {
+        return .Err("cannot resolve pinned '$bin_name' binary '$store_bin' in store '$pdir'")
+    }
+    if !is_path_within_dir(resolved_store_bin, resolved_pdir) {
+        return .Err("pinned '$bin_name' binary '$store_bin' escapes store directory '$pdir'")
+    }
+    if !is_regular_file(resolved_store_bin) {
+        return .Err("pinned '$bin_name' target '$resolved_store_bin' is not a file")
+    }
+
+    let env_bin_path: str = std.path.join(bin_dir, bin_name)
+    if !is_symlink(env_bin_path) {
+        return .Err("environment binary '$env_bin_path' is not a symlink to pinned store binary '$store_bin' (no ambient fallback; project scripts and untracked files are rejected)")
+    }
+    let link_target: str = try {
+        std.sys.Fs.read_link(env_bin_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot read symlink '$env_bin_path'"),
+    }
+    if std.path.normalize(link_target) != std.path.normalize(store_bin) {
+        return .Err("environment binary '$env_bin_path' does not point to pinned store binary '$store_bin' from package '${pkg.name}'")
+    }
+    let .Some(resolved_env_bin) = resolve_path(env_bin_path) else {
+        return .Err("cannot resolve environment symlink '$env_bin_path'")
+    }
+    if resolved_env_bin != resolved_store_bin {
+        return .Err("environment binary '$env_bin_path' resolves to '$resolved_env_bin', expected '$resolved_store_bin'")
+    }
+
+    .Ok(store_bin)
+}
+
+priv fn find_lockfile(project_root: str, manager: DepsManager) -> Result<(), str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = manager.lockfiles()
+    for i in 0u64..candidates.len() {
+        let p: str = std.path.join(project_root, candidates[i])
+        if is_file_or_link(p) {
+            return .Ok(())
+        }
+    }
+    .Err("frozen lockfile not found in project root '$project_root' (expected ${std.text.join(candidates, " or ")})")
+}
+
+priv fn prepare_deps(
+    cwd: str,
+    target: marrow.core.Target,
+    explicit: Option<DepsManager>,
+) -> Result<(DepsPlan, marrow.core.Manifest, str), str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(project_root) = marrow.store.find_project_root(cwd) else {
+        return .Err("no marrow.toml found in '$cwd' or parent directories")
+    }
+
+    let loaded: Result<(str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), marrow.store.StoreError> = try {
+        marrow.store.load_project_files(project_root)?
+    }
+    let (manifest_text, manifest, lock_text, maybe_lock) = match loaded {
+        .Ok(tuple) => move tuple,
+        .Err(e) => return .Err(e.message()),
+    }
+
+    let manager: DepsManager = select_deps_manager(manifest, explicit)?
+    let .Some(lock) = maybe_lock else {
+        return .Err("no marrow.lock found in project root '$project_root'; run `marrow lock && marrow sync` first (no ambient fallback)")
+    }
+    if lock.target != target.as_str() {
+        return .Err("marrow.lock target '${lock.target}' does not match host target '${target.as_str()}'; run `marrow lock && marrow sync` first")
+    }
+
+    let store_root: str = marrow.store.resolve_store_root()
+    let env_key: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let ready_file: str = marrow.store.env_ready_path(store_root, env_key)
+    if !path_exists(ready_file) {
+        return .Err("environment '$env_key' is not synced; run `marrow sync` first")
+    }
+
+    let bin_dir: str = marrow.store.env_bin_dir(store_root, env_key)
+    let manager_name: str = manager.as_str()
+    let manager_store_bin: str = resolve_locked_executable(store_root, bin_dir, manifest, lock, target, manager_name)?
+
+    let install_args: Vec<str> = manager.install_args()
+    let (program_path, args, path_env) = match manager {
+        .Npm => {
+            let node_store_bin: str = resolve_locked_executable(store_root, bin_dir, manifest, lock, target, "node")?
+            let npm_args: Vec<str> = Vec.new<str>()
+            npm_args.push(manager_store_bin.clone())
+            for i in 0u64..install_args.len() {
+                npm_args.push(install_args[i].clone())
+            }
+            let safe_path: str = build_safe_path(parent_or_self(node_store_bin), .Some(parent_or_self(manager_store_bin)))
+            (node_store_bin, move npm_args, safe_path)
+        },
+        .Pnpm | .Deno => {
+            let safe_path: str = build_safe_path(parent_or_self(manager_store_bin), .None)
+            (manager_store_bin, move install_args, safe_path)
+        },
+    }
+
+    find_lockfile(project_root, manager)?
+    let plan: DepsPlan = DepsPlan {
+        project_root,
+        env_key,
+        program_path,
+        args,
+        path_env,
+    }
+    .Ok((move plan, move manifest, store_root))
+}
+
+pub fn run_deps(
+    cwd: str,
+    target: marrow.core.Target,
+    explicit: Option<DepsManager>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_deps(cwd, target, explicit)
+    let (plan, manifest, store_root) = match prepared {
+        .Ok(tuple) => move tuple,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 1u8
+        },
+    }
+
+    let env_map: std.sys.EnvMap = try {
+        marrow.store.build_child_env(plan.project_root, plan.env_key, manifest, store_root)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            return 1u8
+        },
+    }
+    env_map = try {
+        env_map.set("PATH", plan.path_env)?
+    } catch {
+        std.Malformed { .. } => {
+            write_stderr("error: invalid PATH for dependency manager")
+            return 1u8
+        },
+    }
+
+    try {
+        marrow.store.CommandRunner.run_inherit(plan.program_path, plan.args, plan.project_root, .Some(move env_map))?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            1u8
+        },
+    }
+}
