@@ -384,20 +384,88 @@ priv fn prepare_deps(
     .Ok((move plan, move manifest, store_root))
 }
 
-pub fn run_deps(
+priv fn require_regular_project_file(project_root: str, file_name: str) -> Result<(), str> needs { std.sys.Fs } {
+    let path: str = std.path.join(project_root, file_name)
+    if !is_regular_file(path) {
+        return .Err("expected regular file '$file_name' in project root '$project_root'")
+    }
+    .Ok(())
+}
+
+priv fn prepare_cargo_deps(
     cwd: str,
     target: marrow.core.Target,
-    explicit: Option<DepsManager>,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
-    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_deps(cwd, target, explicit)
-    let (plan, manifest, store_root) = match prepared {
-        .Ok(tuple) => move tuple,
-        .Err(msg) => {
-            write_stderr("error: $msg")
-            return 1u8
-        },
+    offline: bool,
+) -> Result<(DepsPlan, marrow.core.Manifest, str), str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(project_root) = marrow.store.find_project_root(cwd) else {
+        return .Err("no marrow.toml found in '$cwd' or parent directories")
     }
 
+    let loaded: Result<(str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), marrow.store.StoreError> = try {
+        marrow.store.load_project_files(project_root)?
+    }
+    let (manifest_text, manifest, lock_text, maybe_lock) = match loaded {
+        .Ok(tuple) => move tuple,
+        .Err(e) => return .Err(e.message()),
+    }
+
+    let rust_enabled: bool = match manifest.ecosystem("rust") {
+        .Some(eco) => eco.enabled,
+        .None => false,
+    }
+    if !rust_enabled || manifest.rust_toolchain.is_none() {
+        return .Err("`marrow deps cargo` requires an explicit, enabled [ecosystems.rust] toolchain in marrow.toml")
+    }
+
+    let .Some(lock) = maybe_lock else {
+        return .Err("no marrow.lock found in project root '$project_root'; run `marrow lock && marrow sync` first (no ambient fallback)")
+    }
+    if lock.target != target.as_str() {
+        return .Err("marrow.lock target '${lock.target}' does not match host target '${target.as_str()}'; run `marrow lock && marrow sync` first")
+    }
+
+    let store_root: str = marrow.store.resolve_store_root()
+    if !store_root.starts_with("/") {
+        return .Err("`marrow deps cargo` requires an absolute store path")
+    }
+    let env_key: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    try {
+        marrow.store.require_rust_environment(project_root, manifest, maybe_lock, target, store_root, env_key)?
+    } catch {
+        e => return .Err(e.message()),
+    }
+
+    require_regular_project_file(project_root, "Cargo.toml")?
+    require_regular_project_file(project_root, "Cargo.lock")?
+
+    let bin_dir: str = marrow.store.env_bin_dir(store_root, env_key)
+    let cargo_path: str = std.path.join(bin_dir, "cargo")
+    if !cargo_path.starts_with("/") {
+        return .Err("expected absolute Cargo executable path in environment '$env_key'")
+    }
+    let args: Vec<str> = Vec.new<str>()
+    args.push("fetch")
+    args.push("--locked")
+    if offline {
+        args.push("--offline")
+    }
+    let path_env: str = build_safe_path(bin_dir, .None)
+
+    let plan: DepsPlan = DepsPlan {
+        project_root,
+        env_key,
+        program_path: cargo_path,
+        args,
+        path_env,
+    }
+    .Ok((move plan, move manifest, store_root))
+}
+
+priv fn exec_deps_plan(
+    plan: DepsPlan,
+    manifest: marrow.core.Manifest,
+    store_root: str,
+) -> u8 needs { std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let env_map: std.sys.EnvMap = try {
         marrow.store.build_child_env(plan.project_root, plan.env_key, manifest, store_root)?
     } catch {
@@ -423,4 +491,36 @@ pub fn run_deps(
             1u8
         },
     }
+}
+
+pub fn run_deps(
+    cwd: str,
+    target: marrow.core.Target,
+    explicit: Option<DepsManager>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_deps(cwd, target, explicit)
+    let (plan, manifest, store_root) = match prepared {
+        .Ok(tuple) => move tuple,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 1u8
+        },
+    }
+    exec_deps_plan(plan, manifest, store_root)
+}
+
+pub fn run_cargo_deps(
+    cwd: str,
+    target: marrow.core.Target,
+    offline: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_cargo_deps(cwd, target, offline)
+    let (plan, manifest, store_root) = match prepared {
+        .Ok(tuple) => move tuple,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 1u8
+        },
+    }
+    exec_deps_plan(plan, manifest, store_root)
 }

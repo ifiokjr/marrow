@@ -1,0 +1,397 @@
+namespace marrow
+
+priv const CARGO_RUST_INPUT: str = "# pinned\r\n[toolchain]\r\nchannel = \"nightly-2023-10-22\"\r\nprofile = \"default\"\r\n"
+
+priv const CARGO_RUST_PROJECT: str = """
+[project]
+name = "cargo-app"
+
+[ecosystems.rust]
+enabled = true
+toolchain = "rust-toolchain.toml"
+"""
+
+priv const CARGO_MBX_SECTION: str = """
+[packages]
+mbx = "2.7.1"
+"""
+
+priv fn cargo_test_sysroot_key(dist: marrow.registry.ResolvedRustDist) -> str {
+    "v1-${dist.channel}-${dist.profile}-${dist.target.as_str()}-${dist.manifest_sha256}"
+}
+
+priv fn make_cargo_test_sysroot(
+    store_root: str,
+    target: marrow.core.Target,
+) -> (str, marrow.registry.ResolvedRustDist) needs { std.sys.Fs } fails {
+    marrow.store.StoreError, std.sys.IoError, marrow.registry.RustDistError,
+} {
+    let dist: marrow.registry.ResolvedRustDist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", target)?
+    let key: str = cargo_test_sysroot_key(dist)
+    let sysroot: str = std.path.join(std.path.join(store_root, "rust-sysroots"), key)
+    let bin: str = std.path.join(sysroot, "bin")
+    std.sys.Fs.make_dir_all(bin)?
+    let tools: [str; 7] = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
+    for i in 0u64..7u64 {
+        marrow.store.write_executable_file(std.path.join(bin, tools[i]), "#!/bin/sh\nexit 0\n")?
+    }
+    let rustlib: str = std.path.join(std.path.join(std.path.join(sysroot, "lib"), "rustlib"), std.path.join(dist.host_triple, "lib"))
+    std.sys.Fs.make_dir_all(rustlib)?
+    std.sys.write_text(std.path.join(rustlib, "libstd-fixture.rlib"), "std")?
+    let docs: str = std.path.join(std.path.join(std.path.join(std.path.join(sysroot, "share"), "doc"), "rust"), "html")
+    std.sys.Fs.make_dir_all(docs)?
+    std.sys.write_text(std.path.join(docs, "index.html"), "docs")?
+    std.sys.write_text(std.path.join(sysroot, ".marrow-complete"), "$key\n")?
+    (sysroot, move dist)
+}
+
+priv fn setup_cargo_project(
+    store_root: str,
+    root: str,
+    manifest_text: str,
+    target: marrow.core.Target,
+    with_mbx: bool,
+    with_cargo_files: bool,
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } fails {
+    marrow.store.StoreError, std.sys.IoError, marrow.core.CoreError, marrow.registry.RustDistError,
+} {
+    let (sysroot, _dist) = make_cargo_test_sysroot(store_root, target)?
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text(std.path.join(root, "rust-toolchain.toml"), CARGO_RUST_INPUT)?
+    std.sys.write_text(std.path.join(root, "marrow.toml"), CARGO_RUST_PROJECT)?
+    let rust_lock: marrow.core.Lockfile = marrow.store.lock_project(root, true, target)?
+    let mut_lock_text: str = marrow.core.serialize_lockfile(rust_lock)
+    let mbx_bin: str = ""
+    if with_mbx {
+        let sha: str = marrow.core.sha256_str("fixture-mbx")
+        let pkg_text: str = "[package.mbx]\nversion = '2.7.1'\nsha256 = '$sha'\nbins = ['mbx']\n"
+        mut_lock_text = "$mut_lock_text\n$pkg_text"
+        let lock_with_mbx: marrow.core.Lockfile = marrow.core.parse_lockfile(mut_lock_text)?
+        let pdir: str = marrow.store.pkg_store_dir(store_root, lock_with_mbx.packages[0])
+        std.sys.Fs.make_dir_all(pdir)?
+        mbx_bin = std.path.join(pdir, "mbx")
+        marrow.store.write_executable_file(mbx_bin, r#"#!/bin/sh
+case "$0" in
+  */mbx) exit 23 ;;
+  */cargo)
+    printf '%s\n' "$CARGO" > dispatched
+    exec "$CARGO" "$@"
+    ;;
+  *) exit 99 ;;
+esac
+"#)?
+    }
+    std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_text)?
+    std.sys.write_text(std.path.join(root, "marrow.lock"), mut_lock_text)?
+    if with_cargo_files {
+        std.sys.write_text(std.path.join(root, "Cargo.toml"), "[package]\nname = \"cargo-app\"\nversion = \"0.1.0\"\n")?
+        std.sys.write_text(std.path.join(root, "Cargo.lock"), "version = 4\n")?
+    }
+    let report: marrow.store.SyncReport = marrow.store.sync_project_offline(root, target)?
+    (sysroot, report.env_dir, mbx_bin)
+}
+
+test "cargo_deps_help_unsupported_flags_and_js_auto_selection" {
+    let mixed_manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest("""
+[project]
+name = "mixed"
+
+[ecosystems.npm]
+enabled = true
+
+[ecosystems.rust]
+enabled = true
+toolchain = "rust-toolchain.toml"
+""")?
+    } catch {
+        e => fail marrow.store.StoreError.Core { detail: e.message() },
+    }
+    assert select_deps_manager(mixed_manifest, .None) == .Ok(.Npm)
+
+    let rust_only_manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest(CARGO_RUST_PROJECT)?
+    } catch {
+        e => fail marrow.store.StoreError.Core { detail: e.message() },
+    }
+    assert select_deps_manager(rust_only_manifest, .None).is_err()
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        let a_help: Vec<str> = Vec.new<str>()
+        a_help.push("deps")
+        a_help.push("--help")
+        assert dispatch(a_help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm|pnpm|deno|cargo [--offline]]")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_cargo_help: Vec<str> = Vec.new<str>()
+        a_cargo_help.push("deps")
+        a_cargo_help.push("cargo")
+        a_cargo_help.push("--help")
+        assert dispatch(a_cargo_help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps cargo [--offline]")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_extra: Vec<str> = Vec.new<str>()
+        a_extra.push("deps")
+        a_extra.push("cargo")
+        a_extra.push("--offline")
+        a_extra.push("--extra")
+        assert dispatch(a_extra) == 2u8
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_bad_flag: Vec<str> = Vec.new<str>()
+        a_bad_flag.push("deps")
+        a_bad_flag.push("cargo")
+        a_bad_flag.push("--locked")
+        assert dispatch(a_bad_flag) == 2u8
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_js_offline: Vec<str> = Vec.new<str>()
+        a_js_offline.push("deps")
+        a_js_offline.push("npm")
+        a_js_offline.push("--offline")
+        assert dispatch(a_js_offline) == 2u8
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_pnpm_offline: Vec<str> = Vec.new<str>()
+        a_pnpm_offline.push("deps")
+        a_pnpm_offline.push("pnpm")
+        a_pnpm_offline.push("--offline")
+        assert dispatch(a_pnpm_offline) == 2u8
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_deno_offline: Vec<str> = Vec.new<str>()
+        a_deno_offline.push("deps")
+        a_deno_offline.push("deno")
+        a_deno_offline.push("--offline")
+        assert dispatch(a_deno_offline) == 2u8
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_bare_offline: Vec<str> = Vec.new<str>()
+        a_bare_offline.push("deps")
+        a_bare_offline.push("--offline")
+        assert dispatch(a_bare_offline) == 2u8
+    }
+}
+
+test "cargo_deps_executes_locked_fetch_from_nested_dir_with_safe_path_and_status" {
+    let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+    provide { std.sys.Host, marrow.store.CommandRunner.Live } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cargo-deps-ok-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("store")?
+        let root: str = tmp.join("proj")?
+        let sub: str = std.path.join(std.path.join(root, "crates"), "app")
+        let ambient: str = tmp.join("ambient-bin")?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(ambient)?
+
+        let trap_file: str = tmp.join("trap-hit")?
+        marrow.store.write_executable_file(std.path.join(ambient, "cargo"), "#!/bin/sh\n: > '$trap_file'\nexit 98\n")?
+        marrow.store.write_executable_file(std.path.join(ambient, "rustup"), "#!/bin/sh\n: > '$trap_file'\nexit 97\n")?
+
+        let manifest: str = "$CARGO_RUST_PROJECT\n[env]\nPATH = \"/evil/override/bin\"\n"
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("PATH", "$ambient:/usr/bin:/bin")
+            let (sysroot, env_dir, _mbx) = setup_cargo_project(store_root, root, manifest, target, false, true)?
+            let env_bin: str = std.path.join(env_dir, "bin")
+            let record_args: str = tmp.join("args")?
+            let record_cwd: str = tmp.join("cwd")?
+            let record_path: str = tmp.join("path")?
+            marrow.store.write_executable_file(
+                std.path.join(sysroot, "bin/cargo"),
+                "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > '$record_args'\npwd > '$record_cwd'\nprintf '%s' \"$$PATH\" > '$record_path'\nexit 42\n",
+            )?
+
+            assert run_cargo_deps(sub, target, false) == 42u8
+            assert std.sys.Fs.read_text(record_args)? == "<fetch>\n<--locked>\n"
+            assert std.sys.Fs.read_text(record_cwd)? == "$root\n"
+            assert std.sys.Fs.read_text(record_path)? == "$env_bin:/usr/bin:/bin"
+            assert !std.sys.Fs.exists(trap_file)?
+
+            assert run_cargo_deps(sub, target, true) == 42u8
+            assert std.sys.Fs.read_text(record_args)? == "<fetch>\n<--locked>\n<--offline>\n"
+            assert std.sys.Fs.read_text(record_cwd)? == "$root\n"
+            assert std.sys.Fs.read_text(record_path)? == "$env_bin:/usr/bin:/bin"
+            assert !std.sys.Fs.exists(trap_file)?
+        }
+    }
+}
+
+test "cargo_deps_preserves_locked_mbx_dispatcher" {
+    let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+    provide { std.sys.Host, marrow.store.CommandRunner.Live } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cargo-deps-mbx-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("store")?
+        let root: str = tmp.join("proj")?
+        let sub: str = std.path.join(root, "nested")
+        let ambient: str = tmp.join("ambient-bin")?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(ambient)?
+
+        let trap_file: str = tmp.join("trap-hit")?
+        let trap_cargo: str = std.path.join(ambient, "cargo")
+        marrow.store.write_executable_file(trap_cargo, "#!/bin/sh\n: > '$trap_file'\nexit 98\n")?
+
+        let manifest: str = "$CARGO_RUST_PROJECT\n$CARGO_MBX_SECTION"
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("PATH", "$ambient:/usr/bin:/bin")
+            std.sys.Env.Test.set("CARGO", trap_cargo)
+            let (sysroot, env_dir, _mbx) = setup_cargo_project(store_root, root, manifest, target, true, true)?
+            let env_bin: str = std.path.join(env_dir, "bin")
+            let record_args: str = tmp.join("args")?
+            let record_cwd: str = tmp.join("cwd")?
+            let record_path: str = tmp.join("path")?
+            marrow.store.write_executable_file(
+                std.path.join(sysroot, "bin/cargo"),
+                "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > '$record_args'\npwd > '$record_cwd'\nprintf '%s' \"$$PATH\" > '$record_path'\nexit 37\n",
+            )?
+
+            assert run_cargo_deps(sub, target, true) == 37u8
+            assert std.sys.Fs.read_text(std.path.join(root, "dispatched"))? == "$sysroot/bin/cargo\n"
+            assert std.sys.Fs.read_text(record_args)? == "<fetch>\n<--locked>\n<--offline>\n"
+            assert std.sys.Fs.read_text(record_cwd)? == "$root\n"
+            assert std.sys.Fs.read_text(record_path)? == "$env_bin:/usr/bin:/bin"
+            assert !std.sys.Fs.exists(trap_file)?
+        }
+    }
+}
+
+test "cargo_deps_refuses_missing_inputs_unset_toolchain_and_tampered_env" {
+    let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+    provide { std.sys.Host, marrow.store.CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cargo-deps-neg-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("store")?
+        let ambient: str = tmp.join("ambient-bin")?
+        std.sys.Fs.make_dir_all(ambient)?
+        let trap_cargo: str = std.path.join(ambient, "cargo")
+        marrow.store.write_executable_file(trap_cargo, "#!/bin/sh\nexit 98\n")?
+
+        // 1. No marrow.toml
+        let r_none: str = tmp.join("no-project")?
+        std.sys.Fs.make_dir_all(r_none)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_cargo_deps(r_none, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.toml")
+        }
+
+        // 2. Unset toolchain (enabled = true, no toolchain field)
+        let r_unset: str = tmp.join("unset-tc")?
+        std.sys.Fs.make_dir_all(r_unset)?
+        std.sys.write_text(std.path.join(r_unset, "marrow.toml"), "[project]\nname = 'u'\n[ecosystems.rust]\nenabled = true\n")?
+        std.sys.write_text(std.path.join(r_unset, "Cargo.toml"), "[package]\nname = 'u'\nversion = '0.1.0'\n")?
+        std.sys.write_text(std.path.join(r_unset, "Cargo.lock"), "version = 4\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_cargo_deps(r_unset, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("explicit, enabled [ecosystems.rust] toolchain")
+        }
+
+        // 3. Disabled rust ecosystem with toolchain configured
+        let r_disabled: str = tmp.join("disabled-rust")?
+        std.sys.Fs.make_dir_all(r_disabled)?
+        std.sys.write_text(std.path.join(r_disabled, "marrow.toml"), "[project]\nname = 'd'\n[ecosystems.rust]\nenabled = false\ntoolchain = 'rust-toolchain.toml'\n")?
+        std.sys.write_text(std.path.join(r_disabled, "Cargo.toml"), "[package]\nname = 'd'\nversion = '0.1.0'\n")?
+        std.sys.write_text(std.path.join(r_disabled, "Cargo.lock"), "version = 4\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_cargo_deps(r_disabled, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("ecosystems.rust.toolchain requires enabled = true")
+        }
+
+        // 4. Relative MARROW_HOME refused
+        let r_rel: str = tmp.join("rel-home")?
+        std.sys.Fs.make_dir_all(r_rel)?
+        std.sys.write_text(std.path.join(r_rel, "marrow.toml"), CARGO_RUST_PROJECT)?
+        std.sys.write_text(std.path.join(r_rel, "marrow.lock"), "version = 1\ntarget = '${target.as_str()}'\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", "relative-store")
+            assert run_cargo_deps(r_rel, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("absolute store path")
+        }
+
+        // 5. Missing Cargo.toml / Cargo.lock
+        let r_missing: str = tmp.join("missing-cargo")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            let _ = setup_cargo_project(store_root, r_missing, CARGO_RUST_PROJECT, target, false, false)?
+            assert run_cargo_deps(r_missing, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Cargo.toml")
+            std.sys.Stdio.Capture.clear_stderr()
+
+            std.sys.write_text(std.path.join(r_missing, "Cargo.toml"), "[package]\nname = 'm'\nversion = '0.1.0'\n")?
+            assert run_cargo_deps(r_missing, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Cargo.lock")
+        }
+
+        // 6. Symlink Cargo.toml / Cargo.lock and directory Cargo.lock refused
+        let r_sym: str = tmp.join("sym-cargo")?
+        let ext_toml: str = tmp.join("ext-Cargo.toml")?
+        let ext_lock: str = tmp.join("ext-Cargo.lock")?
+        std.sys.write_text(ext_toml, "[package]\nname = 's'\nversion = '0.1.0'\n")?
+        std.sys.write_text(ext_lock, "version = 4\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            let _ = setup_cargo_project(store_root, r_sym, CARGO_RUST_PROJECT, target, false, false)?
+            std.sys.Fs.symlink(ext_toml, std.path.join(r_sym, "Cargo.toml"))?
+            std.sys.Fs.symlink(ext_lock, std.path.join(r_sym, "Cargo.lock"))?
+            assert run_cargo_deps(r_sym, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("regular file 'Cargo.toml'")
+            std.sys.Stdio.Capture.clear_stderr()
+
+            std.sys.Fs.remove(std.path.join(r_sym, "Cargo.toml"))?
+            std.sys.write_text(std.path.join(r_sym, "Cargo.toml"), "[package]\nname = 's'\nversion = '0.1.0'\n")?
+            assert run_cargo_deps(r_sym, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("regular file 'Cargo.lock'")
+            std.sys.Stdio.Capture.clear_stderr()
+
+            std.sys.Fs.remove(std.path.join(r_sym, "Cargo.lock"))?
+            std.sys.Fs.make_dir_all(std.path.join(r_sym, "Cargo.lock"))?
+            assert run_cargo_deps(r_sym, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("regular file 'Cargo.lock'")
+        }
+
+        // 7. Stale rust-toolchain.toml refused
+        let r_stale: str = tmp.join("stale-tc")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            let _ = setup_cargo_project(store_root, r_stale, CARGO_RUST_PROJECT, target, false, true)?
+            std.sys.write_text(std.path.join(r_stale, "rust-toolchain.toml"), "# stale\r\n[toolchain]\r\nchannel = \"nightly-2023-10-22\"\r\nprofile = \"default\"\r\n")?
+            assert run_cargo_deps(r_stale, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("missing or stale Rust toolchain pin")
+        }
+
+        // 8. Redirected env/bin/cargo symlink refused
+        let r_redir: str = tmp.join("redir-cargo")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            let (_sysroot, env_dir, _mbx) = setup_cargo_project(store_root, r_redir, CARGO_RUST_PROJECT, target, false, true)?
+            let env_cargo: str = std.path.join(std.path.join(env_dir, "bin"), "cargo")
+            std.sys.Fs.remove(env_cargo)?
+            std.sys.Fs.symlink(trap_cargo, env_cargo)?
+            assert run_cargo_deps(r_redir, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("reviewed Rust sysroot")
+        }
+
+        // 9. Tampered mbx cargo wrapper refused
+        let r_mbx_tamper: str = tmp.join("mbx-tamper")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            let (_sysroot, env_dir, _mbx) = setup_cargo_project(store_root, r_mbx_tamper, "$CARGO_RUST_PROJECT\n$CARGO_MBX_SECTION", target, true, true)?
+            let env_cargo: str = std.path.join(std.path.join(env_dir, "bin"), "cargo")
+            let original: str = std.sys.Fs.read_text(env_cargo)?
+            marrow.store.write_executable_file(env_cargo, original.replace("CARGO", "OTHER"))?
+            assert run_cargo_deps(r_mbx_tamper, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid mbx Cargo")
+        }
+    }
+}
