@@ -99,7 +99,7 @@ pub fn list_recipes(dirs: [str]) -> Vec<Recipe> needs { std.sys.Fs } fails { Reg
         }
         for j in 0u64..entries.len() {
             let fname: str = entries[j].name.clone()
-            if !fname.ends_with(".toml") {
+            if !fname.ends_with(".toml") || fname == "index.toml" {
                 continue
             }
             let stem: str = fname[0..(fname.len() - 5u64)].clone()

@@ -1,5 +1,141 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/lockup-light.svg">
+    <img alt="marrow" src="assets/lockup-light.svg" width="284" height="64">
+  </picture>
+</p>
 
-# marrow
+<p align="center">
+  <strong>Fast, deterministic development environments and version-pinned prebuilt packages, built with Blood.</strong>
+</p>
 
-Created in [T3 Code](https://t3.codes).
+<p align="center">
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/manifest-spec.md">Manifest Spec</a> ·
+  <a href="docs/performance-and-prior-art.md">Performance &amp; Prior Art</a> ·
+  <a href="docs/migration-from-devenv.md">Migrate from DevEnv</a> ·
+  <a href="packages/index.toml">Package Catalog</a>
+</p>
+
+---
+
+**marrow** replaces Nix/DevEnv-style project environments with a simpler TOML manifest, prebuilt cached GitHub Release artifacts, and zero-prefix isolated environment activation when you `cd` into a project.
+
+Built in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`), marrow compiles to a single sub-megabyte native binary with explicit capability services and deterministic offline tests.
+
+## Why marrow
+
+- **Instant isolated environment view on `cd`** — `marrow hook` activates a pre-materialized `~/.cache/marrow/envs/<env-key>/bin` directory on entering a repo and cleanly restores your previous `PATH` and env vars when leaving.
+- **Zero-prefix tools and scripts** — project binaries, `[scripts]` (shell, bash, nu, deno), and ecosystem bins (`node_modules/.bin` for `pnpm`/`npm`, Deno bin dirs) run directly by name without `pnpm`, `npx`, or `marrow run` prefixes.
+- **Prebuilt artifacts by default** — resolves upstream GitHub Releases with pinned SHA-256 checksums and provenance metadata (`github-provenance` / `checksum`), caches blobs content-addressed under `~/.cache/marrow/blobs/sha256`, and falls back to mirrors or explicit `--from-source` builds only when requested.
+- **Flat TOML, zero expression evaluation** — no lazy Nix evaluation, no daemon IPC, no massive `print-dev-env` shell dumps. Warm activation hashes `marrow.toml` + `marrow.lock` + target and reads a pre-rendered shell snapshot.
+- **One coherent roadmap** — project environments (`marrow.toml`, replacing DevEnv) first, extending to user profiles (`marrow.profile.toml`, replacing Home Manager) and machine configs (`marrow.machine.toml`, replacing nix-darwin / NixOS). Linux (`x86_64`, `arm64`) and macOS (`arm64`) first; Windows planned.
+
+## Quickstart
+
+### Build from source (Blood `v0.0.28`)
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood check
+blood lint
+blood test
+blood build marrow.main -o target/marrow
+```
+
+### Use in a project
+
+```sh
+# 1. Initialize a manifest (templates: rust, deno, pnpm, minimal)
+marrow init --template pnpm
+
+# Or migrate an existing DevEnv project
+marrow migrate devenv ./devenv.nix > marrow.toml
+
+# 2. Lock and sync prebuilt release artifacts into ~/.cache/marrow
+marrow lock
+marrow sync
+
+# 3. Enable automatic zero-prefix activation on cd (zsh, bash, fish, or nu)
+eval "$(marrow hook zsh)"
+
+# 4. Run tools, project scripts, and node_modules/.bin directly — no prefix needed
+lint:format
+jq --version
+```
+
+### Example `marrow.toml`
+
+```toml
+[project]
+name = "my-app"
+description = "TypeScript monorepo with isolated zero-prefix tooling"
+
+[isolation]
+mode = "overlay" # or "strict"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+pnpm = "12.31.0"
+biome = "2.6.12"
+jq = "1.8.2"
+ripgrep = "16.0.0"
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true # puts ./node_modules/.bin directly on PATH
+
+[env]
+NODE_ENV = "development"
+
+[scripts]
+"lint:format" = { cmd = "biome check .", shell = "sh", description = "Check formatting and lint rules" }
+dev = "pnpm run dev"
+
+[hooks]
+"pre-commit" = "lint:format"
+```
+
+## CLI overview
+
+| Command | Description |
+| --- | --- |
+| `marrow init [--template rust\|deno\|pnpm\|minimal]` | Scaffold a starter `marrow.toml` |
+| `marrow lock [--offline]` | Resolve pinned versions and SHA-256 digests into `marrow.lock` |
+| `marrow sync [--from-source]` | Download, verify, extract, and materialize the isolated env |
+| `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json]` | Emit activation or restore script (fast warm cache hit) |
+| `marrow hook <zsh\|bash\|fish\|nu>` | Print shell hook for automatic `cd` activation |
+| `marrow exec -- <cmd...>` | Execute a command inside the isolated environment |
+| `marrow run <script> [args...]` | Execute a declared `[scripts]` entry |
+| `marrow which <tool>` | Resolve a tool inside the active project environment |
+| `marrow status [--json]` | Show current project, env key, and cache readiness |
+| `marrow pkg <list\|info\|search> [...] [--json]` | Inspect the package catalog |
+| `marrow cache <status\|path\|verify\|gc> [--json]` | Inspect, verify SHA-256 integrity, or garbage-collect cache |
+| `marrow hooks install` | Install executable `.git/hooks/*` from `[hooks]` |
+| `marrow migrate devenv [path]` | Convert a `devenv.nix` file into a starter `marrow.toml` |
+| `marrow bench [--iterations N] [--json]` | Measure manifest/lock hash and warm env activation latency |
+| `marrow doctor [--json]` | Verify host target, store health, and required OS tools |
+
+## Package catalog
+
+`packages/` ships with **24 live-verified GitHub Release manifests** (96 pinned SHA-256 digests across `darwin-arm64`, `linux-x86_64`, `linux-arm64`, and `windows-x86_64`), covering core developer tools (`ripgrep`, `fd`, `bat`, `jq`, `ast-grep`, `hyperfine`, `dprint`, `gitleaks`, `shfmt`, `taplo`, `actionlint`, `zizmor`, `gh`, `biome`, `deno`, `bun`, `pnpm`, `uv`, `starship`, `atuin`, `cargo-nextest`, `mdt`, `monosecret`, `monostyle`).
+
+## Docs & identity
+
+- [Architecture](docs/architecture.md)
+- [Manifest & Catalog Spec](docs/manifest-spec.md)
+- [Performance & Prior Art](docs/performance-and-prior-art.md)
+- [Migration from DevEnv](docs/migration-from-devenv.md)
+- [Brand Identity Sheet](docs/branding/identity.html) (`assets/icon.svg`, `assets/mark*.svg`, `assets/lockup*.svg`)
+- Example drop-in configs: [`examples/rust-project`](examples/rust-project/marrow.toml), [`examples/deno-project`](examples/deno-project/marrow.toml), [`examples/pnpm-project`](examples/pnpm-project/marrow.toml)
+
+## License
+
+[Apache-2.0](LICENSE)

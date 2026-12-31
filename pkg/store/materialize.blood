@@ -5,6 +5,7 @@ pub enum ArchiveKind {
     TarGz,
     TarXz,
     TarBz2,
+    Gzip,
     Zip,
     RawBinary,
 }
@@ -17,6 +18,8 @@ pub fn detect_archive_kind(filename: str) -> ArchiveKind {
         .TarXz
     } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
         .TarBz2
+    } else if lower.ends_with(".gz") {
+        .Gzip
     } else if lower.ends_with(".zip") {
         .Zip
     } else {
@@ -87,6 +90,15 @@ pub fn extract_blob_to_store(
             .TarGz => run_tar_extract(blob_file, stage_dir, "-xzf", pkg.strip_components)?,
             .TarXz => run_tar_extract(blob_file, stage_dir, "-xJf", pkg.strip_components)?,
             .TarBz2 => run_tar_extract(blob_file, stage_dir, "-xjf", pkg.strip_components)?,
+            .Gzip => {
+                let bin_name: str = if !pkg.bins.is_empty() {
+                    pkg.bins[0].clone()
+                } else {
+                    pkg.name.clone()
+                }
+                let dest_bin: str = std.path.join(stage_dir, bin_name)
+                run_gzip_extract(blob_file, dest_bin)?
+            },
             .Zip => run_zip_extract(blob_file, stage_dir)?,
         }
     }
@@ -165,6 +177,19 @@ priv fn run_tar_extract(archive: str, dest_dir: str, flag: str, strip_components
             }
             fail StoreError.ExtractFailed { archive: archive.clone(), detail: retry_out.stderr.trim() }
         }
+        fail StoreError.ExtractFailed { archive: archive.clone(), detail: out.stderr.trim() }
+    }
+}
+
+priv fn run_gzip_extract(archive: str, dest_bin: str) needs { CommandRunner } fails { StoreError } {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-c")
+    args.push("gzip -dc \"$1\" > \"$2\" && chmod +x \"$2\"")
+    args.push("marrow-gzip")
+    args.push(archive.clone())
+    args.push(dest_bin.clone())
+    let out: RunnerOutput = CommandRunner.run_capture("sh", args, "")?
+    if out.exit_code != 0u8 {
         fail StoreError.ExtractFailed { archive: archive.clone(), detail: out.stderr.trim() }
     }
 }

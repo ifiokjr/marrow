@@ -105,6 +105,11 @@ test "registry_discovery_list_and_search_memfs" {
         assert dirs[1] == "/work/proj/packages"
 
         std.sys.Fs.make_dir_all("/override-reg")?
+        std.sys.write_text("/override-reg/index.toml", """
+[registry]
+name = "marrow-core"
+schema_version = 1
+""")?
         std.sys.write_text("/override-reg/ripgrep.toml", sample_ripgrep_toml())?
         std.sys.write_text("/override-reg/jq.toml", """
 name = "jq"

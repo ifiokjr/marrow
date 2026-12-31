@@ -57,6 +57,7 @@ test "archive_kind_and_checksum_file_parsing" {
     assert detect_archive_kind("tool.tgz") == ArchiveKind.TarGz
     assert detect_archive_kind("tool.tar.xz") == ArchiveKind.TarXz
     assert detect_archive_kind("tool.tar.bz2") == ArchiveKind.TarBz2
+    assert detect_archive_kind("taplo-darwin-aarch64.gz") == ArchiveKind.Gzip
     assert detect_archive_kind("tool-windows.zip") == ArchiveKind.Zip
     assert detect_archive_kind("jq-macos-arm64") == ArchiveKind.RawBinary
     assert url_basename("https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-macos-arm64") == "jq-macos-arm64"
