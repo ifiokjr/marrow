@@ -93,6 +93,8 @@ test "rust_sysroot_refuses_missing_corrupt_and_linked_inputs_and_cleans_only_its
         assert std.sys.Fs.list(parent)?.len() == 1u64
         assert std.sys.Fs.read_text("$foreign/keep")? == "other"
         assert !std.sys.Fs.exists("$parent/${rust_sysroot_key(dist)}")?
+        let lock = lock_rust_stages(parent, .ExclusiveNonBlocking)?
+        std.sys.Fs.close_quiet(move lock)
     }
 }
 
@@ -158,5 +160,212 @@ test "rust_sysroot_warm_validation_rejects_links_bad_modes_and_missing_layout" {
         std.sys.Fs.rename(dest, "$root/real")?
         std.sys.Fs.symlink("$root/real", dest)?
         assert try_rust_sysroot(root).is_err()
+    }
+}
+
+priv fn test_rust_stage(parent: str, name: str) -> str needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let scratch = "$parent/$name"
+    std.sys.Fs.create_dir_mode(scratch, 448u32)?
+    let stage = init_rust_stage(scratch, name)?
+    std.sys.Fs.make_dir_all("$stage/.inputs")?
+    std.sys.write_text("$stage/.inputs/archive", "private copy")?
+    scratch
+}
+
+priv fn test_rust_gc(root: str) -> u64 needs { std.sys.Fs } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MARROW_HOME", root)
+        cache_gc().removed_temps
+    }
+}
+
+test "rust_sysroot_gc_skips_shared_writers_until_the_last_one_closes" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rust-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.path()
+        let parent: str = "$root/rust-sysroots"
+        assert test_rust_gc("$root/absent") == 0u64
+        assert test_rust_gc(root) == 0u64
+        assert std.sys.Fs.list(root)?.is_empty()
+        std.sys.Fs.make_dir_all(parent)?
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let dest = "$parent/${rust_sysroot_key(dist)}"
+        let name = rust_stage_name(13, 42u64)
+        {
+            let first = lock_rust_stages(parent, .Shared)?
+            defer std.sys.Fs.close_quiet(move first)
+            let scratch = test_rust_stage(parent, name)?
+            {
+                let second = lock_rust_stages(parent, .SharedNonBlocking)?
+                defer std.sys.Fs.close_quiet(move second)
+                let winner = test_rust_stage(parent, rust_stage_name(14, 42u64))?
+                make_rust_layout("$winner/sysroot", dist.host_triple)?
+                assert test_rust_gc(root) == 0u64
+                assert publish_rust_sysroot("$winner/sysroot", dest, dist)?
+            }
+            assert test_rust_gc(root) == 0u64
+            assert std.sys.Fs.read_text("$scratch/sysroot/.inputs/archive")? == "private copy"
+        }
+        // Releasing the last writer without cleanup simulates process death.
+        assert test_rust_gc(root) == 2u64
+        assert !std.sys.Fs.exists("$parent/$name")?
+        assert test_rust_gc(root) == 0u64
+        assert std.sys.Fs.list(parent)?.len() == 1u64
+        let exclusive = lock_rust_stages(parent, .ExclusiveNonBlocking)?
+        defer std.sys.Fs.close_quiet(move exclusive)
+        assert prepare_rust_sysroot_offline(root, dist.channel, dist.profile, dist.target)? == dest
+    }
+}
+
+test "rust_sysroot_gc_preserves_foreign_entries_and_legacy_writers" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rust-foreign-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let parent = "$root/rust-sysroots"
+        std.sys.Fs.make_dir_all(parent)?
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let legacy = std.os.temp_name(parent, rust_sysroot_key(dist), 13, 42u64)
+        std.sys.Fs.make_dir_all("$legacy/.inputs")?
+        std.sys.write_text("$legacy/.inputs/keep", "legacy")?
+        let file = "$parent/${rust_stage_name(1, 0u64)}"
+        std.sys.write_text(file, "foreign")?
+        let unmarked = test_rust_stage(parent, rust_stage_name(1, 1u64))?
+        std.sys.Fs.remove("$unmarked/.marrow-stage")?
+        let wrong = test_rust_stage(parent, rust_stage_name(1, 2u64))?
+        std.sys.write_text("$wrong/.marrow-stage", "other\n")?
+        let mixed = test_rust_stage(parent, rust_stage_name(1, 3u64))?
+        std.sys.write_text("$mixed/keep", "foreign")?
+        let public_dir = test_rust_stage(parent, rust_stage_name(1, 4u64))?
+        test_set_path_mode(public_dir, 493u32)?
+        let v1 = test_rust_stage(parent, ".marrow-rust-stage-v1-1-5")?
+        let malformed = test_rust_stage(parent, "${RUST_STAGE_PREFIX}13-42-more")?
+        let leading_zero = test_rust_stage(parent, "${RUST_STAGE_PREFIX}01-42")?
+        assert test_rust_gc(root) == 0u64
+        assert std.sys.Fs.read_text(file)? == "foreign"
+        assert std.sys.Fs.read_text("$legacy/.inputs/keep")? == "legacy"
+        assert std.sys.Fs.read_text("$mixed/keep")? == "foreign"
+        for entry in [unmarked, wrong, mixed, public_dir, v1, malformed, leading_zero] {
+            assert std.sys.Fs.read_text("$entry/sysroot/.inputs/archive")? == "private copy"
+        }
+    }
+}
+
+test "rust_sysroot_gc_refuses_linked_roots_locks_stages_and_markers" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rust-links-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let root = "$base/real/home"
+        let parent = "$root/rust-sysroots"
+        std.sys.Fs.make_dir_all(parent)?
+        let owned = test_rust_stage(parent, rust_stage_name(2, 1u64))?
+        std.sys.Fs.symlink(root, "$base/root-link")?
+        std.sys.Fs.symlink("$base/real", "$base/ancestor-link")?
+        std.sys.Fs.make_dir_all("$base/other")?
+        std.sys.Fs.symlink(parent, "$base/other/rust-sysroots")?
+        for path in ["$base/root-link", "$base/ancestor-link/home", "$base/other"] {
+            assert test_rust_gc(path) == 0u64
+        }
+        assert try_rust_sysroot("$base/other").is_err()
+        for path in [root.clone(), parent.clone()] {
+            test_set_path_mode(path, 511u32)?
+            assert test_rust_gc(root) == 0u64
+            test_set_path_mode(path, 448u32)?
+        }
+        assert std.sys.Fs.exists(owned)?
+        let link_name = rust_stage_name(2, 2u64)
+        let outside = test_rust_stage(base, link_name)?
+        std.sys.Fs.symlink(outside, "$parent/$link_name")?
+        let linked = test_rust_stage(parent, rust_stage_name(2, 3u64))?
+        std.sys.Fs.rename("$linked/sysroot", "$base/payload")?
+        std.sys.Fs.symlink("$base/payload", "$linked/sysroot")?
+        let soft = test_rust_stage(parent, rust_stage_name(2, 4u64))?
+        std.sys.Fs.rename("$soft/.marrow-stage", "$base/marker")?
+        std.sys.Fs.symlink("$base/marker", "$soft/.marrow-stage")?
+        let hard = test_rust_stage(parent, rust_stage_name(2, 5u64))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$hard/.marrow-stage"), std.path.OsPath.from_str("$base/alias"))?
+        std.sys.Fs.symlink("$base/payload", "$owned/sysroot/nested")?
+        assert test_rust_gc(root) == 1u64
+        assert !std.sys.Fs.exists(owned)?
+        assert std.sys.Fs.lstat("$parent/$link_name")?.kind == .Symlink
+        assert std.sys.Fs.lstat("$linked/sysroot")?.kind == .Symlink
+        assert std.sys.Fs.read_text("$base/payload/.inputs/archive")? == "private copy"
+        for entry in [outside, soft, hard] {
+            assert std.sys.Fs.read_text("$entry/sysroot/.inputs/archive")? == "private copy"
+        }
+    }
+}
+
+test "rust_sysroot_gc_waits_for_tar_after_the_writer_descriptor_closes" {
+    provide { std.sys.Host, std.sys.ProcSys, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-extractor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let parent = "$root/rust-sysroots"
+        std.sys.Fs.make_dir_all(parent)?
+        let scratch = test_rust_stage(parent, rust_stage_name(21, 45u64))?
+        let stage = "$scratch/sysroot"
+        // A FIFO without a writer holds real tar at open until we terminate it.
+        let fifo = "$stage/.inputs/archive.fifo"
+        let paths: Vec<str> = [fifo.clone()]
+        assert CommandRunner.run_capture("mkfifo", paths, "")?.exit_code == 0u8
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let args = rust_tar_args(dist.components[0], dist.host_triple, fifo, stage)
+        let pid = {
+            let lock = lock_rust_stages(parent, .Shared)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let log = std.sys.Fs.open("$stage/.inputs/tar.log", .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move log)
+            spawn_rust_tar(args, lock, log)?
+        }
+        let removed = test_rust_gc(root)
+        let killed = std.sys.ProcSys.kill(pid, 9)
+        let exit = wait_rust_tar(pid)?
+        assert killed == 0
+        assert exit == 137u8
+        assert removed == 0u64
+        assert std.sys.Fs.exists(fifo)?
+        assert test_rust_gc(root) == 1u64
+        assert !std.sys.Fs.exists(scratch)?
+    }
+}
+
+test "rust_sysroot_locked_extractor_unpacks_verified_inputs_and_reports_tar_errors" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-tar-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let parent = "$root/rust-sysroots"
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.make_dir_all(blobs_dir(root))?
+        let lock = lock_rust_stages(parent, .Shared)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let member = "rustc-nightly-${dist.host_triple}/rustc"
+        std.sys.Fs.make_dir_all("$root/$member/bin")?
+        std.sys.write_text("$root/$member/bin/rustc", "fixture")?
+        std.sys.write_text("$root/$member/manifest.in", "excluded")?
+        let args: Vec<str> = ["-cf", "$root/archive", "-C", root.clone(), member.clone()]
+        assert CommandRunner.run_capture("tar", args, "")?.exit_code == 0u8
+        let hash = marrow.core.sha256_bytes(std.sys.Fs.read("$root/archive")?.view_of())
+        std.sys.Fs.rename("$root/archive", blob_path(root, hash))?
+        let component = dist.components[0].clone()
+        component.xz_hash = hash
+        dist.components = [move component]
+        let stage = "$parent/fixture"
+        let running = false
+        extract_rust_components(root, stage, dist, lock, mut running)?
+        assert !running
+        assert std.sys.Fs.read_text("$stage/bin/rustc")? == "fixture"
+        assert !std.sys.Fs.exists("$stage/manifest.in")?
+        assert !std.sys.Fs.exists("$stage/.inputs")?
+        dist.components[0].archive_name = "absent.tar.xz"
+        let failed: Result<(), StoreError> = try extract_rust_components(root, stage, dist, lock, mut running)
+        let .Err(StoreError.ExtractFailed { detail, .. }) = failed else { assert false }
+        assert detail.starts_with("tar exited ")
+        assert detail.contains("absent")
+        assert !running
     }
 }
