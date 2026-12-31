@@ -188,3 +188,86 @@ test "node_official_dist_recipe_resolves_mac_linux_targets" {
         assert win.is_err()
     }
 }
+
+test "recipe_and_load_reject_invalid_identities_and_digests" {
+    // Reject invalid recipe names, versions, and malformed sha256 digests
+    let bad_name: Result<Recipe, RegistryError> = try parse_recipe("""
+name = "../escape"
+version = "1.0.0"
+repo = "org/escape"
+[assets]
+darwin-arm64 = "escape.tar.gz"
+""", "escape")
+    assert bad_name.is_err()
+
+    let bad_ver: Result<Recipe, RegistryError> = try parse_recipe("""
+name = "tool"
+version = "1.0/../../bad"
+repo = "org/tool"
+[assets]
+darwin-arm64 = "tool.tar.gz"
+""", "tool")
+    assert bad_ver.is_err()
+
+    let bad_sha: Result<Recipe, RegistryError> = try parse_recipe("""
+name = "tool"
+version = "1.0.0"
+repo = "org/tool"
+[assets]
+darwin-arm64 = "tool.tar.gz"
+[sha256]
+darwin-arm64 = "not-64-hex"
+""", "tool")
+    assert bad_sha.is_err()
+
+    // Legitimate prerelease/build version and scoped tag with '/' still parse
+    let ok_scoped: Recipe = parse_recipe("""
+name = "biome"
+version = "2.6.12-beta.1+build.3"
+tag = "@biomejs/biome@2.6.12-beta.1+build.3"
+repo = "biomejs/biome"
+bins = ["biome"]
+[assets]
+darwin-arm64 = "biome-darwin-arm64"
+[sha256]
+darwin-arm64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+""", "biome")?
+    assert ok_scoped.version == "2.6.12-beta.1+build.3"
+    assert ok_scoped.tag == "@biomejs/biome@2.6.12-beta.1+build.3"
+
+    // load_recipe in a real temp folder must refuse traversal names without reading sibling secret.toml
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-reg-id-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let reg_dir: str = tmp.join("packages")?
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.write_text(tmp.join("secret.toml")?, """
+name = "secret"
+version = "1.0.0"
+repo = "org/secret"
+[assets]
+darwin-arm64 = "secret.tar.gz"
+""")?
+        std.sys.write_text(std.path.join(reg_dir, "ok.toml"), """
+name = "ok"
+version = "1.0.0"
+repo = "org/ok"
+[assets]
+darwin-arm64 = "ok.tar.gz"
+""")?
+
+        let dirs: [str; 1] = [reg_dir]
+        let loaded_ok: Recipe = load_recipe(dirs, "ok")?
+        assert loaded_ok.name == "ok"
+
+        let traversal: Result<Recipe, RegistryError> = try load_recipe(dirs, "../secret")
+        assert traversal.is_err()
+        let slash: Result<Recipe, RegistryError> = try load_recipe(dirs, "sub/ok")
+        assert slash.is_err()
+        let backslash: Result<Recipe, RegistryError> = try load_recipe(dirs, "..\\secret")
+        assert backslash.is_err()
+        let dotdot: Result<Recipe, RegistryError> = try load_recipe(dirs, "..")
+        assert dotdot.is_err()
+    }
+}

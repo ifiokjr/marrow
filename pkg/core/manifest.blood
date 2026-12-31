@@ -103,6 +103,24 @@ pub fn Manifest.find_script(m: Manifest, name: str) -> Option<ScriptSpec> {
     .None
 }
 
+pub fn is_valid_path_component(value: str) -> bool {
+    if value.is_empty() || value == "." || value == ".." {
+        return false
+    }
+    if value.trim() != value {
+        return false
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(value)
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        // Reject path separators ('/', '\\'), ':', NUL, and ASCII control chars (including \r, \n, \t)
+        if b == 47u8 || b == 92u8 || b == 58u8 || b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
 pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
     let doc: TomlDoc = parse_toml(text)?
 
@@ -139,14 +157,29 @@ pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
     if doc.get_section("packages") is .Some(sec) {
         for i in 0u64..sec.entries.len() {
             let k: str = sec.entries[i].key.clone()
+            if !is_valid_path_component(k) {
+                fail CoreError.InvalidManifest {
+                    message: "invalid package name '$k': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+                }
+            }
             match sec.entries[i].value {
                 .Str(ver) => {
+                    if !is_valid_path_component(ver) {
+                        fail CoreError.InvalidManifest {
+                            message: "package '$k' has invalid version '$ver': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+                        }
+                    }
                     packages.push(PackageSpec { name: k, version: ver.clone(), from_source: false })
                 },
                 .Table(tbl) => {
                     let ver: str = entry_str(tbl.view_of(), "version") ?? ""
                     if ver.is_empty() {
                         fail CoreError.InvalidManifest { message: "package '$k' inline table is missing 'version'" }
+                    }
+                    if !is_valid_path_component(ver) {
+                        fail CoreError.InvalidManifest {
+                            message: "package '$k' has invalid version '$ver': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+                        }
                     }
                     let fs: bool = entry_bool(tbl.view_of(), "from_source") ?? false
                     packages.push(PackageSpec { name: k, version: ver, from_source: fs })

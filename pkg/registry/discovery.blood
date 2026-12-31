@@ -58,6 +58,12 @@ priv fn push_unique(mut list: Vec<str>, item: str) {
 }
 
 pub fn load_recipe(dirs: [str], pkg_name: str) -> Recipe needs { std.sys.Fs } fails { RegistryError } {
+    if !marrow.core.is_valid_path_component(pkg_name) {
+        fail RegistryError.Parse {
+            name: pkg_name.clone(),
+            message: "invalid package name '$pkg_name': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+        }
+    }
     for i in 0u64..dirs.len {
         let path: str = std.path.join(dirs[i], "$pkg_name.toml")
         let exists: bool = try {

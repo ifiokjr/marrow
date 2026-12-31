@@ -402,3 +402,255 @@ test "lockfile_matches_manifest_detects_drift_and_latest_semantics" {
     }
     assert !lockfile_matches_manifest(lock_dup, m_jq_182, Target.DarwinArm64, false)
 }
+
+test "package_identity_and_store_key_validation" {
+    // Legitimate names and versions pass
+    assert is_valid_path_component("jq")
+    assert is_valid_path_component("cargo-nextest")
+    assert is_valid_path_component("foo.bar_1")
+    assert is_valid_path_component("1.8.2")
+    assert is_valid_path_component("1.8.2-rc.1+build.4")
+    assert is_valid_path_component("v2.0.0")
+    assert is_valid_path_component("latest")
+
+    // Invalid path components are rejected
+    assert !is_valid_path_component("")
+    assert !is_valid_path_component(".")
+    assert !is_valid_path_component("..")
+    assert !is_valid_path_component("../jq")
+    assert !is_valid_path_component("a/b")
+    assert !is_valid_path_component("a\\b")
+    assert !is_valid_path_component("C:jq")
+    assert !is_valid_path_component("   ")
+    assert !is_valid_path_component(" jq")
+    assert !is_valid_path_component("jq ")
+    assert !is_valid_path_component("jq\nripgrep")
+    assert !is_valid_path_component("jq\rripgrep")
+    assert !is_valid_path_component("jq\tripgrep")
+
+    let nul_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("jq")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str("evil")
+    let nul_name: str = nul_bytes.to_str() ?? ""
+    assert !nul_name.is_empty()
+    assert !is_valid_path_component(nul_name)
+
+    // Manifest accepts legitimate prerelease/build versions and rejects bad identities
+    let ok_manifest: Manifest = parse_manifest("""
+[project]
+name = "ok"
+[packages]
+jq = "1.8.2-rc.1+build.4"
+ripgrep = { version = "latest", from_source = false }
+""")?
+    assert ok_manifest.packages.len() == 2u64
+    assert ok_manifest.packages[0].version == "1.8.2-rc.1+build.4"
+
+    let bad_m_name: Result<Manifest, CoreError> = try parse_manifest("[packages]\n\"../evil\" = \"1.0.0\"\n")
+    assert bad_m_name.is_err()
+    let bad_m_ver: Result<Manifest, CoreError> = try parse_manifest("[packages]\njq = \"../1.0.0\"\n")
+    assert bad_m_ver.is_err()
+    let bad_m_tbl_ver: Result<Manifest, CoreError> = try parse_manifest("[packages]\njq = { version = \"a\\\\b\" }\n")
+    assert bad_m_tbl_ver.is_err()
+    let bad_m_ws: Result<Manifest, CoreError> = try parse_manifest("[packages]\njq = \"   \"\n")
+    assert bad_m_ws.is_err()
+
+    // Lockfile: valid prerelease round trip, omitted store_key derivation, and uppercase sha256
+    let sha_pre: str = sha256_str("jq-pre")
+    let skey_pre: str = store_key("jq", "1.8.2-rc.1+build.4", "darwin-arm64", sha_pre)
+    let lock_ok_text: str = """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2-rc.1+build.4"
+target = "darwin-arm64"
+url = "https://example.com/jq-pre"
+sha256 = "$sha_pre"
+source_kind = "github-release"
+attestation = "none"
+bins = ["jq"]
+strip_components = 0
+store_key = "$skey_pre"
+"""
+    let lock_ok: Lockfile = parse_lockfile(lock_ok_text)?
+    assert lock_ok.packages[0].store_key == skey_pre
+    let m_pre: Manifest = parse_manifest("[packages]\njq = \"1.8.2-rc.1+build.4\"\n")?
+    assert lockfile_matches_manifest(lock_ok, m_pre, Target.DarwinArm64, false)
+
+    // Omitted store_key is derived via marrow.core.store_key
+    let lock_omitted_key: Lockfile = parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2-rc.1+build.4"
+target = "darwin-arm64"
+url = "https://example.com/jq-pre"
+sha256 = "$sha_pre"
+source_kind = "github-release"
+attestation = "none"
+bins = ["jq"]
+strip_components = 0
+""")?
+    assert lock_omitted_key.packages[0].store_key == skey_pre
+
+    // Uppercase valid sha256 with matching derived store_key stays valid
+    let sha_upper: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let skey_upper: str = store_key("jq", "1.8.2", "darwin-arm64", sha_upper)
+    let lock_upper: Lockfile = parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://example.com/jq"
+sha256 = "$sha_upper"
+source_kind = "github-release"
+attestation = "none"
+bins = ["jq"]
+strip_components = 0
+store_key = "$skey_upper"
+""")?
+    assert lock_upper.packages[0].store_key == skey_upper
+
+    // Negative lockfile cases: mismatched/traversal/empty/non-string store_key, bad sha256, bad path components
+    let bad_skey_mismatch: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2-rc.1+build.4"
+target = "darwin-arm64"
+url = "https://example.com/jq-pre"
+sha256 = "$sha_pre"
+store_key = "deadbeef00001111"
+""")
+    assert bad_skey_mismatch.is_err()
+
+    let bad_skey_traversal: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://example.com/jq"
+sha256 = "$sha_pre"
+store_key = "../../escape"
+""")
+    assert bad_skey_traversal.is_err()
+
+    let bad_skey_empty: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://example.com/jq"
+sha256 = "$sha_pre"
+store_key = ""
+""")
+    assert bad_skey_empty.is_err()
+
+    let bad_skey_int: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://example.com/jq"
+sha256 = "$sha_pre"
+store_key = 12345
+""")
+    assert bad_skey_int.is_err()
+
+    let bad_sha: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://example.com/jq"
+sha256 = "not-a-valid-sha256"
+""")
+    assert bad_sha.is_err()
+
+    let bad_lock_name: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "../evil"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://example.com/jq"
+sha256 = "$sha_pre"
+""")
+    assert bad_lock_name.is_err()
+
+    let bad_lock_ver: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.0/../../evil"
+target = "darwin-arm64"
+url = "https://example.com/jq"
+sha256 = "$sha_pre"
+""")
+    assert bad_lock_ver.is_err()
+
+    let bad_lock_hdr_target: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "../darwin-arm64"
+""")
+    assert bad_lock_hdr_target.is_err()
+
+    let bad_lock_pkg_target: Result<Lockfile, CoreError> = try parse_lockfile("""
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin/arm64"
+url = "https://example.com/jq"
+sha256 = "$sha_pre"
+""")
+    assert bad_lock_pkg_target.is_err()
+
+    // lock_package_matches_spec rejects mismatched store_key and invalid path components even on in-memory structs
+    let tampered_key_pkg: LockPackage = lock_ok.packages[0].clone()
+    tampered_key_pkg.store_key = "0000111122223333"
+    assert !lock_package_matches_spec(tampered_key_pkg, m_pre.packages[0].clone(), Target.DarwinArm64, false)
+
+    let bad_spec: PackageSpec = PackageSpec { name: "../jq", version: "1.8.2", from_source: false }
+    let bad_pkg: LockPackage = LockPackage {
+        name: "../jq",
+        version: "1.8.2",
+        target: "darwin-arm64",
+        url: "https://example.com/jq",
+        sha256: sha_pre.clone(),
+        source_kind: "github-release",
+        attestation: "none",
+        bins: Vec.new<str>(),
+        strip_components: 0u64,
+        store_key: store_key("../jq", "1.8.2", "darwin-arm64", sha_pre),
+    }
+    assert !lock_package_matches_spec(bad_pkg, bad_spec, Target.DarwinArm64, false)
+}

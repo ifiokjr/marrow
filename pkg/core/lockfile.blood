@@ -28,6 +28,11 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
         fail CoreError.InvalidLockfile { message: "lockfile version must be >= 1" }
     }
     let lock_target: str = entry_str(doc.root.view_of(), "target") ?? ""
+    if !lock_target.is_empty() && !is_valid_path_component(lock_target) {
+        fail CoreError.InvalidLockfile {
+            message: "invalid lockfile target '$lock_target': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+        }
+    }
 
     let pkgs: Vec<LockPackage> = Vec.new<LockPackage>()
     for i in 0u64..doc.sections.len() {
@@ -45,9 +50,47 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
             let bins: Vec<str> = entry_str_array(entries, "bins") ?? Vec.new<str>()
             let strip_i: i64 = entry_i64(entries, "strip_components") ?? 0i64
             let strip_components: u64 = if strip_i < 0i64 { 0u64 } else { strip_i.to_u64() }
-            let skey: str = entry_str(entries, "store_key") ?? store_key(name, version, target, sha256)
             if name.is_empty() || version.is_empty() {
                 fail CoreError.InvalidLockfile { message: "package section '$sname' missing name or version" }
+            }
+            if !is_valid_path_component(name) {
+                fail CoreError.InvalidLockfile {
+                    message: "package section '$sname' has invalid name '$name': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+                }
+            }
+            if !is_valid_path_component(version) {
+                fail CoreError.InvalidLockfile {
+                    message: "package section '$sname' has invalid version '$version': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+                }
+            }
+            if !is_valid_path_component(target) {
+                fail CoreError.InvalidLockfile {
+                    message: "package section '$sname' has invalid target '$target': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+                }
+            }
+            if !is_valid_sha256_hex(sha256) {
+                fail CoreError.InvalidLockfile {
+                    message: "package section '$sname' has invalid sha256 digest '$sha256': expected 64 hex characters",
+                }
+            }
+            let expected_key: str = store_key(name, version, target, sha256)
+            for j in 0u64..entries.len {
+                if entries[j].key == "store_key" {
+                    match entries[j].value {
+                        .Str(supplied) => {
+                            if supplied != expected_key {
+                                fail CoreError.InvalidLockfile {
+                                    message: "package section '$sname' has invalid or mismatched store_key '$supplied' (expected '$expected_key')",
+                                }
+                            }
+                        },
+                        _ => {
+                            fail CoreError.InvalidLockfile {
+                                message: "package section '$sname' field 'store_key' must be a string",
+                            }
+                        },
+                    }
+                }
             }
             pkgs.push(LockPackage {
                 name,
@@ -59,7 +102,7 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
                 attestation,
                 bins: move bins,
                 strip_components,
-                store_key: skey,
+                store_key: expected_key,
             })
         }
     }
@@ -139,10 +182,13 @@ pub fn lock_package_matches_spec(
     target: Target,
     cli_from_source: bool,
 ) -> bool {
-    if pkg.name != spec.name || pkg.target != target.as_str() {
+    if !is_valid_path_component(spec.name) || !is_valid_path_component(pkg.name) {
         return false
     }
-    if pkg.version.is_empty() || pkg.version == "latest" {
+    if !is_valid_path_component(pkg.target) || pkg.name != spec.name || pkg.target != target.as_str() {
+        return false
+    }
+    if !is_valid_path_component(pkg.version) || pkg.version == "latest" {
         return false
     }
     let req_ver: str = spec.version.trim()
@@ -158,7 +204,11 @@ pub fn lock_package_matches_spec(
         return false
     }
 
-    if !is_valid_sha256_hex(pkg.sha256) || pkg.store_key.is_empty() {
+    if !is_valid_sha256_hex(pkg.sha256) {
+        return false
+    }
+    let expected_key: str = store_key(pkg.name, pkg.version, pkg.target, pkg.sha256)
+    if pkg.store_key != expected_key {
         return false
     }
     if is_source {
