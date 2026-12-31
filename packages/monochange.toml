@@ -1,0 +1,23 @@
+name = "monochange"
+version = "0.27.1"
+tag = "v0.27.1"
+description = "Manage versions and releases for your multiplatform, multilanguage monorepo"
+homepage = "https://github.com/monochange/monochange"
+license = "Unlicense"
+repo = "monochange/monochange"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["monochange"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "monochange-aarch64-apple-darwin-v{version}.tar.gz"
+linux-x86_64 = "monochange-x86_64-unknown-linux-musl-v{version}.tar.gz"
+linux-arm64 = "monochange-aarch64-unknown-linux-musl-v{version}.tar.gz"
+
+[sha256]
+darwin-arm64 = "0ecfc1ccd87a1208a0cea062f4fefd982ebf90500858a20bcb58a7dfcb31b7bf"
+linux-x86_64 = "1dfc32825e1217edb1ff8b860bf1f63e9e0f6009980dabf4dc6c9d8b422e4fcc"
+linux-arm64 = "86846509d82aeee10ec294881d242190b505547c46b3e3ceacd24e6ff7dcd3ff"

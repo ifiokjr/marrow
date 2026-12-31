@@ -1,0 +1,23 @@
+name = "cargo-binstall"
+version = "1.31.0"
+tag = "v1.31.0"
+description = "Binary installation for Rust projects"
+homepage = "https://github.com/cargo-bins/cargo-binstall"
+license = "GPL-3.0-only"
+repo = "cargo-bins/cargo-binstall"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = ""
+bins = ["cargo-binstall"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "cargo-binstall-aarch64-apple-darwin.zip"
+linux-x86_64 = "cargo-binstall-x86_64-unknown-linux-musl.tgz"
+linux-arm64 = "cargo-binstall-aarch64-unknown-linux-musl.tgz"
+
+[sha256]
+darwin-arm64 = "9dad838c85cd01419f0d8ad91c79a420f3e3d64ddaddd9fbed4187086540e6ea"
+linux-x86_64 = "de50c507b1af1c336d4d2f509af572a432a635d5555168d9990648a537ad4e1a"
+linux-arm64 = "73c7779ddadec62e9186622613e2ac6c3afa5501b7dfbbefe06c095e053a54b9"

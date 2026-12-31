@@ -1,0 +1,23 @@
+name = "cargo-deny"
+version = "0.22.3"
+tag = "0.22.3"
+description = "Cargo plugin to help you manage large dependency graphs"
+homepage = "https://github.com/EmbarkStudios/cargo-deny"
+license = "MIT OR Apache-2.0"
+repo = "EmbarkStudios/cargo-deny"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["cargo-deny"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "cargo-deny-{version}-aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "cargo-deny-{version}-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "cargo-deny-{version}-aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9"
+linux-x86_64 = "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+linux-arm64 = "7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d"

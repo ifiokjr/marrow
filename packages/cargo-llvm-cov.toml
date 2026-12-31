@@ -1,0 +1,23 @@
+name = "cargo-llvm-cov"
+version = "0.9.4"
+tag = "v0.9.4"
+description = "Cargo subcommand to easily use LLVM source-based code coverage"
+homepage = "https://github.com/taiki-e/cargo-llvm-cov"
+license = "Apache-2.0 OR MIT"
+repo = "taiki-e/cargo-llvm-cov"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = ""
+bins = ["cargo-llvm-cov"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "cargo-llvm-cov-aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "9e913b05b0c9760dd1149be824af3f57aa2f5123d546f6a15f200bd24f48ae21"
+linux-x86_64 = "bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267"
+linux-arm64 = "b167ba9b715c7d250583b39e7f5c69ede91e68eafe0d40d2b447b13bb4278505"
