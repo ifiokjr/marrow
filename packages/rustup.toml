@@ -1,0 +1,25 @@
+name = "rustup"
+version = "1.29.4"
+tag = "1.29.4"
+description = "Rust toolchain manager (standalone rustup binary only; no cargo/rustc proxies or toolchains)"
+homepage = "https://rustup.rs"
+license = "MIT OR Apache-2.0"
+repo = "rust-lang/rustup"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["rustup"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "https://static.rust-lang.org/rustup/archive/{version}/aarch64-apple-darwin/rustup-init"
+darwin-x86_64 = "https://static.rust-lang.org/rustup/archive/{version}/x86_64-apple-darwin/rustup-init"
+linux-x86_64 = "https://static.rust-lang.org/rustup/archive/{version}/x86_64-unknown-linux-gnu/rustup-init"
+linux-arm64 = "https://static.rust-lang.org/rustup/archive/{version}/aarch64-unknown-linux-gnu/rustup-init"
+
+[sha256]
+darwin-arm64 = "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8"
+darwin-x86_64 = "f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40"
+linux-x86_64 = "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
+linux-arm64 = "62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125"

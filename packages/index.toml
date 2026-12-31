@@ -40,3 +40,4 @@ schema_version = 1
 "monochange" = { version = "0.27.1", manifest = "monochange.toml" }
 "node" = { version = "26.15.1", manifest = "node.toml" }
 "nodejs_24" = { version = "24.24.0", manifest = "nodejs_24.toml" }
+"rustup" = { version = "1.29.4", manifest = "rustup.toml" }

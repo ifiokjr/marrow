@@ -104,6 +104,8 @@ Controls language-ecosystem binary exposure and integration inside the materiali
 | `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
 | `[ecosystems.rust]` | `enabled: bool` | Configures Cargo/Rust environment integration (`CARGO_HOME` / workspace target ergonomics without overriding `mbx` if active). |
 
+> **Note on the `rustup` catalog package:** `packages/rustup.toml` installs only the standalone `rustup` manager binary (the versioned `static.rust-lang.org` `rustup-init` binary materialized under the name `rustup`, so it runs in manager mode rather than installer mode). It does **not** include `cargo`/`rustc`/`rustfmt`/`clippy` proxy symlinks, Rust toolchains, target SDKs, automatic toolchain installation, or shell config changes. Linux targets pin the official `-gnu` binaries so `rustup`'s compile-time default host triple matches glibc Linux hosts (Alpine/musl hosts are not covered by this recipe). Unpinned version resolution cannot match `rustup-init.sha256`'s `*./rustup-init` entry against the full asset URL in `parse_checksum_file` and falls back to download-and-hash.
+
 `marrow deps [npm|pnpm|deno]` runs frozen dependency installation explicitly from the project root using only a locked, verified manager binary from the synced environment (no ambient fallback, no automatic install on `cd` or `sync`). When no manager argument is given, exactly one of `npm`, `pnpm`, or `deno` must be enabled. It requires:
 
 - `marrow.lock` matching the host target, with a unique lock entry declared in `[packages]` (valid SHA-256 and matching `store_key`) providing the manager binary (and `node` for `npm`).
