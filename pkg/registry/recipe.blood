@@ -93,6 +93,18 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
     if name.is_empty() || version.is_empty() {
         fail RegistryError.Parse { name: hint_name.clone(), message: "recipe must define non-empty 'name' and 'version'" }
     }
+    if !marrow.core.is_valid_path_component(name) {
+        fail RegistryError.Parse {
+            name: hint_name.clone(),
+            message: "invalid package name '$name': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+        }
+    }
+    if !marrow.core.is_valid_path_component(version) {
+        fail RegistryError.Parse {
+            name,
+            message: "invalid package version '$version': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+        }
+    }
     let tag: str = marrow.core.entry_str(root, "tag") ?? version.clone()
     let description: str = marrow.core.entry_str(root, "description") ?? ""
     let homepage: str = marrow.core.entry_str(root, "homepage") ?? ""
@@ -120,7 +132,16 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
     if doc.get_section("sha256") is .Some(sec) {
         for i in 0u64..sec.entries.len() {
             match sec.entries[i].value {
-                .Str(v) => sha256.push(TargetEntry { target: sec.entries[i].key.clone(), value: v.clone() }),
+                .Str(v) => {
+                    let trimmed: str = v.trim()
+                    if !trimmed.is_empty() && !marrow.core.is_valid_sha256_hex(trimmed) {
+                        fail RegistryError.Parse {
+                            name,
+                            message: "invalid sha256 digest for target '${sec.entries[i].key}': expected 64 hex characters",
+                        }
+                    }
+                    sha256.push(TargetEntry { target: sec.entries[i].key.clone(), value: v.clone() })
+                },
                 _ => fail RegistryError.Parse { name, message: "[sha256] values must be hex strings" },
             }
         }
