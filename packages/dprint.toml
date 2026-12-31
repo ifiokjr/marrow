@@ -1,0 +1,29 @@
+name = "dprint"
+version = "0.67.2"
+tag = "0.67.2"
+description = "Pluggable and configurable code formatting platform"
+homepage = "https://dprint.dev"
+license = "MIT"
+repo = "dprint/dprint"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = "SHASUMS256.txt"
+bins = ["dprint"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "dprint-aarch64-apple-darwin.zip"
+linux-x86_64 = "dprint-x86_64-unknown-linux-musl.zip"
+linux-arm64 = "dprint-aarch64-unknown-linux-musl.zip"
+windows-x86_64 = "dprint-x86_64-pc-windows-msvc.zip"
+
+[sha256]
+darwin-arm64 = "81af5adc3d9e5a18a039946b5f2e8ae2f3f429e91b908a7c42b9ef7a962d653e"
+linux-x86_64 = "55a55786eda77ab603625169322bdc7d37c8de692adc70886724ee64fb78e269"
+linux-arm64 = "24a602ae1701e611dfb1874535e5e0d59e0a6b22d005a6f07efc70b9230d8006"
+windows-x86_64 = "7ea575c27b43c69df531bb77cf9ae81e907e7d0e339433a75c477c5a4c40375b"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --locked --git https://github.com/dprint/dprint --tag {tag} dprint"

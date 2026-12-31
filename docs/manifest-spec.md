@@ -1,0 +1,306 @@
+# Marrow Manifest Specification
+
+This document specifies the exact TOML schemas parsed by the Marrow CLI:
+
+1. `marrow.toml` — Project environment manifest (Tier 1)
+2. `marrow.lock` — Deterministic project lockfile
+3. `packages/<name>.toml` — Package catalog manifest
+4. `marrow.profile.toml` — User profile manifest (Tier 2, planned)
+5. `marrow.machine.toml` — Machine configuration manifest (Tier 3, planned)
+
+All files are strict UTF-8 TOML v1.0. Unknown keys in strict validation mode produce actionable diagnostics rather than being silently ignored.
+
+---
+
+## 1. `marrow.toml` (Project Manifest)
+
+Lives at the root of a repository. Declares the exact packages, isolation policy, ecosystem bin hooks, environment variables, zero-prefix scripts, and Git hooks for the project.
+
+### Complete Example
+
+```toml
+[project]
+name = "example"
+description = "Example polyglot project managed by Marrow"
+
+[isolation]
+mode = "overlay" # "overlay" or "strict"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+jq = "1.8.2"
+ripgrep = "16.0.0"
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[ecosystems.npm]
+enabled = false
+expose_bins = true
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+MY_VAR = "value"
+
+[scripts]
+"lint:format" = "dprint check"
+dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+```
+
+### Section Reference
+
+#### `[project]`
+| Key | Type | Required | Description |
+| --- | --- | --- | --- |
+| `name` | `string` | Yes | Project identifier (lowercase alphanumeric, `-`, `_`). |
+| `description` | `string` | No | Human-readable summary shown in `marrow info`. |
+
+#### `[isolation]`
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mode` | `"overlay" \| "strict"` | `"overlay"` | `"overlay"` prepends `<env-key>/bin` and enabled ecosystem bins to the current `PATH`. `"strict"` replaces `PATH` with only `<env-key>/bin`, enabled ecosystem bins, and minimal OS POSIX utilities (`/usr/bin:/bin`). |
+| `restore` | `bool` | `true` | Snapshot overwritten environment variables on entry and restore them cleanly when leaving the directory tree. |
+
+#### `[registries]`
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `default` | `string` | `"packages"` | Default package registry path (local directory or remote registry URL/ref) used to resolve `[packages]`. |
+| `mirrors` | `string[]` | `[]` | Ordered fallback mirror base URLs tried if upstream asset download fails. Downloaded blobs must still match the pinned SHA-256 in `marrow.lock`. |
+
+#### `[packages]`
+A flat table mapping `<package-name>` to a version string:
+
+```toml
+[packages]
+ripgrep = "16.0.0"
+fd = "10.5.2"
+jq = "1.8.2"
+```
+
+Each key corresponds to `<registry>/<package-name>.toml`. The version value must match the package manifest version (or resolved catalog version when locking).
+
+#### `[ecosystems.<name>]`
+Controls language-ecosystem binary exposure and integration inside the materialized view. Supported ecosystems: `pnpm`, `npm`, `deno`, `rust`.
+
+| Table | Keys | Description |
+| --- | --- | --- |
+| `[ecosystems.pnpm]` | `enabled: bool`, `expose_bins: bool` | When `enabled` and `expose_bins` are true, exposes `<project>/node_modules/.bin` and pnpm-managed bins inside the environment view. |
+| `[ecosystems.npm]` | `enabled: bool`, `expose_bins: bool` | Exposes `<project>/node_modules/.bin` for npm workspaces. |
+| `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
+| `[ecosystems.rust]` | `enabled: bool` | Configures Cargo/Rust environment integration (`CARGO_HOME` / workspace target ergonomics without overriding `mbx` if active). |
+
+#### `[env]`
+Flat map of `KEY = "value"` string pairs exported when the environment is active and restored/unset on exit when `isolation.restore = true`.
+
+#### `[scripts]`
+Declares zero-prefix project commands materialized as executables directly inside `<env-key>/bin/<script-name>`.
+
+Two forms are supported:
+
+1. **Shorthand string** (runs via `sh`):
+   ```toml
+   [scripts]
+   "lint:format" = "dprint check"
+   ```
+2. **Detailed inline table**:
+   ```toml
+   [scripts]
+   dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
+   check-all = { cmd = "cargo nextest run", shell = "bash", description = "Run workspace tests" }
+   inspect = { cmd = "ls | where type == file", shell = "nu", description = "Nushell inspection" }
+   codegen = { cmd = "scripts/gen.ts", shell = "deno", description = "Run TypeScript generator" }
+   ```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cmd` | `string` | Required | Command body (or script path when `shell = "deno"`). Forwarded CLI arguments (`"$@"`) are appended automatically. |
+| `shell` | `"sh" \| "bash" \| "nu" \| "deno"` | `"sh"` | Interpreter used by the materialized wrapper executable. |
+| `description` | `string` | `""` | Shown in `marrow scripts` and help output. |
+
+> **Script naming**: Colons (e.g., `lint:format`, `test:unit`) and hyphens are valid executable names on POSIX filesystems. On Windows (Milestone 2), colons are mapped via shell aliases/functions while hyphenated forms remain directly executable.
+
+#### `[hooks]`
+Maps Git hook names (`"pre-commit"`, `"commit-msg"`, `"pre-push"`, `"post-checkout"`, etc.) to either a `[scripts]` key or an inline shell command:
+
+```toml
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+```
+
+When the hook value matches a key in `[scripts]`, Marrow invokes that materialized script directly inside `<env-key>/bin`.
+
+---
+
+## 2. `marrow.lock` (Deterministic Lockfile)
+
+Generated by `marrow lock` and committed to version control. Pins exact release tags, asset filenames, download URLs, SHA-256 digests, and attestation expectations across targets so `marrow sync` never performs floating lookups.
+
+```toml
+version = 1
+manifest_sha256 = "<sha256-of-marrow.toml>"
+
+[[package]]
+name = "ripgrep"
+version = "16.0.0"
+tag = "16.0.0"
+repo = "BurntSushi/ripgrep"
+source_kind = "github-release"
+attestation = "github-provenance"
+strip_components = 1
+bins = ["rg"]
+
+[package.targets."darwin-arm64"]
+asset = "ripgrep-16.0.0-aarch64-apple-darwin.tar.gz"
+url = "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-aarch64-apple-darwin.tar.gz"
+sha256 = "5a145656d506714..."
+
+[package.targets."linux-x86_64"]
+asset = "ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz"
+url = "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz"
+sha256 = "54268ab4643c00a..."
+```
+
+### Lockfile Invariants
+
+- **`marrow lock --offline`**: Resolves strictly from local registry manifests (`packages/<name>.toml`) and fails if any required target lacks a verified SHA-256 digest (unless `--allow-unhashed` is explicitly passed during development).
+- **Tamper detection**: Before extracting any blob, Marrow verifies `sha256(downloaded_bytes) == lockfile.targets[host].sha256`. A mismatch aborts immediately and deletes the staging file.
+- **Env keying**: `env-key = hash(marrow.toml || marrow.lock || host_target)`. Any lockfile update produces a fresh, immutable `<env-key>` directory.
+
+---
+
+## 3. `packages/<name>.toml` (Package Catalog Manifest)
+
+Defines how to fetch, verify, extract, link, and (optionally) build a single package.
+
+### Schema
+
+```toml
+name = "ripgrep"
+version = "16.0.0"
+tag = "16.0.0"
+description = "Fast line-oriented search tool"
+homepage = "https://github.com/BurntSushi/ripgrep"
+license = "MIT OR Unlicense"
+repo = "BurntSushi/ripgrep"
+source_kind = "github-release"
+attestation = "github-provenance" # "github-provenance", "checksum", or "none"
+checksum_asset = ""               # optional checksum filename in release
+bins = ["rg"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "ripgrep-{version}-aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "ripgrep-{version}-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "ripgrep-{version}-aarch64-unknown-linux-musl.tar.gz"
+windows-x86_64 = "ripgrep-{version}-x86_64-pc-windows-msvc.zip"
+
+[sha256]
+darwin-arm64 = "<lowercase 64-hex sha256>"
+linux-x86_64 = "<lowercase 64-hex sha256>"
+linux-arm64 = "<lowercase 64-hex sha256>"
+windows-x86_64 = "<lowercase 64-hex sha256>"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag {tag}"
+```
+
+### Field Rules
+
+- **Template placeholders**: `{version}` expands to `version`; `{tag}` expands to `tag`. Both are allowed in `[assets]`, `checksum_asset`, and `[source_build].cmd`.
+- **Supported archive/binary formats**:
+  - `.tar.gz` / `.tgz` — extracted with `strip_components` path segments stripped.
+  - `.zip` — extracted with `strip_components` path segments stripped.
+  - `.gz` (single-file gzip, e.g., `taplo-darwin-aarch64.gz`) — decompressed directly to `<store>/<bins[0]>` and marked executable (`0755`).
+  - Raw executable (no archive extension, or `.exe` on Windows, e.g., `jq-macos-arm64`, `shfmt_v3.15.0_darwin_arm64`, `biome-darwin-arm64`) — copied/hardlinked to `<store>/<bins[0]>` (or `<bins[0]>.exe`) and marked executable (`0755`).
+- **Binary resolution in store**: For each entry `b` in `bins`, Marrow looks for `<store>/<b>` first, then `<store>/bin/<b>` (supporting standard Unix archive layouts such as GitHub CLI `gh`), and creates `<env-key>/bin/<b> -> <resolved-store-path>`.
+- **Target omission**: If upstream does not publish a binary for a given target (e.g., `linux-arm64`), omit that key from `[assets]` and `[sha256]` rather than guessing a filename.
+- **Registry index (`packages/index.toml`)**: Lists registry metadata and every available package entry with its version and relative manifest path for fast discovery without scanning the directory.
+
+---
+
+## 4. `marrow.profile.toml` (Tier 2 — User Profile, Planned)
+
+Lives at `~/.config/marrow/marrow.profile.toml`. Replaces Home Manager for user-level tools, shell configuration, and declarative dotfiles.
+
+```toml
+[profile]
+name = "ifiok"
+shell = "zsh"
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+ripgrep = "16.0.0"
+fd = "10.5.2"
+bat = "0.27.0"
+starship = "1.28.1"
+atuin = "18.30.1"
+gh = "2.108.0"
+
+[env]
+EDITOR = "nvim"
+PAGER = "less -FRX"
+
+[files]
+".gitconfig" = { source = "dotfiles/gitconfig", mode = "0644" }
+".config/starship.toml" = { source = "dotfiles/starship.toml", mode = "0644" }
+
+[shell.init]
+zsh = """
+eval "$(marrow hook zsh)"
+eval "$(starship init zsh)"
+eval "$(atuin init zsh)"
+"""
+```
+
+`marrow profile switch` builds a new immutable generation under `~/.local/state/marrow/profile/gen-<N>`, verifies all packages and file targets, and flips the `current` symlink atomically. `marrow profile rollback` restores `gen-<N-1>` in a single rename.
+
+---
+
+## 5. `marrow.machine.toml` (Tier 3 — Machine Configuration, Planned)
+
+Lives at `/etc/marrow/marrow.machine.toml` (or tracked in a host dotfiles repo and applied with `marrow machine switch`). Replaces nix-darwin and NixOS for declarative workstation/server state.
+
+```toml
+[machine]
+hostname = "workstation-01"
+target = "darwin-arm64" # or "linux-x86_64" / "linux-arm64"
+
+[packages]
+git = "2.48.0"
+tailscale = "1.82.0"
+
+[services.caddy]
+enabled = true
+cmd = "caddy run --config /etc/caddy/Caddyfile"
+restart = "on-failure"
+
+[darwin.defaults."com.apple.dock"]
+autohide = true
+tilesize = 40
+
+[linux.sysctl]
+"fs.inotify.max_user_watches" = 524288
+```
+
+Like Tier 2, machine switches build a complete generation manifest and service unit set before activating, keeping previous generations available for deterministic rollback (`marrow machine rollback`).

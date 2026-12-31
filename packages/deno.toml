@@ -1,0 +1,29 @@
+name = "deno"
+version = "2.9.10"
+tag = "v2.9.10"
+description = "Modern runtime for JavaScript and TypeScript"
+homepage = "https://deno.com"
+license = "MIT"
+repo = "denoland/deno"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = ""
+bins = ["deno"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "deno-aarch64-apple-darwin.zip"
+linux-x86_64 = "deno-x86_64-unknown-linux-gnu.zip"
+linux-arm64 = "deno-aarch64-unknown-linux-gnu.zip"
+windows-x86_64 = "deno-x86_64-pc-windows-msvc.zip"
+
+[sha256]
+darwin-arm64 = "ca251cc3a3e5372d6e3e45fe897f618b85b810996d23397d5c07c2581e7d0b85"
+linux-x86_64 = "8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63"
+linux-arm64 = "1bd35139f9c0834e9b79d251584109cbe645954262f6378de313dae527d98e2c"
+windows-x86_64 = "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --locked --git https://github.com/denoland/deno --tag {tag} deno"

@@ -1,0 +1,360 @@
+# Migration from DevEnv
+
+This guide walks through replacing `devenv.nix` + `devenv.yaml` (and `devenv.lock` / `.envrc`) with a single `marrow.toml` + `marrow.lock` across Rust, Deno, pnpm/Node, and polyglot repositories.
+
+---
+
+## Concept Mapping
+
+| DevEnv (`devenv.nix` / `devenv.yaml`) | Marrow (`marrow.toml`) | Notes |
+| --- | --- | --- |
+| `devenv.yaml` inputs (`nixpkgs`, `fenix`, etc.) | `[registries]` + `marrow.lock` | No Nix flake input graph; pinned upstream GitHub releases with SHA-256 digests. |
+| `packages = [ pkgs.ripgrep pkgs.jq ];` | `[packages]` (`ripgrep = "16.0.0"`) | Exact pinned versions, direct OS symlinks in `<env-key>/bin`. |
+| `languages.rust.enable = true;` | `[ecosystems.rust]` (`enabled = true`) | Integrates with host/project Rust toolchain without re-downloading `rustc` via Nix store. |
+| `languages.deno.enable = true;` | `[packages]` (`deno = "2.9.10"`) + `[ecosystems.deno]` | Official Deno release zip + optional bin exposure. |
+| `languages.javascript.pnpm.enable = true;` | `[packages]` (`pnpm = "12.31.0"`) + `[ecosystems.pnpm]` | Official pnpm release + automatic `node_modules/.bin` exposure. |
+| `env.RUST_LOG = "info";` | `[env]` (`RUST_LOG = "info"`) | Exported on `cd` in, cleanly restored on `cd` out (`restore = true`). |
+| `scripts.test.exec = "cargo nextest run";` | `[scripts]` (`test = "cargo nextest run"`) | Materialized directly as `<env-key>/bin/test` (zero prefix, no Nix rebuild on edit). |
+| `git-hooks.hooks.*` / `pre-commit.hooks.*` | `[hooks]` (`"pre-commit" = "lint:format"`) | Invokes materialized scripts using the exact repo-pinned tool versions. |
+| `.envrc` (`use devenv`) | Shell hook (`eval "$(marrow hook zsh)"`) or `eval "$(marrow direnv)"` | Sub-5 ms warm activation instead of seconds of Nix evaluation. |
+
+---
+
+## 1. Rust Project
+
+### Before (`devenv.nix` + `devenv.yaml`)
+
+```nix
+# devenv.nix
+{ pkgs, ... }: {
+  languages.rust.enable = true;
+
+  packages = with pkgs; [
+    cargo-nextest
+    dprint
+    taplo
+    hyperfine
+    ripgrep
+    gitleaks
+  ];
+
+  env.RUST_BACKTRACE = "1";
+
+  scripts = {
+    "test:unit".exec = "cargo nextest run --workspace";
+    "lint:format".exec = "dprint check && taplo fmt --check";
+    "lint:secrets".exec = "gitleaks detect --no-git";
+  };
+
+  git-hooks.hooks.dprint = {
+    enable = true;
+    entry = "dprint check";
+  };
+}
+```
+
+### After (`marrow.toml`)
+
+```toml
+[project]
+name = "my-rust-service"
+description = "Rust workspace with nextest, formatting, and secret scanning"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+cargo-nextest = "0.9.155"
+dprint = "0.67.2"
+taplo = "0.10.0"
+hyperfine = "2.0.0"
+ripgrep = "16.0.0"
+gitleaks = "8.30.1"
+
+[ecosystems.pnpm]
+enabled = false
+expose_bins = false
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = true
+
+[env]
+RUST_BACKTRACE = "1"
+
+[scripts]
+"test:unit" = { cmd = "cargo nextest run --workspace", shell = "sh", description = "Run Rust workspace tests with nextest" }
+"lint:format" = { cmd = "dprint check && taplo fmt --check", shell = "sh", description = "Check code and TOML formatting" }
+"lint:secrets" = { cmd = "gitleaks detect --no-git", shell = "sh", description = "Scan working tree for secrets" }
+bench = { cmd = "hyperfine 'cargo test --no-run'", shell = "sh", description = "Benchmark incremental test compilation" }
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test:unit"
+```
+
+---
+
+## 2. Deno Project
+
+### Before (`devenv.nix`)
+
+```nix
+# devenv.nix
+{ pkgs, ... }: {
+  languages.deno.enable = true;
+
+  packages = with pkgs; [
+    dprint
+    jq
+    ripgrep
+    actionlint
+  ];
+
+  env.DENO_NO_UPDATE_CHECK = "1";
+
+  scripts = {
+    dev.exec = "deno task dev";
+    test.exec = "deno test --allow-read --allow-env";
+    "lint:format".exec = "deno fmt --check && dprint check";
+  };
+}
+```
+
+### After (`marrow.toml`)
+
+```toml
+[project]
+name = "my-deno-app"
+description = "Deno TypeScript service and CLI"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+deno = "2.9.10"
+dprint = "0.67.2"
+jq = "1.8.2"
+ripgrep = "16.0.0"
+actionlint = "1.7.12"
+
+[ecosystems.pnpm]
+enabled = false
+expose_bins = false
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = true
+expose_bins = true
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+DENO_NO_UPDATE_CHECK = "1"
+
+[scripts]
+dev = { cmd = "deno task dev", shell = "sh", description = "Start Deno dev watcher" }
+test = { cmd = "deno test --allow-read --allow-env", shell = "sh", description = "Run Deno test suite" }
+"lint:format" = "deno fmt --check && dprint check"
+"lint:ci" = "actionlint"
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+```
+
+---
+
+## 3. pnpm / Node Project
+
+### Before (`devenv.nix`)
+
+```nix
+# devenv.nix
+{ pkgs, ... }: {
+  languages.javascript = {
+    enable = true;
+    pnpm.enable = true;
+  };
+
+  packages = with pkgs; [
+    biome
+    jq
+    fd
+    ripgrep
+  ];
+
+  scripts = {
+    dev.exec = "pnpm run dev";
+    "lint:check".exec = "biome check .";
+    test.exec = "pnpm test";
+  };
+}
+```
+
+### After (`marrow.toml`)
+
+```toml
+[project]
+name = "my-web-monorepo"
+description = "TypeScript monorepo using pnpm and Biome"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+pnpm = "12.31.0"
+biome = "2.6.12"
+jq = "1.8.2"
+fd = "10.5.2"
+ripgrep = "16.0.0"
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+CI_PNPM_FROZEN = "true"
+
+[scripts]
+dev = { cmd = "pnpm run dev", shell = "sh", description = "Start local dev server" }
+"lint:check" = "biome check ."
+test = { cmd = "pnpm test", shell = "sh", description = "Run workspace tests" }
+
+[hooks]
+"pre-commit" = "lint:check"
+"pre-push" = "test"
+```
+
+Because `[ecosystems.pnpm]` sets `expose_bins = true`, project-local binaries in `node_modules/.bin` (such as `tsc`, `vitest`, or `vite`) are available directly on `PATH` without typing `pnpm exec`.
+
+---
+
+## 4. Polyglot Monorepo (Rust + TypeScript + Python + CI Hygiene)
+
+A common DevEnv pain point is combining Rust, pnpm, Python (`uv`), and CI linters—pulling multiple Nix overlays and huge `nixpkgs` closures. With Marrow, every tool is one flat entry in `[packages]`:
+
+```toml
+[project]
+name = "polyglot-platform"
+description = "Rust backend, pnpm frontend, Python data tooling, and CI hygiene"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+cargo-nextest = "0.9.155"
+pnpm = "12.31.0"
+uv = "0.14.0"
+biome = "2.6.12"
+dprint = "0.67.2"
+taplo = "0.10.0"
+shfmt = "3.15.0"
+actionlint = "1.7.12"
+zizmor = "1.34.0"
+gitleaks = "8.30.1"
+ast-grep = "0.51.4"
+mdt = "0.9.11"
+monosecret = "0.5.5"
+
+[ecosystems.pnpm]
+enabled = true
+expose_bins = true
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = true
+
+[env]
+RUST_BACKTRACE = "1"
+UV_NO_SYNC = "0"
+
+[scripts]
+"lint:format" = { cmd = "dprint check && biome check web/ && taplo fmt --check && shfmt -d scripts/", shell = "sh", description = "Run all formatters across Rust, TS, TOML, and shell" }
+"lint:ci" = { cmd = "actionlint && zizmor .github/workflows", shell = "sh", description = "Audit GitHub Actions workflows" }
+"lint:docs" = { cmd = "mdt check", shell = "sh", description = "Verify synchronized markdown blocks" }
+"test:rust" = { cmd = "cargo nextest run --workspace", shell = "sh", description = "Run Rust tests" }
+"test:web" = { cmd = "pnpm --dir web test", shell = "sh", description = "Run web tests" }
+"test:py" = { cmd = "uv run pytest", shell = "sh", description = "Run Python tests" }
+test = { cmd = "test:rust && test:web && test:py", shell = "sh", description = "Run all test suites" }
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"
+```
+
+---
+
+## Step-by-Step Cutover Checklist
+
+1. **Create `marrow.toml`** at the repo root (or start from `examples/`).
+2. **Generate `marrow.lock`**:
+   ```sh
+   marrow lock
+   ```
+3. **Sync artifacts & materialize the environment view**:
+   ```sh
+   marrow sync
+   ```
+4. **Enable the shell hook** (once per machine in `~/.zshrc`, `~/.bashrc`, `~/.config/fish/config.fish`, or Nushell config):
+   ```sh
+   eval "$(marrow hook zsh)"
+   ```
+   Or if your team prefers `direnv`, replace `use devenv` in `.envrc` with:
+   ```sh
+   eval "$(marrow direnv)"
+   ```
+5. **Verify zero-prefix commands** by running your scripts directly (`lint:format`, `test`, `dev`) and checking `which rg` points into `~/.cache/marrow/envs/<env-key>/bin/rg`.
+6. **Remove legacy Nix/DevEnv files** once CI passes with `marrow sync`:
+   ```sh
+   git rm devenv.nix devenv.yaml devenv.lock
+   ```

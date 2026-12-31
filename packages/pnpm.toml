@@ -1,0 +1,29 @@
+name = "pnpm"
+version = "12.31.0"
+tag = "v12.31.0"
+description = "Fast, disk space efficient JavaScript package manager"
+homepage = "https://pnpm.io"
+license = "MIT"
+repo = "pnpm/pnpm"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = ""
+bins = ["pnpm"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "pnpm-darwin-arm64.tar.gz"
+linux-x86_64 = "pnpm-linux-x64.tar.gz"
+linux-arm64 = "pnpm-linux-arm64.tar.gz"
+windows-x86_64 = "pnpm-win32-x64.zip"
+
+[sha256]
+darwin-arm64 = "c8163d4856716a7bd40c0048901d6203e139da62bc113339182fdfdeed9270f9"
+linux-x86_64 = "d944b01e5fd762fef32b70e8ffcfbf52ff59d3c4d68f3c0b0122a4d24ca07c6a"
+linux-arm64 = "5bc2b54b4840527a9490445953c73c15613042f90a17a046aa80d01ea7677327"
+windows-x86_64 = "2ea653d3624705a915eb0e3b142909c54fd0fd49ab0398e3e5fff78f464bff31"
+
+[source_build]
+kind = "node"
+cmd = "corepack prepare pnpm@{version} --activate"

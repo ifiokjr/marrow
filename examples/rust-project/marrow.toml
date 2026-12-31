@@ -1,0 +1,52 @@
+[project]
+name = "rust-project"
+description = "Rust workspace with nextest, formatting, benchmarking, and security checks"
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+cargo-nextest = "0.9.155"
+dprint = "0.67.2"
+taplo = "0.10.0"
+hyperfine = "2.0.0"
+ripgrep = "16.0.0"
+fd = "10.5.2"
+gitleaks = "8.30.1"
+actionlint = "1.7.12"
+zizmor = "1.34.0"
+
+[ecosystems.pnpm]
+enabled = false
+expose_bins = false
+
+[ecosystems.npm]
+enabled = false
+expose_bins = false
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = true
+
+[env]
+RUST_BACKTRACE = "1"
+CARGO_TERM_COLOR = "always"
+
+[scripts]
+"lint:format" = { cmd = "dprint check && taplo fmt --check && cargo fmt --all -- --check", shell = "sh", description = "Check Rust, TOML, and docs formatting" }
+"lint:ci" = { cmd = "actionlint && zizmor .github/workflows", shell = "sh", description = "Validate GitHub Actions workflows" }
+"lint:secrets" = { cmd = "gitleaks detect --no-git", shell = "sh", description = "Scan repository for leaked secrets" }
+test = { cmd = "cargo nextest run --workspace", shell = "sh", description = "Run all Rust tests via cargo-nextest" }
+bench = { cmd = "hyperfine 'cargo check --workspace'", shell = "sh", description = "Benchmark incremental workspace check" }
+
+[hooks]
+"pre-commit" = "lint:format"
+"pre-push" = "test"

@@ -1,0 +1,29 @@
+name = "monostyle"
+version = "0.3.29"
+tag = "v0.3.29"
+description = "Score the complexity and readability of a codebase, file, or function"
+homepage = "https://github.com/ifiokjr/monostyle"
+license = "Unlicense"
+repo = "ifiokjr/monostyle"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = ""
+bins = ["monostyle"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "monostyle-aarch64-apple-darwin"
+linux-x86_64 = "monostyle-x86_64-unknown-linux-musl"
+linux-arm64 = "monostyle-aarch64-unknown-linux-musl"
+windows-x86_64 = "monostyle-x86_64-pc-windows-msvc.exe"
+
+[sha256]
+darwin-arm64 = "e1993d212b31d1632d13a6674c805617b2bd3d505199ade28e48d02f3663791e"
+linux-x86_64 = "d27f03c2981cfeef225f867196186af8bb7bd6045ee48df3c83f3099284098af"
+linux-arm64 = "a89018aae3a05e72430a96ed33618173d115a6fdb09c3d0f246a52f5479d7bac"
+windows-x86_64 = "52b221fb429aed501a2cddf05364da3932ce3d45dd0a48261befd751d0bd651a"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --locked --git https://github.com/ifiokjr/monostyle --tag {tag}"
