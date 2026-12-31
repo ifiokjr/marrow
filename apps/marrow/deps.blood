@@ -341,6 +341,11 @@ priv fn prepare_deps(
 
     let store_root: str = marrow.store.resolve_store_root()
     let env_key: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    try {
+        marrow.store.require_rust_environment(project_root, manifest, maybe_lock, target, store_root, env_key)?
+    } catch {
+        e => return .Err(e.message()),
+    }
     let ready_file: str = marrow.store.env_ready_path(store_root, env_key)
     if !path_exists(ready_file) {
         return .Err("environment '$env_key' is not synced; run `marrow sync` first")

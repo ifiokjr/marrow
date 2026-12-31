@@ -23,6 +23,15 @@ priv fn resolve_project_rust_lock(
     manifest: marrow.core.Manifest,
     target: marrow.core.Target,
 ) -> Option<marrow.core.RustLock> needs { std.sys.Fs } fails { StoreError } {
+    let .Some((pin, _)) = resolve_project_rust_lock_and_dist(project_root, manifest, target)? else { return .None }
+    .Some(move pin)
+}
+
+priv fn resolve_project_rust_lock_and_dist(
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    target: marrow.core.Target,
+) -> Option<(marrow.core.RustLock, marrow.registry.ResolvedRustDist)> needs { std.sys.Fs } fails { StoreError } {
     let .Some(file) = manifest.rust_toolchain else { return .None }
     let input: str = read_rust_toolchain(std.path.join(project_root, file))?
     let request = try {
@@ -44,7 +53,8 @@ priv fn resolve_project_rust_lock(
         })
     }
     try {
-        .Some(marrow.core.RustLock.from_input(input, dist.host_triple, dist.manifest_sha256, components.view_of())?)
+        let pin = marrow.core.RustLock.from_input(input, dist.host_triple, dist.manifest_sha256, components.view_of())?
+        .Some((move pin, move dist))
     } catch {
         e => fail StoreError.Core { detail: e.message() },
     }
