@@ -37,3 +37,4 @@ schema_version = 1
 "shellcheck" = { version = "0.12.0", manifest = "shellcheck.toml" }
 "mbx" = { version = "2.7.1", manifest = "mbx.toml" }
 "monochange" = { version = "0.27.1", manifest = "monochange.toml" }
+"node" = { version = "26.15.1", manifest = "node.toml" }
