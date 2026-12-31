@@ -210,12 +210,12 @@ version = "1.8.2"
         let rc_partial: u8 = dispatch(a_partial)
         assert rc_partial == 1u8
         let out_partial: str = std.sys.Stdio.Capture.stdout_text()?
-        assert out_partial.contains("# WARNING: Incomplete migration; 2 package token(s) require manual resolution.")
+        assert out_partial.contains("# WARNING: Incomplete migration; 2 unresolved item(s) require manual resolution.")
         assert out_partial.contains("dprint = \"0.67.2\"")
         assert out_partial.contains("# UNRESOLVED: missing-pkg")
         assert out_partial.contains("# UNRESOLVED: bad/token")
         let err_partial: str = std.sys.Stdio.Capture.stderr_text()?
-        assert err_partial.contains("warning: incomplete migration (2 unresolved package token(s)")
+        assert err_partial.contains("warning: incomplete migration (2 unresolved item(s)")
         assert err_partial.contains("missing-pkg")
         assert err_partial.contains("bad/token")
     }
@@ -274,11 +274,11 @@ version = "0.1.0"
         a_unsup.push("/work/unsupported.nix")
         assert dispatch(a_unsup) == 1u8
         let out_unsup: str = std.sys.Stdio.Capture.stdout_text()?
-        assert out_unsup.contains("# WARNING: Incomplete migration; 1 package token(s) require manual resolution.")
+        assert out_unsup.contains("# WARNING: Incomplete migration; 1 unresolved item(s) require manual resolution.")
         assert out_unsup.contains("# UNRESOLVED: packages-expr")
         assert !out_unsup.contains("secret-shell-content")
         let err_unsup: str = std.sys.Stdio.Capture.stderr_text()?
-        assert err_unsup.contains("warning: incomplete migration (1 unresolved package token(s)")
+        assert err_unsup.contains("warning: incomplete migration (1 unresolved item(s)")
         assert !err_unsup.contains("secret-shell-content")
     }
 }

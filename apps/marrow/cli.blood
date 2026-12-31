@@ -933,7 +933,7 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     }
 
     if incomplete {
-        write_stderr("warning: incomplete migration (${result.unresolved.len()} unresolved package token(s) require manual resolution):")
+        write_stderr("warning: incomplete migration (${result.unresolved.len()} unresolved item(s) require manual resolution):")
         if recipes.is_empty() {
             write_stderr("note: no package recipes found in local registry (searched: ${std.text.join(dirs, ", ")})")
         }

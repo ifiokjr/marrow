@@ -365,6 +365,10 @@ Unknown predicates, unsupported expressions, unavailable packages, invalid token
 
 Resolve any `# UNRESOLVED:` lines manually before running `marrow lock`.
 
+### Supported `env` Forms
+
+Top-level `env` bindings (dotted `env.FOO = "...";`, grouped `env = { ... };` / `env = rec { ... };`, `config.env`, and `config = { env ...; }`) import only safe static string literals, preserving empty strings (`env.EMPTY = "";`), ordinary quoted or indented literals, and decoded Nix escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\${...}`, `''${...}`, `'''`). Unsupported expressions (such as `toString pkgs.foo`, concatenation, numbers, booleans, `with`, `inherit`, or conditional `env = if ...` / `lib.mkIf` / `lib.optionalAttrs`), dynamic `${...}` interpolation, unsafe or reserved keys (non-`[A-Za-z_][A-Za-z0-9_]*`, nested paths, dynamic keys, `PATH`, `PWD`, `OLDPWD`, `MARROW_ACTIVE_ENV`, `MARROW_PROJECT_ROOT`, `MARROW_ISOLATION_MODE`, `MARROW_MANAGED_VARS`, `MARROW_PREV_*`), duplicate or conflicting keys, trailing expressions after grouped blocks, and unrepresentable control characters are never emitted as literals or echoed in diagnostics. Each emits a static line-numbered `# UNRESOLVED:` entry (`unresolved item(s)` in the warning header and stderr) and exits `1` while preserving valid entries.
+
 ### Supported `scripts` Forms
 
 - **Grouped attrsets**: `scripts = { "lint:code" = { exec = ''...''; description = "..."; binary = "bash"; }; };` (quoted or unquoted names, nested shell braces, Nix `#` / `/* ... */` comments, quoted `exec`, and dotted entries such as `"test:unit".exec = "...";`).

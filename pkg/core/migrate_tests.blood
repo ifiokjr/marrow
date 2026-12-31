@@ -749,7 +749,7 @@ test "migrate_profile_packages_detects_dotted_grouped_mixed_quoted_and_config_fo
         }
     }
 
-    assert res.manifest.contains("# WARNING: Incomplete migration; 19 package token(s) require manual resolution.")
+    assert res.manifest.contains("# WARNING: Incomplete migration; 19 unresolved item(s) require manual resolution.")
     assert res.manifest.contains("jq = \"1.8.2\"")
     let pkgs_start: u64 = res.manifest.find("[packages]")?
     let pkgs_tail: str = res.manifest[pkgs_start..res.manifest.len()]
@@ -1044,7 +1044,7 @@ test "migrate_profile_scope_partial_when_only_non_package_attr_present" {
     )
     assert env_only.unresolved.len() == 1u64
     assert env_only.unresolved[0].raw == "profiles-module-env:1"
-    assert env_only.manifest.contains("# WARNING: Incomplete migration; 1 package token(s) require manual resolution.")
+    assert env_only.manifest.contains("# WARNING: Incomplete migration; 1 unresolved item(s) require manual resolution.")
     assert !env_only.manifest.contains("SECRET")
     assert !env_only.manifest.contains("hidden")
     let _ = parse_manifest(env_only.manifest)?
@@ -1055,7 +1055,7 @@ test "migrate_profile_scope_partial_when_only_non_package_attr_present" {
     )
     assert script_only.unresolved.len() == 1u64
     assert script_only.unresolved[0].raw == "profiles-module-scripts:1"
-    assert script_only.manifest.contains("# WARNING: Incomplete migration; 1 package token(s) require manual resolution.")
+    assert script_only.manifest.contains("# WARNING: Incomplete migration; 1 unresolved item(s) require manual resolution.")
     assert !script_only.manifest.contains("secret_cmd")
     assert !script_only.manifest.contains("hidden")
     let _ = parse_manifest(script_only.manifest)?
@@ -1066,7 +1066,268 @@ test "migrate_profile_scope_partial_when_only_non_package_attr_present" {
     )
     assert init_only.unresolved.len() == 1u64
     assert init_only.unresolved[0].raw == "profiles-module-enterShell:1"
-    assert init_only.manifest.contains("# WARNING: Incomplete migration; 1 package token(s) require manual resolution.")
+    assert init_only.manifest.contains("# WARNING: Incomplete migration; 1 unresolved item(s) require manual resolution.")
     assert !init_only.manifest.contains("hidden")
     let _ = parse_manifest(init_only.manifest)?
+}
+
+test "migrate_env_literals_dotted_grouped_config_empty_and_escapes" {
+    let nix: str = r#"{ pkgs, ... }: {
+  packages = with pkgs; [ jq ];
+  env.EMPTY = "";
+  env.PLAIN = "info";
+  env.WHITESPACE = "  keep  ";
+  env.IND_EMPTY = ''
+  '';
+  env.QUOTED_ESC = "a\nb\rc\t\"d\\e\$f\${HOME}";
+  env.IND_ESC = ''
+    ''${SHELL_VAR}
+    ''$1
+    '''pair'''
+    line
+  '';
+  env.BARE_DOLLAR = "$HOME/bin";
+  env."QUOTED_KEY" = "q-ok";
+  env = {
+    GROUPED = "g-ok";
+    G_EMPTY = "";
+  };
+  env = rec {
+    REC_OK = "r-ok";
+  };
+  config.env.CFG_DOT = "cd-ok";
+  config.env = {
+    CFG_GRP = "cg-ok";
+  };
+  config = {
+    env.IN_CFG = "ic-ok";
+    env = {
+      IN_CFG_GRP = "icg-ok";
+    };
+  };
+  env.WITH_DECOYS = "packages = [ fake ]; profiles.x.module.env.Y = \"z\";";
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+    assert res.unresolved.is_empty()
+    assert res.resolved.len() == 1u64
+    assert !res.manifest.contains("UNRESOLVED:")
+    let pkgs_start: u64 = res.manifest.find("[packages]")?
+    let pkgs_tail: str = res.manifest[pkgs_start..res.manifest.len()]
+    let next_sec: u64 = pkgs_tail.find_from("\n[", 1u64)?
+    assert !pkgs_tail[0..next_sec].contains("fake")
+
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.packages.len() == 1u64
+    assert m.env.len() == 16u64
+    assert m.env[0].key == "EMPTY" && m.env[0].value == ""
+    assert m.env[1].key == "PLAIN" && m.env[1].value == "info"
+    assert m.env[2].key == "WHITESPACE" && m.env[2].value == "  keep  "
+    assert m.env[3].key == "IND_EMPTY" && m.env[3].value == ""
+    assert m.env[4].key == "QUOTED_ESC" && m.env[4].value == "a\nb\rc\t\"d\\e$$f$${HOME}"
+    assert m.env[5].key == "IND_ESC" && m.env[5].value == "$${SHELL_VAR}\n$$1\n''pair''\nline"
+    assert m.env[6].key == "BARE_DOLLAR" && m.env[6].value == "$$HOME/bin"
+    assert m.env[7].key == "QUOTED_KEY" && m.env[7].value == "q-ok"
+    assert m.env[8].key == "GROUPED" && m.env[8].value == "g-ok"
+    assert m.env[9].key == "G_EMPTY" && m.env[9].value == ""
+    assert m.env[10].key == "REC_OK" && m.env[10].value == "r-ok"
+    assert m.env[11].key == "CFG_DOT" && m.env[11].value == "cd-ok"
+    assert m.env[12].key == "CFG_GRP" && m.env[12].value == "cg-ok"
+    assert m.env[13].key == "IN_CFG" && m.env[13].value == "ic-ok"
+    assert m.env[14].key == "IN_CFG_GRP" && m.env[14].value == "icg-ok"
+    assert m.env[15].key == "WITH_DECOYS" && m.env[15].value == "packages = [ fake ]; profiles.x.module.env.Y = \"z\";"
+}
+
+test "migrate_env_rejects_unsupported_interp_keys_and_duplicates_without_leaking" {
+    let nix: str = r#"{ pkgs, config, ... }: {
+  env.KEEP_BEFORE = "safe-before";
+  env.APP = toString pkgs.secretApp;
+  env.INTERP_Q = "${pkgs.secretPkg}/bin";
+  env.INTERP_IND = ''
+    ${config.env.SECRET_ROOT}
+  '';
+  env.CONCAT = "a" + "secretConcat";
+  env.WITH_EXPR = with pkgs; secretWith;
+  env.NUM = 42;
+  env.BOOL = true;
+  env.LIST = [ "secretList" ];
+  env.PATH = "/secret/path";
+  env.PWD = "/secret/pwd";
+  env.MARROW_ACTIVE_ENV = "secret-active";
+  env.MARROW_PREV_VAR_FOO = "secret-prev";
+  env."BAD-KEY" = "secret-dash";
+  env."BAD.KEY" = "secret-dot";
+  env."123" = "secret-digit";
+  env."" = "secret-emptykey";
+  env.NESTED.KEY = "secret-nested";
+  env.${secretDynKey} = "secret-dynval";
+  env."${secretDynQuoted}" = "secret-dynqval";
+  env.DUP = "secret-dup1";
+  env.DUP = "secret-dup2";
+  env.DUP_SAME = "secret-same";
+  env.DUP_SAME = "secret-same";
+  env.MIX_OK_THEN_BAD = "secret-mix1";
+  env.MIX_OK_THEN_BAD = toString pkgs.secretMix2;
+  env.MIX_BAD_THEN_OK = toString pkgs.secretMix3;
+  env.MIX_BAD_THEN_OK = "secret-mix4";
+  env.KEEP_AFTER = "safe-after";
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+
+    let expected_raws: [str; 24] = [
+        "env-value:3",
+        "env-interpolation:4",
+        "env-interpolation:5",
+        "env-value:8",
+        "env-value:9",
+        "env-value:10",
+        "env-value:11",
+        "env-value:12",
+        "env-key:13",
+        "env-key:14",
+        "env-key:15",
+        "env-key:16",
+        "env-key:17",
+        "env-key:18",
+        "env-key:19",
+        "env-key:20",
+        "env-key:21",
+        "env-key:22",
+        "env-key:23",
+        "env-duplicate:25",
+        "env-duplicate:27",
+        "env-value:29",
+        "env-value:30",
+        "env-duplicate:31",
+    ]
+    assert res.unresolved.len() == 24u64
+    for i in 0u64..24u64 {
+        assert res.unresolved[i].kind == UnresolvedKind.UnsupportedBinding
+        assert res.unresolved[i].raw == expected_raws[i]
+        let msg: str = res.unresolved[i].message()
+        assert !msg.contains("secret")
+        assert !msg.contains("SECRET")
+        assert !msg.contains("MARROW_")
+        assert !msg.contains("BAD-")
+        assert !msg.contains("BAD.")
+    }
+
+    assert res.manifest.contains("# WARNING: Incomplete migration; 24 unresolved item(s) require manual resolution.")
+    assert !res.manifest.contains("secret")
+    assert !res.manifest.contains("SECRET")
+    assert !res.manifest.contains("toString")
+    assert !res.manifest.contains("MARROW_")
+    assert !res.manifest.contains("BAD-KEY")
+    assert !res.manifest.contains("BAD.KEY")
+    assert !res.manifest.contains("NESTED")
+    assert !res.manifest.contains("DUP")
+    assert !res.manifest.contains("MIX_")
+
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.env.len() == 2u64
+    assert m.env[0].key == "KEEP_BEFORE" && m.env[0].value == "safe-before"
+    assert m.env[1].key == "KEEP_AFTER" && m.env[1].value == "safe-after"
+
+    // Control byte inside an env literal must be rejected as unrepresentable without leaking
+    let ctrl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctrl_buf.push_str("env.CTRL_VAL = \"a")
+    ctrl_buf.push_byte(7u8)
+    ctrl_buf.push_str("secret-ctrl\";\nenv.OK_CTRL = \"yes\";\n")
+    let ctrl_res: MigrationResult = migrate_devenv_with_pins(ctrl_buf.to_str() ?? "", pins.view_of())
+    assert ctrl_res.unresolved.len() == 1u64
+    assert ctrl_res.unresolved[0].raw == "env-value:1"
+    assert !ctrl_res.manifest.contains("CTRL_VAL")
+    assert !ctrl_res.manifest.contains("secret-ctrl")
+    let cm: Manifest = parse_manifest(ctrl_res.manifest)?
+    assert cm.env.len() == 1u64
+    assert cm.env[0].key == "OK_CTRL" && cm.env[0].value == "yes"
+}
+
+test "migrate_env_grouped_conditionals_inherit_trailing_decoys_and_unclosed" {
+    let nix: str = r#"{ pkgs, ... }:
+let
+  env.LET_DECOY = "decoy-let";
+in
+{
+  # env.COMMENT_DECOY = "decoy-comment";
+  /* env = { BLOCK_DECOY = "decoy-block"; }; */
+  other.env.OTHER_DECOY = "decoy-other";
+  other.config.env.OTHER_CFG_DECOY = "decoy-other-cfg";
+  profiles.ci.module.env.PROFILE_SECRET = "decoy-profile";
+  env = if stdenv.isDarwin then { SECRET_IF = "val-if"; } else { SECRET_ELSE = "val-else"; };
+  env = lib.mkIf true { SECRET_MKIF = "val-mkif"; };
+  env = lib.optionalAttrs stdenv.isLinux { SECRET_OPT = "val-opt"; };
+  env = {
+    inherit SECRET_INH;
+    GOOD_IN_GRP = "ok-grp";
+    BAD_NEST = { INNER = "val-inner"; };
+    BAD_NO_EQ;
+    GOOD_AFTER_BAD = "ok-after";
+  } // { SECRET_TRAIL = "val-trail"; };
+  config = {
+    nested = {
+      env.NEST_DECOY = "decoy-nested";
+    };
+    env.REAL_CFG = "cfg-ok";
+  };
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    let res: MigrationResult = migrate_devenv_with_pins(nix, pins.view_of())
+
+    let expected_raws: [str; 8] = [
+        "profiles-module-env:10",
+        "env-binding:11",
+        "env-binding:12",
+        "env-binding:13",
+        "env-inherit:15",
+        "env-value:17",
+        "env-key:18",
+        "env-trailing:20",
+    ]
+    assert res.unresolved.len() == 8u64
+    for i in 0u64..8u64 {
+        assert res.unresolved[i].kind == UnresolvedKind.UnsupportedBinding
+        assert res.unresolved[i].raw == expected_raws[i]
+    }
+    assert !res.manifest.contains("decoy-")
+    assert !res.manifest.contains("SECRET_")
+    assert !res.manifest.contains("val-")
+    assert !res.manifest.contains("PROFILE_SECRET")
+    assert res.manifest.contains("# WARNING: Incomplete migration; 8 unresolved item(s) require manual resolution.")
+
+    let m: Manifest = parse_manifest(res.manifest)?
+    assert m.env.len() == 3u64
+    assert m.env[0].key == "GOOD_IN_GRP" && m.env[0].value == "ok-grp"
+    assert m.env[1].key == "GOOD_AFTER_BAD" && m.env[1].value == "ok-after"
+    assert m.env[2].key == "REAL_CFG" && m.env[2].value == "cfg-ok"
+
+    // Clean empty env emits exit-0 manifest with EMPTY = ""
+    let empty_res: MigrationResult = migrate_devenv_with_pins("env.EMPTY = \"\";", pins.view_of())
+    assert empty_res.unresolved.is_empty()
+    let em: Manifest = parse_manifest(empty_res.manifest)?
+    assert em.env.len() == 1u64
+    assert em.env[0].key == "EMPTY" && em.env[0].value == ""
+
+    // Single unsupported env entry exits incomplete with unresolved item(s) wording and no leakage
+    let bad_only: MigrationResult = migrate_devenv_with_pins("env.APP = toString pkgs.secretTool;", pins.view_of())
+    assert bad_only.unresolved.len() == 1u64
+    assert bad_only.unresolved[0].raw == "env-value:1"
+    assert bad_only.manifest.contains("# WARNING: Incomplete migration; 1 unresolved item(s) require manual resolution.")
+    assert !bad_only.manifest.contains("APP")
+    assert !bad_only.manifest.contains("secretTool")
+    let _ = parse_manifest(bad_only.manifest)?
+
+    // Unclosed grouped env emits env-binding diagnostic and preserves already-parsed valid entry
+    let unclosed: MigrationResult = migrate_devenv_with_pins("env = {\n  UNCLOSED_OK = \"u-ok\";\n", pins.view_of())
+    assert unclosed.unresolved.len() == 1u64
+    assert unclosed.unresolved[0].raw == "env-binding:1"
+    let um: Manifest = parse_manifest(unclosed.manifest)?
+    assert um.env.len() == 1u64
+    assert um.env[0].key == "UNCLOSED_OK" && um.env[0].value == "u-ok"
 }
