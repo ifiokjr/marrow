@@ -444,7 +444,7 @@ test "migrate_devenv_reports_unsupported_package_bindings_without_echoing_conten
         "packages = myCustomPackageList;",
         "packages = with pkgs; lib.optionals true [ jq ];",
         "packages = with otherPkgs; [ jq ];",
-        "packages = with pkgs; [ jq ] ++ [ secret-extra-pkg ];",
+        "packages = with pkgs; [ jq ] ++ secret-extra-pkg;",
         "packages = [ \"echo secret-str\" ''echo secret-shell'' ];",
         "packages = [ (pkgs.writeShellScriptBin \"x\" ''hidden-body'') { k = \"hidden-attr\"; } ];",
         "packages = [ $${\"hidden-interp\"} ];",

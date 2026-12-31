@@ -282,3 +282,60 @@ version = "0.1.0"
         assert !err_unsup.contains("secret-shell-content")
     }
 }
+
+test "cli_migrate_devenv_target_platform_lists" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
+        std.sys.Fs.make_dir_all("/reg")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/reg/jq.toml", "name = \"jq\"\nversion = \"1.8.2\"\n")?
+        std.sys.write_text("/reg/dprint.toml", "name = \"dprint\"\nversion = \"0.67.2\"\n")?
+        std.sys.write_text("/reg/mbx.toml", "name = \"mbx\"\nversion = \"0.1.0\"\n")?
+        std.sys.write_text("/work/cond.nix", """
+{ pkgs, ... }: {
+  packages = with pkgs; [ jq ]
+    ++ lib.optionals stdenv.isDarwin [ dprint ]
+    ++ lib.optionals pkgs.stdenv.isLinux [ mbx ];
+}
+""")?
+
+        let a_darwin: Vec<str> = Vec.new<str>()
+        a_darwin.push("migrate")
+        a_darwin.push("devenv")
+        a_darwin.push("/work/cond.nix")
+        a_darwin.push("--target")
+        a_darwin.push("darwin-arm64")
+        assert dispatch(a_darwin) == 0u8
+        let out_darwin: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_darwin.contains("jq = \"1.8.2\"")
+        assert out_darwin.contains("dprint = \"0.67.2\" # from stdenv.isDarwin")
+        assert !out_darwin.contains("mbx =")
+        assert out_darwin.contains("resolved for target darwin-arm64")
+        assert out_darwin.contains("# - stdenv.isDarwin: included")
+        assert out_darwin.contains("# - stdenv.isLinux: skipped")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_linux: Vec<str> = Vec.new<str>()
+        a_linux.push("migrate")
+        a_linux.push("devenv")
+        a_linux.push("/work/cond.nix")
+        a_linux.push("--target=linux-x86_64")
+        assert dispatch(a_linux) == 0u8
+        let out_linux: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_linux.contains("jq = \"1.8.2\"")
+        assert out_linux.contains("mbx = \"0.1.0\" # from stdenv.isLinux")
+        assert !out_linux.contains("dprint =")
+        assert out_linux.contains("resolved for target linux-x86_64")
+        assert out_linux.contains("# - stdenv.isDarwin: skipped")
+        assert out_linux.contains("# - stdenv.isLinux: included")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_bad: Vec<str> = Vec.new<str>()
+        a_bad.push("migrate")
+        a_bad.push("devenv")
+        a_bad.push("/work/cond.nix")
+        a_bad.push("--target")
+        a_bad.push("solaris-sparc")
+        assert dispatch(a_bad) == 2u8
+    }
+}
