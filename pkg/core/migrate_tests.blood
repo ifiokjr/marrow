@@ -1344,7 +1344,7 @@ test "migrate_enter_shell_concat_and_optional_string_across_targets" {
     echo "''${MAC_VAR:-mac}"
   '' + (pkgs.lib.optionalString (stdenv.isLinux) (''
     echo linux-one
-  '' + "echo linux-two\r\necho linux-cr\recho linux-esc-\${LIN_VAR:-lin}"))
+  '' + "echo linux-two\r\necho linux-cr\recho linux-esc-\${LIN_VAR:-lin}\n"))
   + ''
     echo common-end
   '';
@@ -1368,13 +1368,9 @@ test "migrate_enter_shell_concat_and_optional_string_across_targets" {
     assert darwin_res.manifest.contains("# Target-specific selection for darwin-arm64 (cross-target reuse requires review):")
     assert darwin_res.manifest.contains("# - stdenv.isDarwin: included")
     assert darwin_res.manifest.contains("# - stdenv.isLinux: skipped")
-    assert darwin_res.manifest.contains("#   echo common-start")
-    assert darwin_res.manifest.contains(r#"#   echo "${COMMON_VAR:-ok}" "$1""#)
-    assert darwin_res.manifest.contains("# From stdenv.isDarwin (included for darwin-arm64):")
-    assert darwin_res.manifest.contains("#   echo darwin-only")
-    assert darwin_res.manifest.contains(r#"#   echo "${MAC_VAR:-mac}""#)
-    assert darwin_res.manifest.contains("# Common (all targets):")
-    assert darwin_res.manifest.contains("#   echo common-end")
+    assert !darwin_res.manifest.contains("# From ")
+    assert !darwin_res.manifest.contains("# Common ")
+    assert darwin_res.manifest.contains("#   echo common-start\n#   echo \"$${COMMON_VAR:-ok}\" \"$$1\"\n#   echo darwin-only\n#   echo \"$${MAC_VAR:-mac}\"\n#   echo common-end\n")
     assert !darwin_res.manifest.contains("linux-one")
     assert !darwin_res.manifest.contains("linux-two")
     assert !darwin_res.manifest.contains("linux-cr")
@@ -1389,13 +1385,9 @@ test "migrate_enter_shell_concat_and_optional_string_across_targets" {
     assert linux_res.manifest.contains("# Target-specific selection for linux-x86_64 (cross-target reuse requires review):")
     assert linux_res.manifest.contains("# - stdenv.isDarwin: skipped")
     assert linux_res.manifest.contains("# - stdenv.isLinux: included")
-    assert linux_res.manifest.contains("# From stdenv.isLinux (included for linux-x86_64):")
-    assert linux_res.manifest.contains("#   echo linux-one")
-    assert linux_res.manifest.contains("#   echo linux-two")
-    assert linux_res.manifest.contains("#   echo linux-cr")
-    assert linux_res.manifest.contains(r#"#   echo linux-esc-${LIN_VAR:-lin}"#)
-    assert linux_res.manifest.contains("# Common (all targets):")
-    assert linux_res.manifest.contains("#   echo common-end")
+    assert !linux_res.manifest.contains("# From ")
+    assert !linux_res.manifest.contains("# Common ")
+    assert linux_res.manifest.contains("#   echo common-start\n#   echo \"$${COMMON_VAR:-ok}\" \"$$1\"\n#   echo linux-one\n#   echo linux-two\n#   echo linux-cr\n#   echo linux-esc-$${LIN_VAR:-lin}\n#   echo common-end\n")
     assert !linux_res.manifest.contains("darwin-only")
     assert !linux_res.manifest.contains("MAC_VAR")
     assert !linux_res.manifest.contains("\r")
@@ -1405,8 +1397,9 @@ test "migrate_enter_shell_concat_and_optional_string_across_targets" {
     assert win_res.unresolved.is_empty()
     assert win_res.manifest.contains("# - stdenv.isDarwin: skipped")
     assert win_res.manifest.contains("# - stdenv.isLinux: skipped")
-    assert win_res.manifest.contains("#   echo common-start")
-    assert win_res.manifest.contains("#   echo common-end")
+    assert !win_res.manifest.contains("# From ")
+    assert !win_res.manifest.contains("# Common ")
+    assert win_res.manifest.contains("#   echo common-start\n#   echo \"$${COMMON_VAR:-ok}\" \"$$1\"\n#   echo common-end\n")
     assert !win_res.manifest.contains("darwin-only")
     assert !win_res.manifest.contains("linux-one")
     let _ = parse_manifest(win_res.manifest)?
@@ -1463,9 +1456,21 @@ test "migrate_enter_shell_simple_empty_skipped_only_config_and_duplicate" {
         Target.LinuxX86_64,
     )
     assert cfg_blk.unresolved.is_empty()
-    assert cfg_blk.manifest.contains("#   echo cfg-blk")
-    assert cfg_blk.manifest.contains("#   + lin")
+    assert cfg_blk.manifest.contains("# - stdenv.isLinux: included\n#   echo cfg-blk + lin\n")
+    assert !cfg_blk.manifest.contains("# From ")
+    assert !cfg_blk.manifest.contains("#   + lin")
     let _ = parse_manifest(cfg_blk.manifest)?
+
+    // Joined command preserves spaces and omits annotation headers inside the body
+    let cfg_blk_darwin: MigrationResult = migrate_devenv_with_pins_for_target(
+        "config = {\n  enterShell = \"echo cfg-blk\" + lib.optionalString stdenv.isLinux \" + lin\";\n};",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert cfg_blk_darwin.unresolved.is_empty()
+    assert cfg_blk_darwin.manifest.contains("# - stdenv.isLinux: skipped\n#   echo cfg-blk\n")
+    assert !cfg_blk_darwin.manifest.contains("+ lin")
+    let _ = parse_manifest(cfg_blk_darwin.manifest)?
 
     // Duplicate top-level enterShell reports static line-numbered binding issue and clears partial hint
     pins.push(PackagePin { name: "jq", version: "1.8.2" })
@@ -1638,4 +1643,80 @@ in
     assert m.env.len() == 1u64 && m.env[0].key == "NOTE" && m.env[0].value.contains("decoy-env")
     assert m.scripts.len() == 1u64 && m.scripts[0].name == "s" && m.scripts[0].cmd.contains("decoy-script")
     assert m.find_script("decoy") is .None
+}
+
+test "migrate_enter_shell_joins_concatenated_literals_before_line_splitting" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+
+    // Adjacent quoted literals preserve space and stay on one line
+    let adj: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo \" + \"hello\";",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert adj.unresolved.is_empty()
+    assert adj.manifest.contains("# Hint: original devenv.nix enterShell block (move setup steps into [scripts] or [env]):\n#   echo hello\n")
+    assert !adj.manifest.contains("#   echo\n")
+    let _ = parse_manifest(adj.manifest)?
+
+    // Adjacent literals with Nix comments around '+' and embedded newlines
+    let commented: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo \" /* c1 */ + # c2\n  \"a\" + \"  b\" + \"\\n\" + \"echo \" + \"second\";",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert commented.unresolved.is_empty()
+    assert commented.manifest.contains("#   echo a  b\n#   echo second\n")
+    let _ = parse_manifest(commented.manifest)?
+
+    // Embedded optionalString joins active branch inline and omits inactive branch without splitting
+    let embedded: str = "enterShell = \"echo \" + lib.optionalString pkgs.stdenv.isLinux \"linux \" + lib.optionalString pkgs.stdenv.isDarwin \"mac \" + \"done\";"
+    let emb_darwin: MigrationResult = migrate_devenv_with_pins_for_target(embedded, pins.view_of(), Target.DarwinArm64)
+    assert emb_darwin.unresolved.is_empty()
+    assert emb_darwin.manifest.contains("# Target-specific selection for darwin-arm64 (cross-target reuse requires review):\n# - stdenv.isDarwin: included\n# - stdenv.isLinux: skipped\n#   echo mac done\n")
+    assert !emb_darwin.manifest.contains("# From ")
+    assert !emb_darwin.manifest.contains("linux")
+    let _ = parse_manifest(emb_darwin.manifest)?
+
+    let emb_linux: MigrationResult = migrate_devenv_with_pins_for_target(embedded, pins.view_of(), Target.LinuxX86_64)
+    assert emb_linux.unresolved.is_empty()
+    assert emb_linux.manifest.contains("# Target-specific selection for linux-x86_64 (cross-target reuse requires review):\n# - stdenv.isDarwin: skipped\n# - stdenv.isLinux: included\n#   echo linux done\n")
+    assert !emb_linux.manifest.contains("# From ")
+    assert !emb_linux.manifest.contains("mac")
+    let _ = parse_manifest(emb_linux.manifest)?
+
+    // Inactive target between two joined fragments produces one seamless command line
+    let between: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo \" + lib.optionalString pkgs.stdenv.isLinux \"linux \" + \"hello\";",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert between.unresolved.is_empty()
+    assert between.manifest.contains("# - stdenv.isLinux: skipped\n#   echo hello\n")
+    assert !between.manifest.contains("#   echo\n")
+    let _ = parse_manifest(between.manifest)?
+
+    // Indented literals: trailing blank line preserves newline, same-line close joins inline
+    let ind_join: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = ''\n  echo '' + \"inline\\n\" + ''\n  line-one\n'' + ''\n  line-two\n'';",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert ind_join.unresolved.is_empty()
+    assert ind_join.manifest.contains("#   echo inline\n#   line-one\n#   line-two\n")
+    let _ = parse_manifest(ind_join.manifest)?
+
+    // Joined payload with TOML-like syntax and CR/LF remains comments only
+    let toml_safe: MigrationResult = migrate_devenv_with_pins_for_target(
+        "enterShell = \"echo ok\\r\\n\" + \"[env]\\n\" + \"INJECTED = \\\"1\\\"\\r\" + \"echo end\";",
+        pins.view_of(),
+        Target.DarwinArm64,
+    )
+    assert toml_safe.unresolved.is_empty()
+    assert toml_safe.manifest.contains("#   echo ok\n#   [env]\n#   INJECTED = \"1\"\n#   echo end\n")
+    assert !toml_safe.manifest.contains("\r")
+    let tm: Manifest = parse_manifest(toml_safe.manifest)?
+    assert tm.env.is_empty()
+    assert tm.packages.is_empty()
+    assert tm.scripts.is_empty()
 }

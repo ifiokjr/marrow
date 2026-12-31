@@ -161,16 +161,11 @@ priv struct ShellErr {
     offset: u64,
 }
 
-priv struct ShellHintSegment {
-    cond: PkgCond,
-    text: str,
-}
-
 priv struct EnterShellState {
     seen: bool,
     emit_hint: bool,
     conds: CondSummary,
-    segments: Vec<ShellHintSegment>,
+    text: str,
 }
 
 priv fn EnterShellState.new() -> EnterShellState {
@@ -178,14 +173,14 @@ priv fn EnterShellState.new() -> EnterShellState {
         seen: false,
         emit_hint: false,
         conds: CondSummary.empty(),
-        segments: Vec.new<ShellHintSegment>(),
+        text: "",
     }
 }
 
 priv fn EnterShellState.clear_hint(mut st: EnterShellState) {
     st.emit_hint = false
     st.conds = CondSummary.empty()
-    st.segments = Vec.new<ShellHintSegment>()
+    st.text = ""
 }
 
 priv fn format_profile_issue_msg(raw: str) -> Option<str> {
@@ -545,8 +540,7 @@ priv fn migrate_devenv_with_pins_opt(
 
     if enter_shell.emit_hint {
         out.push_str("# Hint: original devenv.nix enterShell block (move setup steps into [scripts] or [env]):\n")
-        let has_shell_cond: bool = enter_shell.conds.any()
-        if has_shell_cond {
+        if enter_shell.conds.any() {
             if target is .Some(t) {
                 push3(mut out, "# Target-specific selection for ", t.as_str(), " (cross-target reuse requires review):\n")
                 if enter_shell.conds.darwin_included {
@@ -563,24 +557,7 @@ priv fn migrate_devenv_with_pins_opt(
                 }
             }
         }
-        let prev_cond: PkgCond = .Always
-        for i in 0u64..enter_shell.segments.len() {
-            let seg: ShellHintSegment = enter_shell.segments[i].clone()
-            let header_label: str = if has_shell_cond && seg.cond != prev_cond {
-                match seg.cond {
-                    .Always => "# Common (all targets):\n",
-                    _ => match target {
-                        .Some(t) => cat3("# From ", seg.cond.label(), cat3(" (included for ", t.as_str(), "):\n")),
-                        .None => "",
-                    },
-                }
-            } else {
-                ""
-            }
-            if push_hint_lines(mut out, seg.text, header_label) {
-                prev_cond = seg.cond
-            }
-        }
+        push_hint_lines(mut out, enter_shell.text)
     }
 
     MigrationResult {
@@ -1326,22 +1303,17 @@ priv fn push_shell_issue(mut out: Vec<ExtractedPkgToken>, kind: ShellIssueKind, 
     })
 }
 
-priv fn push_hint_lines(mut out: std.bytes.Bytes, text: str, header: str) -> bool {
+priv fn push_hint_lines(mut out: std.bytes.Bytes, text: str) {
     let n: u64 = text.len()
     let line_start: u64 = 0u64
     let i: u64 = 0u64
-    let wrote: bool = false
     while i <= n {
         let at_end: bool = i == n
         let is_eol: bool = !at_end && (text.byte(i) == '\n' || text.byte(i) == '\r')
         if at_end || is_eol {
             let t: str = text[line_start..i].trim()
             if !t.is_empty() {
-                if !wrote && !header.is_empty() {
-                    out.push_str(header)
-                }
                 push3(mut out, "#   ", t, "\n")
-                wrote = true
             }
             if !at_end && text.byte(i) == '\r' && i + 1u64 < n && text.byte(i + 1u64) == '\n' {
                 i += 1u64
@@ -1350,7 +1322,19 @@ priv fn push_hint_lines(mut out: std.bytes.Bytes, text: str, header: str) -> boo
         }
         i += 1u64
     }
-    wrote
+}
+
+priv fn ends_with_blank_line(raw: str) -> bool {
+    let i: u64 = raw.len()
+    while i > 0u64 {
+        let b: u8 = raw.byte(i - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' {
+            i -= 1u64
+        } else {
+            return b == '\n'
+        }
+    }
+    false
 }
 
 priv fn consume_nix_plus(s: str, mut pos: u64) -> bool {
@@ -1383,24 +1367,24 @@ priv fn parse_nix_enter_shell(
     enter_shell.seen = true
 
     let conds: CondSummary = CondSummary.empty()
-    let segments: Vec<ShellHintSegment> = Vec.new<ShellHintSegment>()
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
     let err: Option<ShellErr> = .None
     let n: u64 = s.len()
 
-    let ok: bool = parse_shell_concat_expr(s, mut pos, target, true, .Always, 0u64, mut conds, mut segments, mut err)
+    let ok: bool = parse_shell_concat_expr(s, mut pos, target, true, 0u64, mut conds, mut joined, mut err)
     if ok {
         skip_nix_ws_and_comments(s, mut pos)
         if pos >= n || s.byte(pos) == '}' {
             enter_shell.emit_hint = true
             enter_shell.conds = conds
-            enter_shell.segments = move segments
+            enter_shell.text = joined.to_str() ?? ""
             return
         }
         if s.byte(pos) == ';' {
             pos += 1u64
             enter_shell.emit_hint = true
             enter_shell.conds = conds
-            enter_shell.segments = move segments
+            enter_shell.text = joined.to_str() ?? ""
             return
         }
         err = .Some(ShellErr { kind: .Trailing, offset: pos })
@@ -1416,17 +1400,16 @@ priv fn parse_shell_concat_expr(
     mut pos: u64,
     target: Option<Target>,
     active: bool,
-    cond: PkgCond,
     depth: u64,
     mut conds: CondSummary,
-    mut segments: Vec<ShellHintSegment>,
+    mut joined: std.bytes.Bytes,
     mut err: Option<ShellErr>,
 ) -> bool {
-    if !parse_shell_operand(s, mut pos, target, active, cond, depth, mut conds, mut segments, mut err) {
+    if !parse_shell_operand(s, mut pos, target, active, depth, mut conds, mut joined, mut err) {
         return false
     }
     while consume_nix_plus(s, mut pos) {
-        if !parse_shell_operand(s, mut pos, target, active, cond, depth, mut conds, mut segments, mut err) {
+        if !parse_shell_operand(s, mut pos, target, active, depth, mut conds, mut joined, mut err) {
             return false
         }
     }
@@ -1438,10 +1421,9 @@ priv fn parse_shell_operand(
     mut pos: u64,
     target: Option<Target>,
     active: bool,
-    cond: PkgCond,
     depth: u64,
     mut conds: CondSummary,
-    mut segments: Vec<ShellHintSegment>,
+    mut joined: std.bytes.Bytes,
     mut err: Option<ShellErr>,
 ) -> bool {
     let n: u64 = s.len()
@@ -1462,7 +1444,7 @@ priv fn parse_shell_operand(
     if b == '(' {
         let open_pos: u64 = pos
         pos += 1u64
-        if !parse_shell_concat_expr(s, mut pos, target, active, cond, depth + 1u64, mut conds, mut segments, mut err) {
+        if !parse_shell_concat_expr(s, mut pos, target, active, depth + 1u64, mut conds, mut joined, mut err) {
             return false
         }
         skip_nix_ws_and_comments(s, mut pos)
@@ -1475,14 +1457,14 @@ priv fn parse_shell_operand(
     }
     if is_nix_string_start(s, pos) {
         let str_pos: u64 = pos
-        match parse_nix_string(s, mut pos, false) {
+        match parse_nix_string_opt(s, mut pos, false, true) {
             .Literal(body) => {
                 if !is_representable_env_value(body) {
                     err = .Some(ShellErr { kind: .Expr, offset: str_pos })
                     return false
                 }
                 if active {
-                    segments.push(ShellHintSegment { cond, text: move body })
+                    joined.push_str(body)
                 }
                 return true
             },
@@ -1522,7 +1504,7 @@ priv fn parse_shell_operand(
         if active {
             next_conds.record(pred_cond, os_match)
         }
-        if !parse_shell_operand(s, mut pos, target, child_active, pred_cond, depth + 1u64, mut next_conds, mut segments, mut err) {
+        if !parse_shell_operand(s, mut pos, target, child_active, depth + 1u64, mut next_conds, mut joined, mut err) {
             return false
         }
         conds = next_conds
@@ -2337,6 +2319,15 @@ priv fn parse_nix_string_stmt(s: str, mut pos: u64) -> NixRhsString {
 }
 
 priv fn parse_nix_string(s: str, mut pos: u64, allow_interp: bool) -> NixRhsString {
+    parse_nix_string_opt(s, mut pos, allow_interp, false)
+}
+
+priv fn parse_nix_string_opt(
+    s: str,
+    mut pos: u64,
+    allow_interp: bool,
+    keep_trailing_nl: bool,
+) -> NixRhsString {
     let n: u64 = s.len()
     let is_indented: bool = pos + 1u64 < n && s.byte(pos) == '\'' && s.byte(pos + 1u64) == '\''
     if is_indented {
@@ -2429,7 +2420,14 @@ priv fn parse_nix_string(s: str, mut pos: u64, allow_interp: bool) -> NixRhsStri
         return .Interpolated(interp_hint)
     }
     let decoded: str = out.to_str() ?? ""
-    .Literal(if is_indented { dedent_nix_indented(decoded) } else { decoded })
+    if is_indented {
+        let dedented: str = dedent_nix_indented(decoded)
+        if keep_trailing_nl && !dedented.is_empty() && ends_with_blank_line(decoded) {
+            return .Literal(cat3(dedented, "\n", ""))
+        }
+        return .Literal(dedented)
+    }
+    .Literal(decoded)
 }
 
 priv fn skip_nix_expr_snippet(s: str, mut pos: u64, max_len: u64) -> str {
