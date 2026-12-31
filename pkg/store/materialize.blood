@@ -116,6 +116,7 @@ priv struct PlannedFile {
 }
 
 priv struct MaterializePlan {
+    cargo_shim_target: Option<str> = .None,
     planned_links: Vec<PlannedLink>,
     planned_scripts: Vec<PlannedScript>,
     bin_dirs: Vec<str>,
@@ -584,7 +585,7 @@ priv fn materialize_prepared_env(
     manifest: marrow.core.Manifest,
     lock: marrow.core.Lockfile,
     home_dir: str,
-    sysroot: Option<str>,
+    prepared: Option<PreparedRust>,
 ) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     // 1. Validate all planned tools, script names, collisions, and render artifacts once before touching disk
     let plan: MaterializePlan = build_materialize_plan(
@@ -594,10 +595,10 @@ priv fn materialize_prepared_env(
         manifest,
         lock,
         home_dir,
-        sysroot,
+        prepared,
     )?
 
-    if sysroot.is_some() {
+    if prepared.is_some() {
         let _ = check_store_pkg_dir_hit(envs_dir(store_root), "rust")?
     }
     let final_env_dir: str = env_dir(store_root, env_key)
@@ -639,19 +640,28 @@ priv fn build_materialize_plan(
     manifest: marrow.core.Manifest,
     lock: marrow.core.Lockfile,
     home_dir: str,
-    sysroot: Option<str>,
+    prepared: Option<PreparedRust>,
 ) -> MaterializePlan needs { std.sys.Fs } fails { StoreError } {
     let claimed: Vec<ClaimedBin> = Vec.new<ClaimedBin>()
     let planned_links: Vec<PlannedLink> = Vec.new<PlannedLink>()
     let planned_scripts: Vec<PlannedScript> = Vec.new<PlannedScript>()
 
-    if sysroot is .Some(dir) {
+    let cargo_shim_target: Option<str> = .None
+    if prepared is .Some(rust) {
         let owner = "Rust toolchain"
         for tool in rust_environment_tools() {
             claim_bin_name(mut claimed, tool, owner)?
+            if tool == "cargo" && rust.mbx_dir is .Some(dir) {
+                cargo_shim_target = .Some(require_mbx_binary(store_root, dir)?)
+                planned_scripts.push(PlannedScript {
+                    name: "cargo",
+                    wrapper: rust_cargo_wrapper(rust.sysroot, env_dir(store_root, env_key)),
+                })
+                continue
+            }
             planned_links.push(PlannedLink {
                 name: tool.clone(),
-                target_path: std.path.join(dir, "bin/$tool"),
+                target_path: std.path.join(rust.sysroot, "bin/$tool"),
                 owner: owner.clone(),
             })
         }
@@ -716,6 +726,7 @@ priv fn build_materialize_plan(
     let ready_text: str = "env_key=$env_key\nproject_root=$project_root\n"
 
     MaterializePlan {
+        cargo_shim_target,
         planned_links: move planned_links,
         planned_scripts: move planned_scripts,
         bin_dirs: move bin_dirs,
@@ -858,7 +869,11 @@ priv fn env_listing_matches_plan(listing: std.os.DirListing, plan: MaterializePl
     if !listing.invalid.is_empty() {
         return false
     }
-    if listing.entries.len() != (2u64 + plan.shell_files.len()) {
+    let shim_count = if plan.cargo_shim_target.is_some() { 1u64 } else { 0u64 }
+    if listing.entries.len() != (2u64 + plan.shell_files.len() + shim_count) {
+        return false
+    }
+    if plan.cargo_shim_target.is_some() && !dir_listing_has_exact_name(listing.entries.view_of(), "cargo") {
         return false
     }
     if !dir_listing_has_exact_name(listing.entries.view_of(), "bin") {
@@ -894,6 +909,14 @@ priv fn bin_listing_matches_plan(listing: std.os.DirListing, plan: MaterializePl
         }
     }
     true
+}
+
+priv fn link_matches(path: str, target: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.Symlink && std.sys.Fs.read_link(path)? == target
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
 
 priv fn verify_existing_env(
@@ -982,22 +1005,12 @@ priv fn verify_existing_env(
     }
 
     // 6. Verify every planned link points to the exact resolved store binary path
+    if plan.cargo_shim_target is .Some(mbx) && !link_matches("$final_env_dir/cargo", mbx) {
+        return false
+    }
     for i in 0u64..plan.planned_links.len() {
         let link_path: str = std.path.join(final_bin_dir, plan.planned_links[i].name)
-        let st: std.sys.Stat = try {
-            std.sys.Fs.lstat(link_path)?
-        } catch {
-            std.sys.IoError { .. } => return false,
-        }
-        if st.kind != std.sys.FileKind.Symlink {
-            return false
-        }
-        let actual_target: str = try {
-            std.sys.Fs.read_link(link_path)?
-        } catch {
-            std.sys.IoError { .. } => return false,
-        }
-        if actual_target != plan.planned_links[i].target_path {
+        if !link_matches(link_path, plan.planned_links[i].target_path) {
             return false
         }
     }
@@ -1021,6 +1034,14 @@ priv fn materialize_plan_into_stage(
     ensure_dir(ctx.stage_bin)?
     let linked_bins: Vec<str> = Vec.with_capacity<str>(plan.planned_links.len())
     let script_bins: Vec<str> = Vec.with_capacity<str>(plan.planned_scripts.len())
+
+    if plan.cargo_shim_target is .Some(mbx) {
+        try {
+            std.sys.Fs.symlink(mbx, "${ctx.stage_dir}/cargo")?
+        } catch {
+            e => fail io_err(e),
+        }
+    }
 
     for i in 0u64..plan.planned_links.len() {
         let link: PlannedLink = plan.planned_links[i].clone()
