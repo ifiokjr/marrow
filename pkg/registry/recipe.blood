@@ -195,6 +195,17 @@ pub fn expand_template(tmpl: str, recipe: Recipe, target: marrow.core.Target, ve
         derive_tag(recipe.tag, recipe.version, ver)
     }
 
+    substitute_template(tmpl, recipe, target, ver, tag, asset_name)
+}
+
+priv fn substitute_template(
+    tmpl: str,
+    recipe: Recipe,
+    target: marrow.core.Target,
+    ver: str,
+    tag: str,
+    asset_name: str,
+) -> str {
     let s: str = tmpl.replace("{version}", ver)
     s = s.replace("{tag}", tag)
     s = s.replace("{target}", target.as_str())
@@ -213,6 +224,24 @@ priv fn derive_tag(recipe_tag: str, recipe_version: str, requested_version: str)
     } else {
         requested_version.clone()
     }
+}
+
+// Source commands run through sh -c. Keep substitutions to one word, including
+// scoped release tags such as @biomejs/biome@2.6.12.
+priv fn safe_source_value(value: str, is_tag: bool) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        let punctuation = i > 0u64 && (b == '.' || b == '_' || b == '+' || b == '-')
+        let scoped = is_tag && (b == '@' || (i > 0u64 && b == '/'))
+        if !alnum && !punctuation && !scoped {
+            return false
+        }
+    }
+    true
 }
 
 pub fn resolve_artifact(
@@ -300,7 +329,26 @@ pub fn resolve_artifact(
 
     // Order 3: source_build ONLY when from_source == true
     if recipe.source_build is .Some(sb) {
-        let cmd: str = expand_template(sb.cmd, recipe, target, ver, "")
+        let uses_version = sb.cmd.contains("{version}")
+        let uses_tag = sb.cmd.contains("{tag}")
+        let overridden = ver != recipe.version
+        if overridden && !uses_version && !uses_tag {
+            fail RegistryError.Parse {
+                name: recipe.name.clone(),
+                message: "source_build.cmd needs {version} or {tag} to override the recipe version",
+            }
+        }
+        // Overrides also supply the version embedded in a derived tag.
+        if (uses_version || overridden) && !safe_source_value(ver, false) {
+            fail RegistryError.Parse { name: recipe.name.clone(), message: "unsafe version for source_build.cmd" }
+        }
+        if uses_tag && !safe_source_value(effective_tag, true) {
+            fail RegistryError.Parse { name: recipe.name.clone(), message: "unsafe tag for source_build.cmd" }
+        }
+        if sb.cmd.contains("{name}") && !safe_source_value(recipe.name, false) {
+            fail RegistryError.Parse { name: recipe.name.clone(), message: "unsafe name for source_build.cmd" }
+        }
+        let cmd = substitute_template(sb.cmd, recipe, target, ver, effective_tag, "")
         return ResolvedArtifact {
             kind: .SourceBuild,
             asset_name: "",

@@ -2,4 +2,7 @@ Package {
     name: "marrow.perf"
     version: "0.1.0"
     entry: "marrow.perf.main"
+    deps: [
+        Dep { name: "marrow.core", source: .Path { path: "../../pkg/core" } }
+    ]
 }

@@ -1,0 +1,201 @@
+namespace marrow.perf
+
+priv const RUST_MANIFEST: str = """
+[isolation]
+mode = "strict"
+
+[ecosystems.rust]
+enabled = true
+toolchain = "rust-toolchain.toml"
+"""
+priv const RUST_TOOLCHAIN: str = "[toolchain]\nchannel = \"1.98.0\"\nprofile = \"default\"\n"
+priv const RUST_TOOLS: [str; 7] = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
+
+priv fn run_warm_rust(
+    cfg: BenchConfig,
+    rt: ComparisonRuntime,
+    base: VerifiedSide,
+    head: VerifiedSide,
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    // A fresh directory even for repeated comparisons with an explicit --workdir.
+    let tmp = try {
+        std.r#test.TempDir.new_in(rt.work_root, "warm-rust-")?
+    } catch {
+        e => fail PerfError.Io { path: rt.work_root.clone(), detail: e.kind.message() },
+    }
+    let result: Result<ScenarioResult, PerfError> = try {
+        compare_warm_rust(resolve_existing_path(tmp.path())?, cfg, rt.timeout_ns, base, head)?
+    }
+    if cfg.keep_workdir {
+        let _ = std.r#test.TempDir.keep(move tmp)
+    } else {
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+    match result {
+        .Ok(sc) => sc,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn compare_warm_rust(
+    root: str,
+    cfg: BenchConfig,
+    timeout_ns: u64,
+    base: VerifiedSide,
+    head: VerifiedSide,
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let project = "$root/project"
+    let fixture = FixturePaths {
+        root: root.clone(), project_dir: project.clone(), outside_dir: root.clone(),
+        home_base: "$root/base", home_head: "$root/head",
+        expected_pkg_count: 0u64, expected_script_count: 0u64,
+    }
+    write_text_with_parents("$project/marrow.toml", RUST_MANIFEST)?
+    write_text_file("$project/rust-toolchain.toml", RUST_TOOLCHAIN)?
+    let base_side = base.clone()
+    let head_side = head.clone()
+    base_side.marrow_home = fixture.home_base.clone()
+    head_side.marrow_home = fixture.home_head.clone()
+    let lock = lock_warm_rust(fixture, base_side, timeout_ns)?
+    try {
+        std.sys.Fs.remove("$project/marrow.lock")?
+    } catch {
+        e => fail PerfError.Io { path: e.path, detail: e.kind.message() },
+    }
+    if lock_warm_rust(fixture, head_side, timeout_ns)? != lock {
+        fail PerfError.VerificationFailed { detail: "Rust offline locks differ between base and head" }
+    }
+
+    let target = host_target_triple()
+    let parsed = try {
+        marrow.core.parse_lockfile(lock)?
+    } catch {
+        e => fail PerfError.VerificationFailed { detail: e.message() },
+    }
+    let .Some(pin) = parsed.rust else {
+        fail PerfError.VerificationFailed { detail: "missing Rust pin in marrow.lock" }
+    }
+    if parsed.target != target || pin.channel != "1.98.0" || pin.profile != "default"
+        || pin.input_sha256 != marrow.core.sha256_str(RUST_TOOLCHAIN) {
+        fail PerfError.VerificationFailed { detail: "unexpected Rust toolchain pin for $target" }
+    }
+    let key = "v1-${pin.channel}-${pin.profile}-$target-${pin.manifest_sha256}"
+    base_side.env_key = marrow.core.env_key(RUST_MANIFEST, lock, target, project)
+    head_side.env_key = base_side.env_key.clone()
+    let spec = ScenarioSpec {
+        name: "warm_rust_env_json",
+        description: "strict `marrow env --synced-only --shell json` with verified Rust 1.98.0 default profile",
+        kind: .WarmRustEnvJson { sysroot_key: key.clone() },
+    }
+    for side in [base_side.clone(), head_side.clone()] {
+        let sysroot = "${side.marrow_home}/rust-sysroots/$key"
+        ensure_dir("$sysroot/bin")?
+        for tool in RUST_TOOLS {
+            write_exec_text("$sysroot/bin/$tool", "#!/bin/sh\nexit 1\n")?
+        }
+        write_text_with_parents("$sysroot/lib/rustlib/${pin.host_triple}/lib/libstd-fixture.rlib", "std")?
+        write_text_with_parents("$sysroot/share/doc/rust/html/index.html", "docs")?
+        write_text_file("$sysroot/.marrow-complete", "$key\n")?
+
+        // Only the CLI publishes the environment and its activation snapshots.
+        let sync = run_checked(ChildSpec {
+            program: side.bin_path.clone(), args: vec2("sync", "--offline"),
+            cwd: project.clone(), env: clean_child_env(side.marrow_home, root), timeout_ns,
+        })?
+        if !sync.stdout.contains("synced 0 package(s) (downloaded: 0, cached: 0, source: 0)")
+            || !sync.stdout.contains("env ready: ${side.env_key} (7 bins, 0 scripts)") {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] unexpected Rust sync: ${sync.stdout.trim()}" }
+        }
+        let cmd = build_scenario_command(spec.kind, fixture, side, timeout_ns)
+        verify_missing_rust_link(side, cmd)?
+        verify_warm_rust(side, project, key, run_checked(cmd)?.stdout)?
+    }
+    run_interleaved_scenario(spec, fixture, base_side, head_side, cfg, timeout_ns)?
+}
+
+priv fn lock_warm_rust(fixture: FixturePaths, side: VerifiedSide, timeout_ns: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let _ = run_checked(ChildSpec {
+        program: side.bin_path.clone(), args: vec2("lock", "--offline"),
+        cwd: fixture.project_dir.clone(), env: clean_child_env(side.marrow_home, fixture.root), timeout_ns,
+    })?
+    read_text_checked("${fixture.project_dir}/marrow.lock")?
+}
+
+priv fn verify_missing_rust_link(side: VerifiedSide, cmd: ChildSpec) needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    // Leave the ready marker and snapshot intact. A shortcut that trusts them must fail the gate.
+    let link = "${side.marrow_home}/envs/${side.env_key}/bin/rustc"
+    let saved = "${side.marrow_home}/saved-rustc"
+    try {
+        std.sys.Fs.rename(link, saved)?
+        let result: Result<std.sys.Output, PerfError> = try run_checked(cmd)
+        std.sys.Fs.rename(saved, link)?
+        let out = match result {
+            .Ok(out) => out,
+            .Err(e) => fail e,
+        }
+        if out.stdout.trim() != r#"{"active":false}"# {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] expected inactive JSON without '$link'" }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail PerfError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+}
+
+priv fn verify_warm_rust(side: VerifiedSide, project: str, key: str, stdout: str) needs { std.sys.Fs } fails { PerfError } {
+    let env_dir = "${side.marrow_home}/envs/${side.env_key}"
+    let homes = "${side.marrow_home}/rust-homes/v1-${marrow.core.sha256_str(project)}"
+    let doc = try {
+        std.json.Value.parse(stdout)?
+    } catch {
+        e => fail PerfError.VerificationFailed { detail: "[${side.label}] invalid Rust activation JSON at byte ${e.at}" },
+    }
+    if json_field_bool(doc, "active") != .Some(true) || json_field_bool(doc, "restore") != .Some(true)
+        || json_field_str(doc, "mode") != .Some("strict")
+        || json_field_str(doc, "project_root") != .Some(project.clone()) || json_field_str(doc, "env_key") != .Some(side.env_key.clone()) {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] wrong strict Rust activation" }
+    }
+    let .Some(env) = doc.get_view("env") else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing Rust environment" }
+    }
+    if json_field_str(env, "CARGO_HOME") != .Some("$homes/cargo") || json_field_str(env, "RUSTUP_HOME") != .Some("$homes/rustup") {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] wrong Rust homes" }
+    }
+    let .Some(.List { items }) = doc.get_view("path_entries") else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing Rust PATH" }
+    }
+    if items.len() != 1u64 || items[0].as_str() != .Some("$env_dir/bin") {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] wrong Rust PATH" }
+    }
+    let .Some(.List { items: unset }) = doc.get_view("unset") else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing Rust unsets" }
+    }
+    for name in ["CARGO", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN",
+        "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTDOC"] {
+        let found = false
+        for i in 0u64..unset.len() {
+            if unset[i].as_str() == .Some(name.clone()) { found = true }
+        }
+        if env.get_view(name).is_some() || !found {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] Rust activation must unset $name" }
+        }
+    }
+    if read_text_checked("$env_dir/env.json")? != stdout
+        || read_text_checked("${side.marrow_home}/rust-sysroots/$key/.marrow-complete")? != "$key\n"
+        || lstat_checked("$env_dir/ready")?.kind != std.sys.FileKind.File
+        || read_text_checked("$env_dir/ready")? != "env_key=${side.env_key}\nproject_root=$project\n"
+        || list_dir_checked("$env_dir/bin")?.len() != RUST_TOOLS.len {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] inconsistent Rust snapshot, markers or bin count" }
+    }
+    for tool in RUST_TOOLS {
+        let link = "$env_dir/bin/$tool"
+        let target = try {
+            std.sys.Fs.read_link(link)?
+        } catch {
+            e => fail PerfError.Io { path: link, detail: e.kind.message() },
+        }
+        if target != "${side.marrow_home}/rust-sysroots/$key/bin/$tool" || lstat_checked(target)?.kind != std.sys.FileKind.File {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] wrong pinned Rust tool '$link'" }
+        }
+    }
+}
