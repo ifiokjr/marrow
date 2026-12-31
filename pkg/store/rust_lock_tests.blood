@@ -138,6 +138,67 @@ test "rust_1_98_0_offline_locks_match_reviewed_archives_and_reject_forged_pins" 
     }
 }
 
+test "rust_default_locks_match_signed_manifests_on_all_four_hosts" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-default-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text("$root/marrow.toml", RUST_PROJECT)?
+        let hosts: [marrow.core.Target; 4] = [.DarwinArm64, .DarwinX86_64, .LinuxArm64, .LinuxX86_64]
+        // Whole lock digests checked against all 120 signed URL/hash pairs.
+        // The Linux x86_64 locks were also reconstructed independently.
+        let fixtures: [(str, [str; 4]); 5] = [
+            ("1.96.0", [
+                "ba5593ac51913e28885fb9099f52274affd6cf44d2b56c00d7b7e3fcf3ce1605",
+                "392431a2929c1bf258e033ced683c00291d3f3677b6a38234c175ccf8ef59836",
+                "460016081deb942e362010a4836aefe45316ea67c8d5d4649d8b054beb6147a3",
+                "5d779e4d226158d0813b52cc81b92dc27b36e39ac789f1b3af2c97c825e6aec7",
+            ]),
+            ("1.98.1", [
+                "150a17bc8493816309b91ea61ca68487f9bdf8f4f8a79b5e583faa0ffe9329ad",
+                "ae02ff17271d03358914b8911f8a2d494c876b6c0b18492347a1772da38bba93",
+                "fcc707764e58a3cd702f33fe10f73c34d4a36f41aa65bf5ab565d0ed1a69c07c",
+                "c6365aa47aa5a45e18646199f0e2a1d738b914cf27e967735aea75204a8e0881",
+            ]),
+            ("nightly-2026-09-07", [
+                "2cadfa303c27c442d9d22c0e1b376707778b80e861164546ac9e1e31c8678a55",
+                "d63dfbd904ad3f8a72f4faa7b3c1acd1d84d1d37b63e3b7f66332e243f89c8bc",
+                "8a3f485473a8cde181ab2f5cd49d42623bdcf1297840acc08b8fb946b91952e2",
+                "a95f71d62658c0ba150ce3f57a8403c5ee42fa007fecfc2924508838e426a143",
+            ]),
+            ("nightly-2026-09-15", [
+                "f3cdf527886b58f7fc8717ee688a1452562f2e6faef85e119121233561c77e3c",
+                "4cc5f117055ddf704736530be413d03c2e4512ccf84f84056bf7e17b7b93bfa5",
+                "f47eb311e38a8e9b1d333f0090b48afb2b342f57373c8ea9c2fbda24cb9bb474",
+                "34058aeb2d3c869bbaf8a40017616fb5ee43635028f5f52ceb9eab478a082743",
+            ]),
+            ("nightly-2026-10-21", [
+                "3e02ee461d55fee676382ebae234f897cb430b41b5f909a6304b8e751656a69d",
+                "f0cde99cc95faea4606293ef37eac6439cf14147edd5fff94c6954560233e872",
+                "075c60ed333566199ef0738194a7fb6c63373567ebb91b895238db0c89f4f366",
+                "7c4f38f708f2eadcb8546a808aba02a5fd290277d0fb1def0b1219ee6c3c81b3",
+            ]),
+        ]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            for fixture in fixtures {
+                let (channel, expected) = fixture
+                let input = "[toolchain]\nchannel = \"$channel\"\nprofile = \"default\"\n"
+                std.sys.write_text("$root/rust-toolchain.toml", input)?
+                for i in 0u64..hosts.len {
+                    let lock = lock_project(root, true, hosts[i])?
+                    let text = std.sys.Fs.read_text("$root/marrow.lock")?
+                    assert marrow.core.sha256_str(text) == expected[i]
+                    assert marrow.core.parse_lockfile(text)? == lock
+                    let dist = marrow.registry.resolve_rust_dist(channel, "default", hosts[i])?
+                    assert rust_sysroot_key(dist) == "v1-$channel-default-${hosts[i].as_str()}-${dist.manifest_sha256}"
+                }
+            }
+            assert !std.sys.Fs.exists("$root/store")?
+        }
+    }
+}
+
 test "rust_lock_sync_rejects_missing_stale_and_forged_pins_before_package_work" {
     provide { std.sys.Host, CommandRunner.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-rust-sync-")?

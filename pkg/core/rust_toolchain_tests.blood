@@ -4,7 +4,7 @@ test "rust_toolchain_accepts_only_reviewed_stable_with_explicit_profile" {
     let input = "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n"
     let request = parse_rust_toolchain(input)?
     assert request.channel == "1.98.0" && request.profile == "default"
-    for channel in ["1", "1.98", "1.98.1", "1.98.0 ", "stable-1.98.0", "1.98.0-aarch64-apple-darwin"] {
+    for channel in ["1", "1.98", "1.98.2", "1.98.0 ", "stable-1.98.0", "1.98.0-aarch64-apple-darwin"] {
         let result = try parse_rust_toolchain(input.replace("1.98.0", channel))
         assert result.is_err()
     }
@@ -15,6 +15,23 @@ test "rust_toolchain_accepts_only_reviewed_stable_with_explicit_profile" {
     ] {
         let result = try parse_rust_toolchain(invalid)
         assert result.is_err()
+    }
+}
+
+test "rust_new_pins_require_the_unmodified_default_profile" {
+    for channel in ["1.96.0", "1.98.1", "nightly-2026-09-07", "nightly-2026-09-15", "nightly-2026-10-21"] {
+        let input = "[toolchain]\nchannel = '$channel'\nprofile = 'default'\n"
+        let request = parse_rust_toolchain(input)?
+        assert request.components().to_vec() == rust_default_components().to_vec()
+        for invalid in [
+            input.replace("default", "minimal"),
+            input.replace("profile = 'default'", ""),
+            "${input}components = []", "${input}targets = []",
+            "${input}components = ['rust-src']", "${input}targets = ['wasm32-wasip1']",
+        ] {
+            let result = try parse_rust_toolchain(invalid)
+            assert result.is_err()
+        }
     }
 }
 

@@ -111,12 +111,21 @@ test "rust_1_98_0_intel_mac_uses_the_manifest_apple_silicon_docs_archive" {
     assert docs.xz_hash == "8ea860c74f037f224ff776a049dcfb30227c09a5d2878c3162d41f2714ddcca9"
 }
 
+test "rust_dist_never_reuses_selection_pins_for_a_different_release" {
+    let request = marrow.core.parse_rust_toolchain("[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\ncomponents = ['rust-src']\n")?
+    for channel in ["1.98.1", "nightly-2026-09-07"] {
+        request.channel = channel.clone()
+        let result = try resolve_rust_request(request, .LinuxX86_64)
+        assert result.is_err()
+    }
+}
+
 test "rust_dist_rejects_floating_unreviewed_channels_profiles_and_hosts" {
     let bad_channels: [str; 8] = [
         "nightly",
         "stable",
         "1.98",
-        "1.98.1",
+        "1.98.2",
         "beta",
         "nightly-2023-10-21",
         "nightly-2023-10-22 ",

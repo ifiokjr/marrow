@@ -200,17 +200,17 @@ pub fn parse_rust_toolchain(input: str) -> RustToolchainRequest fails { CoreErro
 }
 
 priv fn validate_rust_channel(channel: str, line: u64) fails { CoreError } {
-    if channel == RUST_STABLE_1_98_0_CHANNEL { return }
+    if reviewed_rust_stable(channel) { return }
     if !channel.starts_with("nightly-") || channel.len() != 18u64 {
         if channel.contains("/") || channel.contains("\\") {
             fail CoreError.Toml {
                 line,
-                message: "toolchain path '$channel' is not supported (expected 1.98.0 or nightly-YYYY-MM-DD)",
+                message: "toolchain path '$channel' is not supported (expected a pinned version or nightly-YYYY-MM-DD)",
             }
         }
         fail CoreError.Toml {
             line,
-            message: "unsupported toolchain channel '$channel' (expected 1.98.0 or nightly-YYYY-MM-DD)",
+            message: "unsupported toolchain channel '$channel' (expected a pinned version or nightly-YYYY-MM-DD)",
         }
     }
     if channel.byte(12u64) != '-' || channel.byte(15u64) != '-' {
