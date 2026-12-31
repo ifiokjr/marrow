@@ -486,25 +486,9 @@ priv fn resolve_package_sha256(
     if offline {
         fail StoreError.MissingChecksum { pkg: pkg_name.clone() }
     }
-    let release_tag: Option<str> = if version != recipe.version
-        && recipe.source_kind == "github-release" && !is_absolute_url(resolved.asset_name) {
-        let tag = marrow.registry.expand_template("{tag}", recipe, target, version, "")
-        if !valid_release_repo(recipe.repo) || !release_segment(version)
-            || !release_segment(tag) || !release_segment(resolved.asset_name) {
-            fail StoreError.Core { detail: "unsafe GitHub release path for '$pkg_name'" }
-        }
-        .Some(tag)
-    } else {
-        .None
-    }
+    let release_tag: Option<str> = prepare_release_override_tag(recipe, version, target, resolved)?
     // Try checksum_asset first if available
     if resolved.checksum_url is .Some(cs_url) {
-        if release_tag.is_some() {
-            let checksum = marrow.registry.expand_template(recipe.checksum_asset, recipe, target, version, resolved.asset_name)
-            if (!is_absolute_url(checksum) && !release_segment(checksum)) || safe_https_url(cs_url) == .Some(resolved.urls[0].clone()) {
-                fail StoreError.Core { detail: "unsafe GitHub checksum path for '$pkg_name'" }
-            }
-        }
         if is_absolute_url(resolved.asset_name) {
             let safe_cs_url: str = safe_https_url(cs_url) ?? "<invalid-url>"
             let .Some(target_name) = checksum_target_basename(resolved.asset_name) else {
@@ -539,11 +523,7 @@ priv fn resolve_package_sha256(
         }
     }
     if release_tag is .Some(tag) {
-        let body = fetch_text("https://api.github.com/repos/${recipe.repo}/releases/tags/$tag", github_token)?
-        if release_digest(body, recipe.repo, tag, resolved) is .Some(hex) {
-            return hex
-        }
-        fail StoreError.Core { detail: "no unique valid GitHub release SHA-256 for '$pkg_name' at tag '$tag'" }
+        return fetch_release_digest(recipe, tag, resolved, github_token)?
     }
     // Fallback: download artifact to temp file, compute SHA-256, and store in blobs/sha256
     ensure_dir(blobs_dir(store_root))?

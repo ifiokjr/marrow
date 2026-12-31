@@ -22,48 +22,198 @@ priv fn valid_release_repo(repo: str) -> bool {
     }
 }
 
-// Cursor.field returns the first match. Reject duplicate security-sensitive keys,
-// including keys that use different JSON escapes for the same name.
-priv fn release_field(obj: std.json.Cursor, key: str) -> std.json.Cursor fails { std.json.Bad, NotFound } {
-    let fields = obj
-    let found = false
-    while fields.next_field()? is .Some(field) {
-        if field.key_eq(key) {
-            if found { fail NotFound {} }
-            found = true
+@inline(never)
+priv fn prepare_release_override_tag(
+    recipe: marrow.registry.Recipe,
+    version: str,
+    target: marrow.core.Target,
+    resolved: marrow.registry.ResolvedArtifact,
+) -> Option<str> fails { StoreError } {
+    if version == recipe.version || recipe.source_kind != "github-release" || is_absolute_url(resolved.asset_name) {
+        return .None
+    }
+    let pkg_name = recipe.name
+    let tag = marrow.registry.expand_template("{tag}", recipe, target, version, "")
+    if !valid_release_repo(recipe.repo) || !release_segment(version)
+        || !release_segment(tag) || !release_segment(resolved.asset_name) {
+        fail StoreError.Core { detail: "unsafe GitHub release path for '$pkg_name'" }
+    }
+    if resolved.checksum_url is .Some(cs_url) {
+        let checksum = marrow.registry.expand_template(recipe.checksum_asset, recipe, target, version, resolved.asset_name)
+        let same_as_asset = if !resolved.urls.is_empty() && safe_https_url(cs_url) is .Some(safe_cs) {
+            safe_cs == resolved.urls[0]
+        } else {
+            false
+        }
+        if (!is_absolute_url(checksum) && !release_segment(checksum)) || same_as_asset {
+            fail StoreError.Core { detail: "unsafe GitHub checksum path for '$pkg_name'" }
         }
     }
-    obj.field(key)?
+    .Some(tag)
 }
 
-priv fn release_digest(body: str, repo: str, tag: str, resolved: marrow.registry.ResolvedArtifact) -> Option<str> {
-    let bytes: [u8] = body
-    let docs = std.json.Cursor.new(bytes)
-    try {
-        let .Some(doc) = docs.next_doc()? else { return .None }
-        if docs.next_doc()?.is_some() || release_field(doc, "draft")?.as_bool()? ||
-            release_field(doc, "tag_name")?.as_str()? != tag ||
-            release_field(doc, "html_url")?.as_str()? != "https://github.com/$repo/releases/tag/$tag" {
+@inline(never)
+priv fn fetch_release_digest(
+    recipe: marrow.registry.Recipe,
+    tag: str,
+    resolved: marrow.registry.ResolvedArtifact,
+    github_token: Option<str>,
+) -> str needs { CommandRunner } fails { StoreError } {
+    let body = fetch_text("https://api.github.com/repos/${recipe.repo}/releases/tags/$tag", github_token)?
+    if release_digest(body, recipe.repo, tag, resolved) is .Some(hex) {
+        return hex
+    }
+    fail StoreError.Core { detail: "no unique valid GitHub release SHA-256 for '${recipe.name}' at tag '$tag'" }
+}
+
+@inline(never)
+priv fn key_is(raw: [u8], want: str) -> bool {
+    std.json.key_eq(raw, want)
+}
+
+@inline(never)
+priv fn pull_next_key(mut p: std.json.Pull) -> Option<[u8]> from { p } fails { std.json.Bad } {
+    p.next_field_key()?
+}
+
+@inline(never)
+priv fn pull_raw(mut p: std.json.Pull) -> [u8] from { p } fails { std.json.Bad } {
+    p.read_raw()?
+}
+
+@inline(never)
+priv fn raw_str_eq(raw: [u8], want: str) -> bool {
+    raw.len >= 2u64 && raw[0] == '"' && key_is(raw[1..raw.len - 1u64], want)
+}
+
+@inline(never)
+priv fn raw_digest_hex(raw: [u8]) -> Option<str> {
+    if raw.len < 2u64 || raw[0] != '"' { return .None }
+    let inner: [u8] = raw[1..raw.len - 1u64]
+    let prefix: [u8] = "sha256:"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let pos: u64 = 0u64
+    while i < inner.len {
+        let b: u8 = if inner[i] == '\\' {
+            let .Some(esc) = std.json.decode_escape_at(inner, i, .Replace) else { return .None }
+            if esc.cp >= 128u32 { return .None }
+            i = esc.next
+            esc.cp.to_u8()
+        } else {
+            let ch = inner[i]
+            i += 1u64
+            ch
+        }
+        if pos < 7u64 {
+            if b != prefix[pos] { return .None }
+        } else if pos < 71u64 {
+            let lower = if b >= 'A' && b <= 'F' { b + 32u8 } else { b }
+            if !((lower >= '0' && lower <= '9') || (lower >= 'a' && lower <= 'f')) { return .None }
+            out.push_byte(lower)
+        } else {
             return .None
         }
-        let assets = release_field(doc, "assets")?
+        pos += 1u64
+    }
+    if pos != 71u64 { return .None }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+@inline(never)
+priv fn parse_release_asset(mut p: std.json.Pull, asset_name: str, expected_url: str, mut found: Option<str>) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    let name_seen = false
+    let name_ok = false
+    let seen_state = false
+    let state_ok = false
+    let seen_url = false
+    let url_ok = false
+    let seen_digest = false
+    let dup_meta = false
+    let digest: Option<str> = .None
+    while pull_next_key(mut p)? is .Some(akey) {
+        let field: u8 = if key_is(akey, "name") { 1u8 }
+            else if key_is(akey, "state") { 2u8 }
+            else if key_is(akey, "browser_download_url") { 3u8 }
+            else if key_is(akey, "digest") { 4u8 }
+            else { 0u8 }
+        let raw = pull_raw(mut p)?
+        if field == 1u8 {
+            if name_seen || raw.len < 2u64 || raw[0] != '"' { return false }
+            name_seen = true
+            name_ok = key_is(raw[1..raw.len - 1u64], asset_name)
+        } else if field == 2u8 {
+            if seen_state { dup_meta = true }
+            seen_state = true
+            state_ok = raw_str_eq(raw, "uploaded")
+        } else if field == 3u8 {
+            if seen_url { dup_meta = true }
+            seen_url = true
+            url_ok = raw_str_eq(raw, expected_url)
+        } else if field == 4u8 {
+            if seen_digest { dup_meta = true }
+            seen_digest = true
+            digest = raw_digest_hex(raw)
+        }
+    }
+    if !name_seen { return false }
+    if !name_ok { return true }
+    if dup_meta || found.is_some() || !state_ok || !url_ok { return false }
+    let .Some(hex) = digest else { return false }
+    found = .Some(hex)
+    true
+}
+
+// Parse the release metadata in a single strict RFC 8259 pass via std.json.Pull,
+// rejecting duplicate security-sensitive keys (including escaped forms) and trailing data.
+@inline(never)
+priv fn release_digest(body: str, repo: str, tag: str, resolved: marrow.registry.ResolvedArtifact) -> Option<str> {
+    if resolved.urls.is_empty() { return .None }
+    let expected_url = "https://github.com/$repo/releases/tag/$tag"
+    let bytes: [u8] = body
+    let p = std.json.Pull.new(bytes)
+    try {
+        p.enter_object()?
+        let draft_ok = false
+        let tag_ok = false
+        let url_ok = false
+        let assets_seen = false
         let found: Option<str> = .None
-        while assets.next_elem()? is .Some(asset) {
-            if release_field(asset, "name")?.as_str()? != resolved.asset_name {
+        while pull_next_key(mut p)? is .Some(key) {
+            let field: u8 = if key_is(key, "assets") { 4u8 }
+                else if key_is(key, "draft") { 1u8 }
+                else if key_is(key, "tag_name") { 2u8 }
+                else if key_is(key, "html_url") { 3u8 }
+                else { 0u8 }
+            if field == 4u8 {
+                if assets_seen { return .None }
+                assets_seen = true
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(kind) {
+                    if !(kind is .Object) || !parse_release_asset(mut p, resolved.asset_name, resolved.urls[0], mut found)? {
+                        return .None
+                    }
+                }
                 continue
             }
-            if found.is_some() || release_field(asset, "state")?.as_str()? != "uploaded" ||
-                release_field(asset, "browser_download_url")?.as_str()? != resolved.urls[0] {
-                return .None
+            let raw = pull_raw(mut p)?
+            if field == 1u8 {
+                if draft_ok || raw.len != 5u64 || !key_is(raw, "false") { return .None }
+                draft_ok = true
+            } else if field == 2u8 {
+                if tag_ok || !raw_str_eq(raw, tag) { return .None }
+                tag_ok = true
+            } else if field == 3u8 {
+                if url_ok || !raw_str_eq(raw, expected_url) { return .None }
+                url_ok = true
             }
-            let digest = release_field(asset, "digest")?.as_str()?
-            if !digest.starts_with("sha256:") || !marrow.core.is_valid_sha256_hex(digest[7u64..digest.len()]) {
-                return .None
-            }
-            found = .Some(std.text.ascii_lower_str(digest[7u64..digest.len()].clone()))
+        }
+        if !p.at_end() || !draft_ok || !tag_ok || !url_ok || !assets_seen {
+            return .None
         }
         found
     } catch {
-        std.json.Bad { .. } | NotFound => .None,
+        std.json.Bad { .. } => .None,
     }
 }
