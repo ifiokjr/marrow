@@ -13,6 +13,14 @@ pub struct ProfilePlan {
     pub download_count: u64,
 }
 
+pub struct ProfileSyncResult {
+    pub total_packages: u64,
+    pub cached_store: u64,
+    pub restored_blob: u64,
+    pub downloaded: u64,
+    pub output: str,
+}
+
 pub struct ProfileSwitchResult {
     pub generation: str,
     pub bin_count: u64,
@@ -29,6 +37,17 @@ priv struct ResolvedProfilePkg {
     dir_name: str,
     pdir: str,
     bpath: str,
+    urls: Vec<str>,
+    source_kind: str,
+    attestation: str,
+    strip_components: u64,
+}
+
+priv struct PlannedSyncPkg {
+    lock_pkg: marrow.core.LockPackage,
+    urls: Vec<str>,
+    bpath: str,
+    store_hit: bool,
 }
 
 priv struct PlannedProfileBin {
@@ -77,7 +96,7 @@ priv linear struct ProfileWriteLock {
     fd: std.os.Fd,
 }
 
-const PROFILE_USAGE: str = "usage: marrow profile <plan|switch|rollback> [path] [--target <triple>]"
+const PROFILE_USAGE: str = "usage: marrow profile <plan|sync|switch|rollback> [path] [--offline] [--target <triple>]"
 
 pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
@@ -100,28 +119,36 @@ pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         }
         return emit_profile_switch(rollback_profile(marrow.core.Target.detect()))
     }
-    if sub != "plan" && sub != "switch" {
-        return fail_profile(cat3("unknown `profile` subcommand '", sub, "' (supported: plan, switch, rollback)"), 2u8)
+    if sub != "plan" && sub != "sync" && sub != "switch" {
+        return fail_profile(cat3("unknown `profile` subcommand '", sub, "' (supported: plan, sync, switch, rollback)"), 2u8)
     }
 
+    let is_plan: bool = sub == "plan"
+    let is_sync: bool = sub == "sync"
     let is_switch: bool = sub == "switch"
+    let offline: bool = false
     let explicit_path: Option<str> = .None
     let target_override: Option<str> = .None
     let i: u64 = 1u64
     while i < args.len {
         let a: str = args[i]
-        if !is_switch && a == "--target" {
+        if is_plan && a == "--target" {
             if i + 1u64 >= args.len {
                 return fail_profile("--target requires a value", 2u8)
             }
             target_override = .Some(args[i + 1u64].clone())
             i += 2u64
-        } else if !is_switch && strip_prefix_str(a, "--target=") is .Some(tv) {
+        } else if is_plan && strip_prefix_str(a, "--target=") is .Some(tv) {
             target_override = .Some(tv)
+            i += 1u64
+        } else if is_sync && a == "--offline" {
+            offline = true
             i += 1u64
         } else if a == "-h" || a == "--help" {
             write_stdout(if is_switch {
                 "usage: marrow profile switch [path]\n"
+            } else if is_sync {
+                "usage: marrow profile sync [path] [--offline]\n"
             } else {
                 "usage: marrow profile plan [path] [--target <triple>]\n"
             })
@@ -148,6 +175,16 @@ pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 
     if is_switch {
         return emit_profile_switch(switch_profile(profile_path, target))
+    }
+
+    if is_sync {
+        return match sync_profile(profile_path, target, offline) {
+            .Ok(res) => {
+                write_stdout(res.output)
+                0u8
+            },
+            .Err(msg) => fail_profile(msg, 1u8),
+        }
     }
 
     match build_profile_plan(profile_path, target) {
@@ -508,7 +545,9 @@ priv fn resolve_profile_package(
     }
 
     let raw_sha: str = resolved.pinned_sha256 ?? ""
-    let pkg_err: str = if raw_sha.is_empty() {
+    let pkg_err: str = if resolved.kind != marrow.registry.ArtifactKind.Prebuilt || recipe.source_kind == "source-build" {
+        " requires unsupported source build for target '"
+    } else if raw_sha.is_empty() {
         " has no pinned SHA-256 for target '"
     } else if !marrow.core.is_valid_sha256_hex(raw_sha) {
         " has invalid SHA-256 metadata for target '"
@@ -540,7 +579,218 @@ priv fn resolve_profile_package(
         dir_name,
         pdir,
         bpath,
+        urls: move resolved.urls,
+        source_kind: recipe.source_kind.clone(),
+        attestation: recipe.attestation.clone(),
+        strip_components: recipe.strip_components,
     })
+}
+
+@inline(never)
+pub fn sync_profile(
+    profile_path: str,
+    target: marrow.core.Target,
+    offline: bool,
+) -> Result<ProfileSyncResult, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
+    let host: marrow.core.Target = marrow.core.Target.detect()
+    if target != host {
+        return .Err(cat3("profile sync only supports host target '", host.as_str(), cat3("' (got '", target.as_str(), "')")))
+    }
+
+    let profile: ProfileManifest = load_profile_manifest(profile_path)?
+    let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
+        manifest_parent_dir(profile_path),
+        profile.registries.default,
+        marrow.store.CommandRunner.self_path(),
+    )
+    let ctx: ProfileStoreCtx = build_store_ctx(target)
+
+    let planned: Vec<PlannedSyncPkg> = preflight_profile_sync(profile, reg_dirs.view_of(), ctx, target)?
+    let verified_blobs: Vec<Option<str>> = preflight_sync_blobs(planned.view_of(), ctx, offline)?
+
+    let github_token: Option<str> = if offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
+    let cached_store: u64 = 0u64
+    let restored_blob: u64 = 0u64
+    let downloaded: u64 = 0u64
+
+    for i in 0u64..planned.len() {
+        if planned[i].store_hit {
+            cached_store += 1u64
+            continue
+        }
+        let lock_pkg: marrow.core.LockPackage = planned[i].lock_pkg.clone()
+        if verified_blobs[i] is .Some(vp) {
+            try {
+                let _ = marrow.store.extract_blob_to_store(vp, lock_pkg, ctx.store_root)?
+            } catch {
+                e => return .Err(e.message()),
+            }
+            restored_blob += 1u64
+            continue
+        }
+        let outcome: marrow.store.PrebuiltPrepareOutcome = try {
+            marrow.store.prepare_prebuilt_package(
+                ctx.store_root,
+                lock_pkg,
+                planned[i].urls.view_of(),
+                offline,
+                github_token,
+            )?
+        } catch {
+            e => return .Err(e.message()),
+        }
+        match outcome {
+            .StoreHit => cached_store += 1u64,
+            .BlobRestored => restored_blob += 1u64,
+            .Downloaded => downloaded += 1u64,
+        }
+    }
+
+    .Ok(format_sync_result(ctx.target_str, planned.len(), cached_store, restored_blob, downloaded))
+}
+
+@inline(never)
+priv fn preflight_profile_sync(
+    profile: ProfileManifest,
+    reg_dirs: [str],
+    ctx: ProfileStoreCtx,
+    target: marrow.core.Target,
+) -> Result<Vec<PlannedSyncPkg>, str> needs { std.sys.Fs } {
+    if stat_path(ctx.store_pkgs_dir) is .Some(st) {
+        if st.kind != std.sys.FileKind.Dir {
+            return .Err(cat3("store directory '", ctx.store_pkgs_dir, "' must be a real directory (symlinks are not allowed)"))
+        }
+    }
+    let claimed: Vec<marrow.store.ClaimedBin> = Vec.new<marrow.store.ClaimedBin>()
+    let planned: Vec<PlannedSyncPkg> = Vec.new<PlannedSyncPkg>()
+
+    for i in 0u64..profile.packages.len() {
+        let pkg: ResolvedProfilePkg = resolve_profile_package(
+            reg_dirs,
+            profile.registries.mirrors.view_of(),
+            ctx,
+            target,
+            profile.packages[i],
+        )?
+        let owner: str = cat3("package '", pkg.name, "'")
+        for j in 0u64..pkg.bins.len() {
+            try {
+                marrow.store.validate_bin_name(owner, pkg.bins[j])?
+                marrow.store.claim_bin_name(mut claimed, pkg.bins[j], owner)?
+            } catch {
+                e => return .Err(e.message()),
+            }
+        }
+        if pkg.bins.is_empty() {
+            let kind: marrow.store.ArchiveKind = marrow.store.detect_archive_kind(marrow.store.url_basename(pkg.urls[0]))
+            if kind == marrow.store.ArchiveKind.RawBinary || kind == marrow.store.ArchiveKind.Gzip {
+                try {
+                    marrow.store.validate_bin_name(owner, pkg.name)?
+                    marrow.store.claim_bin_name(mut claimed, pkg.name, owner)?
+                } catch {
+                    e => return .Err(e.message()),
+                }
+            }
+        }
+        try {
+            marrow.store.validate_prebuilt_urls(pkg.urls.view_of())?
+        } catch {
+            e => return .Err(e.message()),
+        }
+
+        let store_hit: bool = match stat_path(pkg.pdir) {
+            .None => false,
+            .Some(st) if st.kind != std.sys.FileKind.Dir => {
+                return .Err(cat3("store directory '", pkg.pdir, cat3("' for ", owner, " must be a real directory (symlinks are not allowed)")))
+            },
+            .Some(_) => true,
+        }
+
+        let lock_pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: pkg.name,
+            version: pkg.version,
+            target: ctx.target_str.clone(),
+            url: pkg.urls[0].clone(),
+            sha256: pkg.sha,
+            source_kind: pkg.source_kind,
+            attestation: pkg.attestation,
+            bins: move pkg.bins,
+            strip_components: pkg.strip_components,
+            store_key: pkg.skey,
+        }
+        planned.push(PlannedSyncPkg {
+            lock_pkg: move lock_pkg,
+            urls: move pkg.urls,
+            bpath: pkg.bpath,
+            store_hit,
+        })
+    }
+    .Ok(move planned)
+}
+
+@inline(never)
+priv fn preflight_sync_blobs(
+    planned: [PlannedSyncPkg],
+    ctx: ProfileStoreCtx,
+    offline: bool,
+) -> Result<Vec<Option<str>>, str> needs { std.sys.Fs } {
+    let verified: Vec<Option<str>> = Vec.with_capacity<Option<str>>(planned.len)
+    for i in 0u64..planned.len {
+        if planned[i].store_hit {
+            verified.push(.None)
+            continue
+        }
+        if !offline && stat_path(planned[i].bpath).is_none() {
+            verified.push(.None)
+            continue
+        }
+        let found: Option<str> = try {
+            marrow.store.verify_cached_blob(ctx.store_root, planned[i].lock_pkg.name, planned[i].lock_pkg.sha256)?
+        } catch {
+            e => return .Err(e.message()),
+        }
+        match found {
+            .Some(vp) => verified.push(.Some(vp)),
+            .None => {
+                if offline {
+                    return .Err(cat3(
+                        "package '",
+                        planned[i].lock_pkg.name,
+                        cat3("' (", planned[i].lock_pkg.version, cat3(", ", ctx.target_str, cat3(") is not installed in store and cached blob is missing at '", planned[i].bpath, "' in offline mode"))),
+                    ))
+                }
+                verified.push(.None)
+            },
+        }
+    }
+    .Ok(move verified)
+}
+
+@inline(never)
+priv fn format_sync_result(
+    target_str: str,
+    total: u64,
+    cached_store: u64,
+    restored_blob: u64,
+    downloaded: u64,
+) -> ProfileSyncResult {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_s(mut out, "profile: synced ")
+    push_u(mut out, total)
+    push3(mut out, " package(s) for ", target_str, " (store: ")
+    push_u(mut out, cached_store)
+    push_s(mut out, ", blob: ")
+    push_u(mut out, restored_blob)
+    push_s(mut out, ", downloaded: ")
+    push_u(mut out, downloaded)
+    push_s(mut out, ")\n")
+    ProfileSyncResult {
+        total_packages: total,
+        cached_store,
+        restored_blob,
+        downloaded,
+        output: finish_s(move out),
+    }
 }
 
 @inline(never)

@@ -577,7 +577,41 @@ priv enum SyncMode {
     Offline,
 }
 
-priv fn verify_cached_blob(
+@derive(Copy, Eq, Show)
+pub enum PrebuiltPrepareOutcome {
+    StoreHit,
+    BlobRestored,
+    Downloaded,
+}
+
+pub fn validate_prebuilt_urls(urls: [str]) fails { StoreError } {
+    if urls.len == 0u64 {
+        fail StoreError.DownloadFailed { url: "", detail: "no artifact URLs configured" }
+    }
+    for i in 0u64..urls.len {
+        let _ = validate_https_url(urls[i])?
+    }
+}
+
+priv fn check_store_pkg_dir_hit(pdir: str, pkg_name: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let pdir_st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(pdir)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail io_err(e),
+    }
+    if pdir_st is .Some(st) {
+        if st.kind != std.sys.FileKind.Dir {
+            fail StoreError.Core {
+                detail: "store directory '$pdir' for package '$pkg_name' must be a real directory (symlinks are not allowed)",
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub fn verify_cached_blob(
     store_root: str,
     pkg_name: str,
     expected_sha256: str,
@@ -682,6 +716,53 @@ pub fn fetch_and_verify_blob(
     (dest, false)
 }
 
+pub fn prepare_prebuilt_package(
+    store_root: str,
+    pkg: marrow.core.LockPackage,
+    urls: [str],
+    offline: bool,
+    github_token: Option<str>,
+) -> PrebuiltPrepareOutcome needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    if pkg.source_kind == "source-build" {
+        fail StoreError.Core {
+            detail: "cannot prepare source-build package '${pkg.name}' as a prebuilt package",
+        }
+    }
+    let pdir: str = pkg_store_dir(store_root, pkg)
+    if check_store_pkg_dir_hit(pdir, pkg.name)? {
+        return .StoreHit
+    }
+
+    if offline {
+        let bpath: str = match verify_cached_blob(store_root, pkg.name, pkg.sha256)? {
+            .Some(p) => p,
+            .None => {
+                let expected_lower: str = std.text.ascii_lower_str(pkg.sha256.trim())
+                let missing_blob: str = blob_path(store_root, expected_lower)
+                fail StoreError.Core {
+                    detail: "package '${pkg.name}' (${pkg.version}, ${pkg.target}) is not installed in store and cached blob is missing at '$missing_blob' in offline mode (run sync online to populate the cache)",
+                }
+            },
+        }
+        let _ = extract_blob_to_store(bpath, pkg, store_root)?
+        return .BlobRestored
+    }
+
+    let (bpath, was_hit) = fetch_and_verify_blob(
+        store_root,
+        pkg.name,
+        urls,
+        pkg.sha256,
+        github_token,
+    )?
+    let _ = extract_blob_to_store(bpath, pkg, store_root)?
+    if was_hit {
+        .BlobRestored
+    } else {
+        .Downloaded
+    }
+}
+
 pub fn sync_project(
     project_root: str,
     from_source: bool,
@@ -770,29 +851,15 @@ priv fn sync_project_with_mode(
         }
 
         let pdir: str = pkg_store_dir(store_root, pkg)
-        let store_hit: bool = try {
-            std.sys.Fs.exists(pdir)?
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if store_hit {
+        if check_store_pkg_dir_hit(pdir, pkg.name)? {
             cache_hits += 1u64
             continue
         }
 
         if offline {
-            let bpath: str = match verify_cached_blob(store_root, pkg.name, pkg.sha256)? {
-                .Some(p) => p,
-                .None => {
-                    let expected_lower: str = std.text.ascii_lower_str(pkg.sha256.trim())
-                    let missing_blob: str = blob_path(store_root, expected_lower)
-                    fail StoreError.Core {
-                        detail: "package '${pkg.name}' (${pkg.version}, ${pkg.target}) is not installed in store and cached blob is missing at '$missing_blob' in offline mode (run `marrow sync` online to populate the cache)",
-                    }
-                },
-            }
+            let no_urls: Vec<str> = Vec.new<str>()
+            let _ = prepare_prebuilt_package(store_root, pkg, no_urls.view_of(), true, .None)?
             cache_hits += 1u64
-            let _ = extract_blob_to_store(bpath, pkg, store_root)?
             continue
         }
 
@@ -848,20 +915,14 @@ priv fn sync_project_with_mode(
             }
         }
 
-        let (bpath, was_hit) = fetch_and_verify_blob(
-            store_root,
-            pkg.name,
-            urls.view_of(),
-            pkg.sha256,
-            github_token,
-        )?
-        if was_hit {
-            cache_hits += 1u64
-        } else {
-            downloaded += 1u64
+        match prepare_prebuilt_package(store_root, pkg, urls.view_of(), false, github_token)? {
+            .StoreHit | .BlobRestored => {
+                cache_hits += 1u64
+            },
+            .Downloaded => {
+                downloaded += 1u64
+            },
         }
-
-        let _ = extract_blob_to_store(bpath, pkg, store_root)?
     }
 
     if need_write_lock {
