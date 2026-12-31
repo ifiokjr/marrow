@@ -123,3 +123,88 @@ pub fn serialize_lockfile(lock: Lockfile) -> str {
 
     out.to_str() ?? ""
 }
+
+pub fn Lockfile.find_package(lock: Lockfile, name: str) -> Option<LockPackage> {
+    for i in 0u64..lock.packages.len() {
+        if lock.packages[i].name == name {
+            return .Some(lock.packages[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn lock_package_matches_spec(
+    pkg: LockPackage,
+    spec: PackageSpec,
+    target: Target,
+    cli_from_source: bool,
+) -> bool {
+    if pkg.name != spec.name || pkg.target != target.as_str() {
+        return false
+    }
+    if pkg.version.is_empty() || pkg.version == "latest" {
+        return false
+    }
+    let req_ver: str = spec.version.trim()
+    if !req_ver.is_empty() && req_ver != "latest" {
+        if pkg.version != req_ver {
+            return false
+        }
+    }
+
+    let wants_source: bool = cli_from_source || spec.from_source
+    let is_source: bool = pkg.source_kind == "source-build"
+    if wants_source != is_source {
+        return false
+    }
+
+    if !is_valid_sha256_hex(pkg.sha256) || pkg.store_key.is_empty() {
+        return false
+    }
+    if is_source {
+        if pkg.url.is_empty() {
+            return false
+        }
+        let expected_sha: str = sha256_str("source-build:${pkg.name}:${pkg.version}:${pkg.url}")
+        if !std.text.eq_ignore_ascii_case(pkg.sha256, expected_sha) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn lockfile_matches_manifest(
+    lock: Lockfile,
+    manifest: Manifest,
+    target: Target,
+    cli_from_source: bool,
+) -> bool {
+    if lock.target != target.as_str() {
+        return false
+    }
+    if lock.packages.len() != manifest.packages.len() {
+        return false
+    }
+    for i in 0u64..lock.packages.len() {
+        for j in (i + 1u64)..lock.packages.len() {
+            if lock.packages[i].name == lock.packages[j].name {
+                return false
+            }
+        }
+    }
+    for i in 0u64..manifest.packages.len() {
+        let spec: PackageSpec = manifest.packages[i].clone()
+        for j in (i + 1u64)..manifest.packages.len() {
+            if manifest.packages[j].name == spec.name {
+                return false
+            }
+        }
+        let .Some(pkg) = lock.find_package(spec.name) else {
+            return false
+        }
+        if !lock_package_matches_spec(pkg, spec, target, cli_from_source) {
+            return false
+        }
+    }
+    true
+}

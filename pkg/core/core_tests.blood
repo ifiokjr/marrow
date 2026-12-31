@@ -268,3 +268,131 @@ test "json_escaping_handles_quotes_slashes_and_controls" {
     assert escaped == "a\\\"b\\\\c\\nd\\te"
     assert json_str("ok") == "\"ok\""
 }
+
+test "lockfile_matches_manifest_detects_drift_and_latest_semantics" {
+    let sha_jq: str = sha256_str("jq-1.8.2-bin")
+    let bins_jq: Vec<str> = Vec.new<str>()
+    bins_jq.push("jq")
+    let jq_prebuilt: LockPackage = LockPackage {
+        name: "jq",
+        version: "1.8.2",
+        target: "darwin-arm64",
+        url: "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64",
+        sha256: sha_jq.clone(),
+        source_kind: "github-release",
+        attestation: "github-provenance",
+        bins: move bins_jq,
+        strip_components: 0u64,
+        store_key: store_key("jq", "1.8.2", "darwin-arm64", sha_jq),
+    }
+
+    let pkgs_one: Vec<LockPackage> = Vec.new<LockPackage>()
+    pkgs_one.push(jq_prebuilt.clone())
+    let lock_one: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: move pkgs_one,
+    }
+    let lock_empty: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: Vec.new<LockPackage>(),
+    }
+
+    let m_empty: Manifest = parse_manifest("[project]\nname = \"t\"\n[packages]\n")?
+    let m_jq_182: Manifest = parse_manifest("[project]\nname = \"t\"\n[packages]\njq = \"1.8.2\"\n")?
+    let m_jq_171: Manifest = parse_manifest("[project]\nname = \"t\"\n[packages]\njq = \"1.7.1\"\n")?
+    let m_jq_latest: Manifest = parse_manifest("[project]\nname = \"t\"\n[packages]\njq = \"latest\"\n")?
+    let m_jq_and_rg: Manifest = parse_manifest("[project]\nname = \"t\"\n[packages]\njq = \"1.8.2\"\nripgrep = \"16.0.0\"\n")?
+    let m_jq_source: Manifest = parse_manifest("[project]\nname = \"t\"\n[packages]\njq = { version = \"1.8.2\", from_source = true }\n")?
+
+    // Exact match and empty match
+    assert lockfile_matches_manifest(lock_empty, m_empty, Target.DarwinArm64, false)
+    assert lockfile_matches_manifest(lock_one, m_jq_182, Target.DarwinArm64, false)
+
+    // Add / remove / version change drift
+    assert !lockfile_matches_manifest(lock_empty, m_jq_182, Target.DarwinArm64, false)
+    assert !lockfile_matches_manifest(lock_one, m_empty, Target.DarwinArm64, false)
+    assert !lockfile_matches_manifest(lock_one, m_jq_and_rg, Target.DarwinArm64, false)
+    assert !lockfile_matches_manifest(lock_one, m_jq_171, Target.DarwinArm64, false)
+
+    // Target change drift (both lock header and package target)
+    assert !lockfile_matches_manifest(lock_one, m_jq_182, Target.LinuxX86_64, false)
+    let bad_pkg_target: LockPackage = jq_prebuilt.clone()
+    bad_pkg_target.target = "linux-x86_64"
+    let pkgs_bad_target: Vec<LockPackage> = Vec.new<LockPackage>()
+    pkgs_bad_target.push(move bad_pkg_target)
+    let lock_bad_pkg_target: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: move pkgs_bad_target,
+    }
+    assert !lockfile_matches_manifest(lock_bad_pkg_target, m_jq_182, Target.DarwinArm64, false)
+
+    // Latest semantics: concrete locked pin satisfies "latest", unresolved "latest" does not
+    assert lockfile_matches_manifest(lock_one, m_jq_latest, Target.DarwinArm64, false)
+    let bad_latest_pkg: LockPackage = jq_prebuilt.clone()
+    bad_latest_pkg.version = "latest"
+    let pkgs_bad_latest: Vec<LockPackage> = Vec.new<LockPackage>()
+    pkgs_bad_latest.push(move bad_latest_pkg)
+    let lock_bad_latest: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: move pkgs_bad_latest,
+    }
+    assert !lockfile_matches_manifest(lock_bad_latest, m_jq_latest, Target.DarwinArm64, false)
+
+    // Explicit source opt-in & rejecting unrequested source-build entries
+    assert !lockfile_matches_manifest(lock_one, m_jq_source, Target.DarwinArm64, false)
+    assert !lockfile_matches_manifest(lock_one, m_jq_182, Target.DarwinArm64, true)
+
+    let sb_cmd: str = "echo build-jq"
+    let sb_sha: str = sha256_str("source-build:jq:1.8.2:$sb_cmd")
+    let sb_bins: Vec<str> = Vec.new<str>()
+    sb_bins.push("jq")
+    let jq_sb: LockPackage = LockPackage {
+        name: "jq",
+        version: "1.8.2",
+        target: "darwin-arm64",
+        url: sb_cmd,
+        sha256: sb_sha.clone(),
+        source_kind: "source-build",
+        attestation: "none",
+        bins: move sb_bins,
+        strip_components: 0u64,
+        store_key: store_key("jq", "1.8.2", "darwin-arm64", sb_sha),
+    }
+    let pkgs_sb: Vec<LockPackage> = Vec.new<LockPackage>()
+    pkgs_sb.push(jq_sb.clone())
+    let lock_sb: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: move pkgs_sb,
+    }
+    assert !lockfile_matches_manifest(lock_sb, m_jq_182, Target.DarwinArm64, false)
+    assert lockfile_matches_manifest(lock_sb, m_jq_source, Target.DarwinArm64, false)
+    assert lockfile_matches_manifest(lock_sb, m_jq_182, Target.DarwinArm64, true)
+
+    // Tampered source-build command without matching sha256 is rejected
+    let jq_sb_tampered: LockPackage = jq_sb.clone()
+    jq_sb_tampered.url = "echo pwned"
+    let pkgs_sb_tampered: Vec<LockPackage> = Vec.new<LockPackage>()
+    pkgs_sb_tampered.push(move jq_sb_tampered)
+    let lock_sb_tampered: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: move pkgs_sb_tampered,
+    }
+    assert !lockfile_matches_manifest(lock_sb_tampered, m_jq_source, Target.DarwinArm64, false)
+
+    // Duplicate lockfile entries are rejected
+    let pkgs_dup: Vec<LockPackage> = Vec.new<LockPackage>()
+    pkgs_dup.push(jq_prebuilt.clone())
+    pkgs_dup.push(jq_prebuilt.clone())
+    let lock_dup: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: move pkgs_dup,
+    }
+    assert !lockfile_matches_manifest(lock_dup, m_jq_182, Target.DarwinArm64, false)
+}
