@@ -336,11 +336,34 @@ test = { cmd = "test:rust && test:web && test:py", shell = "sh", description = "
 
 ## Automated Starter Migration (`marrow migrate devenv`)
 
-Generate a starter `marrow.toml` from an existing `devenv.nix` without evaluating or executing Nix:
+Generate a starter `marrow.toml` from an existing `devenv.nix` without network access or evaluating/executing Nix:
 
 ```sh
-marrow migrate devenv devenv.nix --write
+marrow migrate devenv ./devenv.nix > marrow.toml
+# or write directly to ./marrow.toml:
+marrow migrate devenv ./devenv.nix --write
+# or resolve platform-conditional package lists for a specific target:
+marrow migrate devenv ./devenv.nix --target linux-x86_64
 ```
+
+### Package Pinning from Local Registry
+
+`packages` bindings are matched lexically—comments, strings, environment values, and unrelated dotted or nested attributes are skipped. Top-level `packages` (and `config.packages`) support literal lists, `++` list concatenation, parenthesized list operands, and static platform conditionals using `lib.optionals` or `pkgs.lib.optionals` with `stdenv.isDarwin`, `pkgs.stdenv.isDarwin`, `stdenv.isLinux`, or `pkgs.stdenv.isLinux` (resolved for `--target <triple>`, or the host target when omitted).
+
+When platform conditionals are used, the generated `marrow.toml` includes explicit header and `[packages]` comments naming the selected target and which conditional branches were included or skipped, and marks conditional-only packages inline (`# from stdenv.isDarwin` / `# from stdenv.isLinux`) so cross-target reuse is never silently wrong.
+
+Top-level DevEnv `profiles.<name>.module.{packages,env,scripts,enterShell}` declarations (dotted, grouped attribute sets, and mixed nested forms, including quoted static or dynamic profile names, `env.*`, `scripts.*`, and `config.profiles` / `config = { profiles ... }` forms) are detected statically, never flattened into the default `marrow.toml` (`[packages]`, `[env]`, `[scripts]`, or `enterShell` hints), and never evaluated. Each such declaration—including unsupported expression values and profiles with no `packages`—emits a static `# UNRESOLVED:` diagnostic with its source line (without echoing profile names, env keys/values, script names/bodies, private expressions, or dynamic payloads) so `marrow migrate devenv` reports an incomplete migration and exits `1` while preserving resolved top-level entries.
+
+Versions are pinned exclusively from recipes discovered in your local registry (`MARROW_REGISTRY`, `<project_root>/<registries.default>`, `<marrow_exe_dir>/../packages`, or `./packages`). Only exact recipe names and established aliases (`pkgs.<name>`, `rg` -> `ripgrep`, `fdfind` -> `fd`, `yq-go` -> `yq`, `nodePackages.pnpm` -> `pnpm`) resolve automatically.
+
+Unknown predicates, unsupported expressions, unavailable packages, invalid tokens, and unsupported `packages` bindings are never silently dropped, imported unconditionally, mapped to `"latest"`, or given guessed versions. Unsupported expressions are not evaluated and arbitrary string or shell contents are not echoed as package names or diagnostics. Instead, the importer:
+
+1. Keeps all resolved entries in a valid partial `marrow.toml`.
+2. Adds a `# WARNING: Incomplete migration` header and `# UNRESOLVED:` comments under `[packages]`.
+3. Prints every unresolved item and reason to `stderr`.
+4. Exits with status `1` so scripts and CI cannot mistake partial output for parity.
+
+Resolve any `# UNRESOLVED:` lines manually before running `marrow lock`.
 
 ### Supported `scripts` Forms
 

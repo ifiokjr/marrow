@@ -1,0 +1,25 @@
+name = "nodejs_24"
+version = "24.24.0"
+tag = "v24.24.0"
+description = "JavaScript runtime with matching npm and npx (LTS Krypton, 24.x)"
+homepage = "https://nodejs.org"
+license = "MIT"
+repo = "nodejs/node"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "https://nodejs.org/dist/v{version}/SHASUMS256.txt"
+bins = ["node", "npm", "npx"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "https://nodejs.org/dist/v{version}/node-v{version}-darwin-arm64.tar.gz"
+darwin-x86_64 = "https://nodejs.org/dist/v{version}/node-v{version}-darwin-x64.tar.gz"
+linux-x86_64 = "https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.gz"
+linux-arm64 = "https://nodejs.org/dist/v{version}/node-v{version}-linux-arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+darwin-x86_64 = "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272"
+linux-x86_64 = "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"
+linux-arm64 = "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"

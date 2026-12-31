@@ -189,6 +189,128 @@ test "node_official_dist_recipe_resolves_mac_linux_targets" {
     }
 }
 
+test "nodejs_24_official_dist_recipe_resolves_mac_linux_targets" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("packages/nodejs_24.toml")?
+        let r: Recipe = parse_recipe(text, "nodejs_24")?
+        assert r.name == "nodejs_24"
+        assert r.version == "24.24.0"
+        assert r.tag == "v24.24.0"
+        assert r.source_kind == "official-dist"
+        assert r.attestation == "checksum"
+        assert r.strip_components == 1u64
+        assert r.bins.len() == 3u64
+        assert r.bins[0] == "node"
+        assert r.bins[1] == "npm"
+        assert r.bins[2] == "npx"
+
+        let empty_mirrors: Vec<str> = Vec.new<str>()
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let expected_names: [str; 4] = [
+            "node-v24.24.0-darwin-arm64.tar.gz",
+            "node-v24.24.0-darwin-x64.tar.gz",
+            "node-v24.24.0-linux-x64.tar.gz",
+            "node-v24.24.0-linux-arm64.tar.gz",
+        ]
+        let expected_shas: [str; 4] = [
+            "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+            "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+            "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+            "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
+        ]
+        for i in 0u64..4u64 {
+            let res: ResolvedArtifact = resolve_artifact(r, targets[i], "24.24.0", empty_mirrors.view_of(), false)?
+            let expected_url: str = "https://nodejs.org/dist/v24.24.0/${expected_names[i]}"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == expected_url
+            assert res.checksum_url == .Some("https://nodejs.org/dist/v24.24.0/SHASUMS256.txt")
+            assert res.pinned_sha256 == .Some(expected_shas[i].clone())
+            if res.pinned_sha256 is .Some(hex) {
+                assert marrow.core.is_valid_sha256_hex(hex)
+            }
+        }
+
+        // Unverified target must fail closed rather than guessing an asset or hash
+        let win: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r,
+            marrow.core.Target.WindowsX86_64,
+            "24.24.0",
+            empty_mirrors.view_of(),
+            false,
+        )
+        assert win.is_err()
+    }
+}
+
+test "rustup_official_dist_recipe_resolves_mac_linux_targets" {
+    provide { std.sys.Host } {
+        let index_text: str = std.sys.Fs.read_text("packages/index.toml")?
+        assert index_text.contains("\"rustup\" = { version = \"1.29.4\", manifest = \"rustup.toml\" }")
+
+        let text: str = std.sys.Fs.read_text("packages/rustup.toml")?
+        let r: Recipe = parse_recipe(text, "rustup")?
+        assert r.name == "rustup"
+        assert r.version == "1.29.4"
+        assert r.tag == "1.29.4"
+        assert r.repo == "rust-lang/rustup"
+        assert r.source_kind == "official-dist"
+        assert r.attestation == "checksum"
+        assert r.strip_components == 0u64
+        assert r.bins.len() == 1u64
+        assert r.bins[0] == "rustup"
+
+        let empty_mirrors: Vec<str> = Vec.new<str>()
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let expected_triples: [str; 4] = [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ]
+        let expected_shas: [str; 4] = [
+            "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8",
+            "f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40",
+            "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13",
+            "62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125",
+        ]
+        for i in 0u64..4u64 {
+            let res: ResolvedArtifact = resolve_artifact(r, targets[i], "1.29.4", empty_mirrors.view_of(), false)?
+            let expected_url: str = "https://static.rust-lang.org/rustup/archive/1.29.4/${expected_triples[i]}/rustup-init"
+            let expected_cs: str = "$expected_url.sha256"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.asset_name == expected_url
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == expected_url
+            assert res.checksum_url == .Some(expected_cs)
+            assert res.pinned_sha256 == .Some(expected_shas[i].clone())
+            if res.pinned_sha256 is .Some(hex) {
+                assert marrow.core.is_valid_sha256_hex(hex)
+            }
+        }
+
+        // Unverified target must fail closed rather than guessing an asset or hash
+        let win: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r,
+            marrow.core.Target.WindowsX86_64,
+            "1.29.4",
+            empty_mirrors.view_of(),
+            false,
+        )
+        assert win.is_err()
+    }
+}
+
 test "recipe_and_load_reject_invalid_identities_and_digests" {
     // Reject invalid recipe names, versions, and malformed sha256 digests
     let bad_name: Result<Recipe, RegistryError> = try parse_recipe("""

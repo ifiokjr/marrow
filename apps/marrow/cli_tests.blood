@@ -156,3 +156,248 @@ test "cli_env_synced_only_and_manual_cold_fallback" {
         assert !deact_out.contains("COLD_KEY")
     }
 }
+
+test "cli_migrate_devenv_uses_local_registry_and_signals_incomplete" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
+        std.sys.Fs.make_dir_all("/reg")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/reg/dprint.toml", """
+name = "dprint"
+version = "0.67.2"
+""")?
+        std.sys.write_text("/reg/jq.toml", """
+name = "jq"
+version = "1.8.2"
+""")?
+        std.sys.write_text("/work/complete.nix", """
+{ pkgs, ... }: {
+  packages = with pkgs; [
+    dprint
+    pkgs.jq
+  ];
+}
+""")?
+        std.sys.write_text("/work/partial.nix", """
+{ pkgs, ... }: {
+  packages = with pkgs; [
+    dprint
+    missing-pkg
+    bad/token
+  ];
+}
+""")?
+
+        let a_ok: Vec<str> = Vec.new<str>()
+        a_ok.push("migrate")
+        a_ok.push("devenv")
+        a_ok.push("/work/complete.nix")
+        let rc_ok: u8 = dispatch(a_ok)
+        assert rc_ok == 0u8
+        let out_ok: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_ok.contains("dprint = \"0.67.2\"")
+        assert out_ok.contains("jq = \"1.8.2\"")
+        assert !out_ok.contains("UNRESOLVED:")
+        assert !out_ok.contains("latest")
+        let err_ok: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_ok.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_partial: Vec<str> = Vec.new<str>()
+        a_partial.push("migrate")
+        a_partial.push("devenv")
+        a_partial.push("/work/partial.nix")
+        let rc_partial: u8 = dispatch(a_partial)
+        assert rc_partial == 1u8
+        let out_partial: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_partial.contains("# WARNING: Incomplete migration; 2 package token(s) require manual resolution.")
+        assert out_partial.contains("dprint = \"0.67.2\"")
+        assert out_partial.contains("# UNRESOLVED: missing-pkg")
+        assert out_partial.contains("# UNRESOLVED: bad/token")
+        let err_partial: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_partial.contains("warning: incomplete migration (2 unresolved package token(s)")
+        assert err_partial.contains("missing-pkg")
+        assert err_partial.contains("bad/token")
+    }
+}
+
+test "cli_migrate_devenv_repro_and_unsupported_packages_binding" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
+        std.sys.Fs.make_dir_all("/reg")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/reg/jq.toml", """
+name = "jq"
+version = "1.8.2"
+""")?
+        std.sys.write_text("/reg/dprint.toml", """
+name = "dprint"
+version = "0.67.2"
+""")?
+        std.sys.write_text("/reg/mbx.toml", """
+name = "mbx"
+version = "0.1.0"
+""")?
+        std.sys.write_text("/work/repro.nix", """
+{ pkgs, ... }: {
+  # packages
+  scripts.check.exec = "echo [ not-a-dependency ]";
+  packages = with pkgs; [ jq dprint mbx ];
+}
+""")?
+        std.sys.write_text("/work/unsupported.nix", """
+{ pkgs, ... }: {
+  packages = [ (pkgs.writeShellScriptBin "x" ''echo secret-shell-content'') ];
+}
+""")?
+
+        let a_repro: Vec<str> = Vec.new<str>()
+        a_repro.push("migrate")
+        a_repro.push("devenv")
+        a_repro.push("/work/repro.nix")
+        assert dispatch(a_repro) == 0u8
+        let out_repro: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_repro.contains("jq = \"1.8.2\"")
+        assert out_repro.contains("dprint = \"0.67.2\"")
+        assert out_repro.contains("mbx = \"0.1.0\"")
+        assert !out_repro.contains("UNRESOLVED:")
+        let repro_manifest: marrow.core.Manifest = marrow.core.parse_manifest(out_repro)?
+        assert repro_manifest.packages.len() == 3u64
+        let .Some(s_check) = repro_manifest.find_script("check") else { assert false; return }
+        assert s_check.cmd == "echo [ not-a-dependency ]"
+        assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_unsup: Vec<str> = Vec.new<str>()
+        a_unsup.push("migrate")
+        a_unsup.push("devenv")
+        a_unsup.push("/work/unsupported.nix")
+        assert dispatch(a_unsup) == 1u8
+        let out_unsup: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_unsup.contains("# WARNING: Incomplete migration; 1 package token(s) require manual resolution.")
+        assert out_unsup.contains("# UNRESOLVED: packages-expr")
+        assert !out_unsup.contains("secret-shell-content")
+        let err_unsup: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_unsup.contains("warning: incomplete migration (1 unresolved package token(s)")
+        assert !err_unsup.contains("secret-shell-content")
+    }
+}
+
+test "cli_migrate_devenv_target_platform_lists" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
+        std.sys.Fs.make_dir_all("/reg")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/reg/jq.toml", "name = \"jq\"\nversion = \"1.8.2\"\n")?
+        std.sys.write_text("/reg/dprint.toml", "name = \"dprint\"\nversion = \"0.67.2\"\n")?
+        std.sys.write_text("/reg/mbx.toml", "name = \"mbx\"\nversion = \"0.1.0\"\n")?
+        std.sys.write_text("/work/cond.nix", """
+{ pkgs, ... }: {
+  packages = with pkgs; [ jq ]
+    ++ lib.optionals stdenv.isDarwin [ dprint ]
+    ++ lib.optionals pkgs.stdenv.isLinux [ mbx ];
+}
+""")?
+
+        let a_darwin: Vec<str> = Vec.new<str>()
+        a_darwin.push("migrate")
+        a_darwin.push("devenv")
+        a_darwin.push("/work/cond.nix")
+        a_darwin.push("--target")
+        a_darwin.push("darwin-arm64")
+        assert dispatch(a_darwin) == 0u8
+        let out_darwin: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_darwin.contains("jq = \"1.8.2\"")
+        assert out_darwin.contains("dprint = \"0.67.2\" # from stdenv.isDarwin")
+        assert !out_darwin.contains("mbx =")
+        assert out_darwin.contains("resolved for target darwin-arm64")
+        assert out_darwin.contains("# - stdenv.isDarwin: included")
+        assert out_darwin.contains("# - stdenv.isLinux: skipped")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_linux: Vec<str> = Vec.new<str>()
+        a_linux.push("migrate")
+        a_linux.push("devenv")
+        a_linux.push("/work/cond.nix")
+        a_linux.push("--target=linux-x86_64")
+        assert dispatch(a_linux) == 0u8
+        let out_linux: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_linux.contains("jq = \"1.8.2\"")
+        assert out_linux.contains("mbx = \"0.1.0\" # from stdenv.isLinux")
+        assert !out_linux.contains("dprint =")
+        assert out_linux.contains("resolved for target linux-x86_64")
+        assert out_linux.contains("# - stdenv.isDarwin: skipped")
+        assert out_linux.contains("# - stdenv.isLinux: included")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_bad: Vec<str> = Vec.new<str>()
+        a_bad.push("migrate")
+        a_bad.push("devenv")
+        a_bad.push("/work/cond.nix")
+        a_bad.push("--target")
+        a_bad.push("solaris-sparc")
+        assert dispatch(a_bad) == 2u8
+    }
+}
+
+test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
+    provide { std.sys.Host } {
+        let index_text: str = std.sys.Fs.read_text("packages/index.toml")?
+        assert index_text.contains("\"node\" = { version = \"26.15.1\", manifest = \"node.toml\" }")
+        assert index_text.contains("\"nodejs_24\" = { version = \"24.24.0\", manifest = \"nodejs_24.toml\" }")
+
+        let reg_dir: str = std.path.join(marrow.store.current_dir(), "packages")
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-nodejs24-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let with_pkgs: str = tmp.join("with-pkgs.nix")?
+        let qual_pkgs: str = tmp.join("qual-pkgs.nix")?
+        std.sys.write_text(with_pkgs, """
+{ pkgs, ... }: {
+  packages = with pkgs; [ nodejs_24 ];
+}
+""")?
+        std.sys.write_text(qual_pkgs, """
+{ pkgs, ... }: {
+  packages = [ pkgs.nodejs_24 ];
+}
+""")?
+
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_REGISTRY", reg_dir)
+
+            let a_with: Vec<str> = Vec.new<str>()
+            a_with.push("migrate")
+            a_with.push("devenv")
+            a_with.push(with_pkgs)
+            assert dispatch(a_with) == 0u8
+            let out_with: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out_with.contains("nodejs_24 = \"24.24.0\"")
+            assert !out_with.contains("\nnode = ")
+            assert !out_with.contains("26.15.1")
+            assert !out_with.contains("UNRESOLVED:")
+            assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+            let m_with: marrow.core.Manifest = marrow.core.parse_manifest(out_with)?
+            assert m_with.packages.len() == 1u64
+            assert m_with.packages[0].name == "nodejs_24"
+            assert m_with.packages[0].version == "24.24.0"
+            std.sys.Stdio.Capture.clear_stdout()
+
+            let a_qual: Vec<str> = Vec.new<str>()
+            a_qual.push("migrate")
+            a_qual.push("devenv")
+            a_qual.push(qual_pkgs)
+            assert dispatch(a_qual) == 0u8
+            let out_qual: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out_qual.contains("nodejs_24 = \"24.24.0\"")
+            assert !out_qual.contains("\nnode = ")
+            assert !out_qual.contains("26.15.1")
+            assert !out_qual.contains("UNRESOLVED:")
+            assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+            let m_qual: marrow.core.Manifest = marrow.core.parse_manifest(out_qual)?
+            assert m_qual.packages.len() == 1u64
+            assert m_qual.packages[0].name == "nodejs_24"
+            assert m_qual.packages[0].version == "24.24.0"
+        }
+    }
+}
