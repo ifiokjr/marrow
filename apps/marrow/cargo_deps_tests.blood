@@ -194,28 +194,42 @@ test "cargo_deps_executes_locked_fetch_from_nested_dir_with_safe_path_and_status
 
         let manifest: str = "$CARGO_RUST_PROJECT\n[env]\nPATH = \"/evil/override/bin\"\n"
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let trap_cargo_home: str = tmp.join("host-cargo-home")?
+            let trap_rustup_home: str = tmp.join("host-rustup-home")?
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             std.sys.Env.Test.set("PATH", "$ambient:/usr/bin:/bin")
+            std.sys.Env.Test.set("CARGO_HOME", trap_cargo_home)
+            std.sys.Env.Test.set("RUSTUP_HOME", trap_rustup_home)
+            std.sys.Env.Test.set("RUSTC", "$ambient/rustc")
+            std.sys.Env.Test.set("RUSTUP_TOOLCHAIN", "nightly-host-trap")
+            std.sys.Env.Test.set("RUSTC_WRAPPER", "$ambient/wrapper")
             let (sysroot, env_dir, _mbx) = setup_cargo_project(store_root, root, manifest, target, false, true)?
             let env_bin: str = std.path.join(env_dir, "bin")
+            let canonical_root: str = std.sys.Fs.resolve(root)?
+            let project_home: str = std.path.join(std.path.join(std.path.normalize(store_root), "rust-homes"), "v1-${marrow.core.sha256_str(canonical_root)}")
+            let expected_cargo_home: str = std.path.join(project_home, "cargo")
+            let expected_rustup_home: str = std.path.join(project_home, "rustup")
             let record_args: str = tmp.join("args")?
             let record_cwd: str = tmp.join("cwd")?
             let record_path: str = tmp.join("path")?
+            let record_env: str = tmp.join("env")?
             marrow.store.write_executable_file(
                 std.path.join(sysroot, "bin/cargo"),
-                "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > '$record_args'\npwd > '$record_cwd'\nprintf '%s' \"$$PATH\" > '$record_path'\nexit 42\n",
+                "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > '$record_args'\npwd > '$record_cwd'\nprintf '%s' \"$$PATH\" > '$record_path'\nprintf 'CARGO_HOME=%s\\nRUSTUP_HOME=%s\\nRUSTC=%s\\nRUSTUP_TOOLCHAIN=%s\\nRUSTC_WRAPPER=%s\\n' \"$${CARGO_HOME-UNSET}\" \"$${RUSTUP_HOME-UNSET}\" \"$${RUSTC-UNSET}\" \"$${RUSTUP_TOOLCHAIN-UNSET}\" \"$${RUSTC_WRAPPER-UNSET}\" > '$record_env'\nexit 42\n",
             )?
 
             assert run_cargo_deps(sub, target, false) == 42u8
             assert std.sys.Fs.read_text(record_args)? == "<fetch>\n<--locked>\n"
             assert std.sys.Fs.read_text(record_cwd)? == "$root\n"
             assert std.sys.Fs.read_text(record_path)? == "$env_bin:/usr/bin:/bin"
+            assert std.sys.Fs.read_text(record_env)? == "CARGO_HOME=$expected_cargo_home\nRUSTUP_HOME=$expected_rustup_home\nRUSTC=UNSET\nRUSTUP_TOOLCHAIN=UNSET\nRUSTC_WRAPPER=UNSET\n"
             assert !std.sys.Fs.exists(trap_file)?
 
             assert run_cargo_deps(sub, target, true) == 42u8
             assert std.sys.Fs.read_text(record_args)? == "<fetch>\n<--locked>\n<--offline>\n"
             assert std.sys.Fs.read_text(record_cwd)? == "$root\n"
             assert std.sys.Fs.read_text(record_path)? == "$env_bin:/usr/bin:/bin"
+            assert std.sys.Fs.read_text(record_env)? == "CARGO_HOME=$expected_cargo_home\nRUSTUP_HOME=$expected_rustup_home\nRUSTC=UNSET\nRUSTUP_TOOLCHAIN=UNSET\nRUSTC_WRAPPER=UNSET\n"
             assert !std.sys.Fs.exists(trap_file)?
         }
     }
@@ -240,17 +254,28 @@ test "cargo_deps_preserves_locked_mbx_dispatcher" {
 
         let manifest: str = "$CARGO_RUST_PROJECT\n$CARGO_MBX_SECTION"
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let trap_cargo_home: str = tmp.join("host-cargo-home")?
+            let trap_rustup_home: str = tmp.join("host-rustup-home")?
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             std.sys.Env.Test.set("PATH", "$ambient:/usr/bin:/bin")
             std.sys.Env.Test.set("CARGO", trap_cargo)
+            std.sys.Env.Test.set("CARGO_HOME", trap_cargo_home)
+            std.sys.Env.Test.set("RUSTUP_HOME", trap_rustup_home)
+            std.sys.Env.Test.set("RUSTC", "$ambient/rustc")
+            std.sys.Env.Test.set("RUSTUP_TOOLCHAIN", "nightly-host-trap")
             let (sysroot, env_dir, _mbx) = setup_cargo_project(store_root, root, manifest, target, true, true)?
             let env_bin: str = std.path.join(env_dir, "bin")
+            let canonical_root: str = std.sys.Fs.resolve(root)?
+            let project_home: str = std.path.join(std.path.join(std.path.normalize(store_root), "rust-homes"), "v1-${marrow.core.sha256_str(canonical_root)}")
+            let expected_cargo_home: str = std.path.join(project_home, "cargo")
+            let expected_rustup_home: str = std.path.join(project_home, "rustup")
             let record_args: str = tmp.join("args")?
             let record_cwd: str = tmp.join("cwd")?
             let record_path: str = tmp.join("path")?
+            let record_env: str = tmp.join("env")?
             marrow.store.write_executable_file(
                 std.path.join(sysroot, "bin/cargo"),
-                "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > '$record_args'\npwd > '$record_cwd'\nprintf '%s' \"$$PATH\" > '$record_path'\nexit 37\n",
+                "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > '$record_args'\npwd > '$record_cwd'\nprintf '%s' \"$$PATH\" > '$record_path'\nprintf 'CARGO_HOME=%s\\nRUSTUP_HOME=%s\\nRUSTC=%s\\nRUSTUP_TOOLCHAIN=%s\\n' \"$${CARGO_HOME-UNSET}\" \"$${RUSTUP_HOME-UNSET}\" \"$${RUSTC-UNSET}\" \"$${RUSTUP_TOOLCHAIN-UNSET}\" > '$record_env'\nexit 37\n",
             )?
 
             assert run_cargo_deps(sub, target, true) == 37u8
@@ -258,6 +283,7 @@ test "cargo_deps_preserves_locked_mbx_dispatcher" {
             assert std.sys.Fs.read_text(record_args)? == "<fetch>\n<--locked>\n<--offline>\n"
             assert std.sys.Fs.read_text(record_cwd)? == "$root\n"
             assert std.sys.Fs.read_text(record_path)? == "$env_bin:/usr/bin:/bin"
+            assert std.sys.Fs.read_text(record_env)? == "CARGO_HOME=$expected_cargo_home\nRUSTUP_HOME=$expected_rustup_home\nRUSTC=UNSET\nRUSTUP_TOOLCHAIN=UNSET\n"
             assert !std.sys.Fs.exists(trap_file)?
         }
     }

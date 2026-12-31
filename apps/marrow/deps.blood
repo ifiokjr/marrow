@@ -465,7 +465,7 @@ priv fn exec_deps_plan(
     plan: DepsPlan,
     manifest: marrow.core.Manifest,
     store_root: str,
-) -> u8 needs { std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let env_map: std.sys.EnvMap = try {
         marrow.store.build_child_env(plan.project_root, plan.env_key, manifest, store_root)?
     } catch {
