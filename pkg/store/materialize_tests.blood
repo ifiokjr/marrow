@@ -1,0 +1,584 @@
+namespace marrow.store
+
+priv fn test_pkg(name: str, url: str, move bins: Vec<str>, store_key: str) -> marrow.core.LockPackage {
+    marrow.core.LockPackage {
+        name: name.clone(),
+        version: "1.0.0",
+        target: "darwin-arm64",
+        url: url.clone(),
+        sha256: marrow.core.sha256_str("$name-$store_key"),
+        source_kind: "github-release",
+        attestation: "none",
+        bins: move bins,
+        strip_components: 0u64,
+        store_key: store_key.clone(),
+    }
+}
+
+priv fn empty_manifest(move scripts: Vec<marrow.core.ScriptSpec>) -> marrow.core.Manifest {
+    marrow.core.Manifest {
+        project: marrow.core.ProjectMeta { name: "mat-guard-test", description: "" },
+        isolation: marrow.core.IsolationConfig { mode: marrow.core.IsolationMode.Overlay, restore: true },
+        registries: marrow.core.RegistriesConfig { default: "packages", mirrors: Vec.new<str>() },
+        packages: Vec.new<marrow.core.PackageSpec>(),
+        ecosystems: Vec.new<marrow.core.EcosystemConfig>(),
+        env: Vec.new<marrow.core.EnvVar>(),
+        scripts: move scripts,
+        hooks: Vec.new<marrow.core.HookSpec>(),
+    }
+}
+
+priv fn stage_path_for(store_root: str, env_key: str) -> str {
+    // CommandRunner.Noop reports pid 42
+    std.path.join(envs_dir(store_root), ".tmp-$env_key-42")
+}
+
+test "materialize_env_rejects_missing_declared_bin_and_dangling_symlink" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-missing-bin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let proj_root: str = tmp.join("project")?
+        std.sys.Fs.make_dir_all(proj_root)?
+
+        // 1. Package declares two bins, second one is missing from store dir
+        let bins: Vec<str> = Vec.new<str>()
+        bins.push("jq")
+        bins.push("missing-tool")
+        let pkg: marrow.core.LockPackage = test_pkg("jq", "https://example.invalid/jq.tar.gz", move bins, "1111aaaa")
+        let pdir: str = pkg_store_dir(store_root, pkg)
+        std.sys.Fs.make_dir_all(pdir)?
+        let jq_path: str = std.path.join(pdir, "jq")
+        let original_jq: str = "#!/bin/sh\necho jq-sentinel\n"
+        write_executable_file(jq_path, original_jq)?
+
+        let pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        pkgs.push(move pkg)
+        let lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move pkgs,
+        }
+        let manifest: marrow.core.Manifest = empty_manifest(Vec.new<marrow.core.ScriptSpec>())
+        let ekey: str = "env-missing-0001"
+
+        let res: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(store_root, ekey, proj_root, manifest, lock, "/tmp/home")?
+        }
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = e.message()
+                assert msg.contains("missing declared binary")
+                assert msg.contains("missing-tool")
+                assert msg.contains("jq")
+            },
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey))?
+        assert !std.sys.Fs.exists(env_dir(store_root, ekey))?
+        assert std.sys.Fs.read_text(jq_path)? == original_jq
+
+        // 2. Dangling symlink in store bin/ must also be rejected as missing declared tool
+        let d_bins: Vec<str> = Vec.new<str>()
+        d_bins.push("broken-cli")
+        let d_pkg: marrow.core.LockPackage = test_pkg("broken", "https://example.invalid/broken.tar.gz", move d_bins, "2222bbbb")
+        let d_pdir: str = pkg_store_dir(store_root, d_pkg)
+        let d_bin_dir: str = std.path.join(d_pdir, "bin")
+        std.sys.Fs.make_dir_all(d_bin_dir)?
+        std.sys.Fs.symlink("../lib/does-not-exist", std.path.join(d_bin_dir, "broken-cli"))?
+
+        let d_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        d_pkgs.push(move d_pkg)
+        let d_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move d_pkgs,
+        }
+        let d_ekey: str = "env-dangling-0002"
+        let d_res: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(store_root, d_ekey, proj_root, manifest, d_lock, "/tmp/home")?
+        }
+        match d_res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = e.message()
+                assert msg.contains("missing declared binary")
+                assert msg.contains("broken-cli")
+            },
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, d_ekey))?
+        assert !std.sys.Fs.exists(env_dir(store_root, d_ekey))?
+    }
+}
+
+test "materialize_env_rejects_duplicate_and_colliding_bins_and_scripts_preserving_cache" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-collide-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let proj_root: str = tmp.join("project")?
+        std.sys.Fs.make_dir_all(proj_root)?
+
+        // Prepare two cached packages: alpha (tool) and beta (tool / TOOL)
+        let a_bins: Vec<str> = Vec.new<str>()
+        a_bins.push("tool")
+        let pkg_a: marrow.core.LockPackage = test_pkg("alpha", "https://example.invalid/alpha.tar.gz", move a_bins, "aaaa1111")
+        let pdir_a: str = pkg_store_dir(store_root, pkg_a)
+        std.sys.Fs.make_dir_all(pdir_a)?
+        let tool_a_path: str = std.path.join(pdir_a, "tool")
+        let tool_a_body: str = "#!/bin/sh\necho alpha-immutable-cache\n"
+        write_executable_file(tool_a_path, tool_a_body)?
+
+        let b_bins: Vec<str> = Vec.new<str>()
+        b_bins.push("tool")
+        let pkg_b: marrow.core.LockPackage = test_pkg("beta", "https://example.invalid/beta.tar.gz", move b_bins, "bbbb2222")
+        let pdir_b: str = pkg_store_dir(store_root, pkg_b)
+        std.sys.Fs.make_dir_all(pdir_b)?
+        let tool_b_path: str = std.path.join(pdir_b, "tool")
+        let tool_b_body: str = "#!/bin/sh\necho beta-immutable-cache\n"
+        write_executable_file(tool_b_path, tool_b_body)?
+
+        // 1. Two packages declaring the same bin name
+        let dup_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        dup_pkgs.push(pkg_a.clone())
+        dup_pkgs.push(pkg_b.clone())
+        let dup_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move dup_pkgs,
+        }
+        let ekey1: str = "env-dup-pkg"
+        let res1: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(store_root, ekey1, proj_root, empty_manifest(Vec.new<marrow.core.ScriptSpec>()), dup_lock, "/tmp/home")?
+        }
+        match res1 {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = e.message()
+                assert msg.contains("duplicate binary name")
+                assert msg.contains("tool")
+                assert msg.contains("alpha")
+                assert msg.contains("beta")
+            },
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey1))?
+        assert !std.sys.Fs.exists(env_dir(store_root, ekey1))?
+        assert std.sys.Fs.read_text(tool_a_path)? == tool_a_body
+        assert std.sys.Fs.read_text(tool_b_path)? == tool_b_body
+
+        // 2. Same-name script colliding with package bin MUST NOT open or truncate cached binary
+        let same_scripts: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+        same_scripts.push(marrow.core.ScriptSpec { name: "tool", cmd: "echo hijacked", shell: "sh", description: "" })
+        let single_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        single_pkgs.push(pkg_a.clone())
+        let single_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move single_pkgs,
+        }
+        let ekey2: str = "env-script-collide"
+        let res2: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(store_root, ekey2, proj_root, empty_manifest(move same_scripts), single_lock, "/tmp/home")?
+        }
+        match res2 {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = e.message()
+                assert msg.contains("duplicate binary name")
+                assert msg.contains("tool")
+                assert msg.contains("script")
+                assert msg.contains("alpha")
+            },
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey2))?
+        assert !std.sys.Fs.exists(env_dir(store_root, ekey2))?
+        assert std.sys.Fs.read_text(tool_a_path)? == tool_a_body
+
+        // 3. Case-variant script colliding with package bin ("TOOL" vs "tool") MUST fail safely without truncating cache
+        let case_scripts: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+        case_scripts.push(marrow.core.ScriptSpec { name: "TOOL", cmd: "echo case-hijack", shell: "sh", description: "" })
+        let ekey3: str = "env-case-collide"
+        let res3: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(store_root, ekey3, proj_root, empty_manifest(move case_scripts), single_lock, "/tmp/home")?
+        }
+        match res3 {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = e.message()
+                assert msg.contains("case-colliding binary name")
+                assert msg.contains("TOOL")
+                assert msg.contains("tool")
+            },
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey3))?
+        assert !std.sys.Fs.exists(env_dir(store_root, ekey3))?
+        assert std.sys.Fs.read_text(tool_a_path)? == tool_a_body
+
+        // 4. Duplicate and case-colliding script names
+        let dup_exact_scripts: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+        dup_exact_scripts.push(marrow.core.ScriptSpec { name: "dev", cmd: "echo 1", shell: "sh", description: "" })
+        dup_exact_scripts.push(marrow.core.ScriptSpec { name: "dev", cmd: "echo 2", shell: "sh", description: "" })
+        let empty_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: Vec.new<marrow.core.LockPackage>(),
+        }
+        let ekey4a: str = "env-dup-script-exact"
+        let res4a: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(store_root, ekey4a, proj_root, empty_manifest(move dup_exact_scripts), empty_lock, "/tmp/home")?
+        }
+        match res4a {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = e.message()
+                assert msg.contains("duplicate binary name")
+                assert msg.contains("dev")
+            },
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey4a))?
+
+        let dup_scripts: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+        dup_scripts.push(marrow.core.ScriptSpec { name: "dev", cmd: "echo 1", shell: "sh", description: "" })
+        dup_scripts.push(marrow.core.ScriptSpec { name: "DEV", cmd: "echo 2", shell: "sh", description: "" })
+        let ekey4: str = "env-dup-script"
+        let res4: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(store_root, ekey4, proj_root, empty_manifest(move dup_scripts), empty_lock, "/tmp/home")?
+        }
+        match res4 {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = e.message()
+                assert msg.contains("case-colliding binary name")
+                assert msg.contains("DEV")
+                assert msg.contains("dev")
+            },
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey4))?
+
+        // 5. Same-package duplicate bin and case-colliding bins across two packages
+        let self_dup_bins: Vec<str> = Vec.new<str>()
+        self_dup_bins.push("tool")
+        self_dup_bins.push("tool")
+        let pkg_self_dup: marrow.core.LockPackage = test_pkg("alpha", "https://example.invalid/alpha.tar.gz", move self_dup_bins, "aaaa1111")
+        let self_dup_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        self_dup_pkgs.push(move pkg_self_dup)
+        let ekey5: str = "env-self-dup"
+        let res5: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(
+                store_root,
+                ekey5,
+                proj_root,
+                empty_manifest(Vec.new<marrow.core.ScriptSpec>()),
+                marrow.core.Lockfile { version: 1u64, target: "darwin-arm64", packages: move self_dup_pkgs },
+                "/tmp/home",
+            )?
+        }
+        match res5 {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message().contains("duplicate binary name"),
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey5))?
+
+        let c_bins: Vec<str> = Vec.new<str>()
+        c_bins.push("TOOL")
+        let pkg_c: marrow.core.LockPackage = test_pkg("gamma", "https://example.invalid/gamma.tar.gz", move c_bins, "cccc3333")
+        let pdir_c: str = pkg_store_dir(store_root, pkg_c)
+        std.sys.Fs.make_dir_all(pdir_c)?
+        write_executable_file(std.path.join(pdir_c, "TOOL"), "#!/bin/sh\necho gamma\n")?
+        let case_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        case_pkgs.push(pkg_a)
+        case_pkgs.push(pkg_c)
+        let ekey6: str = "env-pkg-case-collide"
+        let res6: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(
+                store_root,
+                ekey6,
+                proj_root,
+                empty_manifest(Vec.new<marrow.core.ScriptSpec>()),
+                marrow.core.Lockfile { version: 1u64, target: "darwin-arm64", packages: move case_pkgs },
+                "/tmp/home",
+            )?
+        }
+        match res6 {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = e.message()
+                assert msg.contains("case-colliding binary name")
+                assert msg.contains("TOOL")
+                assert msg.contains("tool")
+            },
+        }
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey6))?
+        assert std.sys.Fs.read_text(tool_a_path)? == tool_a_body
+
+        // 6. Non-ASCII case-folding collision on case-insensitive FS exercises OS-level CreateNew guard in materialize_env
+        let probe_dir: str = tmp.join("fs-fold-probe")?
+        std.sys.Fs.make_dir_all(probe_dir)?
+        std.sys.write_text(std.path.join(probe_dir, "ä"), "probe")?
+        let non_ascii_folds: bool = try {
+            std.sys.Fs.exists(std.path.join(probe_dir, "Ä"))?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if non_ascii_folds {
+            let u_bins: Vec<str> = Vec.new<str>()
+            u_bins.push("ä")
+            let u_pkg: marrow.core.LockPackage = test_pkg("umlaut", "https://example.invalid/umlaut.tar.gz", move u_bins, "uuuu4444")
+            let u_pdir: str = pkg_store_dir(store_root, u_pkg)
+            std.sys.Fs.make_dir_all(u_pdir)?
+            let u_path: str = std.path.join(u_pdir, "ä")
+            let u_body: str = "#!/bin/sh\necho umlaut-immutable\n"
+            write_executable_file(u_path, u_body)?
+
+            let u_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+            u_pkgs.push(move u_pkg)
+            let u_scripts: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+            u_scripts.push(marrow.core.ScriptSpec { name: "Ä", cmd: "echo hijack", shell: "sh", description: "" })
+            let ekey7: str = "env-unicode-fold"
+            let res7: Result<MaterializedEnv, StoreError> = try {
+                materialize_env(
+                    store_root,
+                    ekey7,
+                    proj_root,
+                    empty_manifest(move u_scripts),
+                    marrow.core.Lockfile { version: 1u64, target: "darwin-arm64", packages: move u_pkgs },
+                    "/tmp/home",
+                )?
+            }
+            match res7 {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.message().contains("binary name collision"),
+            }
+            assert !std.sys.Fs.exists(stage_path_for(store_root, ekey7))?
+            assert std.sys.Fs.read_text(u_path)? == u_body
+        }
+    }
+}
+
+test "write_new_executable_never_truncates_symlink_destination" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-notrunc-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let cached_path: str = tmp.join("cached-bin")?
+        let original: str = "#!/bin/sh\necho immutable-store-content\n"
+        write_executable_file(cached_path, original)?
+
+        let link_path: str = tmp.join("tool")?
+        std.sys.Fs.symlink(cached_path, link_path)?
+
+        // Exact symlink destination must fail Exists and leave cached target untouched
+        let overwrite_bytes: Vec<u8> = std.bytes.of_str("#!/bin/sh\necho corrupted\n")
+        let r1: Result<(), std.sys.IoError> = try {
+            write_new_executable_bytes_io(link_path, overwrite_bytes.view_of())?
+        }
+        match r1 {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == std.sys.IoKind.Exists,
+        }
+        assert std.sys.Fs.read_text(cached_path)? == original
+
+        // Case-variant path on case-insensitive filesystems must also fail Exists and never truncate target
+        let upper_link: str = tmp.join("TOOL")?
+        let upper_exists: bool = try {
+            std.sys.Fs.exists(upper_link)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if upper_exists {
+            let r2: Result<(), std.sys.IoError> = try {
+                write_new_executable_bytes_io(upper_link, overwrite_bytes.view_of())?
+            }
+            match r2 {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == std.sys.IoKind.Exists,
+            }
+            assert std.sys.Fs.read_text(cached_path)? == original
+        }
+
+        // Dangling symlink must fail Exists and must NOT create its target
+        let dangling_target: str = tmp.join("never-create-me")?
+        let dangling_link: str = tmp.join("dangling")?
+        std.sys.Fs.symlink(dangling_target, dangling_link)?
+        let r3: Result<(), std.sys.IoError> = try {
+            write_new_executable_bytes_io(dangling_link, overwrite_bytes.view_of())?
+        }
+        match r3 {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == std.sys.IoKind.Exists,
+        }
+        assert !std.sys.Fs.exists(dangling_target)?
+    }
+}
+
+test "materialize_and_extract_reject_invalid_bin_path_components_before_use" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-invalid-bin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let proj_root: str = tmp.join("project")?
+        std.sys.Fs.make_dir_all(proj_root)?
+
+        // 1. find_binary_in_dir refuses traversal even if parent contains target file
+        let probe_parent: str = tmp.join("probe")?
+        let probe_child: str = std.path.join(probe_parent, "pkg")
+        std.sys.Fs.make_dir_all(probe_child)?
+        write_executable_file(std.path.join(probe_parent, "outside"), "#!/bin/sh\n")?
+        assert find_binary_in_dir(probe_child, "../outside") == .None
+        assert find_binary_in_dir(probe_child, "..") == .None
+        assert find_binary_in_dir(probe_child, ".") == .None
+        assert find_binary_in_dir(probe_child, "") == .None
+
+        // 2. extract_blob_to_store rejects invalid bins for RawBinary and Gzip BEFORE creating stage or running sh
+        let blob_file: str = tmp.join("fake-blob")?
+        std.sys.write_text(blob_file, "fake-payload")?
+
+        let bad_names: [str; 8] = ["", ".", "..", "../escape", "sub/bin", "sub\\bin", "/abs/bin", "bad\nname"]
+        for i in 0u64..8u64 {
+            let bad: str = bad_names[i]
+
+            // RawBinary with invalid declared bin
+            let rb_bins: Vec<str> = Vec.new<str>()
+            rb_bins.push(bad.clone())
+            let rb_pkg: marrow.core.LockPackage = test_pkg("rawtool", "https://example.invalid/rawtool-arm64", move rb_bins, "raw$i")
+            let rb_res: Result<str, StoreError> = try {
+                extract_blob_to_store(blob_file, rb_pkg, store_root)?
+            }
+            match rb_res {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.message().contains("invalid binary name"),
+            }
+
+            // Gzip with invalid declared bin (must fail validation, NOT CommandRunner.Noop CommandFailed)
+            let gz_bins: Vec<str> = Vec.new<str>()
+            gz_bins.push(bad.clone())
+            let gz_pkg: marrow.core.LockPackage = test_pkg("gztool", "https://example.invalid/gztool.gz", move gz_bins, "gz$i")
+            let gz_res: Result<str, StoreError> = try {
+                extract_blob_to_store(blob_file, gz_pkg, store_root)?
+            }
+            match gz_res {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.message().contains("invalid binary name"),
+            }
+
+            // materialize_env with invalid script name (must fail, NOT silently skip)
+            let s_list: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+            s_list.push(marrow.core.ScriptSpec { name: bad.clone(), cmd: "echo nope", shell: "sh", description: "" })
+            let e_lock: marrow.core.Lockfile = marrow.core.Lockfile {
+                version: 1u64,
+                target: "darwin-arm64",
+                packages: Vec.new<marrow.core.LockPackage>(),
+            }
+            let ekey: str = "env-bad-script-$i"
+            let m_res: Result<MaterializedEnv, StoreError> = try {
+                materialize_env(store_root, ekey, proj_root, empty_manifest(move s_list), e_lock, "/tmp/home")?
+            }
+            match m_res {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.message().contains("invalid script name"),
+            }
+            assert !std.sys.Fs.exists(stage_path_for(store_root, ekey))?
+        }
+
+        // Gzip & RawBinary with empty bins and invalid fallback pkg.name
+        let gz_fallback: marrow.core.LockPackage = test_pkg("../escape", "https://example.invalid/tool.gz", Vec.new<str>(), "gzfb")
+        let gz_fb_res: Result<str, StoreError> = try {
+            extract_blob_to_store(blob_file, gz_fallback, store_root)?
+        }
+        match gz_fb_res {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message().contains("invalid binary name"),
+        }
+
+        let raw_fallback: marrow.core.LockPackage = test_pkg("sub/escape", "https://example.invalid/tool-bin", Vec.new<str>(), "rawfb")
+        let raw_fb_res: Result<str, StoreError> = try {
+            extract_blob_to_store(blob_file, raw_fallback, store_root)?
+        }
+        match raw_fb_res {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message().contains("invalid binary name"),
+        }
+        assert !std.sys.Fs.exists(tmp.join("escape")?)?
+    }
+}
+
+test "materialize_env_preserves_npm_symlink_layout_and_valid_colon_scripts" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-npm-layout-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("cache")?
+        let proj_root: str = tmp.join("project")?
+        std.sys.Fs.make_dir_all(proj_root)?
+
+        // Synthetic npm package store layout:
+        // <pdir>/lib/node_modules/npm/bin/npm-cli.js
+        // <pdir>/bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js
+        let bins: Vec<str> = Vec.new<str>()
+        bins.push("npm")
+        let pkg: marrow.core.LockPackage = test_pkg("npm", "https://example.invalid/node-v22.tar.gz", move bins, "npm12345")
+        let pdir: str = pkg_store_dir(store_root, pkg)
+        let cli_dir: str = std.path.join(std.path.join(std.path.join(std.path.join(pdir, "lib"), "node_modules"), "npm"), "bin")
+        let pkg_bin_dir: str = std.path.join(pdir, "bin")
+        std.sys.Fs.make_dir_all(cli_dir)?
+        std.sys.Fs.make_dir_all(pkg_bin_dir)?
+        let npm_cli: str = std.path.join(cli_dir, "npm-cli.js")
+        let npm_cli_body: str = "#!/bin/sh\necho npm-cli-ok\n"
+        write_executable_file(npm_cli, npm_cli_body)?
+        let pkg_npm_link: str = std.path.join(pkg_bin_dir, "npm")
+        std.sys.Fs.symlink("../lib/node_modules/npm/bin/npm-cli.js", pkg_npm_link)?
+
+        let scripts: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+        scripts.push(marrow.core.ScriptSpec { name: "lint:fmt", cmd: "echo fmt-ok", shell: "sh", description: "Format check" })
+        scripts.push(marrow.core.ScriptSpec { name: "test:unit", cmd: "echo unit-ok", shell: "sh", description: "" })
+
+        let pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        pkgs.push(move pkg)
+        let lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "darwin-arm64",
+            packages: move pkgs,
+        }
+        let ekey: str = "env-npm-ok"
+        let mat: MaterializedEnv = materialize_env(store_root, ekey, proj_root, empty_manifest(move scripts), lock, "/tmp/home")?
+
+        assert mat.linked_bins.len() == 1u64
+        assert mat.linked_bins[0] == "npm"
+        assert mat.script_bins.len() == 2u64
+        assert mat.script_bins[0] == "lint:fmt"
+        assert mat.script_bins[1] == "test:unit"
+
+        // Env symlink points to <pdir>/bin/npm (preserving npm symlink layout), and resolves through to npm-cli.js
+        let env_npm: str = std.path.join(mat.bin_dir, "npm")
+        assert std.sys.Fs.read_link(env_npm)? == pkg_npm_link
+        assert std.sys.Fs.read_link(pkg_npm_link)? == "../lib/node_modules/npm/bin/npm-cli.js"
+        assert std.sys.Fs.read_text(env_npm)? == npm_cli_body
+
+        // Valid colon script wrappers exist and contain expected commands
+        let lint_wrapper: str = std.sys.Fs.read_text(std.path.join(mat.bin_dir, "lint:fmt"))?
+        assert lint_wrapper.starts_with("#!/bin/sh\n")
+        assert lint_wrapper.contains("echo fmt-ok")
+        assert std.sys.Fs.exists(env_ready_path(store_root, ekey))?
+
+        // Subsequent failing materialize for the same env_key must preserve the existing ready env and clean stage
+        let bad_scripts: Vec<marrow.core.ScriptSpec> = Vec.new<marrow.core.ScriptSpec>()
+        bad_scripts.push(marrow.core.ScriptSpec { name: "../bad", cmd: "echo nope", shell: "sh", description: "" })
+        let fail_res: Result<MaterializedEnv, StoreError> = try {
+            materialize_env(
+                store_root,
+                ekey,
+                proj_root,
+                empty_manifest(move bad_scripts),
+                marrow.core.Lockfile { version: 1u64, target: "darwin-arm64", packages: Vec.new<marrow.core.LockPackage>() },
+                "/tmp/home",
+            )?
+        }
+        assert fail_res.is_err()
+        assert !std.sys.Fs.exists(stage_path_for(store_root, ekey))?
+        assert std.sys.Fs.exists(env_ready_path(store_root, ekey))?
+        assert std.sys.Fs.read_text(env_npm)? == npm_cli_body
+    }
+}
