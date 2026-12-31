@@ -1,0 +1,154 @@
+namespace marrow.registry
+
+test "rust_host_triple_maps_supported_marrow_targets" {
+    assert rust_host_triple(marrow.core.Target.DarwinArm64)? == "aarch64-apple-darwin"
+    assert rust_host_triple(marrow.core.Target.DarwinX86_64)? == "x86_64-apple-darwin"
+    assert rust_host_triple(marrow.core.Target.LinuxArm64)? == "aarch64-unknown-linux-gnu"
+    assert rust_host_triple(marrow.core.Target.LinuxX86_64)? == "x86_64-unknown-linux-gnu"
+
+    let win: Result<str, RustDistError> = try rust_host_triple(marrow.core.Target.WindowsX86_64)
+    assert win.is_err()
+    match win {
+        .Err(e) => assert e.message().contains("windows-x86_64"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "rust_dist_resolves_deterministic_order_and_short_archive_names" {
+    let targets: [marrow.core.Target; 4] = [
+        marrow.core.Target.DarwinArm64,
+        marrow.core.Target.DarwinX86_64,
+        marrow.core.Target.LinuxArm64,
+        marrow.core.Target.LinuxX86_64,
+    ]
+    let hosts: [str; 4] = [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ]
+    let expected_names: [str; 6] = [
+        "rustc",
+        "cargo",
+        "rust-std",
+        "rust-docs",
+        "rustfmt-preview",
+        "clippy-preview",
+    ]
+    let expected_stems: [str; 6] = [
+        "rustc",
+        "cargo",
+        "rust-std",
+        "rust-docs",
+        "rustfmt",
+        "clippy",
+    ]
+
+    let seen_hashes: Vec<str> = Vec.new<str>()
+    for ti in 0u64..4u64 {
+        let r1: ResolvedRustDist = resolve_rust_dist("nightly-2023-10-22", "default", targets[ti])?
+        let r2: ResolvedRustDist = resolve_rust_dist("nightly-2023-10-22", "default", targets[ti])?
+        assert r1 == r2
+
+        assert r1.channel == "nightly-2023-10-22"
+        assert r1.date == "2023-10-22"
+        assert r1.profile == "default"
+        assert r1.target == targets[ti]
+        assert r1.host_triple == hosts[ti]
+        assert r1.manifest_url == "https://static.rust-lang.org/dist/2023-10-22/channel-rust-nightly.toml"
+        assert r1.manifest_sha256 == "dfe873a6e2247f62851b2a29d0380c3c8e67098e88417f08e977485309f89c02"
+        assert r1.components.len() == 6u64
+
+        for ci in 0u64..6u64 {
+            let c: RustDistComponent = r1.components[ci]
+            let expected_archive: str = "${expected_stems[ci]}-nightly-${hosts[ti]}.tar.xz"
+            assert c.name == expected_names[ci]
+            assert c.archive_name == expected_archive
+            assert c.url == "https://static.rust-lang.org/dist/2023-10-22/$expected_archive"
+            assert marrow.core.is_valid_sha256_hex(c.xz_hash)
+            for si in 0u64..seen_hashes.len() {
+                assert seen_hashes[si] != c.xz_hash
+            }
+            seen_hashes.push(c.xz_hash.clone())
+        }
+    }
+    assert seen_hashes.len() == 24u64
+}
+
+test "rust_dist_matches_upstream_exact_digests_per_host" {
+    let darwin_arm: ResolvedRustDist = resolve_rust_dist("nightly-2023-10-22", "default", marrow.core.Target.DarwinArm64)?
+    assert darwin_arm.components[0].url == "https://static.rust-lang.org/dist/2023-10-22/rustc-nightly-aarch64-apple-darwin.tar.xz"
+    assert darwin_arm.components[0].xz_hash == "6cc5c74d36d5ab432e737cd8ac58bb70fd9a23017f07bf3c2debdeaf5e3fae22"
+    assert darwin_arm.components[4].url == "https://static.rust-lang.org/dist/2023-10-22/rustfmt-nightly-aarch64-apple-darwin.tar.xz"
+    assert darwin_arm.components[4].xz_hash == "4c5aef8169229ea0ee15b237a1500c7d7fcaea85906eca5a7dd6496e667685f8"
+    assert darwin_arm.components[5].url == "https://static.rust-lang.org/dist/2023-10-22/clippy-nightly-aarch64-apple-darwin.tar.xz"
+    assert darwin_arm.components[5].xz_hash == "410563d57715e7fdf3ceee79a616d6e22838cefd5533790275f72c18c46eda9e"
+
+    let darwin_x64: ResolvedRustDist = resolve_rust_dist("nightly-2023-10-22", "default", marrow.core.Target.DarwinX86_64)?
+    assert darwin_x64.components[1].url == "https://static.rust-lang.org/dist/2023-10-22/cargo-nightly-x86_64-apple-darwin.tar.xz"
+    assert darwin_x64.components[1].xz_hash == "edb1bb19fcd608bcdc0c908e0fb46ef08f9ba12a539264b685b02a466137cdbc"
+
+    let linux_arm: ResolvedRustDist = resolve_rust_dist("nightly-2023-10-22", "default", marrow.core.Target.LinuxArm64)?
+    assert linux_arm.components[2].url == "https://static.rust-lang.org/dist/2023-10-22/rust-std-nightly-aarch64-unknown-linux-gnu.tar.xz"
+    assert linux_arm.components[2].xz_hash == "85ca8da6f7eb231845005c121a536aef822a36fc7578a16cee471b35c71f99bb"
+
+    let linux_x64: ResolvedRustDist = resolve_rust_dist("nightly-2023-10-22", "default", marrow.core.Target.LinuxX86_64)?
+    assert linux_x64.components[3].url == "https://static.rust-lang.org/dist/2023-10-22/rust-docs-nightly-x86_64-unknown-linux-gnu.tar.xz"
+    assert linux_x64.components[3].xz_hash == "95b010e864683cb5f1adef7f0ae620dd13c63ca2190617edef63f558fdd7e31f"
+    assert linux_x64.components[5].url == "https://static.rust-lang.org/dist/2023-10-22/clippy-nightly-x86_64-unknown-linux-gnu.tar.xz"
+    assert linux_x64.components[5].xz_hash == "a5a4f19f102cc095ebcf97e850ab603122abcce9a347308c4cf5c212927323cd"
+}
+
+test "rust_dist_rejects_floating_unreviewed_channels_profiles_and_hosts" {
+    let bad_channels: [str; 6] = [
+        "nightly",
+        "stable",
+        "beta",
+        "nightly-2023-10-21",
+        "nightly-2023-10-22 ",
+        "",
+    ]
+    for i in 0u64..6u64 {
+        let res: Result<ResolvedRustDist, RustDistError> = try resolve_rust_dist(
+            bad_channels[i],
+            "default",
+            marrow.core.Target.DarwinArm64,
+        )
+        assert res.is_err()
+        match res {
+            .Err(RustDistError.UnsupportedChannel { channel }) => {
+                assert channel == bad_channels[i]
+                assert !RustDistError.UnsupportedChannel { channel }.message().is_empty()
+            },
+            _ => assert false,
+        }
+    }
+
+    let bad_profiles: [str; 3] = ["minimal", "complete", ""]
+    for i in 0u64..3u64 {
+        let res: Result<ResolvedRustDist, RustDistError> = try resolve_rust_dist(
+            "nightly-2023-10-22",
+            bad_profiles[i],
+            marrow.core.Target.LinuxX86_64,
+        )
+        assert res.is_err()
+        match res {
+            .Err(RustDistError.UnsupportedProfile { profile }) => {
+                assert profile == bad_profiles[i]
+                assert !RustDistError.UnsupportedProfile { profile }.message().is_empty()
+            },
+            _ => assert false,
+        }
+    }
+
+    let bad_host: Result<ResolvedRustDist, RustDistError> = try resolve_rust_dist(
+        "nightly-2023-10-22",
+        "default",
+        marrow.core.Target.WindowsX86_64,
+    )
+    assert bad_host.is_err()
+    match bad_host {
+        .Err(RustDistError.UnsupportedHost { target }) => assert target == "windows-x86_64",
+        _ => assert false,
+    }
+}

@@ -1,0 +1,172 @@
+namespace marrow.core
+
+test "rust_toolchain_valid_double_quoted_and_trailing_comment" {
+    let toml: str = "[toolchain]\nchannel = \"nightly-2023-10-22\" # trailing comment\nprofile = \"default\"\n"
+    let req: RustToolchainRequest = parse_rust_toolchain(toml)?
+    assert req.channel == "nightly-2023-10-22"
+    assert req.profile == "default"
+}
+
+test "rust_toolchain_valid_single_quoted_crlf_and_reordered" {
+    let toml: str = "# leading comment\r\n\r\n[toolchain] # section comment\r\nprofile = 'default'\r\nchannel = 'nightly-2024-02-29' # leap day\r\n"
+    let req: RustToolchainRequest = parse_rust_toolchain(toml)?
+    assert req.channel == "nightly-2024-02-29"
+    assert req.profile == "default"
+}
+
+test "rust_toolchain_valid_quoted_keys_with_trailing_comments" {
+    let toml: str = "[toolchain]\n\"channel\" = \"nightly-2023-10-22\" # quoted key comment\n'profile' = 'default' # literal key comment\n"
+    let req: RustToolchainRequest = parse_rust_toolchain(toml)?
+    assert req.channel == "nightly-2023-10-22"
+    assert req.profile == "default"
+}
+
+test "rust_toolchain_valid_comments_with_triple_delimiters" {
+    let toml: str = "[toolchain] # avoid ''' here\nchannel = \"nightly-2023-10-22\" # avoid \"\"\" strings\nprofile = 'default' # avoid ''' strings\n"
+    let req: RustToolchainRequest = parse_rust_toolchain(toml)?
+    assert req.channel == "nightly-2023-10-22"
+    assert req.profile == "default"
+}
+
+test "rust_toolchain_valid_without_trailing_newline" {
+    let toml: str = "[toolchain]\nchannel = \"nightly-2000-02-29\"\nprofile = \"default\""
+    let req: RustToolchainRequest = parse_rust_toolchain(toml)?
+    assert req.channel == "nightly-2000-02-29"
+    assert req.profile == "default"
+}
+
+test "rust_toolchain_valid_date_boundaries" {
+    let r1: RustToolchainRequest = parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2025-01-01\"\nprofile = \"default\"\n")?
+    assert r1.channel == "nightly-2025-01-01"
+    let r2: RustToolchainRequest = parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2025-01-31\"\nprofile = \"default\"\n")?
+    assert r2.channel == "nightly-2025-01-31"
+    let r3: RustToolchainRequest = parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2025-04-30\"\nprofile = \"default\"\n")?
+    assert r3.channel == "nightly-2025-04-30"
+    let r4: RustToolchainRequest = parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2025-12-31\"\nprofile = \"default\"\n")?
+    assert r4.channel == "nightly-2025-12-31"
+}
+
+test "rust_toolchain_rejects_invalid_dates" {
+    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-0000-01-01\"\nprofile = \"default\"\n")
+    assert r1.is_err()
+    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-00-10\"\nprofile = \"default\"\n")
+    assert r2.is_err()
+    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-13-01\"\nprofile = \"default\"\n")
+    assert r3.is_err()
+    let r4: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-02-29\"\nprofile = \"default\"\n")
+    assert r4.is_err()
+    let r5: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-1900-02-29\"\nprofile = \"default\"\n")
+    assert r5.is_err()
+    let r6: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-04-31\"\nprofile = \"default\"\n")
+    assert r6.is_err()
+    let r7: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-00\"\nprofile = \"default\"\n")
+    assert r7.is_err()
+    let r8: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-32\"\nprofile = \"default\"\n")
+    assert r8.is_err()
+    let r9: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-2\"\nprofile = \"default\"\n")
+    assert r9.is_err()
+    let r10: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-2a\"\nprofile = \"default\"\n")
+    assert r10.is_err()
+    let r11: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023/10/22\"\nprofile = \"default\"\n")
+    assert r11.is_err()
+}
+
+test "rust_toolchain_rejects_floating_paths_and_target_suffix" {
+    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly\"\nprofile = \"default\"\n")
+    assert r1.is_err()
+    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"stable\"\nprofile = \"default\"\n")
+    assert r2.is_err()
+    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"beta\"\nprofile = \"default\"\n")
+    assert r3.is_err()
+    let r4: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"1.75.0\"\nprofile = \"default\"\n")
+    assert r4.is_err()
+    let r5: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"/opt/rust/nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r5.is_err()
+    let r6: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"./toolchain\"\nprofile = \"default\"\n")
+    assert r6.is_err()
+    let r7: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22-aarch64-apple-darwin\"\nprofile = \"default\"\n")
+    assert r7.is_err()
+}
+
+test "rust_toolchain_rejects_unsupported_or_missing_profile" {
+    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"minimal\"\n")
+    assert r1.is_err()
+    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"complete\"\n")
+    assert r2.is_err()
+    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\n")
+    assert r3.is_err()
+    let r4: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nprofile = \"default\"\n")
+    assert r4.is_err()
+}
+
+test "rust_toolchain_rejects_duplicate_keys_including_mixed_forms" {
+    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nchannel = \"nightly-2023-10-23\"\nprofile = \"default\"\n")
+    assert r1.is_err()
+    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\n\"channel\" = \"nightly-2023-10-23\"\nprofile = \"default\"\n")
+    assert r2.is_err()
+    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\n'channel' = \"nightly-2023-10-22\"\nchannel = \"nightly-2023-10-23\"\nprofile = \"default\"\n")
+    assert r3.is_err()
+    let r4: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n\"profile\" = \"default\"\n")
+    assert r4.is_err()
+    let r5: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\n'profile' = 'default'\nprofile = \"default\"\n")
+    assert r5.is_err()
+}
+
+test "rust_toolchain_rejects_unexpected_keys_and_overrides" {
+    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\ncomponents = [\"rustfmt\"]\n")
+    assert r1.is_err()
+    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\ntargets = [\"wasm32-unknown-unknown\"]\n")
+    assert r2.is_err()
+    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\nextra = \"nope\"\n")
+    assert r3.is_err()
+}
+
+test "rust_toolchain_rejects_sections_array_tables_and_directives_before" {
+    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("channel = \"nightly-2023-10-22\"\n[toolchain]\nprofile = \"default\"\n")
+    assert r1.is_err()
+    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n[toolchain]\n")
+    assert r2.is_err()
+    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n[\"toolchain\"]\n")
+    assert r3.is_err()
+    let r4: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[[toolchain]]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r4.is_err()
+    let r5: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n[other]\nfoo = \"bar\"\n")
+    assert r5.is_err()
+    let r6: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain.sub]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r6.is_err()
+    let r7: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("")
+    assert r7.is_err()
+}
+
+test "rust_toolchain_rejects_non_string_multiline_and_malformed" {
+    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = 20231022\nprofile = \"default\"\n")
+    assert r1.is_err()
+    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = true\nprofile = \"default\"\n")
+    assert r2.is_err()
+    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = [\"nightly-2023-10-22\"]\nprofile = \"default\"\n")
+    assert r3.is_err()
+    let r4: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = { value = \"nightly-2023-10-22\" }\nprofile = \"default\"\n")
+    assert r4.is_err()
+    let r5: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"\"\"\nnightly-2023-10-22\n\"\"\"\nprofile = \"default\"\n")
+    assert r5.is_err()
+    let r6: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"\"\"nightly-2023-10-22\"\"\"\nprofile = \"default\"\n")
+    assert r6.is_err()
+    let r7: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = '''nightly-2023-10-22'''\nprofile = \"default\"\n")
+    assert r7.is_err()
+    let r8: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain] trailing\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r8.is_err()
+    let r9: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\" trailing\nprofile = \"default\"\n")
+    assert r9.is_err()
+    let r10: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\rchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r10.is_err()
+    let r11: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\ntrailing")
+    assert r11.is_err()
+    let r12: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("toolchain.channel = \"nightly-2023-10-22\"\n")
+    assert r12.is_err()
+    let r13: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\r")
+    assert r13.is_err()
+    let r14: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[\"\"\"toolchain\"\"\"]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r14.is_err()
+    let r15: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("['''toolchain''']\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
+    assert r15.is_err()
+}
