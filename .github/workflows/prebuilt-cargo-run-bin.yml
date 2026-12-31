@@ -13,6 +13,9 @@ env:
   NOTICES_FILE: THIRD-PARTY-NOTICES.txt
   LINUX_NOTICES_SHA256: ec644e02dffea20803f80a3b295ad313cf8251000ba641b6d1d3031c4bb2fba6
   DARWIN_NOTICES_SHA256: c33246b441f1a04d84a922f8e51a217b854f321f9e754130802d23524d3bb526
+  RUST_LIBRARY_SHA256: 025c0dd1236493fcd5b6386b68453852e6528722bd5f8dce5949e94d225e7a60
+  MUSL_COPYRIGHT_SHA256: f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af
+  LIBUNWIND_LICENSE_SHA256: b5efebcaca80879234098e52d1725e6d9eb8fb96a19fce625d39184b705f7b6d
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -40,6 +43,7 @@ jobs:
           CRATE_URL: https://static.crates.io/crates/cargo-run-bin/cargo-run-bin-1.7.5.crate
           CRATE_SHA256: 1ba4ea665f68a2042470ec6e27a36755783ebd3367b90bec2fb100f9d5012fd8
           CARGO_LOCK_SHA256: 98bfb22827e022f2255d3745ddd9ca3bf0579637da3f3eb20b02e1a9aa4c81f8
+          MUSL_ARCHIVE_SHA256: 7d5b0b6062521e4627e099e4c9dc8248d32a30285e959b7eecaa780cf8cfd4a4
           LICENSE_FILE: LICENSE
           BIN_NAME: cargo-bin
           RUST_TOOLCHAIN: "1.90.0"
@@ -184,10 +188,42 @@ jobs:
 
           cp "${src}/${LICENSE_FILE}" "${stage}/${LICENSE_FILE}"
           cp "${bin}" "${stage}/${BIN_NAME}"
-          members=("${LICENSE_FILE}" "${NOTICES_FILE}" "${BIN_NAME}")
+          sysroot="$(rustc --print sysroot)"
+          library="${sysroot}/share/doc/rust/COPYRIGHT-library.html"
+          [[ -f "${library}" && ! -L "${library}" ]] || { echo "::error::Missing regular Rust library notice"; exit 1; }
+          cp "${library}" "${stage}/COPYRIGHT-library.html"
+
+          # Keep explicit C order for both GNU tar and bsdtar.
+          docs=(COPYRIGHT-library.html "${LICENSE_FILE}")
+          if [[ "${TARGET}" == linux-x86_64 ]]; then
+            fetch_notice() {
+              curl -q -fsS --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 --max-filesize 2097152 -o "$1" "$2"
+            }
+            musl="${workdir}/download/musl-1.2.3.tar.gz"
+            fetch_notice "${musl}" https://www.musl-libc.org/releases/musl-1.2.3.tar.gz
+            printf '%s  %s\n' "${MUSL_ARCHIVE_SHA256}" "${musl}" | shasum -a 256 -c -
+            tar -xOzf "${musl}" musl-1.2.3/COPYRIGHT > "${stage}/MUSL-COPYRIGHT"
+            # libunwind from the LLVM revision bundled with Rust 1.90.0.
+            fetch_notice "${stage}/LICENSE-libunwind.txt" \
+              https://raw.githubusercontent.com/rust-lang/llvm-project/e8a2ffcf322f45b8dce82c65ab27a3e2430a6b51/libunwind/LICENSE.TXT
+            docs+=(LICENSE-libunwind.txt MUSL-COPYRIGHT)
+          fi
+          docs+=("${NOTICES_FILE}")
+          members=("${docs[@]}" "${BIN_NAME}")
+
+          verify_notices() (
+            cd "$1"
+            {
+              printf '%s  %s\n' "${expected_notices}" "${NOTICES_FILE}" "${RUST_LIBRARY_SHA256}" COPYRIGHT-library.html
+              if [[ "${TARGET}" == linux-x86_64 ]]; then
+                printf '%s  %s\n' "${MUSL_COPYRIGHT_SHA256}" MUSL-COPYRIGHT "${LIBUNWIND_LICENSE_SHA256}" LICENSE-libunwind.txt
+              fi
+            } | shasum -a 256 -c -
+          )
+          verify_notices "${stage}"
           (
             cd "${stage}"
-            chmod 0644 "${LICENSE_FILE}" "${NOTICES_FILE}"
+            chmod 0644 "${docs[@]}"
             chmod 0755 "${BIN_NAME}"
             TZ=UTC touch -t 197001010000.00 "${members[@]}"
           )
@@ -206,15 +242,16 @@ jobs:
           archive_sha="$(shasum -a 256 "${archive}" | awk '{print $1}')"
           printf '%s  %s\n' "${archive_sha}" "${archive_name}" > "${out}/${checksum_name}"
           (cd "${out}" && shasum -a 256 -c "${checksum_name}")
-          [[ "$(tar -tzf "${archive}" | tr '\n' ' ' | sed 's/ $//')" == "${members[*]}" ]] || { echo "::error::Unexpected archive entries"; exit 1; }
-          TZ=UTC tar -tvzf "${archive}"
+          tar -tzf "${archive}" | cmp - <(printf '%s\n' "${members[@]}")
+          TZ=UTC tar -tvzf "${archive}" | tee "${workdir}/listing"
+          awk '{print $1, $NF}' "${workdir}/listing" |
+            cmp - <(printf -- '-rw-r--r-- %s\n' "${docs[@]}"; printf -- '-rwxr-xr-x %s\n' "${BIN_NAME}")
 
           tar -xzf "${archive}" -C "${extract}"
           [[ "$(find "${extract}" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" == "${members[*]}" ]] || {
             echo "::error::Unexpected extracted entries"; exit 1; }
           cmp -s "${src}/${LICENSE_FILE}" "${extract}/${LICENSE_FILE}"
-          [[ "$(shasum -a 256 "${extract}/${NOTICES_FILE}" | awk '{print $1}')" == "${expected_notices}" ]] || {
-            echo "::error::Extracted notices hash mismatch"; exit 1; }
+          verify_notices "${extract}"
           [[ "$(shasum -a 256 "${extract}/${BIN_NAME}" | awk '{print $1}')" == "${bin_sha}" ]] || { echo "::error::Extracted binary hash mismatch"; exit 1; }
           file_out="$(file "${extract}/${BIN_NAME}")"
           case "${TARGET}" in
@@ -298,14 +335,28 @@ jobs:
               done
               # Compare the entire sidecar without following paths supplied by it.
               sha256sum "${archive}" | cmp - "${archive}.sha256"
-              tar -tzf "${archive}" | cmp - <(printf '%s\n' LICENSE "${NOTICES_FILE}" cargo-bin)
-              tar -tvzf "${archive}" | awk '{print $1}' | cmp - <(printf '%s\n' -rw-r--r-- -rw-r--r-- -rwxr-xr-x)
+              docs=(COPYRIGHT-library.html LICENSE)
               case "${target}" in
-                linux-x86_64) expected_notices="${LINUX_NOTICES_SHA256}" ;;
+                linux-x86_64)
+                  expected_notices="${LINUX_NOTICES_SHA256}"
+                  docs+=(LICENSE-libunwind.txt MUSL-COPYRIGHT) ;;
                 darwin-arm64) expected_notices="${DARWIN_NOTICES_SHA256}" ;;
               esac
-              notices_sha="$(tar -xOzf "${archive}" "${NOTICES_FILE}" | sha256sum | awk '{print $1}')"
-              [[ "${notices_sha}" == "${expected_notices}" ]] || { echo "::error::Archived notices hash mismatch"; exit 1; }
+              docs+=("${NOTICES_FILE}")
+              tar -tzf "${archive}" | cmp - <(printf '%s\n' "${docs[@]}" cargo-bin)
+              tar -tvzf "${archive}" | awk '{print $1, $NF}' |
+                cmp - <(printf -- '-rw-r--r-- %s\n' "${docs[@]}"; printf '%s\n' '-rwxr-xr-x cargo-bin')
+              verify_notice() {
+                local digest
+                digest="$(tar -xOzf "${archive}" "$1" | sha256sum | awk '{print $1}')"
+                [[ "${digest}" == "$2" ]] || { echo "::error::Archived $1 hash mismatch"; exit 1; }
+              }
+              verify_notice "${NOTICES_FILE}" "${expected_notices}"
+              verify_notice COPYRIGHT-library.html "${RUST_LIBRARY_SHA256}"
+              if [[ "${target}" == linux-x86_64 ]]; then
+                verify_notice LICENSE-libunwind.txt "${LIBUNWIND_LICENSE_SHA256}"
+                verify_notice MUSL-COPYRIGHT "${MUSL_COPYRIGHT_SHA256}"
+              fi
 
               # Inspect only as data. readelf needs a seekable file.
               bin="$(mktemp)"
