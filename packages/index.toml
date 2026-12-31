@@ -39,3 +39,4 @@ schema_version = 1
 "mbx" = { version = "2.7.1", manifest = "mbx.toml" }
 "monochange" = { version = "0.27.1", manifest = "monochange.toml" }
 "node" = { version = "26.15.1", manifest = "node.toml" }
+"nodejs_24" = { version = "24.24.0", manifest = "nodejs_24.toml" }
