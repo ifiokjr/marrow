@@ -7,22 +7,31 @@ priv struct RustHomePaths {
     rustup_home: str,
 }
 
-priv fn rust_override_unsets() -> [str; 6] {
-    ["CARGO", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN"]
+priv fn rust_override_unsets() -> [str; 10] {
+    [
+        "CARGO",
+        "RUSTC",
+        "RUSTDOC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTDOC",
+    ]
 }
 
 priv fn is_rust_managed_env_key(key: str) -> bool {
-    match key {
-        "CARGO_HOME"
-        | "RUSTUP_HOME"
-        | "CARGO"
-        | "RUSTC"
-        | "RUSTDOC"
-        | "RUSTC_WRAPPER"
-        | "RUSTC_WORKSPACE_WRAPPER"
-        | "RUSTUP_TOOLCHAIN" => true,
-        _ => false,
+    if key == "CARGO_HOME" || key == "RUSTUP_HOME" {
+        return true
     }
+    for managed in rust_override_unsets() {
+        if key == managed {
+            return true
+        }
+    }
+    false
 }
 
 priv fn validate_rust_manifest_env(env_vars: [marrow.core.EnvVar]) fails { StoreError } {
@@ -71,15 +80,21 @@ priv fn resolve_rust_home_paths(
     }
 }
 
+priv fn is_valid_rust_home_dir_mode(mode: u16) -> bool {
+    let perm: u16 = mode & 0x0fffu16 // 0o7777
+    // Require exact owner rwx (0o0700) and reject all special/group/other bits (0o7077).
+    perm == 0x01c0u16
+}
+
 priv fn check_rust_dir_stat(path: str, st: std.sys.Stat) fails { StoreError } {
     if st.kind != std.sys.FileKind.Dir {
         fail StoreError.Core {
             detail: "Rust directory '$path' must be a real directory (symlinks are not allowed)",
         }
     }
-    if is_unix_target() && !is_valid_env_dir_mode(st.mode) {
+    if is_unix_target() && !is_valid_rust_home_dir_mode(st.mode) {
         fail StoreError.Core {
-            detail: "unsafe permissions on Rust directory '$path'",
+            detail: "unsafe permissions on Rust directory '$path' (expected mode 0700)",
         }
     }
 }
@@ -110,7 +125,8 @@ priv fn ensure_real_rust_dir(path: str) needs { std.sys.Fs } fails { StoreError 
         return
     }
     let created: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.make_dir_all(path)?
+        // 0o700 == 448: private to the current user, no group/other access.
+        std.sys.Fs.create_dir_mode(path, 448u32)?
     }
     match created {
         .Ok(()) | .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {},

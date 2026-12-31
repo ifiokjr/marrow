@@ -48,6 +48,10 @@ printf 'RUSTDOC=%s\n' "${RUSTDOC-__UNSET__}"
 printf 'RUSTC_WRAPPER=%s\n' "${RUSTC_WRAPPER-__UNSET__}"
 printf 'RUSTC_WORKSPACE_WRAPPER=%s\n' "${RUSTC_WORKSPACE_WRAPPER-__UNSET__}"
 printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUSTUP_TOOLCHAIN-__UNSET__}"
+printf 'CARGO_BUILD_RUSTC=%s\n' "${CARGO_BUILD_RUSTC-__UNSET__}"
+printf 'CARGO_BUILD_RUSTC_WRAPPER=%s\n' "${CARGO_BUILD_RUSTC_WRAPPER-__UNSET__}"
+printf 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=%s\n' "${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER-__UNSET__}"
+printf 'CARGO_BUILD_RUSTDOC=%s\n' "${CARGO_BUILD_RUSTDOC-__UNSET__}"
 printf 'CUSTOM_RUST_TEST=%s\n' "${CUSTOM_RUST_TEST-__UNSET__}"
 printf 'FIRST_PATH=%s\n' "${PATH%%:*}"
 "#
@@ -80,16 +84,34 @@ test "rust_activation_sets_private_homes_clears_overrides_and_restores_shell" {
             std.sys.Env.Test.set("RUSTC_WRAPPER", "/trap/wrapper")
             std.sys.Env.Test.set("RUSTC_WORKSPACE_WRAPPER", "/trap/ws-wrapper")
             std.sys.Env.Test.set("RUSTUP_TOOLCHAIN", "trap-toolchain")
+            std.sys.Env.Test.set("CARGO_BUILD_RUSTC", "/trap/build-rustc")
+            std.sys.Env.Test.set("CARGO_BUILD_RUSTC_WRAPPER", "/trap/build-wrapper")
+            std.sys.Env.Test.set("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "")
+            std.sys.Env.Test.set("CARGO_BUILD_RUSTDOC", "/trap/build-rustdoc")
 
             let (_, _, key) = setup_fake_rust_project(proj, store, manifest, target)?
             let synced = sync_project_offline(proj, target)?
             let expected_homes = resolve_rust_home_paths(store, proj)?
             let parsed_manifest = marrow.core.parse_manifest(manifest)?
 
+            // Verify all four Marrow-owned Rust home directories are created with exact mode 0700
+            if is_unix_target() {
+                for dir in [
+                    expected_homes.homes_dir.clone(),
+                    expected_homes.project_home_dir.clone(),
+                    expected_homes.cargo_home.clone(),
+                    expected_homes.rustup_home.clone(),
+                ] {
+                    let st = std.sys.Fs.lstat(dir)?
+                    assert st.kind == std.sys.FileKind.Dir
+                    assert (st.mode & 0x0fffu16) == 0x01c0u16
+                }
+            }
+
             let child = build_child_env(proj, key, parsed_manifest, store)?
             assert child.get("CARGO_HOME") == .Some(expected_homes.cargo_home.clone())
             assert child.get("RUSTUP_HOME") == .Some(expected_homes.rustup_home.clone())
-            for k in ["CARGO", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN"] {
+            for k in rust_override_unsets() {
                 assert child.get(k).is_none()
             }
             let expected_bin = env_bin_dir(store, key)
@@ -103,7 +125,7 @@ test "rust_activation_sets_private_homes_clears_overrides_and_restores_shell" {
             let snap_json = activate_env_synced_only(proj, "json", target)?
             assert snap_json.contains(r#""CARGO_HOME":"#)
             assert snap_json.contains(r#""RUSTUP_HOME":"#)
-            assert snap_json.contains(r#""unset":["CARGO", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN"]"#)
+            assert snap_json.contains(r#""unset":["CARGO", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTDOC"]"#)
 
             // Prove activation + deactivation round-trip in POSIX sh, restoring set, empty, and unset values
             let leave_sh = render_deactivate_script("sh")?
@@ -129,6 +151,10 @@ sh ./inspect.sh
                 "RUSTC_WRAPPER=/trap/wrapper",
                 "RUSTC_WORKSPACE_WRAPPER=/trap/ws-wrapper",
                 "RUSTUP_TOOLCHAIN=trap-toolchain",
+                "CARGO_BUILD_RUSTC=/trap/build-rustc",
+                "CARGO_BUILD_RUSTC_WRAPPER=/trap/build-wrapper",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
+                "CARGO_BUILD_RUSTDOC=/trap/build-rustdoc",
                 "/bin/sh",
                 "-c",
                 script,
@@ -148,6 +174,10 @@ RUSTDOC=__UNSET__
 RUSTC_WRAPPER=__UNSET__
 RUSTC_WORKSPACE_WRAPPER=__UNSET__
 RUSTUP_TOOLCHAIN=__UNSET__
+CARGO_BUILD_RUSTC=__UNSET__
+CARGO_BUILD_RUSTC_WRAPPER=__UNSET__
+CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=__UNSET__
+CARGO_BUILD_RUSTDOC=__UNSET__
 CUSTOM_RUST_TEST=ok
 FIRST_PATH=$expected_bin
 ---LEFT---
@@ -159,6 +189,10 @@ RUSTDOC=/trap/rustdoc
 RUSTC_WRAPPER=/trap/wrapper
 RUSTC_WORKSPACE_WRAPPER=/trap/ws-wrapper
 RUSTUP_TOOLCHAIN=trap-toolchain
+CARGO_BUILD_RUSTC=/trap/build-rustc
+CARGO_BUILD_RUSTC_WRAPPER=/trap/build-wrapper
+CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=
+CARGO_BUILD_RUSTDOC=/trap/build-rustdoc
 CUSTOM_RUST_TEST=__UNSET__
 FIRST_PATH=/usr/bin
 """
@@ -171,7 +205,7 @@ FIRST_PATH=/usr/bin
             // Verify exec/run parity via child env (same CARGO_HOME, RUSTUP_HOME, unsets, PATH)
             let exec_args = Vec.new<str>()
             exec_args.push("-c")
-            exec_args.push("test \"$$CARGO_HOME\" = '${expected_homes.cargo_home}' && test \"$$RUSTUP_HOME\" = '${expected_homes.rustup_home}' && test -z \"$${CARGO+x}$${RUSTC+x}$${RUSTDOC+x}$${RUSTC_WRAPPER+x}$${RUSTC_WORKSPACE_WRAPPER+x}$${RUSTUP_TOOLCHAIN+x}\"")
+            exec_args.push("test \"$$CARGO_HOME\" = '${expected_homes.cargo_home}' && test \"$$RUSTUP_HOME\" = '${expected_homes.rustup_home}' && test -z \"$${CARGO+x}$${RUSTC+x}$${RUSTDOC+x}$${RUSTC_WRAPPER+x}$${RUSTC_WORKSPACE_WRAPPER+x}$${RUSTUP_TOOLCHAIN+x}$${CARGO_BUILD_RUSTC+x}$${CARGO_BUILD_RUSTC_WRAPPER+x}$${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER+x}$${CARGO_BUILD_RUSTDOC+x}\"")
             assert exec_in_env(proj, target, "sh", exec_args)? == 0u8
             assert run_script(proj, target, "probe", Vec.new<str>())? == 0u8
 
@@ -199,6 +233,8 @@ test "rust_activation_rejects_conflicting_manifest_env_and_unsafe_symlinks" {
             for managed in [
                 "CARGO_HOME", "RUSTUP_HOME", "CARGO", "RUSTC", "RUSTDOC",
                 "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN",
+                "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTDOC",
             ] {
                 let bad_manifest = rust_isolation_manifest("$managed = '/override'")
                 let _ = setup_fake_rust_project(proj, store, bad_manifest, target)?
@@ -239,6 +275,51 @@ test "rust_activation_rejects_conflicting_manifest_env_and_unsafe_symlinks" {
             std.sys.Fs.symlink(trap, homes.homes_dir)?
             assert (try sync_project_offline(proj, target)).is_err()
             assert (try activate_env(proj, "sh", target)).is_err()
+        }
+    }
+}
+
+test "rust_activation_rejects_insecure_existing_home_dir_modes" {
+    if !is_unix_target() {
+        return
+    }
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-mode-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let store = "$base/store"
+        let proj = "$base/proj"
+        let target = marrow.core.Target.DarwinArm64
+        let manifest = rust_isolation_manifest("")
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let _ = setup_fake_rust_project(proj, store, manifest, target)?
+            let _ = sync_project_offline(proj, target)?
+            let homes = resolve_rust_home_paths(store, proj)?
+
+            for dir in [
+                homes.homes_dir.clone(),
+                homes.project_home_dir.clone(),
+                homes.cargo_home.clone(),
+                homes.rustup_home.clone(),
+            ] {
+                for bad_mode in ["0755", "0770", "0775", "0777", "0500"] {
+                    let chmod_args = Vec.new<str>()
+                    chmod_args.push(bad_mode.clone())
+                    chmod_args.push(dir.clone())
+                    let out = CommandRunner.run_capture("chmod", chmod_args, proj)?
+                    assert out.exit_code == 0u8
+                    assert (try sync_project_offline(proj, target)).is_err()
+                    assert (try activate_env(proj, "sh", target)).is_err()
+                }
+                let fix_args = Vec.new<str>()
+                fix_args.push("0700")
+                fix_args.push(dir.clone())
+                let fix_out = CommandRunner.run_capture("chmod", fix_args, proj)?
+                assert fix_out.exit_code == 0u8
+            }
+            assert (try activate_env(proj, "sh", target)).is_ok()
         }
     }
 }
