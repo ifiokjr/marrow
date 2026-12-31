@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>marrow — Brand Identity</title>
+  <style>
+    :root {
+      --foreground: #111318;
+      --muted-foreground: #64748B;
+      --card: #F8F7F4;
+      --border: rgba(100, 116, 139, 0.24);
+      --radius: 12px;
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+      --marrow-obsidian: #0D0F13;
+      --marrow-ivory: #F4F1EA;
+      --marrow-amber-dark: #F59E0B;
+      --marrow-amber-light: #D97706;
+      --marrow-slate: #64748B;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --foreground: #F4F1EA;
+        --muted-foreground: #94A3B8;
+        --card: #14171D;
+        --border: rgba(148, 163, 184, 0.18);
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      color: var(--foreground);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .sheet {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      width: 100%;
+    }
+
+    .section-label {
+      margin: 0 0 10px 0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted-foreground);
+    }
+
+    /* 1. Hero */
+    .hero {
+      background: var(--marrow-obsidian);
+      color: var(--marrow-ivory);
+      border-radius: var(--radius);
+      padding: 28px 24px;
+      border: 1px solid rgba(244, 241, 234, 0.09);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .hero-lockup {
+      width: 100%;
+      max-width: 340px;
+    }
+
+    .hero-lockup svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .hero-rationale {
+      margin: 0;
+      max-width: 66ch;
+      font-size: 14px;
+      line-height: 1.6;
+      color: rgba(244, 241, 234, 0.78);
+    }
+
+    .hero-rationale strong {
+      color: var(--marrow-ivory);
+      font-weight: 600;
+    }
+
+    .hero-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: rgba(244, 241, 234, 0.06);
+      border: 1px solid rgba(244, 241, 234, 0.12);
+      color: rgba(244, 241, 234, 0.84);
+    }
+
+    .pill-amber {
+      color: var(--marrow-amber-dark);
+      border-color: rgba(245, 158, 11, 0.32);
+      background: rgba(245, 158, 11, 0.08);
+    }
+
+    /* 2. Surface test grid */
+    .surface-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+    }
+
+    .tile {
+      padding: 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 138px;
+    }
+
+    .tile-dark {
+      background: var(--marrow-obsidian);
+      color: var(--marrow-ivory);
+      border-color: rgba(244, 241, 234, 0.1);
+    }
+
+    .tile-light {
+      background: var(--marrow-ivory);
+      color: var(--marrow-obsidian);
+      border-color: rgba(13, 15, 19, 0.12);
+    }
+
+    .tile-card {
+      background: var(--card);
+      color: var(--foreground);
+    }
+
+    .tile-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      opacity: 0.72;
+    }
+
+    .tile-stage {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 4px 0;
+    }
+
+    .stage-mark {
+      width: 44px;
+      height: 44px;
+      flex: 0 0 auto;
+    }
+
+    .stage-mark svg,
+    .stage-lockup svg,
+    .avatar-preview svg,
+    .size-box svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .stage-lockup {
+      height: 30px;
+      flex: 1 1 auto;
+    }
+
+    .stage-lockup svg {
+      width: auto;
+      height: 100%;
+      max-width: 100%;
+    }
+
+    .avatar-row {
+      display: flex;
+      align-items: flex-end;
+      gap: 14px;
+    }
+
+    .avatar-preview {
+      flex: 0 0 auto;
+    }
+
+    /* 3. Small-size legibility strip */
+    .legibility-stack {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 12px;
+    }
+
+    .strip {
+      padding: 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .strip-dark {
+      background: var(--marrow-obsidian);
+      color: var(--marrow-ivory);
+      border-color: rgba(244, 241, 234, 0.1);
+    }
+
+    .strip-light {
+      background: var(--marrow-ivory);
+      color: var(--marrow-obsidian);
+      border-color: rgba(13, 15, 19, 0.12);
+    }
+
+    .strip-row {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .size-cell {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .size-box {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .size-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      opacity: 0.72;
+    }
+
+    /* 4. Terminal CLI mock */
+    .terminal {
+      background: var(--marrow-obsidian);
+      color: var(--marrow-ivory);
+      border-radius: var(--radius);
+      border: 1px solid rgba(244, 241, 234, 0.1);
+      padding: 16px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .terminal-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(244, 241, 234, 0.08);
+      font-size: 11px;
+      color: var(--marrow-slate);
+    }
+
+    .terminal-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: rgba(244, 241, 234, 0.8);
+    }
+
+    .terminal-icon {
+      width: 16px;
+      height: 16px;
+      display: inline-block;
+    }
+
+    .terminal-icon svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .terminal-body {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .t-prompt { color: var(--marrow-slate); }
+    .t-cmd { color: var(--marrow-ivory); font-weight: 600; }
+    .t-amber { color: var(--marrow-amber-dark); font-weight: 600; }
+    .t-muted { color: #94A3B8; }
+    .t-dim { color: var(--marrow-slate); }
+
+    /* 5. Palette & Geometry */
+    .palette-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+
+    .swatch {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .swatch-chip {
+      height: 44px;
+      border-radius: 8px;
+      border: 1px solid rgba(100, 116, 139, 0.28);
+    }
+
+    .swatch-name {
+      font-size: 13px;
+      font-weight: 600;
+      margin: 0;
+    }
+
+    .swatch-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted-foreground);
+      margin: 2px 0 0 0;
+    }
+
+    .swatch-role {
+      font-size: 11.5px;
+      color: var(--muted-foreground);
+      margin: 4px 0 0 0;
+      line-height: 1.4;
+    }
+
+    .spec-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 14px;
+    }
+
+    .spec-item h4 {
+      margin: 0 0 4px 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--foreground);
+    }
+
+    .spec-item p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted-foreground);
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <main class="sheet">
+    <!-- 1. Hero Dark Lockup & Geometric Rationale -->
+    <section>
+      <div class="hero">
+        <div class="hero-lockup">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 284 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+  <g fill="#F4F1EA" fill-rule="evenodd">
+    <path d="M76 15H83V19.3C84.8 15.9 87.9 14 92.1 14C96.1 14 99 15.8 100.4 19.2C102.3 15.8 105.6 14 110 14C116.3 14 120 17.8 120 24.8V49H112.6V26.4C112.6 22.3 110.5 20.4 107.3 20.4C103.9 20.4 101.7 22.7 101.7 27V49H94.3V26.4C94.3 22.3 92.2 20.4 89 20.4C85.6 20.4 83.4 22.7 83.4 27V49H76Z"/>
+    <path d="M148.2 15H155.5V49H148.2V44.8C146.1 48.1 142.5 50 138.1 50C129.8 50 124 43.2 124 32C124 20.8 129.8 14 138.1 14C142.5 14 146.1 15.9 148.2 19.2Z M139.8 43.4C144.8 43.4 148.2 39.1 148.2 32C148.2 24.9 144.8 20.6 139.8 20.6C134.8 20.6 131.4 24.9 131.4 32C131.4 39.1 134.8 43.4 139.8 43.4Z"/>
+    <path d="M160 15H167V20.4C168.8 16.4 171.9 14.2 176.3 14.2C177.4 14.2 178.3 14.3 179 14.5V21.2C178 20.9 176.9 20.8 175.5 20.8C170.6 20.8 167.4 23.8 167.4 29.8V49H160Z"/>
+    <path d="M180.8 15H187.8V20.4C189.60000000000002 16.4 192.70000000000002 14.2 197.10000000000002 14.2C198.20000000000002 14.2 199.10000000000002 14.3 199.8 14.5V21.2C198.8 20.9 197.70000000000002 20.8 196.3 20.8C191.4 20.8 188.20000000000002 23.8 188.20000000000002 29.8V49H180.8Z"/>
+    <path d="M216.6 14C226.1 14 232.8 21.2 232.8 32C232.8 42.8 226.1 50 216.6 50C207.1 50 200.4 42.8 200.4 32C200.4 21.2 207.1 14 216.6 14Z M216.6 20.6C211.3 20.6 207.8 25 207.8 32C207.8 39 211.3 43.4 216.6 43.4C221.9 43.4 225.4 39 225.4 32C225.4 25 221.9 20.6 216.6 20.6Z"/>
+    <path d="M234.6 15H242.4L247.6 38.6L253.29999999999998 15H260.9L266.6 38.6L271.8 15H279.6L270.4 49H262.8L257.1 26.6L251.4 49H243.79999999999998Z"/>
+  </g>
+</svg>
+        </div>
+        <p class="hero-rationale">
+          <strong>Sealed capsule, dense core, directional velocity.</strong> The marrow mark houses a precision-chamfered architectural <strong>M</strong> core inside an octagonal bone-ivory shell separated by a uniform 5-unit isolation channel. A 45&deg; release-tag notch slices cleanly across the top-right corner, isolating a kinetic amber bevel that signals version-pinned release artifacts and instant activation.
+        </p>
+        <div class="hero-pills">
+          <span class="pill">64&times;64 integer grid</span>
+          <span class="pill">45&deg; locked chamfers</span>
+          <span class="pill">8u housing / 5u isolation</span>
+          <span class="pill pill-amber">zero filters &middot; 16px&ndash;512px</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Surface Test Grid -->
+    <section>
+      <p class="section-label">Surface &amp; Context Matrix</p>
+      <div class="surface-grid">
+        <div class="tile tile-dark">
+          <div class="tile-head"><span>Dark Color</span><span>#0D0F13</span></div>
+          <div class="tile-stage">
+            <div class="stage-mark"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+            <div class="stage-lockup"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 284 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+  <g fill="#F4F1EA" fill-rule="evenodd">
+    <path d="M76 15H83V19.3C84.8 15.9 87.9 14 92.1 14C96.1 14 99 15.8 100.4 19.2C102.3 15.8 105.6 14 110 14C116.3 14 120 17.8 120 24.8V49H112.6V26.4C112.6 22.3 110.5 20.4 107.3 20.4C103.9 20.4 101.7 22.7 101.7 27V49H94.3V26.4C94.3 22.3 92.2 20.4 89 20.4C85.6 20.4 83.4 22.7 83.4 27V49H76Z"/>
+    <path d="M148.2 15H155.5V49H148.2V44.8C146.1 48.1 142.5 50 138.1 50C129.8 50 124 43.2 124 32C124 20.8 129.8 14 138.1 14C142.5 14 146.1 15.9 148.2 19.2Z M139.8 43.4C144.8 43.4 148.2 39.1 148.2 32C148.2 24.9 144.8 20.6 139.8 20.6C134.8 20.6 131.4 24.9 131.4 32C131.4 39.1 134.8 43.4 139.8 43.4Z"/>
+    <path d="M160 15H167V20.4C168.8 16.4 171.9 14.2 176.3 14.2C177.4 14.2 178.3 14.3 179 14.5V21.2C178 20.9 176.9 20.8 175.5 20.8C170.6 20.8 167.4 23.8 167.4 29.8V49H160Z"/>
+    <path d="M180.8 15H187.8V20.4C189.60000000000002 16.4 192.70000000000002 14.2 197.10000000000002 14.2C198.20000000000002 14.2 199.10000000000002 14.3 199.8 14.5V21.2C198.8 20.9 197.70000000000002 20.8 196.3 20.8C191.4 20.8 188.20000000000002 23.8 188.20000000000002 29.8V49H180.8Z"/>
+    <path d="M216.6 14C226.1 14 232.8 21.2 232.8 32C232.8 42.8 226.1 50 216.6 50C207.1 50 200.4 42.8 200.4 32C200.4 21.2 207.1 14 216.6 14Z M216.6 20.6C211.3 20.6 207.8 25 207.8 32C207.8 39 211.3 43.4 216.6 43.4C221.9 43.4 225.4 39 225.4 32C225.4 25 221.9 20.6 216.6 20.6Z"/>
+    <path d="M234.6 15H242.4L247.6 38.6L253.29999999999998 15H260.9L266.6 38.6L271.8 15H279.6L270.4 49H262.8L257.1 26.6L251.4 49H243.79999999999998Z"/>
+  </g>
+</svg></div>
+          </div>
+        </div>
+
+        <div class="tile tile-light">
+          <div class="tile-head"><span>Light Color</span><span>#F4F1EA</span></div>
+          <div class="tile-stage">
+            <div class="stage-mark"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#0D0F13" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#D97706" d="M43 4H53L60 11V21Z"/>
+  <path fill="#D97706" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+            <div class="stage-lockup"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 284 64" fill="none">
+  <path fill="#0D0F13" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#D97706" d="M43 4H53L60 11V21Z"/>
+  <path fill="#D97706" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+  <g fill="#0D0F13" fill-rule="evenodd">
+    <path d="M76 15H83V19.3C84.8 15.9 87.9 14 92.1 14C96.1 14 99 15.8 100.4 19.2C102.3 15.8 105.6 14 110 14C116.3 14 120 17.8 120 24.8V49H112.6V26.4C112.6 22.3 110.5 20.4 107.3 20.4C103.9 20.4 101.7 22.7 101.7 27V49H94.3V26.4C94.3 22.3 92.2 20.4 89 20.4C85.6 20.4 83.4 22.7 83.4 27V49H76Z"/>
+    <path d="M148.2 15H155.5V49H148.2V44.8C146.1 48.1 142.5 50 138.1 50C129.8 50 124 43.2 124 32C124 20.8 129.8 14 138.1 14C142.5 14 146.1 15.9 148.2 19.2Z M139.8 43.4C144.8 43.4 148.2 39.1 148.2 32C148.2 24.9 144.8 20.6 139.8 20.6C134.8 20.6 131.4 24.9 131.4 32C131.4 39.1 134.8 43.4 139.8 43.4Z"/>
+    <path d="M160 15H167V20.4C168.8 16.4 171.9 14.2 176.3 14.2C177.4 14.2 178.3 14.3 179 14.5V21.2C178 20.9 176.9 20.8 175.5 20.8C170.6 20.8 167.4 23.8 167.4 29.8V49H160Z"/>
+    <path d="M180.8 15H187.8V20.4C189.60000000000002 16.4 192.70000000000002 14.2 197.10000000000002 14.2C198.20000000000002 14.2 199.10000000000002 14.3 199.8 14.5V21.2C198.8 20.9 197.70000000000002 20.8 196.3 20.8C191.4 20.8 188.20000000000002 23.8 188.20000000000002 29.8V49H180.8Z"/>
+    <path d="M216.6 14C226.1 14 232.8 21.2 232.8 32C232.8 42.8 226.1 50 216.6 50C207.1 50 200.4 42.8 200.4 32C200.4 21.2 207.1 14 216.6 14Z M216.6 20.6C211.3 20.6 207.8 25 207.8 32C207.8 39 211.3 43.4 216.6 43.4C221.9 43.4 225.4 39 225.4 32C225.4 25 221.9 20.6 216.6 20.6Z"/>
+    <path d="M234.6 15H242.4L247.6 38.6L253.29999999999998 15H260.9L266.6 38.6L271.8 15H279.6L270.4 49H262.8L257.1 26.6L251.4 49H243.79999999999998Z"/>
+  </g>
+</svg></div>
+          </div>
+        </div>
+
+        <div class="tile tile-light">
+          <div class="tile-head"><span>Mono on Light</span><span>currentColor</span></div>
+          <div class="tile-stage">
+            <div class="stage-mark"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="currentColor" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="currentColor" d="M43 4H53L60 11V21Z"/>
+  <path fill="currentColor" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+            <div class="stage-lockup"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 284 64" fill="none">
+  <path fill="currentColor" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="currentColor" d="M43 4H53L60 11V21Z"/>
+  <path fill="currentColor" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+  <g fill="currentColor" fill-rule="evenodd">
+    <path d="M76 15H83V19.3C84.8 15.9 87.9 14 92.1 14C96.1 14 99 15.8 100.4 19.2C102.3 15.8 105.6 14 110 14C116.3 14 120 17.8 120 24.8V49H112.6V26.4C112.6 22.3 110.5 20.4 107.3 20.4C103.9 20.4 101.7 22.7 101.7 27V49H94.3V26.4C94.3 22.3 92.2 20.4 89 20.4C85.6 20.4 83.4 22.7 83.4 27V49H76Z"/>
+    <path d="M148.2 15H155.5V49H148.2V44.8C146.1 48.1 142.5 50 138.1 50C129.8 50 124 43.2 124 32C124 20.8 129.8 14 138.1 14C142.5 14 146.1 15.9 148.2 19.2Z M139.8 43.4C144.8 43.4 148.2 39.1 148.2 32C148.2 24.9 144.8 20.6 139.8 20.6C134.8 20.6 131.4 24.9 131.4 32C131.4 39.1 134.8 43.4 139.8 43.4Z"/>
+    <path d="M160 15H167V20.4C168.8 16.4 171.9 14.2 176.3 14.2C177.4 14.2 178.3 14.3 179 14.5V21.2C178 20.9 176.9 20.8 175.5 20.8C170.6 20.8 167.4 23.8 167.4 29.8V49H160Z"/>
+    <path d="M180.8 15H187.8V20.4C189.60000000000002 16.4 192.70000000000002 14.2 197.10000000000002 14.2C198.20000000000002 14.2 199.10000000000002 14.3 199.8 14.5V21.2C198.8 20.9 197.70000000000002 20.8 196.3 20.8C191.4 20.8 188.20000000000002 23.8 188.20000000000002 29.8V49H180.8Z"/>
+    <path d="M216.6 14C226.1 14 232.8 21.2 232.8 32C232.8 42.8 226.1 50 216.6 50C207.1 50 200.4 42.8 200.4 32C200.4 21.2 207.1 14 216.6 14Z M216.6 20.6C211.3 20.6 207.8 25 207.8 32C207.8 39 211.3 43.4 216.6 43.4C221.9 43.4 225.4 39 225.4 32C225.4 25 221.9 20.6 216.6 20.6Z"/>
+    <path d="M234.6 15H242.4L247.6 38.6L253.29999999999998 15H260.9L266.6 38.6L271.8 15H279.6L270.4 49H262.8L257.1 26.6L251.4 49H243.79999999999998Z"/>
+  </g>
+</svg></div>
+          </div>
+        </div>
+
+        <div class="tile tile-dark">
+          <div class="tile-head"><span>Mono on Dark</span><span>currentColor</span></div>
+          <div class="tile-stage">
+            <div class="stage-mark"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="currentColor" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="currentColor" d="M43 4H53L60 11V21Z"/>
+  <path fill="currentColor" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+            <div class="stage-lockup"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 284 64" fill="none">
+  <path fill="currentColor" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="currentColor" d="M43 4H53L60 11V21Z"/>
+  <path fill="currentColor" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+  <g fill="currentColor" fill-rule="evenodd">
+    <path d="M76 15H83V19.3C84.8 15.9 87.9 14 92.1 14C96.1 14 99 15.8 100.4 19.2C102.3 15.8 105.6 14 110 14C116.3 14 120 17.8 120 24.8V49H112.6V26.4C112.6 22.3 110.5 20.4 107.3 20.4C103.9 20.4 101.7 22.7 101.7 27V49H94.3V26.4C94.3 22.3 92.2 20.4 89 20.4C85.6 20.4 83.4 22.7 83.4 27V49H76Z"/>
+    <path d="M148.2 15H155.5V49H148.2V44.8C146.1 48.1 142.5 50 138.1 50C129.8 50 124 43.2 124 32C124 20.8 129.8 14 138.1 14C142.5 14 146.1 15.9 148.2 19.2Z M139.8 43.4C144.8 43.4 148.2 39.1 148.2 32C148.2 24.9 144.8 20.6 139.8 20.6C134.8 20.6 131.4 24.9 131.4 32C131.4 39.1 134.8 43.4 139.8 43.4Z"/>
+    <path d="M160 15H167V20.4C168.8 16.4 171.9 14.2 176.3 14.2C177.4 14.2 178.3 14.3 179 14.5V21.2C178 20.9 176.9 20.8 175.5 20.8C170.6 20.8 167.4 23.8 167.4 29.8V49H160Z"/>
+    <path d="M180.8 15H187.8V20.4C189.60000000000002 16.4 192.70000000000002 14.2 197.10000000000002 14.2C198.20000000000002 14.2 199.10000000000002 14.3 199.8 14.5V21.2C198.8 20.9 197.70000000000002 20.8 196.3 20.8C191.4 20.8 188.20000000000002 23.8 188.20000000000002 29.8V49H180.8Z"/>
+    <path d="M216.6 14C226.1 14 232.8 21.2 232.8 32C232.8 42.8 226.1 50 216.6 50C207.1 50 200.4 42.8 200.4 32C200.4 21.2 207.1 14 216.6 14Z M216.6 20.6C211.3 20.6 207.8 25 207.8 32C207.8 39 211.3 43.4 216.6 43.4C221.9 43.4 225.4 39 225.4 32C225.4 25 221.9 20.6 216.6 20.6Z"/>
+    <path d="M234.6 15H242.4L247.6 38.6L253.29999999999998 15H260.9L266.6 38.6L271.8 15H279.6L270.4 49H262.8L257.1 26.6L251.4 49H243.79999999999998Z"/>
+  </g>
+</svg></div>
+          </div>
+        </div>
+
+        <div class="tile tile-card">
+          <div class="tile-head"><span>Repository Avatar</span><span>assets/icon.svg</span></div>
+          <div class="avatar-row">
+            <div class="avatar-preview" style="width:72px;height:72px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0D0F13"/>
+  <path fill="#F4F1EA" d="M160 88H292L244 136H178L136 178V334L178 376H334L376 334V268L424 220V352L352 424H160L88 352V160Z"/>
+  <path fill="#F59E0B" d="M322 88H382L424 130V190Z"/>
+  <path fill="#F59E0B" d="M190 166H208L256 214L304 166H322L346 190V322L322 346H298V250L256 292L214 250V346H190L166 322V190Z"/>
+</svg></div>
+            <div class="avatar-preview" style="width:44px;height:44px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0D0F13"/>
+  <path fill="#F4F1EA" d="M160 88H292L244 136H178L136 178V334L178 376H334L376 334V268L424 220V352L352 424H160L88 352V160Z"/>
+  <path fill="#F59E0B" d="M322 88H382L424 130V190Z"/>
+  <path fill="#F59E0B" d="M190 166H208L256 214L304 166H322L346 190V322L322 346H298V250L256 292L214 250V346H190L166 322V190Z"/>
+</svg></div>
+            <div class="avatar-preview" style="width:28px;height:28px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0D0F13"/>
+  <path fill="#F4F1EA" d="M160 88H292L244 136H178L136 178V334L178 376H334L376 334V268L424 220V352L352 424H160L88 352V160Z"/>
+  <path fill="#F59E0B" d="M322 88H382L424 130V190Z"/>
+  <path fill="#F59E0B" d="M190 166H208L256 214L304 166H322L346 190V322L322 346H298V250L256 292L214 250V346H190L166 322V190Z"/>
+</svg></div>
+            <div class="avatar-preview" style="width:16px;height:16px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0D0F13"/>
+  <path fill="#F4F1EA" d="M160 88H292L244 136H178L136 178V334L178 376H334L376 334V268L424 220V352L352 424H160L88 352V160Z"/>
+  <path fill="#F59E0B" d="M322 88H382L424 130V190Z"/>
+  <path fill="#F59E0B" d="M190 166H208L256 214L304 166H322L346 190V322L322 346H298V250L256 292L214 250V346H190L166 322V190Z"/>
+</svg></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Small-Size Legibility Strip -->
+    <section>
+      <p class="section-label">Small-Size Legibility (16px &ndash; 64px)</p>
+      <div class="legibility-stack">
+        <div class="strip strip-dark">
+          <div class="tile-head"><span>Dark Surface</span><span>mark-dark.svg</span></div>
+          <div class="strip-row">
+        <div class="size-cell">
+          <div class="size-box" style="width:16px;height:16px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">16px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:20px;height:20px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">20px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:24px;height:24px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">24px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:32px;height:32px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">32px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:48px;height:48px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">48px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:64px;height:64px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">64px</span>
+        </div>
+          </div>
+        </div>
+
+        <div class="strip strip-light">
+          <div class="tile-head"><span>Light Surface</span><span>mark-light.svg</span></div>
+          <div class="strip-row">
+        <div class="size-cell">
+          <div class="size-box" style="width:16px;height:16px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#0D0F13" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#D97706" d="M43 4H53L60 11V21Z"/>
+  <path fill="#D97706" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">16px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:20px;height:20px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#0D0F13" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#D97706" d="M43 4H53L60 11V21Z"/>
+  <path fill="#D97706" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">20px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:24px;height:24px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#0D0F13" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#D97706" d="M43 4H53L60 11V21Z"/>
+  <path fill="#D97706" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">24px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:32px;height:32px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#0D0F13" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#D97706" d="M43 4H53L60 11V21Z"/>
+  <path fill="#D97706" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">32px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:48px;height:48px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#0D0F13" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#D97706" d="M43 4H53L60 11V21Z"/>
+  <path fill="#D97706" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">48px</span>
+        </div>
+        <div class="size-cell">
+          <div class="size-box" style="width:64px;height:64px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#0D0F13" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#D97706" d="M43 4H53L60 11V21Z"/>
+  <path fill="#D97706" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></div>
+          <span class="size-label">64px</span>
+        </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Terminal CLI Mock -->
+    <section>
+      <p class="section-label">CLI Activation Preview</p>
+      <div class="terminal">
+        <div class="terminal-bar">
+          <span class="terminal-title">
+            <span class="terminal-icon"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <path fill="#F4F1EA" d="M16 4H38L30 12H19L12 19V45L19 52H45L52 45V34L60 26V48L48 60H16L4 48V16Z"/>
+  <path fill="#F59E0B" d="M43 4H53L60 11V21Z"/>
+  <path fill="#F59E0B" d="M21 17H24L32 25L40 17H43L47 21V43L43 47H39V31L32 38L25 31V47H21L17 43V21Z"/>
+</svg></span>
+            <span>zsh &mdash; ~/Developer/my-app</span>
+          </span>
+          <span>darwin-arm64 &middot; cache warm</span>
+        </div>
+        <pre class="terminal-body"><span class="t-prompt">$</span> <span class="t-cmd">cd my-app</span>
+<span class="t-amber">marrow:</span> activated env in <span class="t-amber">2.4ms</span> <span class="t-dim">(4 pinned tools &middot; isolated store)</span>
+
+<span class="t-prompt">$</span> <span class="t-cmd">lint:format</span>
+<span class="t-muted">&#x2713; formatted 18 files in 31ms</span> <span class="t-dim">[biome@2.1.4]</span>
+
+<span class="t-prompt">$</span> <span class="t-cmd">marrow status</span>
+<span class="t-amber">env</span>      my-app <span class="t-dim">(marrow.lock #9c4a1f)</span>
+<span class="t-amber">runtime</span>  blood 0.0.28  &middot;  biome 2.1.4  &middot;  ripgrep 14.1.1  &middot;  just 1.40.0
+<span class="t-amber">cache</span>    ~/.marrow/store <span class="t-dim">(4/4 prebuilt artifacts verified)</span></pre>
+      </div>
+    </section>
+
+    <!-- 5. Color Palette & Geometry Notes -->
+    <section>
+      <p class="section-label">Palette &amp; Construction Specs</p>
+      <div class="palette-grid">
+        <div class="swatch">
+          <div class="swatch-chip" style="background:#0D0F13;"></div>
+          <div>
+            <p class="swatch-name">Carbon Obsidian</p>
+            <p class="swatch-meta">#0D0F13</p>
+            <p class="swatch-role">App icon ground, dark surfaces, light-mode housing &amp; wordmark.</p>
+          </div>
+        </div>
+        <div class="swatch">
+          <div class="swatch-chip" style="background:#F4F1EA;"></div>
+          <div>
+            <p class="swatch-name">Bone Ivory</p>
+            <p class="swatch-meta">#F4F1EA</p>
+            <p class="swatch-role">Warm mineral housing &amp; wordmark on dark surfaces; light ground.</p>
+          </div>
+        </div>
+        <div class="swatch">
+          <div class="swatch-chip" style="background:#F59E0B;"></div>
+          <div>
+            <p class="swatch-name">Kinetic Amber</p>
+            <p class="swatch-meta">#F59E0B</p>
+            <p class="swatch-role">Dense inner core &amp; release-tag bevel on dark surfaces.</p>
+          </div>
+        </div>
+        <div class="swatch">
+          <div class="swatch-chip" style="background:#D97706;"></div>
+          <div>
+            <p class="swatch-name">Forged Amber</p>
+            <p class="swatch-meta">#D97706</p>
+            <p class="swatch-role">Higher-contrast inner core &amp; release-tag bevel on light surfaces.</p>
+          </div>
+        </div>
+        <div class="swatch">
+          <div class="swatch-chip" style="background:#64748B;"></div>
+          <div>
+            <p class="swatch-name">Titanium Slate</p>
+            <p class="swatch-meta">#64748B</p>
+            <p class="swatch-role">Secondary chrome, CLI metadata, rules, and muted annotations.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="spec-box" style="margin-top:12px;">
+        <div class="spec-item">
+          <h4>Grid &amp; Proportions</h4>
+          <p>Built on a 64&times;64 integer canvas (56&times;56 capsule shell, 30&times;30 inner core) scaled cleanly by 6&times; into the 512&times;512 icon (rx=112).</p>
+        </div>
+        <div class="spec-item">
+          <h4>45&deg; Chamfer Rhythm</h4>
+          <p>12u outer shell bevels, 7u chamber bevels, 4u symmetric core chamfers, and an exact 5u isolation gap &amp; top-right release-tag channel.</p>
+        </div>
+        <div class="spec-item">
+          <h4>Vector Wordmark</h4>
+          <p>Custom lowercase geometric paths (x-height 34u, 7.4u stems, optical overshoot &plusmn;1u) with zero font dependencies and tight optical kerning.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
