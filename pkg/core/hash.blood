@@ -23,7 +23,7 @@ pub fn store_key(name: str, version: str, target: str, sha256: str) -> str {
 }
 
 pub fn env_key(manifest_text: str, lock_text: str, target: str, project_root: str) -> str {
-    let input: str = "marrow:env:v1\ntarget=$target\nroot=$project_root\n---manifest---\n$manifest_text\n---lock---\n$lock_text"
+    let input: str = "marrow:env:v2\ntarget=${target.len()}:$target\nroot=${project_root.len()}:$project_root\nmanifest=${manifest_text.len()}:\n$manifest_text\nlock=${lock_text.len()}:\n$lock_text"
     short_hash(sha256_str(input))
 }
 

@@ -38,6 +38,23 @@ test "cli_hook_status_cache_and_bench_json" {
         assert dispatch(a_hook) == 0u8
         let hook_out: str = std.sys.Stdio.Capture.stdout_text()?
         assert hook_out.contains("add-zsh-hook chpwd _marrow_hook")
+        assert hook_out.contains("env --synced-only --shell zsh")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_hook_nu: Vec<str> = Vec.new<str>()
+        a_hook_nu.push("hook")
+        a_hook_nu.push("nu")
+        assert dispatch(a_hook_nu) == 0u8
+        let hook_nu_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert hook_nu_out.contains("env --synced-only --shell json")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_env_help: Vec<str> = Vec.new<str>()
+        a_env_help.push("env")
+        a_env_help.push("--help")
+        assert dispatch(a_env_help) == 0u8
+        let env_help_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert env_help_out.contains("--synced-only")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_cache: Vec<str> = Vec.new<str>()
@@ -93,4 +110,49 @@ test "cli_status_and_doctor_json_escaping" {
     let dj: str = format_doctor_json(d)
     assert dj.contains("\"ok\":true")
     assert dj.contains("\"name\":\"target\"")
+}
+
+test "cli_env_synced_only_and_manual_cold_fallback" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-env-cache")
+        let cwd: str = marrow.store.current_dir()
+        std.sys.write_text(std.path.join(cwd, "marrow.toml"), "[project]\nname = \"cold\"\n[env]\nCOLD_KEY = \"val\"\n")?
+
+        let a_synced: Vec<str> = Vec.new<str>()
+        a_synced.push("env")
+        a_synced.push("--synced-only")
+        a_synced.push("--shell")
+        a_synced.push("zsh")
+        assert dispatch(a_synced) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_synced_json: Vec<str> = Vec.new<str>()
+        a_synced_json.push("env")
+        a_synced_json.push("--synced-only")
+        a_synced_json.push("--json")
+        assert dispatch(a_synced_json) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"active\":false}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_manual: Vec<str> = Vec.new<str>()
+        a_manual.push("env")
+        a_manual.push("--shell")
+        a_manual.push("zsh")
+        assert dispatch(a_manual) == 0u8
+        let manual_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert manual_out.contains("export COLD_KEY='val'")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "prev1234")
+        let a_deact: Vec<str> = Vec.new<str>()
+        a_deact.push("env")
+        a_deact.push("--synced-only")
+        a_deact.push("--shell")
+        a_deact.push("zsh")
+        assert dispatch(a_deact) == 0u8
+        let deact_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert deact_out.contains("# marrow env deactivation (posix)")
+        assert !deact_out.contains("COLD_KEY")
+    }
 }

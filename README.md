@@ -26,7 +26,7 @@ Built in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`), marrow compile
 
 ## Why marrow
 
-- **Instant isolated environment view on `cd`** — `marrow hook` activates a pre-materialized `~/.cache/marrow/envs/<env-key>/bin` directory on entering a repo and cleanly restores your previous `PATH` and env vars when leaving.
+- **Instant isolated environment view on `cd`** — `marrow hook` runs `marrow env --synced-only` to activate only a previously explicitly synced `~/.cache/marrow/envs/<env-key>/` snapshot for that exact project root, manifest, lockfile, and host target, cleanly restoring your previous `PATH` and env vars when leaving or entering an unsynced/modified project.
 - **Zero-prefix tools and scripts** — project binaries, `[scripts]` (shell, bash, nu, deno), and ecosystem bins (`node_modules/.bin` for `pnpm`/`npm`, Deno bin dirs) run directly by name without `pnpm`, `npx`, or `marrow run` prefixes.
 - **Prebuilt artifacts by default** — resolves upstream GitHub Releases with pinned SHA-256 checksums and provenance metadata (`github-provenance` / `checksum`), caches blobs content-addressed under `~/.cache/marrow/blobs/sha256`, and falls back to mirrors or explicit `--from-source` builds only when requested.
 - **Flat TOML, zero expression evaluation** — no lazy Nix evaluation, no daemon IPC, no massive `print-dev-env` shell dumps. Warm activation hashes `marrow.toml` + `marrow.lock` + target and reads a pre-rendered shell snapshot.
@@ -123,7 +123,7 @@ dev = "pnpm run dev"
 | `marrow init [--template rust\|deno\|pnpm\|minimal]` | Scaffold a starter `marrow.toml` |
 | `marrow lock [--offline]` | Resolve pinned versions and SHA-256 digests into `marrow.lock` |
 | `marrow sync [--from-source]` | Download, verify, extract, and materialize the isolated env |
-| `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json]` | Emit activation or restore script (fast warm cache hit) |
+| `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json] [--synced-only]` | Emit activation or restore script (`--synced-only` restricts to synced local snapshots) |
 | `marrow hook <zsh\|bash\|fish\|nu>` | Print shell hook for automatic `cd` activation |
 | `marrow exec -- <cmd...>` | Execute a command inside the isolated environment |
 | `marrow run <script> [args...]` | Execute a declared `[scripts]` entry |

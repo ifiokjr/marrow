@@ -677,10 +677,157 @@ priv fn run_source_build(pkg: marrow.core.LockPackage, dest_dir: str) needs { st
     }
 }
 
+priv struct SnapshotTarget {
+    store_root: str,
+    env_key: str,
+    project_root: str,
+    shell: str,
+}
+
+priv fn is_absolute_path(path: str) -> bool {
+    if path.starts_with("/") {
+        return true
+    }
+    if path.len() >= 3u64 {
+        let drive: u8 = path.byte(0u64)
+        let is_alpha: bool = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
+        let colon: bool = path.byte(1u64) == ':'
+        let sep: u8 = path.byte(2u64)
+        if is_alpha && colon && (sep == '\\' || sep == '/') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_shell_env_active() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("MARROW_ACTIVE_ENV") is .Some(v) {
+        if !v.is_empty() {
+            return true
+        }
+    }
+    if std.sys.Env.var("MARROW_PREV_PATH").is_some() {
+        return true
+    }
+    if std.sys.Env.var("MARROW_PREV_PATH_SET") is .Some(v) {
+        if !v.is_empty() {
+            return true
+        }
+    }
+    if std.sys.Env.var("MARROW_MANAGED_VARS") is .Some(v) {
+        if !v.is_empty() {
+            return true
+        }
+    }
+    if std.sys.Env.var("MARROW_PREV_VARS") is .Some(v) {
+        if !v.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn render_inactive_or_deactivate(shell: str) -> str needs { std.sys.Env } fails { StoreError } {
+    if is_shell_env_active() {
+        return render_deactivate_script(shell)?
+    }
+    if shell == "json" {
+        return "{\"active\":false}\n"
+    }
+    ""
+}
+
+priv fn is_valid_snapshot_content(snap: SnapshotTarget, content: str) -> bool {
+    if content.is_empty() {
+        return false
+    }
+    match snap.shell {
+        "sh" | "zsh" | "bash" => {
+            let header_ok: bool = content.starts_with("# marrow env activation (posix)\n")
+            let key_line: str = "export MARROW_ACTIVE_ENV=${sh_single_quote(snap.env_key)}\nexport MARROW_PROJECT_ROOT=${sh_single_quote(snap.project_root)}\n"
+            let tail: str = if snap.shell == "zsh" {
+                "rehash 2>/dev/null || true\n"
+            } else {
+                "hash -r 2>/dev/null || true\n"
+            }
+            header_ok && content.contains(key_line) && content.ends_with(tail)
+        },
+        "fish" => {
+            let header_ok: bool = content.starts_with("# marrow env activation (fish)\n")
+            let key_line: str = "set -gx MARROW_ACTIVE_ENV ${fish_single_quote(snap.env_key)}\nset -gx MARROW_PROJECT_ROOT ${fish_single_quote(snap.project_root)}\n"
+            header_ok && content.contains(key_line) && content.ends_with("\n")
+        },
+        "nu" => {
+            let header_ok: bool = content.starts_with("# marrow env activation (nushell)\n")
+            let key_line: str = "$$env.MARROW_ACTIVE_ENV = ${nu_double_quote(snap.env_key)}\n$$env.MARROW_PROJECT_ROOT = ${nu_double_quote(snap.project_root)}\n"
+            header_ok && content.contains(key_line) && content.ends_with("\n")
+        },
+        "json" => {
+            let prefix: str = "{\"active\":true,\"env_key\":${marrow.core.json_str(snap.env_key)},\"project_root\":${marrow.core.json_str(snap.project_root)},\"mode\":"
+            if !content.starts_with(prefix) || !content.ends_with("}}\n") {
+                return false
+            }
+            let body: str = content[0..(content.len() - 1u64)].clone()
+            !body.contains("\n") && body.contains(",\"restore\":") && body.contains(",\"path_entries\":[") && body.contains(",\"env\":{")
+        },
+        _ => false,
+    }
+}
+
+priv fn load_valid_snapshot(snap: SnapshotTarget) -> Option<str> needs { std.sys.Fs } {
+    if !is_absolute_path(snap.project_root) {
+        return .None
+    }
+    let ready_file: str = env_ready_path(snap.store_root, snap.env_key)
+    let ready_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(ready_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(ready_text) = ready_opt else {
+        return .None
+    }
+    let expected_ready: str = "env_key=${snap.env_key}\nproject_root=${snap.project_root}\n"
+    if ready_text != expected_ready {
+        return .None
+    }
+
+    let script_path: str = env_script_path(snap.store_root, snap.env_key, snap.shell)
+    let content_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(script_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(content) = content_opt else {
+        return .None
+    }
+    if !is_valid_snapshot_content(snap, content) {
+        return .None
+    }
+    .Some(content)
+}
+
 pub fn activate_env(
     cwd: str,
     shell: str,
     target: marrow.core.Target,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    activate_env_with_mode(cwd, shell, target, false)?
+}
+
+pub fn activate_env_synced_only(
+    cwd: str,
+    shell: str,
+    target: marrow.core.Target,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    activate_env_with_mode(cwd, shell, target, true)?
+}
+
+priv fn activate_env_with_mode(
+    cwd: str,
+    shell: str,
+    target: marrow.core.Target,
+    synced_only: bool,
 ) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
     if !is_supported_shell(shell) {
         fail StoreError.UnsupportedShell { shell: shell.clone() }
@@ -689,55 +836,75 @@ pub fn activate_env(
     let proj_opt: Option<str> = find_project_root(cwd)
     let .Some(project_root) = proj_opt else {
         // Outside any marrow project: deactivate if currently active
-        if std.sys.Env.var("MARROW_ACTIVE_ENV") is .Some(active) {
-            if !active.is_empty() {
-                return render_deactivate_script(shell)?
-            }
-        }
-        if shell == "json" {
-            return "{\"active\":false}\n"
-        }
-        return ""
+        return render_inactive_or_deactivate(shell)?
+    }
+
+    if synced_only && !is_absolute_path(project_root) {
+        return render_inactive_or_deactivate(shell)?
     }
 
     let store_root: str = resolve_store_root()
     let manifest_path: str = std.path.join(project_root, "marrow.toml")
-    let manifest_text: str = try {
-        std.sys.Fs.read_text(manifest_path)?
+    let manifest_res: Result<str, StoreError> = try {
+        .Ok(std.sys.Fs.read_text(manifest_path)?)
     } catch {
-        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
-        std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
+        std.sys.IoError { path, kind } => .Err(StoreError.Io { path, detail: kind.message() }),
+        std.Malformed { at } => .Err(StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" }),
     }
+    let manifest_text: str = match manifest_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            if synced_only {
+                return render_inactive_or_deactivate(shell)?
+            }
+            fail e
+        },
+    }
+
     let lock_path: str = std.path.join(project_root, "marrow.lock")
-    let lock_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(lock_path)?)
+    let lock_res: Result<str, bool> = try {
+        .Ok(std.sys.Fs.read_text(lock_path)?)
     } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        std.sys.IoError { .. } => {
+            let exists: bool = try {
+                std.sys.Fs.exists(lock_path)?
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if exists {
+                .Err(true)
+            } else {
+                .Ok("")
+            }
+        },
+        std.Malformed { .. } => .Err(true),
     }
-    let lock_text: str = lock_opt ?? ""
+    let lock_text: str = match lock_res {
+        .Ok(t) => t,
+        .Err(_) => {
+            if synced_only {
+                return render_inactive_or_deactivate(shell)?
+            }
+            ""
+        },
+    }
 
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
-    let ready_file: str = env_ready_path(store_root, ekey)
-    let is_ready: bool = try {
-        std.sys.Fs.exists(ready_file)?
-    } catch {
-        std.sys.IoError { .. } => false,
+    let snap: SnapshotTarget = SnapshotTarget {
+        store_root: store_root.clone(),
+        env_key: ekey.clone(),
+        project_root: project_root.clone(),
+        shell: shell.clone(),
     }
-    if is_ready {
-        // FAST WARM PATH: direct read of pre-rendered activation script
-        let script_path: str = env_script_path(store_root, ekey, shell)
-        let pre: Option<str> = try {
-            .Some(std.sys.Fs.read_text(script_path)?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-            std.Malformed { .. } => .None,
-        }
-        if pre is .Some(content) {
-            return content
-        }
+    if load_valid_snapshot(snap) is .Some(content) {
+        return content
     }
 
-    // Cold fallback: parse manifest and render activation script directly
+    if synced_only {
+        return render_inactive_or_deactivate(shell)?
+    }
+
+    // Cold fallback (manual `marrow env` only): parse manifest and render activation script directly
     let manifest: marrow.core.Manifest = try {
         marrow.core.parse_manifest(manifest_text)?
     } catch {
