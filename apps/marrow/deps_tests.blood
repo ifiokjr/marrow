@@ -525,6 +525,17 @@ enabled = true
             target: target.as_str(),
             packages: move lp1,
         }
+        // A working pinned npm environment cannot bypass an unpinned Rust request.
+        let rust_root = tmp.join("rust-unpinned")?
+        let rust_manifest = "${npm_manifest}\n[ecosystems.rust]\nenabled = true\ntoolchain = 'rust-toolchain.toml'\n"
+        let _ = write_project_and_materialize(store_root, rust_root, rust_manifest, lock_ok, target, "package-lock.json")?
+        std.sys.write_text("$rust_root/rust-toolchain.toml", "[toolchain]\nchannel = 'nightly-2023-10-22'\nprofile = 'default'\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            assert run_deps(rust_root, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("missing or stale Rust toolchain pin")
+        }
+
         std.sys.write_text(std.path.join(r_unsynced, "marrow.lock"), marrow.core.serialize_lockfile(lock_ok))?
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)

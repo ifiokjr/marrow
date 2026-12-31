@@ -1219,12 +1219,35 @@ priv fn activate_env_with_mode(
         },
     }
 
+    let manifest: marrow.core.Manifest = try {
+        marrow.core.parse_manifest(manifest_text)?
+    } catch {
+        e => {
+            if synced_only {
+                return render_inactive_or_deactivate(shell)?
+            }
+            fail StoreError.Core { detail: e.message() }
+        },
+    }
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
     let snap: SnapshotTarget = SnapshotTarget {
         store_root: store_root.clone(),
         env_key: ekey.clone(),
         project_root: project_root.clone(),
         shell: shell.clone(),
+    }
+    // The key includes the locked digest. Editing the input alone leaves it unchanged.
+    if manifest.rust_toolchain.is_some() {
+        return try {
+            load_rust_snapshot(snap, manifest, lock_text, target)?
+        } catch {
+            e => {
+                if synced_only {
+                    return render_inactive_or_deactivate(shell)?
+                }
+                fail e
+            },
+        }
     }
     if load_valid_snapshot(snap) is .Some(content) {
         return content
@@ -1234,18 +1257,17 @@ priv fn activate_env_with_mode(
         return render_inactive_or_deactivate(shell)?
     }
 
-    // Cold fallback (manual `marrow env` only): parse manifest and render activation script directly
-    let manifest: marrow.core.Manifest = try {
-        marrow.core.parse_manifest(manifest_text)?
-    } catch {
-        e => fail StoreError.Core { detail: e.message() },
-    }
+    // Cold fallback for manual activation without an explicit toolchain.
+    render_project_activation(snap, manifest)?
+}
+
+priv fn render_project_activation(snap: SnapshotTarget, manifest: marrow.core.Manifest) -> str needs { std.sys.Env } fails { StoreError } {
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
-    let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, project_root, manifest, home_dir)
+    let bin_dirs: Vec<str> = compute_bin_dirs(snap.store_root, snap.env_key, snap.project_root, manifest, home_dir)
     render_activate_script(
-        shell,
-        ekey,
-        project_root,
+        snap.shell,
+        snap.env_key,
+        snap.project_root,
         bin_dirs.view_of(),
         manifest.isolation,
         manifest.env.view_of(),
@@ -1275,6 +1297,10 @@ pub fn build_child_env(
     env_map = set_env_var(move env_map, "MARROW_ISOLATION_MODE", manifest.isolation.mode.as_str())?
 
     for i in 0u64..manifest.env.len() {
+        // As in shell activation, keep the reviewed toolchain first for scripts.
+        if manifest.rust_toolchain.is_some() && manifest.env[i].key == "PATH" {
+            continue
+        }
         env_map = set_env_var(move env_map, manifest.env[i].key, manifest.env[i].value)?
     }
     env_map
@@ -1297,9 +1323,10 @@ pub fn exec_in_env(
     let .Some(project_root) = find_project_root(cwd) else {
         fail StoreError.NoProject { start_dir: cwd.clone() }
     }
-    let (manifest_text, manifest, lock_text, _) = load_project_files(project_root)?
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
     let store_root: str = resolve_store_root()
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    require_rust_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
     let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
 
     // Resolve program in materialized bin dirs first so exec works even if PATH lookup differs
@@ -1318,12 +1345,13 @@ pub fn run_script(
     let .Some(project_root) = find_project_root(cwd) else {
         fail StoreError.NoProject { start_dir: cwd.clone() }
     }
-    let (manifest_text, manifest, lock_text, _) = load_project_files(project_root)?
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
     let .Some(spec) = manifest.find_script(script_name) else {
         fail StoreError.ScriptNotFound { name: script_name.clone() }
     }
     let store_root: str = resolve_store_root()
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    require_rust_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
     let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
 
     let sh: str = if spec.shell.is_empty() { "sh" } else { spec.shell.clone() }
@@ -1346,8 +1374,9 @@ pub fn which_tool(
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
 
     if find_project_root(cwd) is .Some(project_root) {
-        let (manifest_text, manifest, lock_text, _) = load_project_files(project_root)?
+        let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
         let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+        require_rust_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
         let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, project_root, manifest, home_dir)
         if resolve_prog_in_dirs(tool_name, bin_dirs.view_of()) is .Some(p) {
             return .Some(p)
@@ -1400,10 +1429,15 @@ pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus nee
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
-    let ready: bool = try {
-        std.sys.Fs.exists(env_ready_path(store_root, ekey))?
-    } catch {
-        std.sys.IoError { .. } => false,
+    let ready: bool = if manifest.rust_toolchain.is_some() {
+        let checked: Result<(), StoreError> = try require_rust_environment(project_root, manifest, maybe_lock, target, store_root, ekey)
+        checked.is_ok()
+    } else {
+        try {
+            std.sys.Fs.exists(env_ready_path(store_root, ekey))?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
     }
     ProjectStatus {
         found: true,

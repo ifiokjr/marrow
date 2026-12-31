@@ -1,0 +1,70 @@
+namespace marrow.store
+
+/// Read-only preflight for commands using an already loaded project. Projects
+/// without an explicit Rust toolchain need no additional filesystem access.
+pub fn require_rust_environment(
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    lock: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target,
+    store_root: str,
+    env_key: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let .Some((pin, dist)) = resolve_project_rust_lock_and_dist(project_root, manifest, target)? else { return }
+    verify_rust_lock(lock, target, pin)?
+
+    rust_require_dir(store_root)?
+    rust_require_dir(envs_dir(store_root))?
+    rust_require_dir(env_dir(store_root, env_key))?
+    let ready: str = "env_key=$env_key\nproject_root=$project_root\n"
+    if verify_regular_file_exact(env_ready_path(store_root, env_key), ready, .EnvPrivate).is_none() {
+        fail StoreError.Core { detail: "Rust environment '$env_key' is not synced; run `marrow sync` first" }
+    }
+
+    let key = rust_sysroot_key(dist)
+    let parent = std.path.join(store_root, "rust-sysroots")
+    let sysroot = std.path.join(parent, key)
+    rust_require_dir(parent)?
+    if !rust_sysroot_ready(sysroot, key, dist.host_triple)? {
+        fail StoreError.Core { detail: "missing Rust sysroot '$sysroot'; run `marrow sync` first" }
+    }
+
+    // A ready stamp and a valid sysroot alone do not put the tools on PATH.
+    let bin = env_bin_dir(store_root, env_key)
+    rust_require_dir(bin)?
+    for tool in ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"] {
+        let link = std.path.join(bin, tool)
+        let dest = try {
+            std.sys.Fs.read_link(link)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if dest != std.path.join(sysroot, "bin/$tool") || !is_absolute_path(dest) {
+            fail StoreError.Core { detail: "expected '$link' to point to the reviewed Rust sysroot '$sysroot'" }
+        }
+    }
+}
+
+priv fn load_rust_snapshot(
+    snap: SnapshotTarget,
+    manifest: marrow.core.Manifest,
+    lock_text: str,
+    target: marrow.core.Target,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let lock: Option<marrow.core.Lockfile> = if lock_text.is_empty() {
+        .None
+    } else {
+        try {
+            .Some(marrow.core.parse_lockfile(lock_text)?)
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+    }
+    require_rust_environment(snap.project_root, manifest, lock, target, snap.store_root, snap.env_key)?
+    let path = env_script_path(snap.store_root, snap.env_key, snap.shell)
+    let expected = render_project_activation(snap, manifest)?
+    if verify_regular_file_exact(path, expected, .EnvPrivate).is_none() {
+        fail StoreError.Core { detail: "missing or invalid Rust environment snapshot '$path'; run `marrow sync` first" }
+    }
+    expected
+}
