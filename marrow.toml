@@ -1,0 +1,47 @@
+[project]
+name = "marrow"
+description = "Fast, deterministic development environments and version-pinned prebuilt packages, built with Blood."
+
+[isolation]
+mode = "overlay"
+restore = true
+
+[registries]
+default = "packages"
+mirrors = []
+
+[packages]
+dprint = "0.67.2"
+gitleaks = "8.30.1"
+hyperfine = "2.0.0"
+jq = "1.8.2"
+ripgrep = "16.0.0"
+
+[ecosystems.pnpm]
+enabled = false
+expose_bins = true
+
+[ecosystems.npm]
+enabled = false
+expose_bins = true
+
+[ecosystems.deno]
+enabled = false
+expose_bins = false
+
+[ecosystems.rust]
+enabled = false
+
+[env]
+MARROW_REGISTRY = "packages"
+
+[scripts]
+check = "blood check"
+lint = "blood lint"
+test = "blood test"
+build = "blood build marrow.main -o target/marrow"
+bench = "./target/marrow bench --iterations 100"
+
+[hooks]
+"pre-commit" = "lint"
+"pre-push" = "test"

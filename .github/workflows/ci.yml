@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-15
+            target: darwin-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Clang is available (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+
+      - name: Install Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        shell: bash
+        run: blood --version
+
+      - name: Check
+        shell: bash
+        run: blood check
+
+      - name: Lint
+        shell: bash
+        run: blood lint
+
+      - name: Test
+        shell: bash
+        run: blood test
+
+      - name: Build marrow binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build marrow.main -o target/marrow
+
+      - name: Smoke test marrow CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/marrow --version
+          ./target/marrow --help
+          ./target/marrow pkg list --json
+          ./target/marrow doctor --json
+          ./target/marrow bench --iterations 25 --json
