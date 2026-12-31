@@ -58,19 +58,56 @@ priv fn valid_rust_host(host: str) -> bool {
     true
 }
 
-priv fn valid_rust_archive_url(raw: str) -> bool {
-    let url: std.url.Url = try {
-        std.url.parse(raw)?
-    } catch {
-        std.Malformed { .. } => return false,
+priv fn valid_archive_dns_name(host: str) -> bool {
+    if host.is_empty() || host.len() > 253u64 {
+        return false
     }
-    // Reject normalized paths, credentials and encoded separators. Only the
-    // resolver can establish that this archive is the one we actually trust.
-    url.text == raw && url.scheme == "https" && !url.host.is_empty()
-        && url.userinfo.is_empty() && url.port.is_none()
-        && url.query.is_none() && url.fragment.is_none()
-        && !url.path.contains("%") && !url.path.contains(":")
-        && !url.path.contains("//") && url.path.ends_with(".tar.xz")
+    let labels = std.text.split_views(host, ".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63u64 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for i in 0u64..label.len() {
+            let b: u8 = label.byte(i)
+            if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' {
+                return false
+            }
+        }
+    }
+    // A dotted name with a letter-led final label excludes numeric IP forms.
+    labels.len() >= 2u64 && labels[labels.len() - 1u64].byte(0u64) >= 'a'
+}
+
+// Check the literal ASCII spelling without URL normalization. The store still
+// has to compare the entire URL with the reviewed resolver output.
+priv fn valid_rust_archive_url(raw: str) -> bool {
+    let scheme: str = "https://"
+    let suffix: str = ".tar.xz"
+    if !raw.starts_with(scheme) || !raw.ends_with(suffix) {
+        return false
+    }
+    let rest: view str = raw[scheme.len()..raw.len() - suffix.len()]
+    let slash: u64 = rest.find("/") ?? rest.len()
+    if slash == rest.len() || !valid_archive_dns_name(rest[0..slash]) {
+        return false
+    }
+    let start: u64 = slash + 1u64
+    for i in start..=rest.len() {
+        if i == rest.len() || rest.byte(i) == '/' {
+            let segment: view str = rest[start..i]
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return false
+            }
+            start = i + 1u64
+            continue
+        }
+        let b: u8 = rest.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9')
+            && b != '-' && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
 }
 
 priv fn checked_rust_lock(
