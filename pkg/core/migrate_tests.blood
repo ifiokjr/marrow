@@ -2151,3 +2151,298 @@ test "migrate_scoped_ecosystems_rejects_dynamic_non_bool_and_malformed_without_l
     assert mjm.ecosystem("npm") is .None
     assert mjm.packages.len() == 1u64 && mjm.packages[0].name == "pnpm"
 }
+
+test "migrate_env_target_optional_attrs_overlays_config_and_notices" {
+    let nix: str = r#"{ pkgs, lib, ... }: {
+  env = lib.optionalAttrs pkgs.stdenv.isLinux {
+    LINUX_ONLY = "linux-secret-val";
+    LINUX_EMPTY = "";
+  };
+  env = rec {
+    SHARED = "common-ok";
+    API_URL = "https://example.com//v1";
+  } // /* darwin branch */ (lib.optionalAttrs (stdenv.isDarwin) {
+    DARWIN_ONLY = "darwin-secret-val";
+  }) // # linux branch
+  (pkgs.lib.optionalAttrs (pkgs.stdenv.isLinux) ({
+    LINUX_OVERLAY = "linux-overlay-val\t\"quoted\"";
+  }));
+  env = lib.optionalAttrs stdenv.isLinux {
+    CC = "gcc";
+  } // lib.optionalAttrs stdenv.isDarwin {
+    CC = "clang";
+  };
+  env = lib.optionalAttrs stdenv.isLinux (lib.optionalAttrs pkgs.stdenv.isLinux {
+    NESTED_LINUX = "nested-ok";
+  });
+  env = lib.optionalAttrs stdenv.isLinux (lib.optionalAttrs stdenv.isDarwin {
+    IMPOSSIBLE = "never-emit";
+  });
+  config.env = lib.optionalAttrs pkgs.stdenv.isDarwin {
+    CFG_DARWIN = "cfg-d-ok";
+  };
+  config = {
+    env = {
+      IN_CFG_SHARED = "ics-ok";
+    } // pkgs.lib.optionalAttrs stdenv.isLinux {
+      IN_CFG_LINUX = "icl-ok";
+    };
+  };
+  packages = with pkgs; [ jq ];
+  scripts.check.exec = "echo after-env";
+}
+"#
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    let linux_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.LinuxX86_64)
+    assert linux_res.unresolved.is_empty()
+    assert linux_res.manifest.contains("# NOTE: Platform-conditional env resolved for target linux-x86_64; review before reusing on another OS.")
+    assert linux_res.manifest.contains("# Target-specific selection for linux-x86_64 (cross-target reuse requires review):")
+    assert linux_res.manifest.contains("# - stdenv.isLinux: included")
+    assert linux_res.manifest.contains("# - stdenv.isDarwin: skipped")
+    assert !linux_res.manifest.contains("DARWIN_ONLY")
+    assert !linux_res.manifest.contains("darwin-secret-val")
+    assert !linux_res.manifest.contains("CFG_DARWIN")
+    assert !linux_res.manifest.contains("IMPOSSIBLE")
+    assert !linux_res.manifest.contains("never-emit")
+    assert !linux_res.manifest.contains("clang")
+    let lm: Manifest = parse_manifest(linux_res.manifest)?
+    assert lm.packages.len() == 1u64 && lm.packages[0].name == "jq"
+    assert lm.scripts.len() == 1u64 && lm.scripts[0].name == "check" && lm.scripts[0].cmd == "echo after-env"
+    assert lm.env.len() == 9u64
+    assert lm.env[0].key == "LINUX_ONLY" && lm.env[0].value == "linux-secret-val"
+    assert lm.env[1].key == "LINUX_EMPTY" && lm.env[1].value == ""
+    assert lm.env[2].key == "SHARED" && lm.env[2].value == "common-ok"
+    assert lm.env[3].key == "API_URL" && lm.env[3].value == "https://example.com//v1"
+    assert lm.env[4].key == "LINUX_OVERLAY" && lm.env[4].value == "linux-overlay-val\t\"quoted\""
+    assert lm.env[5].key == "CC" && lm.env[5].value == "gcc"
+    assert lm.env[6].key == "NESTED_LINUX" && lm.env[6].value == "nested-ok"
+    assert lm.env[7].key == "IN_CFG_SHARED" && lm.env[7].value == "ics-ok"
+    assert lm.env[8].key == "IN_CFG_LINUX" && lm.env[8].value == "icl-ok"
+
+    let darwin_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.DarwinArm64)
+    assert darwin_res.unresolved.is_empty()
+    assert darwin_res.manifest.contains("# NOTE: Platform-conditional env resolved for target darwin-arm64; review before reusing on another OS.")
+    assert darwin_res.manifest.contains("# Target-specific selection for darwin-arm64 (cross-target reuse requires review):")
+    assert darwin_res.manifest.contains("# - stdenv.isDarwin: included")
+    assert darwin_res.manifest.contains("# - stdenv.isLinux: skipped")
+    assert !darwin_res.manifest.contains("LINUX_ONLY")
+    assert !darwin_res.manifest.contains("linux-secret-val")
+    assert !darwin_res.manifest.contains("LINUX_OVERLAY")
+    assert !darwin_res.manifest.contains("NESTED_LINUX")
+    assert !darwin_res.manifest.contains("IN_CFG_LINUX")
+    assert !darwin_res.manifest.contains("IMPOSSIBLE")
+    assert !darwin_res.manifest.contains("never-emit")
+    assert !darwin_res.manifest.contains("gcc")
+    let dm: Manifest = parse_manifest(darwin_res.manifest)?
+    assert dm.packages.len() == 1u64 && dm.packages[0].name == "jq"
+    assert dm.scripts.len() == 1u64 && dm.scripts[0].name == "check" && dm.scripts[0].cmd == "echo after-env"
+    assert dm.env.len() == 6u64
+    assert dm.env[0].key == "SHARED" && dm.env[0].value == "common-ok"
+    assert dm.env[1].key == "API_URL" && dm.env[1].value == "https://example.com//v1"
+    assert dm.env[2].key == "DARWIN_ONLY" && dm.env[2].value == "darwin-secret-val"
+    assert dm.env[3].key == "CC" && dm.env[3].value == "clang"
+    assert dm.env[4].key == "CFG_DARWIN" && dm.env[4].value == "cfg-d-ok"
+    assert dm.env[5].key == "IN_CFG_SHARED" && dm.env[5].value == "ics-ok"
+
+    // Skipped-only conditional env emits [env] review notice without leaking inactive values
+    let skipped_only: str = "env = lib.optionalAttrs stdenv.isLinux {\n  ONLY_LINUX = \"hidden-linux-secret\";\n};\n"
+    let sk_res: MigrationResult = migrate_devenv_with_pins_for_target(skipped_only, pins.view_of(), Target.DarwinArm64)
+    assert sk_res.unresolved.is_empty()
+    assert sk_res.manifest.contains("# NOTE: Platform-conditional env resolved for target darwin-arm64; review before reusing on another OS.")
+    assert sk_res.manifest.contains("[env]\n# Target-specific selection for darwin-arm64 (cross-target reuse requires review):\n# - stdenv.isLinux: skipped\n")
+    assert !sk_res.manifest.contains("ONLY_LINUX")
+    assert !sk_res.manifest.contains("hidden-linux-secret")
+    let sm: Manifest = parse_manifest(sk_res.manifest)?
+    assert sm.env.is_empty()
+
+    // Windows skips both OS predicates cleanly and records both skipped
+    let win_res: MigrationResult = migrate_devenv_with_pins_for_target(nix, pins.view_of(), Target.WindowsX86_64)
+    assert win_res.unresolved.is_empty()
+    assert win_res.manifest.contains("# - stdenv.isDarwin: skipped")
+    assert win_res.manifest.contains("# - stdenv.isLinux: skipped")
+    assert !win_res.manifest.contains("LINUX_ONLY")
+    assert !win_res.manifest.contains("DARWIN_ONLY")
+    let wm: Manifest = parse_manifest(win_res.manifest)?
+    assert wm.env.len() == 3u64
+    assert wm.env[0].key == "SHARED"
+    assert wm.env[1].key == "API_URL"
+    assert wm.env[2].key == "IN_CFG_SHARED"
+}
+
+test "migrate_env_target_rejects_duplicates_unknown_dynamic_and_malformed" {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+
+    // Duplicate/override across base and active overlay poisons only the colliding key
+    let dup_nix: str = r#"{ pkgs, lib, ... }: {
+  env.DOT_COLLIDE = "dot-val";
+  env = {
+    KEEP_BASE = "keep-ok";
+    BASE_COLLIDE = "base-secret";
+  } // lib.optionalAttrs stdenv.isLinux {
+    BASE_COLLIDE = "linux-secret";
+    DOT_COLLIDE = "overlay-secret";
+    REP_KEY = "rep-1";
+  } // pkgs.lib.optionalAttrs stdenv.isLinux {
+    REP_KEY = "rep-2";
+    LINUX_OK = "l-ok";
+  };
+  packages = with pkgs; [ jq ];
+  scripts.ok.exec = "echo still-here";
+}
+"#
+    let linux_dup: MigrationResult = migrate_devenv_with_pins_for_target(dup_nix, pins.view_of(), Target.LinuxX86_64)
+    assert linux_dup.unresolved.len() == 3u64
+    assert linux_dup.unresolved[0].raw == "env-duplicate:7"
+    assert linux_dup.unresolved[1].raw == "env-duplicate:8"
+    assert linux_dup.unresolved[2].raw == "env-duplicate:11"
+    assert !linux_dup.manifest.contains("BASE_COLLIDE")
+    assert !linux_dup.manifest.contains("DOT_COLLIDE")
+    assert !linux_dup.manifest.contains("REP_KEY")
+    assert !linux_dup.manifest.contains("base-secret")
+    assert !linux_dup.manifest.contains("linux-secret")
+    assert !linux_dup.manifest.contains("overlay-secret")
+    let ldm: Manifest = parse_manifest(linux_dup.manifest)?
+    assert ldm.env.len() == 2u64
+    assert ldm.env[0].key == "KEEP_BASE" && ldm.env[0].value == "keep-ok"
+    assert ldm.env[1].key == "LINUX_OK" && ldm.env[1].value == "l-ok"
+    assert ldm.packages.len() == 1u64 && ldm.packages[0].name == "jq"
+    assert ldm.scripts.len() == 1u64 && ldm.scripts[0].name == "ok"
+
+    // On Darwin the inactive Linux overlays do not conflict with base/dotted entries
+    let darwin_dup: MigrationResult = migrate_devenv_with_pins_for_target(dup_nix, pins.view_of(), Target.DarwinArm64)
+    assert darwin_dup.unresolved.is_empty()
+    assert !darwin_dup.manifest.contains("linux-secret")
+    assert !darwin_dup.manifest.contains("overlay-secret")
+    assert !darwin_dup.manifest.contains("REP_KEY")
+    assert !darwin_dup.manifest.contains("LINUX_OK")
+    let ddm: Manifest = parse_manifest(darwin_dup.manifest)?
+    assert ddm.env.len() == 3u64
+    assert ddm.env[0].key == "DOT_COLLIDE" && ddm.env[0].value == "dot-val"
+    assert ddm.env[1].key == "KEEP_BASE" && ddm.env[1].value == "keep-ok"
+    assert ddm.env[2].key == "BASE_COLLIDE" && ddm.env[2].value == "base-secret"
+
+    // Targetless overlay preserves unconditional base and rejects optionalAttrs without leaking
+    let no_target: MigrationResult = migrate_devenv_with_pins(
+        "env = {\n  BASE_OK = \"b-ok\";\n} // lib.optionalAttrs stdenv.isLinux {\n  NO_TGT_SECRET = \"secret-nt\";\n};\n",
+        pins.view_of(),
+    )
+    assert no_target.unresolved.len() == 1u64
+    assert no_target.unresolved[0].raw == "env-binding:3"
+    assert !no_target.manifest.contains("NO_TGT_SECRET")
+    assert !no_target.manifest.contains("secret-nt")
+    let ntm: Manifest = parse_manifest(no_target.manifest)?
+    assert ntm.env.len() == 1u64 && ntm.env[0].key == "BASE_OK"
+
+    // Unknown predicate, dynamic value, interpolation, reserved key, plain // merge, profile & decoys
+    let bad_nix: str = r#"{ pkgs, lib, ... }:
+let
+  env = lib.optionalAttrs stdenv.isLinux { LET_SECRET = "decoy-let"; };
+in
+{
+  # env = lib.optionalAttrs stdenv.isLinux { COMMENT_SECRET = "decoy-cmt"; };
+  profiles.ci.module.env = lib.optionalAttrs stdenv.isLinux { PROF_SECRET = "decoy-prof"; };
+  env = {
+    GOOD_BEFORE = "before-ok";
+  } // lib.optionalAttrs stdenv.isWindows {
+    WIN_SECRET = "secret-win";
+  };
+  env = lib.optionalAttrs stdenv.isLinux {
+    DYN_VAL = toString pkgs.secretDyn;
+    INTERP_VAL = "${pkgs.secretInterp}/bin";
+    PATH = "/secret/path";
+    MARROW_PREV_VAR_X = "secret-marrow";
+    inherit SECRET_INH;
+    OK_IN_LINUX = "linux-ok";
+  };
+  env = {
+    PLAIN_BASE = "pb-ok";
+  } // {
+    PLAIN_SECRET = "secret-plain";
+  };
+  env = {
+    PAREN_BASE = "paren-ok";
+  } // ({
+    PAREN_SECRET = "secret-paren";
+  });
+  env = lib.optionalAttrs stdenv.isLinux "secret-str-body";
+  env = (lib.optionalAttrs stdenv.isLinux {
+    GOOD_AFTER = "after-ok";
+  };
+  packages = with pkgs; [ jq ];
+  scripts.after.exec = "echo kept";
+}
+"#
+    let bad_res: MigrationResult = migrate_devenv_with_pins_for_target(bad_nix, pins.view_of(), Target.LinuxX86_64)
+    let expected_raws: [str; 11] = [
+        "profiles-module-env:7",
+        "env-binding:10",
+        "env-value:14",
+        "env-interpolation:15",
+        "env-key:16",
+        "env-key:17",
+        "env-inherit:18",
+        "env-trailing:23",
+        "env-trailing:28",
+        "env-binding:31",
+        "env-binding:32",
+    ]
+    assert bad_res.unresolved.len() == 11u64
+    for i in 0u64..11u64 {
+        assert bad_res.unresolved[i].kind == UnresolvedKind.UnsupportedBinding
+        assert bad_res.unresolved[i].raw == expected_raws[i]
+        let msg: str = bad_res.unresolved[i].message()
+        assert !msg.contains("secret")
+        assert !msg.contains("SECRET")
+        assert !msg.contains("decoy-")
+    }
+    assert !bad_res.manifest.contains("decoy-")
+    assert !bad_res.manifest.contains("secret")
+    assert !bad_res.manifest.contains("SECRET")
+    assert !bad_res.manifest.contains("PATH")
+    assert !bad_res.manifest.contains("MARROW_PREV")
+    assert !bad_res.manifest.contains("toString")
+    let bm: Manifest = parse_manifest(bad_res.manifest)?
+    assert bm.packages.len() == 1u64 && bm.packages[0].name == "jq"
+    assert bm.scripts.len() == 1u64 && bm.scripts[0].name == "after"
+    assert bm.env.len() == 5u64
+    assert bm.env[0].key == "GOOD_BEFORE"
+    assert bm.env[1].key == "OK_IN_LINUX"
+    assert bm.env[2].key == "PLAIN_BASE"
+    assert bm.env[3].key == "PAREN_BASE"
+    assert bm.env[4].key == "GOOD_AFTER"
+
+    // Inactive branch dynamic/interpolated entries emit static diagnostics without leaking or poisoning active keys
+    let inactive_bad: str = r#"{ pkgs, lib, ... }: {
+  env = {
+    SAFE_KEY = "safe-darwin";
+  } // lib.optionalAttrs stdenv.isLinux {
+    SAFE_KEY = "${pkgs.secretInactive}/x";
+    OTHER_INACTIVE = toString pkgs.secretInactive2;
+  };
+}
+"#
+    let ib_res: MigrationResult = migrate_devenv_with_pins_for_target(inactive_bad, pins.view_of(), Target.DarwinArm64)
+    assert ib_res.unresolved.len() == 2u64
+    assert ib_res.unresolved[0].raw == "env-interpolation:5"
+    assert ib_res.unresolved[1].raw == "env-value:6"
+    assert !ib_res.manifest.contains("secretInactive")
+    assert !ib_res.manifest.contains("OTHER_INACTIVE")
+    let ibm: Manifest = parse_manifest(ib_res.manifest)?
+    assert ibm.env.len() == 1u64
+    assert ibm.env[0].key == "SAFE_KEY" && ibm.env[0].value == "safe-darwin"
+
+    // Missing closing brace inside overlay emits env-binding without leaking
+    let unclosed_ov: MigrationResult = migrate_devenv_with_pins_for_target(
+        "env = {\n  BASE = \"ok\";\n} // lib.optionalAttrs stdenv.isLinux {\n  UNCLOSED = \"u\";\n",
+        pins.view_of(),
+        Target.LinuxX86_64,
+    )
+    assert unclosed_ov.unresolved.len() == 1u64
+    assert unclosed_ov.unresolved[0].raw == "env-binding:3"
+    let uom: Manifest = parse_manifest(unclosed_ov.manifest)?
+    assert uom.env.len() == 2u64
+    assert uom.env[0].key == "BASE" && uom.env[1].key == "UNCLOSED"
+}
