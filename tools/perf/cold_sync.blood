@@ -406,8 +406,16 @@ priv fn resolve_host_chmod() -> str needs { std.sys.Fs } fails { PerfError } {
     fail PerfError.VerificationFailed { detail: "could not locate host chmod at /bin/chmod or /usr/bin/chmod" }
 }
 
-priv fn create_or_replace_symlink(target_path: str, link_path: str) needs { std.sys.Fs } fails { PerfError } {
-    remove_path_quiet(link_path)
+priv fn create_dir_exclusive(path: str) needs { std.sys.Fs } fails { PerfError } {
+    // 0o700 == 448; fails closed with Exists if any file, dir, or symlink already occupies `path`.
+    try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn create_symlink_exclusive(target_path: str, link_path: str) needs { std.sys.Fs } fails { PerfError } {
     try {
         std.sys.Fs.symlink(target_path, link_path)?
     } catch {
@@ -415,18 +423,78 @@ priv fn create_or_replace_symlink(target_path: str, link_path: str) needs { std.
     }
 }
 
-pub fn create_cold_sync_fixture(
-    root_dir: str,
+priv fn write_new_bytes_exclusive(path: str, data: [u8]) needs { std.sys.Fs } fails { PerfError } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    // 0o600 == 384; CreateNew (O_CREAT | O_EXCL) never overwrites or follows preexisting entries.
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.CreateNew, 384u32)?
+    } catch {
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
+    }
+    if close_res is .Err(e) {
+        fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
+    }
+}
+
+priv fn write_new_text_exclusive(path: str, text: str) needs { std.sys.Fs } fails { PerfError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    write_new_bytes_exclusive(path, bytes.view_of())?
+}
+
+pub fn create_cold_sync_fixture_in(
+    parent_dir: str,
+    prefix: str,
     fake_curl_bin: str,
     delay_ms: u64,
-) -> ColdSyncFixture needs { std.sys.Fs, std.sys.Env } fails { PerfError } {
+) -> (std.r#test.TempDir, ColdSyncFixture) needs { std.sys.Fs, std.sys.Env } fails { PerfError } {
     if delay_ms > COLD_SYNC_MAX_DELAY_MS {
         fail PerfError.InvalidArg { detail: "cold-sync delay_ms ($delay_ms) exceeds maximum $COLD_SYNC_MAX_DELAY_MS" }
     }
-    ensure_dir(root_dir)?
-    let canonical_root: str = resolve_existing_path(root_dir)?
+    let canonical_parent: str = resolve_existing_path(parent_dir)?
+    let parent_st: std.sys.Stat = lstat_checked(canonical_parent)?
+    if parent_st.kind != std.sys.FileKind.Dir {
+        fail PerfError.InvalidArg { detail: "cold-sync parent path '$canonical_parent' is not a directory" }
+    }
     let canonical_curl_bin: str = resolve_existing_path(fake_curl_bin)?
     ensure_regular_file(canonical_curl_bin)?
+
+    let root_td: std.r#test.TempDir = try {
+        std.r#test.TempDir.new_in(canonical_parent, prefix)?
+    } catch {
+        e => fail PerfError.Io { path: canonical_parent.clone(), detail: e.kind.message() },
+    }
+    let canonical_root: str = root_td.path()
+
+    let setup_res: Result<ColdSyncFixture, PerfError> = try {
+        populate_cold_sync_fixture_root(canonical_root, canonical_curl_bin, delay_ms)?
+    }
+    match setup_res {
+        .Ok(fixture) => (move root_td, move fixture),
+        .Err(e) => {
+            std.r#test.TempDir.close_quiet(move root_td)
+            fail e
+        },
+    }
+}
+
+priv fn populate_cold_sync_fixture_root(
+    canonical_root: str,
+    canonical_curl_bin: str,
+    delay_ms: u64,
+) -> ColdSyncFixture needs { std.sys.Fs, std.sys.Env } fails { PerfError } {
+    let root_st: std.sys.Stat = lstat_checked(canonical_root)?
+    if root_st.kind != std.sys.FileKind.Dir {
+        fail PerfError.VerificationFailed { detail: "exclusive cold-sync root '$canonical_root' is not a directory" }
+    }
 
     let project_dir: str = std.path.join(canonical_root, "project")
     let registry_dir: str = std.path.join(project_dir, "registry")
@@ -435,15 +503,16 @@ pub fn create_cold_sync_fixture(
     let runs_dir: str = std.path.join(canonical_root, "runs")
     let routes_file: str = std.path.join(canonical_root, "fake-curl-routes.tsv")
 
-    ensure_dir(registry_dir)?
-    ensure_dir(assets_dir)?
-    ensure_dir(fake_bin_dir)?
-    ensure_dir(runs_dir)?
+    create_dir_exclusive(project_dir)?
+    create_dir_exclusive(registry_dir)?
+    create_dir_exclusive(assets_dir)?
+    create_dir_exclusive(fake_bin_dir)?
+    create_dir_exclusive(runs_dir)?
 
     // Controlled child-only PATH contains ONLY fake curl and host chmod (no /usr/bin or /bin fallback).
-    create_or_replace_symlink(canonical_curl_bin, std.path.join(fake_bin_dir, "curl"))?
+    create_symlink_exclusive(canonical_curl_bin, std.path.join(fake_bin_dir, "curl"))?
     let host_chmod: str = resolve_host_chmod()?
-    create_or_replace_symlink(host_chmod, std.path.join(fake_bin_dir, "chmod"))?
+    create_symlink_exclusive(host_chmod, std.path.join(fake_bin_dir, "chmod"))?
 
     let host_target: str = host_target_triple()
     let tool_names: [str; 8] = [
@@ -468,7 +537,7 @@ pub fn create_cold_sync_fixture(
         let sha_hex: str = std.enc.hex_32(digest)
 
         let asset_path: str = std.path.join(assets_dir, name)
-        write_bytes_file(asset_path, payload_bytes.view_of())?
+        write_new_bytes_exclusive(asset_path, payload_bytes.view_of())?
 
         let url_base: str = "https://cold-sync.marrow.invalid/v1.0.0/$name"
         let host_url: str = "$url_base-$host_target"
@@ -498,7 +567,7 @@ linux-x86_64 = "$sha_hex"
 linux-arm64 = "$sha_hex"
 windows-x86_64 = "$sha_hex"
 """
-        write_text_file(std.path.join(registry_dir, "$name.toml"), recipe_text)?
+        write_new_text_exclusive(std.path.join(registry_dir, "$name.toml"), recipe_text)?
 
         routes_buf.push_str(name)
         routes_buf.push_byte('\t')
@@ -518,7 +587,7 @@ windows-x86_64 = "$sha_hex"
         })
     }
 
-    write_text_file(routes_file, routes_buf.to_str() ?? "")?
+    write_new_text_exclusive(routes_file, routes_buf.to_str() ?? "")?
 
     let manifest_text: str = r#"[project]
 name = "marrow-cold-sync-fixture"
@@ -563,10 +632,10 @@ MARROW_COLD_SYNC_BENCH = "cold-fixture-v1"
 [scripts]
 "cold:probe" = { cmd = "cold-tool-01", shell = "sh", description = "Execute cold-synced tool through script wrapper" }
 "#
-    write_text_file(std.path.join(project_dir, "marrow.toml"), manifest_text)?
+    write_new_text_exclusive(std.path.join(project_dir, "marrow.toml"), manifest_text)?
 
     ColdSyncFixture {
-        root: canonical_root,
+        root: canonical_root.clone(),
         project_dir,
         assets_dir,
         fake_bin_dir,
@@ -611,21 +680,35 @@ pub fn cold_lock_offline_env(fixture: ColdSyncFixture, lock_home: str) -> Vec<st
     env
 }
 
-priv fn allocate_fresh_cold_sample(fixture: ColdSyncFixture, tag: str) -> ColdSamplePaths needs { std.sys.Fs } fails { PerfError } {
-    let sample_root: str = std.path.join(fixture.runs_dir, tag)
-    remove_path_quiet(sample_root)
+priv fn allocate_fresh_cold_sample(
+    fixture: ColdSyncFixture,
+    tag: str,
+) -> (std.r#test.TempDir, ColdSamplePaths) needs { std.sys.Fs } fails { PerfError } {
+    let sample_td: std.r#test.TempDir = try {
+        std.r#test.TempDir.new_in(fixture.runs_dir, "$tag-")?
+    } catch {
+        e => fail PerfError.Io { path: fixture.runs_dir.clone(), detail: e.kind.message() },
+    }
+    let sample_root: str = sample_td.path()
     let home_dir: str = std.path.join(sample_root, "marrow-home")
     let trace_dir: str = std.path.join(sample_root, "trace")
-    ensure_dir(home_dir)?
-    ensure_dir(trace_dir)?
-
     let sample: ColdSamplePaths = ColdSamplePaths {
-        home_dir,
-        trace_dir,
+        home_dir: home_dir.clone(),
+        trace_dir: trace_dir.clone(),
         home_parent: sample_root,
     }
-    assert_fresh_cold_store(sample)?
-    sample
+    let setup_res: Result<(), PerfError> = try {
+        create_dir_exclusive(home_dir)?
+        create_dir_exclusive(trace_dir)?
+        assert_fresh_cold_store(sample)?
+    }
+    match setup_res {
+        .Ok(_) => (move sample_td, move sample),
+        .Err(e) => {
+            std.r#test.TempDir.close_quiet(move sample_td)
+            fail e
+        },
+    }
 }
 
 pub fn assert_fresh_cold_store(sample: ColdSamplePaths) needs { std.sys.Fs } fails { PerfError } {
@@ -646,8 +729,8 @@ pub fn prepare_and_verify_cold_side(
     side_tag: str,
     timeout_ns: u64,
 ) -> ColdVerifiedSide needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
-    let sample: ColdSamplePaths = allocate_fresh_cold_sample(fixture, "verify-$side_tag")?
-    defer remove_path_quiet(sample.home_parent)
+    let (sample_td, sample) = allocate_fresh_cold_sample(fixture, "verify-$side_tag")?
+    defer std.r#test.TempDir.close_quiet(move sample_td)
 
     let sync_out: std.sys.Output = run_checked(ChildSpec {
         program: bin_path.clone(),
@@ -838,6 +921,128 @@ pub fn verify_cold_sync_store_state(
     }
 }
 
+pub fn run_cold_sync_in_workdir(
+    cfg: BenchConfig,
+    rt: ComparisonRuntime,
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let (cold_fixture_td, cold_fixture) = create_cold_sync_fixture_in(
+        rt.work_root,
+        "cold-fixture-",
+        rt.fake_curl_bin,
+        rt.cold_delay_ms,
+    )?
+    let cold_res: Result<ScenarioResult, PerfError> = try {
+        run_cold_sync_phase(cold_fixture, cfg, rt)?
+    }
+    if cfg.keep_workdir {
+        let _ = std.r#test.TempDir.keep(move cold_fixture_td)
+    } else {
+        std.r#test.TempDir.close_quiet(move cold_fixture_td)
+    }
+    match cold_res {
+        .Ok(sc) => sc,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_cold_sync_phase(
+    cold_fixture: ColdSyncFixture,
+    cfg: BenchConfig,
+    rt: ComparisonRuntime,
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let lock_base_td: std.r#test.TempDir = try {
+        std.r#test.TempDir.new_in(cold_fixture.runs_dir, "lock-base-")?
+    } catch {
+        e => fail PerfError.Io { path: cold_fixture.runs_dir.clone(), detail: e.kind.message() },
+    }
+    let base_lock_res: Result<std.sys.Output, PerfError> = try {
+        run_checked(ChildSpec {
+            program: rt.base_bin.clone(),
+            args: vec2("lock", "--offline"),
+            cwd: cold_fixture.project_dir.clone(),
+            env: cold_lock_offline_env(cold_fixture, lock_base_td.path()),
+            timeout_ns: rt.timeout_ns,
+        })?
+    }
+    std.r#test.TempDir.close_quiet(move lock_base_td)
+    let cold_lock_out: std.sys.Output = match base_lock_res {
+        .Ok(out) => out,
+        .Err(e) => fail e,
+    }
+    if !cold_lock_out.stdout.contains("locked 8 package(s)") {
+        fail PerfError.VerificationFailed { detail: "base cold `marrow lock --offline` output unexpected: ${cold_lock_out.stdout.trim()}" }
+    }
+
+    verify_head_cold_lock_parity(cold_fixture, rt)?
+
+    let cold_base_side: ColdVerifiedSide = prepare_and_verify_cold_side(
+        cold_fixture,
+        cfg.base_label,
+        rt.base_bin,
+        "base",
+        rt.timeout_ns,
+    )?
+    let cold_head_side: ColdVerifiedSide = prepare_and_verify_cold_side(
+        cold_fixture,
+        cfg.head_label,
+        rt.head_bin,
+        "head",
+        rt.timeout_ns,
+    )?
+    if cold_base_side.env_key != cold_head_side.env_key {
+        fail PerfError.VerificationFailed { detail: "cold-sync env_key mismatch between base ('${cold_base_side.env_key}') and head ('${cold_head_side.env_key}')" }
+    }
+
+    run_cold_sync_scenario(
+        cold_fixture,
+        cold_base_side,
+        cold_head_side,
+        cfg,
+        rt.timeout_ns,
+    )?
+}
+
+priv fn verify_head_cold_lock_parity(
+    cold_fixture: ColdSyncFixture,
+    rt: ComparisonRuntime,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let (cold_head_lock_td, cold_head_lock_fix) = create_cold_sync_fixture_in(
+        rt.work_root,
+        "cold-head-lock-",
+        rt.fake_curl_bin,
+        rt.cold_delay_ms,
+    )?
+    defer std.r#test.TempDir.close_quiet(move cold_head_lock_td)
+
+    let lock_head_td: std.r#test.TempDir = try {
+        std.r#test.TempDir.new_in(cold_head_lock_fix.runs_dir, "lock-head-")?
+    } catch {
+        e => fail PerfError.Io { path: cold_head_lock_fix.runs_dir.clone(), detail: e.kind.message() },
+    }
+    let head_lock_res: Result<std.sys.Output, PerfError> = try {
+        run_checked(ChildSpec {
+            program: rt.head_bin.clone(),
+            args: vec2("lock", "--offline"),
+            cwd: cold_head_lock_fix.project_dir.clone(),
+            env: cold_lock_offline_env(cold_head_lock_fix, lock_head_td.path()),
+            timeout_ns: rt.timeout_ns,
+        })?
+    }
+    std.r#test.TempDir.close_quiet(move lock_head_td)
+    let cold_head_lock_out: std.sys.Output = match head_lock_res {
+        .Ok(out) => out,
+        .Err(e) => fail e,
+    }
+    if !cold_head_lock_out.stdout.contains("locked 8 package(s)") {
+        fail PerfError.VerificationFailed { detail: "head cold `marrow lock --offline` output unexpected: ${cold_head_lock_out.stdout.trim()}" }
+    }
+    let base_cold_lock: str = read_text_checked(std.path.join(cold_fixture.project_dir, "marrow.lock"))?
+    let head_cold_lock: str = read_text_checked(std.path.join(cold_head_lock_fix.project_dir, "marrow.lock"))?
+    if base_cold_lock != head_cold_lock {
+        fail PerfError.VerificationFailed { detail: "cold-sync offline `marrow.lock` mismatch between base and head binaries" }
+    }
+}
+
 pub fn run_cold_sync_scenario(
     fixture: ColdSyncFixture,
     base_side: ColdVerifiedSide,
@@ -892,8 +1097,8 @@ priv fn time_and_verify_cold_sync_once(
     sample_tag: str,
     timeout_ns: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
-    let sample: ColdSamplePaths = allocate_fresh_cold_sample(fixture, sample_tag)?
-    defer remove_path_quiet(sample.home_parent)
+    let (sample_td, sample) = allocate_fresh_cold_sample(fixture, sample_tag)?
+    defer std.r#test.TempDir.close_quiet(move sample_td)
 
     let cmd: std.sys.Command = std.sys.Command {
         program: side.bin_path.clone(),
@@ -978,32 +1183,5 @@ priv fn write_bytes_direct(path: str, data: [u8]) needs { std.sys.Fs } fails { P
     }
     if close_res is .Err(e) {
         fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
-    }
-}
-
-priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
-    let st: Option<std.sys.Stat> = try {
-        .Some(std.sys.Fs.lstat(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    match st {
-        .Some(s) if s.kind == std.sys.FileKind.Dir => {
-            let _ = try {
-                std.sys.Fs.remove_tree(path)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-        },
-        .Some(_) => {
-            let _ = try {
-                std.sys.Fs.remove(path)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-        },
-        .None => {},
     }
 }

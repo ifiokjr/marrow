@@ -324,7 +324,8 @@ test "create_cold_sync_fixture_isolates_registry_routes_and_controlled_path" {
         let dummy_curl: str = tmp.join("dummy-curl")?
         write_exec_text(dummy_curl, "#!/bin/sh\nexit 0\n")?
 
-        let fix: ColdSyncFixture = create_cold_sync_fixture(tmp.join("cold")?, dummy_curl, COLD_SYNC_DELAY_MS)?
+        let (fix_td, fix) = create_cold_sync_fixture_in(tmp.path(), "cold-fixture-", dummy_curl, COLD_SYNC_DELAY_MS)?
+        defer std.r#test.TempDir.close_quiet(move fix_td)
         assert fix.tools.len() == 8u64
         assert fix.delay_ms == COLD_SYNC_DELAY_MS
         assert std.sys.Fs.exists(std.path.join(fix.project_dir, "marrow.toml"))?
@@ -399,7 +400,8 @@ test "fake_curl_serves_allowlisted_assets_waits_via_event_timer_and_fails_closed
         let dummy_curl: str = tmp.join("dummy-curl")?
         write_exec_text(dummy_curl, "#!/bin/sh\nexit 0\n")?
 
-        let fix: ColdSyncFixture = create_cold_sync_fixture(tmp.join("cold")?, dummy_curl, 10u64)?
+        let (fix_td, fix) = create_cold_sync_fixture_in(tmp.path(), "cold-fixture-", dummy_curl, 10u64)?
+        defer std.r#test.TempDir.close_quiet(move fix_td)
         let sample_home: str = tmp.join("sample-home")?
         let blobs_dir: str = std.path.join(std.path.join(sample_home, "blobs"), "sha256")
         let trace_dir: str = tmp.join("trace")?
@@ -510,7 +512,8 @@ test "verify_cold_sync_store_state_validates_freshness_counts_symlinks_and_conte
         let dummy_curl: str = tmp.join("dummy-curl")?
         write_exec_text(dummy_curl, "#!/bin/sh\nexit 0\n")?
 
-        let fix: ColdSyncFixture = create_cold_sync_fixture(tmp.join("cold")?, dummy_curl, 0u64)?
+        let (fix_td, fix) = create_cold_sync_fixture_in(tmp.path(), "cold-fixture-", dummy_curl, 0u64)?
+        defer std.r#test.TempDir.close_quiet(move fix_td)
         let sample_root: str = std.path.join(fix.runs_dir, "check-store")
         let home_dir: str = std.path.join(sample_root, "marrow-home")
         let trace_dir: str = std.path.join(sample_root, "trace")
@@ -617,7 +620,8 @@ done < "$MARROW_PERF_FAKE_CURL_ROUTES"
 [ "$matched" -eq 1 ]
 "#)?
 
-        let fix: ColdSyncFixture = create_cold_sync_fixture(tmp.join("cold")?, test_fake_curl, 0u64)?
+        let (fix_td, fix) = create_cold_sync_fixture_in(tmp.path(), "cold-fixture-", test_fake_curl, 0u64)?
+        defer std.r#test.TempDir.close_quiet(move fix_td)
         let env_key: str = "1122334455667788"
 
         let common_sync_prefix: str = """
@@ -778,6 +782,232 @@ done
         let md_text: str = render_report_markdown(rep)
         assert md_text.contains("`cold_sync`")
         assert md_text.contains("REGRESSION")
+    }
+}
+
+test "cold_sync_preserves_preexisting_workdir_entries_supports_repeat_runs_and_cleans_own_dirs" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cold-safe-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // External sentinel directory and file outside the caller-supplied workdir.
+        let outside_dir: str = tmp.join("outside-sentinel")?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let outside_file: str = std.path.join(outside_dir, "precious.txt")
+        std.sys.write_text(outside_file, "do-not-delete-outside\n")?
+
+        // Caller-supplied --workdir pre-populated with predictable prior files, dirs, and symlinks.
+        let workdir: str = tmp.join("supplied-workdir")?
+        let prior_cold_dir: str = std.path.join(workdir, "cold-fixture")
+        let prior_fake_bin: str = std.path.join(prior_cold_dir, "fake-bin")
+        let prior_runs_sample: str = std.path.join(std.path.join(prior_cold_dir, "runs"), "m0-base")
+        std.sys.Fs.make_dir_all(prior_fake_bin)?
+        std.sys.Fs.make_dir_all(prior_runs_sample)?
+
+        let prior_sentinel_file: str = std.path.join(workdir, "keep-me.txt")
+        let prior_curl_file: str = std.path.join(prior_fake_bin, "curl")
+        let prior_sample_file: str = std.path.join(prior_runs_sample, "existing-data.txt")
+        let prior_head_lock_link: str = std.path.join(workdir, "cold-head-lock-verify")
+        let prior_outside_link: str = std.path.join(workdir, "prior-link")
+        std.sys.write_text(prior_sentinel_file, "workdir-sentinel\n")?
+        std.sys.write_text(prior_curl_file, "preexisting-curl-entry\n")?
+        std.sys.write_text(prior_sample_file, "preexisting-sample-entry\n")?
+        std.sys.Fs.symlink(outside_dir, prior_head_lock_link)?
+        std.sys.Fs.symlink(outside_file, prior_outside_link)?
+
+        // Minimal test-only fake curl and fake marrow supporting lock, sync, status, exec, and run.
+        let test_fake_curl: str = tmp.join("test-fake-curl")?
+        write_exec_text(test_fake_curl, r#"#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin"
+dest=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--output) dest="$2"; shift 2 ;;
+    --url) url="$2"; shift 2 ;;
+    --proto|--proto-redir|--retry|--connect-timeout) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+tab="$(printf '\t')"
+matched=0
+while IFS="$tab" read -r name rurl asset sha; do
+  if [ "$rurl" = "$url" ]; then
+    cp "$asset" "$dest"
+    printf '%s\n%s\n' "$rurl" "$sha" > "$MARROW_PERF_FAKE_CURL_TRACE_DIR/$name.fetched"
+    matched=1
+    break
+  fi
+done < "$MARROW_PERF_FAKE_CURL_ROUTES"
+[ "$matched" -eq 1 ]
+"#)?
+
+        let host_target: str = host_target_triple()
+        let env_key: str = "aabbccdd11223344"
+        let mock_prefix: str = """
+#!/bin/sh
+set -eu
+ENV_KEY="$env_key"
+HOST_TARGET="$host_target"
+"""
+        let mock_body: str = r#"PATH="$PATH:/usr/bin:/bin"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  lock)
+    printf 'version = 1\ntarget = "%s"\n' "$HOST_TARGET" > marrow.lock
+    printf 'locked 8 package(s) for %s -> %s/marrow.lock\n' "$HOST_TARGET" "$(pwd)"
+    ;;
+  sync)
+    proj_dir="$(pwd -P)"
+    mkdir -p "$MARROW_HOME/blobs/sha256" "$MARROW_HOME/store" "$MARROW_HOME/envs/$ENV_KEY/bin"
+    tab="$(printf '\t')"
+    while IFS="$tab" read -r name url _asset sha; do
+      tmpf="$MARROW_HOME/blobs/sha256/.tmp-$name"
+      curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$tmpf" --url "$url"
+      mv "$tmpf" "$MARROW_HOME/blobs/sha256/$sha"
+      pdir="$MARROW_HOME/store/$name-1.0.0-$HOST_TARGET-$sha"
+      mkdir -p "$pdir"
+      cp "$MARROW_HOME/blobs/sha256/$sha" "$pdir/$name"
+      chmod +x "$pdir/$name"
+      ln -s "$pdir/$name" "$MARROW_HOME/envs/$ENV_KEY/bin/$name"
+    done < "$MARROW_PERF_FAKE_CURL_ROUTES"
+    printf '#!/bin/sh\nexec sh -c cold-tool-01\n' > "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+    chmod +x "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+    printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$proj_dir" > "$MARROW_HOME/envs/$ENV_KEY/ready"
+    printf 'synced 8 package(s) (downloaded: 8, cached: 0, source: 0)\nenv ready: %s (8 bins, 1 scripts) -> %s/envs/%s\n' "$ENV_KEY" "$MARROW_HOME" "$ENV_KEY"
+    ;;
+  status)
+    printf '{"found":true,"env_ready":true,"has_lockfile":true,"package_count":8,"script_count":1,"env_key":"%s"}\n' "$ENV_KEY"
+    ;;
+  exec)
+    if [ "${1:-}" = "--" ]; then shift; fi
+    tool="${1:-}"
+    MARROW_COLD_SYNC_BENCH="cold-fixture-v1" MARROW_ACTIVE_ENV="$ENV_KEY" "$MARROW_HOME/envs/$ENV_KEY/bin/$tool"
+    ;;
+  run)
+    MARROW_COLD_SYNC_BENCH="cold-fixture-v1" MARROW_ACTIVE_ENV="$ENV_KEY" "$MARROW_HOME/envs/$ENV_KEY/bin/cold-tool-01"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#
+        let mock_marrow: str = tmp.join("mock-marrow")?
+        write_exec_text(mock_marrow, "$mock_prefix\n$mock_body")?
+
+        let resolved_workdir: str = std.sys.Fs.resolve(workdir)?
+        let cfg: BenchConfig = BenchConfig {
+            base_bin: mock_marrow.clone(),
+            head_bin: mock_marrow.clone(),
+            base_label: "base:mock",
+            head_label: "head:mock",
+            iterations: 2u64,
+            warmup: 1u64,
+            keep_workdir: false,
+        }
+        let rt: ComparisonRuntime = ComparisonRuntime {
+            base_bin: mock_marrow.clone(),
+            head_bin: mock_marrow.clone(),
+            work_root: resolved_workdir.clone(),
+            fake_curl_bin: test_fake_curl.clone(),
+            cold_delay_ms: 0u64,
+            timeout_ns: 30000000000u64,
+        }
+
+        // Run twice in a row against the same caller-supplied workdir.
+        let sc1: ScenarioResult = run_cold_sync_in_workdir(cfg, rt)?
+        let sc2: ScenarioResult = run_cold_sync_in_workdir(cfg, rt)?
+        assert sc1.name == COLD_SYNC_SCENARIO_NAME
+        assert sc2.name == COLD_SYNC_SCENARIO_NAME
+        assert sc1.base.count == 2u64
+        assert sc2.head.count == 2u64
+
+        // All preexisting files, directories, and symlinks (and their external targets) must survive untouched.
+        assert std.sys.Fs.read_text(prior_sentinel_file)? == "workdir-sentinel\n"
+        assert std.sys.Fs.read_text(prior_curl_file)? == "preexisting-curl-entry\n"
+        assert std.sys.Fs.read_text(prior_sample_file)? == "preexisting-sample-entry\n"
+        assert std.sys.Fs.read_text(outside_file)? == "do-not-delete-outside\n"
+        assert std.sys.Fs.lstat(prior_head_lock_link)?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(prior_head_lock_link)? == outside_dir
+        assert std.sys.Fs.lstat(prior_outside_link)?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(prior_outside_link)? == outside_file
+
+        // Ordinary successful runs (!keep_workdir) leave zero invocation-created dirs behind in workdir.
+        let after_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(resolved_workdir)?
+        assert after_entries.len() == 4u64
+        for i in 0u64..after_entries.len() {
+            let n: str = after_entries[i].name.clone()
+            assert n == "cold-fixture" || n == "keep-me.txt" || n == "cold-head-lock-verify" || n == "prior-link"
+        }
+
+        // With keep_workdir = true, the cold fixture root is preserved exclusively while all per-sample dirs are cleaned.
+        let keep_cfg: BenchConfig = BenchConfig {
+            base_bin: mock_marrow.clone(),
+            head_bin: mock_marrow.clone(),
+            base_label: "base:mock",
+            head_label: "head:mock",
+            iterations: 2u64,
+            warmup: 1u64,
+            keep_workdir: true,
+        }
+        let sc_keep: ScenarioResult = run_cold_sync_in_workdir(keep_cfg, rt)?
+        assert sc_keep.base.count == 2u64
+
+        let kept_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(resolved_workdir)?
+        assert kept_entries.len() == 5u64
+        let kept_cold_roots: Vec<str> = Vec.new<str>()
+        for i in 0u64..kept_entries.len() {
+            let n: str = kept_entries[i].name.clone()
+            let is_preexisting: bool = n == "cold-fixture"
+                || n == "keep-me.txt"
+                || n == "cold-head-lock-verify"
+                || n == "prior-link"
+            if !is_preexisting {
+                assert n.contains("cold-fixture-")
+                assert !n.contains("cold-head-lock-")
+                kept_cold_roots.push(std.path.join(resolved_workdir, n))
+            }
+        }
+        assert kept_cold_roots.len() == 1u64
+        let kept_runs_dir: str = std.path.join(kept_cold_roots[0], "runs")
+        let kept_runs_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(kept_runs_dir)?
+        assert kept_runs_entries.is_empty()
+
+        // Exclusive helpers fail closed on preexisting entries without removing or replacing them.
+        let dup_dir_res: Result<(), PerfError> = try create_dir_exclusive(prior_cold_dir)
+        assert dup_dir_res.is_err()
+        let dup_sym_res: Result<(), PerfError> = try create_symlink_exclusive(test_fake_curl, prior_curl_file)
+        assert dup_sym_res.is_err()
+        assert std.sys.Fs.read_text(prior_curl_file)? == "preexisting-curl-entry\n"
+
+        // Exclusive fixture creation also verifies preexisting entries inside a fixture's runs_dir survive repeat runs.
+        let (owned_td, owned_fix) = create_cold_sync_fixture_in(resolved_workdir, "cold-fixture-", test_fake_curl, 0u64)?
+        defer std.r#test.TempDir.close_quiet(move owned_td)
+
+        // Private mode check (0o700) on fixture root and runs dir on Unix.
+        assert (std.sys.Fs.lstat(owned_fix.root)?.mode & 0x01ffu16) == 0x01c0u16
+        assert (std.sys.Fs.lstat(owned_fix.runs_dir)?.mode & 0x01ffu16) == 0x01c0u16
+
+        let prior_in_runs_dir: str = std.path.join(owned_fix.runs_dir, "m0-base")
+        let prior_in_runs_link: str = std.path.join(owned_fix.runs_dir, "verify-base")
+        std.sys.Fs.make_dir_all(prior_in_runs_dir)?
+        std.sys.write_text(std.path.join(prior_in_runs_dir, "keep.txt"), "runs-keep\n")?
+        std.sys.Fs.symlink(outside_dir, prior_in_runs_link)?
+
+        let side_b: ColdVerifiedSide = ColdVerifiedSide { label: "base", bin_path: mock_marrow.clone(), env_key: env_key.clone() }
+        let side_h: ColdVerifiedSide = ColdVerifiedSide { label: "head", bin_path: mock_marrow.clone(), env_key: env_key.clone() }
+        let _ = run_cold_sync_scenario(owned_fix, side_b, side_h, cfg, 30000000000u64)?
+        let _ = run_cold_sync_scenario(owned_fix, side_b, side_h, cfg, 30000000000u64)?
+
+        // Only the 2 preexisting entries remain in runs_dir; every per-sample directory was cleaned.
+        assert std.sys.Fs.read_text(std.path.join(prior_in_runs_dir, "keep.txt"))? == "runs-keep\n"
+        assert std.sys.Fs.lstat(prior_in_runs_link)?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(prior_in_runs_link)? == outside_dir
+        assert std.sys.Fs.read_text(outside_file)? == "do-not-delete-outside\n"
+        assert std.sys.Fs.list(owned_fix.runs_dir)?.len() == 2u64
     }
 }
 

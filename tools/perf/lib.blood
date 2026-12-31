@@ -1062,7 +1062,7 @@ pub fn run_comparison(cfg: BenchConfig) -> ComparisonReport needs { std.sys.Fs, 
     run_comparison_with_fake_curl(cfg, self_bin, COLD_SYNC_DELAY_MS)?
 }
 
-priv struct ComparisonRuntime {
+pub struct ComparisonRuntime {
     pub base_bin: str,
     pub head_bin: str,
     pub work_root: str,
@@ -1133,8 +1133,6 @@ priv fn run_comparison_in_workdir(
     let base_bin: str = rt.base_bin.clone()
     let head_bin: str = rt.head_bin.clone()
     let work_root: str = rt.work_root.clone()
-    let fake_curl_bin: str = rt.fake_curl_bin.clone()
-    let cold_delay_ms: u64 = rt.cold_delay_ms
     let timeout_ns: u64 = rt.timeout_ns
     let fixture: FixturePaths = create_fixture(std.path.join(work_root, "fixture"))?
 
@@ -1199,71 +1197,8 @@ priv fn run_comparison_in_workdir(
         scenarios.push(move sc)
     }
 
-    // 5. Seventh independent cold-sync comparison on its own 8-pinned-tools local registry and fake curl.
-    let cold_fixture: ColdSyncFixture = create_cold_sync_fixture(
-        std.path.join(work_root, "cold-fixture"),
-        fake_curl_bin,
-        cold_delay_ms,
-    )?
-    let cold_lock_out: std.sys.Output = run_checked(ChildSpec {
-        program: base_bin.clone(),
-        args: vec2("lock", "--offline"),
-        cwd: cold_fixture.project_dir.clone(),
-        env: cold_lock_offline_env(cold_fixture, std.path.join(cold_fixture.runs_dir, "lock-base-home")),
-        timeout_ns,
-    })?
-    if !cold_lock_out.stdout.contains("locked 8 package(s)") {
-        fail PerfError.VerificationFailed { detail: "base cold `marrow lock --offline` output unexpected: ${cold_lock_out.stdout.trim()}" }
-    }
-
-    let cold_head_lock_root: str = std.path.join(work_root, "cold-head-lock-verify")
-    let cold_head_lock_fix: ColdSyncFixture = create_cold_sync_fixture(
-        cold_head_lock_root,
-        fake_curl_bin,
-        cold_delay_ms,
-    )?
-    defer remove_path_quiet(cold_head_lock_fix.root)
-    let cold_head_lock_out: std.sys.Output = run_checked(ChildSpec {
-        program: head_bin.clone(),
-        args: vec2("lock", "--offline"),
-        cwd: cold_head_lock_fix.project_dir.clone(),
-        env: cold_lock_offline_env(cold_head_lock_fix, std.path.join(cold_head_lock_fix.runs_dir, "lock-head-home")),
-        timeout_ns,
-    })?
-    if !cold_head_lock_out.stdout.contains("locked 8 package(s)") {
-        fail PerfError.VerificationFailed { detail: "head cold `marrow lock --offline` output unexpected: ${cold_head_lock_out.stdout.trim()}" }
-    }
-    let base_cold_lock: str = read_text_checked(std.path.join(cold_fixture.project_dir, "marrow.lock"))?
-    let head_cold_lock: str = read_text_checked(std.path.join(cold_head_lock_fix.project_dir, "marrow.lock"))?
-    if base_cold_lock != head_cold_lock {
-        fail PerfError.VerificationFailed { detail: "cold-sync offline `marrow.lock` mismatch between base and head binaries" }
-    }
-
-    let cold_base_side: ColdVerifiedSide = prepare_and_verify_cold_side(
-        cold_fixture,
-        cfg.base_label,
-        base_bin,
-        "base",
-        timeout_ns,
-    )?
-    let cold_head_side: ColdVerifiedSide = prepare_and_verify_cold_side(
-        cold_fixture,
-        cfg.head_label,
-        head_bin,
-        "head",
-        timeout_ns,
-    )?
-    if cold_base_side.env_key != cold_head_side.env_key {
-        fail PerfError.VerificationFailed { detail: "cold-sync env_key mismatch between base ('${cold_base_side.env_key}') and head ('${cold_head_side.env_key}')" }
-    }
-
-    let cold_sc: ScenarioResult = run_cold_sync_scenario(
-        cold_fixture,
-        cold_base_side,
-        cold_head_side,
-        cfg,
-        timeout_ns,
-    )?
+    // 5. Seventh independent cold-sync comparison on its own exclusively owned 8-pinned-tools fixture.
+    let cold_sc: ScenarioResult = run_cold_sync_in_workdir(cfg, rt)?
     scenarios.push(move cold_sc)
 
     let resolved_cfg: BenchConfig = cfg.clone()
