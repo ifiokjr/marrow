@@ -34,7 +34,7 @@ COMMANDS:
   status [--json]                            Show current project and env status
   pkg <list|info|search> [...] [--json]      Inspect package recipes in configured registries
   cache <status|path|verify|gc> [--json]     Inspect, verify, or clean the content-addressed store
-  profile <plan|switch|rollback> [path]      Plan, switch, or roll back user profile packages
+  profile <plan|sync|switch|rollback> [path] Plan, sync, switch, or roll back user profile packages
   hooks install                              Install executable .git/hooks from [hooks]
   migrate devenv [path] [--target <triple>]  Convert a devenv.nix file into starter marrow.toml
   bench [--iterations N] [--json]            Benchmark manifest/lock parse + env activation

@@ -253,7 +253,7 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 
 ## 4. `marrow.profile.toml` (Tier 2 — User Profile, Partial)
 
-Lives at `$XDG_CONFIG_HOME/marrow/marrow.profile.toml`, falling back to `~/.config/marrow/marrow.profile.toml` (or an explicit path passed to `marrow profile plan [path]` / `marrow profile switch [path]`). Currently, read-only tool planning and reversible package-only bin generations are implemented for the host target; declarative shell, environment, and dotfile management are planned, so this is not yet a full Home Manager replacement.
+Lives at `$XDG_CONFIG_HOME/marrow/marrow.profile.toml`, falling back to `~/.config/marrow/marrow.profile.toml` (or an explicit path passed to `marrow profile plan [path]` / `marrow profile sync [path]` / `marrow profile switch [path]`). Currently, read-only tool planning, explicit store preparation (`profile sync`), and reversible package-only bin generations are implemented for the host target; declarative shell, environment, and dotfile management are planned, so this is not yet a full Home Manager replacement.
 
 ### Supported Example
 
@@ -281,7 +281,16 @@ gh = "2.108.0"
 2. `[registries].default` resolved relative to the profile manifest directory (or verbatim when absolute).
 3. A bundled `packages/` directory next to the `marrow` executable (`<exe_dir>/../packages` and `<exe_dir>/packages`).
 
-User profile planning and switching never consult an implicit current project directory or fall back to `./packages` relative to the current working directory. `plan` verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. It performs no network requests, writes no files, and executes no hooks or shell init.
+User profile planning, syncing, and switching never consult an implicit current project directory or fall back to `./packages` relative to the current working directory. `plan` verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. It performs no network requests, writes no files, and executes no hooks or shell init.
+
+`marrow profile sync [path] [--offline]` explicitly prepares pinned prebuilt host packages in the normal content-addressed store without activating them:
+
+- Enforces the host target (rejects `--target`) and reuses the same scoped profile-only recipe discovery and exact version/SHA-256 pin validation as `profile plan` (no project files, no CWD `./packages` fallback, no `marrow.lock` or `envs/` generation).
+- Preflights all recipes, exact pins, SHA-256 digests, download URLs (HTTPS-only), binary names, exact and case-insensitive binary collisions, and real store directory types before performing any network download or extraction.
+- Treats already-installed real store package directories as warm cache hits with no artifact I/O, no blob reads or rehashing, and no network requests.
+- In `--offline` mode, restores missing store packages strictly from regular-file cached blobs whose bytes match the pinned SHA-256, failing closed on missing or corrupt blobs without network activity.
+- In online mode, reuses verified cached blobs or downloads pinned prebuilt artifacts using Marrow's existing HTTPS-only and GitHub-only `GITHUB_TOKEN` protections, verifying SHA-256 digests before atomic store extraction.
+- Never runs hooks, source builds, or installed tools, and never writes shell rc files, profile state directories, generations, or `current` (leaving any active `current` generation untouched on success or failure).
 
 `marrow profile switch [path]` activates an immutable package-only bin generation for already-installed pinned packages on the host target only:
 

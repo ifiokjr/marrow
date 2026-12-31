@@ -347,7 +347,53 @@ test "profile_plan_rejects_missing_version_target_and_sha" {
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(a_help) == 0u8
         let h: str = std.sys.Stdio.Capture.stdout_text()?
-        assert h.contains("profile <plan|switch|rollback> [path]")
+        assert h.contains("profile <plan|sync|switch|rollback> [path]")
+
+        let a_sync_help: Vec<str> = Vec.new<str>()
+        a_sync_help.push("profile")
+        a_sync_help.push("sync")
+        a_sync_help.push("--help")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(a_sync_help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow profile sync [path] [--offline]")
+
+        let a_sync_target: Vec<str> = Vec.new<str>()
+        a_sync_target.push("profile")
+        a_sync_target.push("sync")
+        a_sync_target.push("--target")
+        a_sync_target.push("linux-x86_64")
+        assert dispatch(a_sync_target) == 2u8
+
+        let a_sync_target_eq: Vec<str> = Vec.new<str>()
+        a_sync_target_eq.push("profile")
+        a_sync_target_eq.push("sync")
+        a_sync_target_eq.push("--target=linux-x86_64")
+        assert dispatch(a_sync_target_eq) == 2u8
+
+        let a_sync_src: Vec<str> = Vec.new<str>()
+        a_sync_src.push("profile")
+        a_sync_src.push("sync")
+        a_sync_src.push("--from-source")
+        assert dispatch(a_sync_src) == 2u8
+
+        let a_sync_extra: Vec<str> = Vec.new<str>()
+        a_sync_extra.push("profile")
+        a_sync_extra.push("sync")
+        a_sync_extra.push("one.toml")
+        a_sync_extra.push("two.toml")
+        assert dispatch(a_sync_extra) == 2u8
+
+        let a_plan_off: Vec<str> = Vec.new<str>()
+        a_plan_off.push("profile")
+        a_plan_off.push("plan")
+        a_plan_off.push("--offline")
+        assert dispatch(a_plan_off) == 2u8
+
+        let a_sw_off: Vec<str> = Vec.new<str>()
+        a_sw_off.push("profile")
+        a_sw_off.push("switch")
+        a_sw_off.push("--offline")
+        assert dispatch(a_sw_off) == 2u8
     }
 }
 
@@ -1276,6 +1322,778 @@ test "profile_writer_lock_rejects_foreign_lock_and_state_paths" {
         assert rollback_profile(host).is_ok()
         assert std.sys.Fs.read_link(current_link)? == "gen-1"
         assert_no_profile_temp_residue(state_dir)?
+        }
+    }
+}
+
+priv fn prof_append_log(log_file: str, line: str) needs { std.sys.Fs } {
+    let prev: str = prof_read_log(log_file)
+    let _ = try {
+        std.sys.write_text(log_file, "$prev$line\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn prof_read_log(log_file: str) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(log_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    text_opt ?? ""
+}
+
+priv fn prof_arg_after(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0u64..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv struct FakeSyncConfig {
+    log_file: str,
+    url1: str,
+    body1: str,
+    url2: str,
+    body2: str,
+    tar_bin_name: str,
+    tar_bin_body: str,
+}
+
+priv fn handle_fake_curl(cfg: FakeSyncConfig, args: Vec<str>) -> marrow.store.RunnerOutput needs { std.sys.Fs } fails { marrow.store.StoreError } {
+    let req_url: str = prof_arg_after(args, "--url") ?? ""
+    let .Some(dest) = prof_arg_after(args, "-o") else {
+        fail marrow.store.StoreError.CommandFailed { program: "curl", code: 98u8, stderr: "missing -o in fake curl" }
+    }
+    let body: str = if !cfg.url1.is_empty() && req_url == cfg.url1 {
+        cfg.body1.clone()
+    } else if !cfg.url2.is_empty() && req_url == cfg.url2 {
+        cfg.body2.clone()
+    } else {
+        fail marrow.store.StoreError.CommandFailed { program: "curl", code: 22u8, stderr: "unexpected url: $req_url" }
+    }
+    try {
+        std.sys.write_text(dest, body)?
+    } catch {
+        e => fail marrow.store.io_err(e),
+    }
+    marrow.store.RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+}
+
+priv layer ProfileSyncFakeRunner(cfg: FakeSyncConfig): marrow.store.CommandRunner needs { std.sys.Fs, std.sys.Process } {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        let joined: str = std.text.join(args, " ")
+        prof_append_log(cfg.log_file, "capture:$program:$joined")
+        if program == "chmod" {
+            return marrow.store.RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+        }
+        if program == "curl" {
+            return handle_fake_curl(cfg, args)?
+        }
+        if program == "tar" && !cfg.tar_bin_name.is_empty() {
+            if prof_arg_after(args, "-C") is .Some(dest_dir) {
+                marrow.store.write_executable_file(std.path.join(dest_dir, cfg.tar_bin_name), cfg.tar_bin_body)?
+                return marrow.store.RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+            }
+        }
+        if (program == "/bin/test" || program == "/usr/bin/test") && args.len() == 2u64 && args[0] == "-x" && cwd.is_empty() {
+            let cmd: std.sys.Command = std.sys.command(program)
+            std.sys.arg(mut cmd, args[0])
+            std.sys.arg(mut cmd, args[1])
+            let out: std.sys.Output = try {
+                std.sys.Process.run_status(cmd)?
+            } catch {
+                e => fail marrow.store.StoreError.Io { path: program.clone(), detail: e.kind.message() },
+            }
+            let code: u8 = match out.status {
+                .Code { code } => code,
+                _ => 1u8,
+            }
+            return marrow.store.RunnerOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+        }
+        fail marrow.store.StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden command in profile sync runner: $program $joined",
+        }
+    }
+
+    fn run_capture_stdin(program: str, args: Vec<str>, _cwd: str, stdin: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        let joined: str = std.text.join(args, " ")
+        let has_auth: str = if stdin.starts_with("Authorization: Bearer ") { "auth=yes" } else { "auth=no" }
+        prof_append_log(cfg.log_file, "capture_stdin:$program:$has_auth:$joined")
+        if program == "curl" {
+            return handle_fake_curl(cfg, args)?
+        }
+        fail marrow.store.StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden stdin command in profile sync runner: $program $joined",
+        }
+    }
+
+    fn run_inherit(program: str, args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
+        let joined: str = std.text.join(args, " ")
+        prof_append_log(cfg.log_file, "inherit:$program:$joined")
+        fail marrow.store.StoreError.CommandFailed {
+            program: program.clone(),
+            code: 99u8,
+            stderr: "forbidden inherit command in profile sync runner: $program $joined",
+        }
+    }
+
+    fn self_path() -> str {
+        "/usr/local/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        63u32
+    }
+}
+
+priv fn host_raw_recipe_toml(name: str, version: str, asset: str, bins_toml: str, sha: str) -> str needs { std.sys.Env } {
+    let t: str = marrow.core.Target.detect().as_str()
+    """
+name = "$name"
+version = "$version"
+tag = "v$version"
+repo = "example/$name"
+source_kind = "github-release"
+attestation = "checksum"
+bins = $bins_toml
+
+[assets]
+$t = "$asset"
+
+[sha256]
+$t = "$sha"
+"""
+}
+
+priv fn non_host_target(host: marrow.core.Target) -> marrow.core.Target {
+    if host == marrow.core.Target.WindowsX86_64 {
+        marrow.core.Target.LinuxX86_64
+    } else {
+        marrow.core.Target.WindowsX86_64
+    }
+}
+
+test "profile_sync_cold_online_github_auth_scope_warm_and_no_activation" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-sync-on-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let home: str = tmp.join("home")?
+        let xdg_cfg: str = tmp.join("xdg-cfg")?
+        let xdg_state: str = tmp.join("xdg-state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = std.path.join(xdg_cfg, "marrow/reg")
+        let manifest_path: str = std.path.join(xdg_cfg, "marrow/marrow.profile.toml")
+        let log_file: str = tmp.join("runner.log")?
+        let ran_marker: str = tmp.join("tool-executed")?
+        let host: marrow.core.Target = marrow.core.Target.detect()
+        let t: str = host.as_str()
+
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        let gh_body: str = "#!/bin/sh\ntouch '$ran_marker'\necho gh-tool\n"
+        let gh_sha: str = marrow.core.sha256_str(gh_body)
+        let gh_url: str = "https://github.com/example/ghtool/releases/download/v1.0.0/ghtool-1.0.0-bin"
+
+        let dist_body: str = "#!/bin/sh\ntouch '$ran_marker'\necho dist-tool\n"
+        let dist_sha: str = marrow.core.sha256_str(dist_body)
+        let dist_url: str = "https://downloads.example/disttool-2.0.0-bin"
+
+        std.sys.write_text(
+            std.path.join(reg_dir, "ghtool.toml"),
+            host_raw_recipe_toml("ghtool", "1.0.0", "ghtool-{version}-bin", "[\"ghtool\"]", gh_sha),
+        )?
+        std.sys.write_text(
+            std.path.join(reg_dir, "disttool.toml"),
+            """
+name = "disttool"
+version = "2.0.0"
+tag = "v2.0.0"
+repo = ""
+source_kind = "official-dist"
+attestation = "checksum"
+bins = ["disttool"]
+
+[assets]
+$t = "$dist_url"
+
+[sha256]
+$t = "$dist_sha"
+
+[source_build]
+kind = "shell"
+cmd = "touch '$ran_marker'"
+""",
+        )?
+        std.sys.write_text(
+            manifest_path,
+            "[profile]\nname = \"workstation\"\n\n[registries]\ndefault = \"reg\"\n\n[packages]\nghtool = \"1.0.0\"\ndisttool = \"2.0.0\"\n",
+        )?
+
+        let cfg: FakeSyncConfig = FakeSyncConfig {
+            log_file: log_file.clone(),
+            url1: gh_url.clone(),
+            body1: gh_body.clone(),
+            url2: dist_url.clone(),
+            body2: dist_body.clone(),
+            tar_bin_name: "",
+            tar_bin_body: "",
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileSyncFakeRunner(cfg) } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg_cfg)
+            std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("GITHUB_TOKEN", "ghp_secret_profile_sync_token")
+
+            // 1. Cold online sync via CLI default XDG profile path
+            let a_sync: Vec<str> = Vec.new<str>()
+            a_sync.push("profile")
+            a_sync.push("sync")
+            assert dispatch(a_sync) == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("profile: synced 2 package(s) for $t (store: 0, blob: 0, downloaded: 2)")
+            assert !out.contains("ghp_secret_profile_sync_token")
+
+            // Verify HTTPS-only curl flags and GitHub-only credential scoping
+            let log1: str = prof_read_log(log_file)
+            assert log1.contains("capture_stdin:curl:auth=yes:")
+            assert log1.contains("--proto =https --proto-redir =https")
+            assert log1.contains(gh_url)
+            // Non-GitHub URL must use plain run_capture (never send GITHUB_TOKEN via stdin)
+            assert log1.contains("capture:curl:")
+            assert log1.contains(dist_url)
+            let log_lines: Vec<str> = log1.lines()
+            for i in 0u64..log_lines.len() {
+                if log_lines[i].contains(dist_url) {
+                    assert log_lines[i].starts_with("capture:curl:")
+                }
+                if log_lines[i].contains(gh_url) {
+                    assert log_lines[i].starts_with("capture_stdin:curl:auth=yes:")
+                }
+            }
+
+            // Must NOT activate profile, create envs, lockfile, shell rc, or run tools/builds
+            assert !std.sys.Fs.exists(std.path.join(xdg_state, "marrow/profile"))?
+            assert !std.sys.Fs.exists(marrow.store.envs_dir(store_root))?
+            assert !std.sys.Fs.exists(std.path.join(xdg_cfg, "marrow/marrow.lock"))?
+            assert !std.sys.Fs.exists(std.path.join(home, ".zshrc"))?
+            assert !std.sys.Fs.exists(ran_marker)?
+
+            // Both blobs and store directories exist
+            assert std.sys.Fs.exists(marrow.store.blob_path(store_root, gh_sha))?
+            assert std.sys.Fs.exists(marrow.store.blob_path(store_root, dist_sha))?
+            let gh_skey: str = marrow.core.store_key("ghtool", "1.0.0", t, gh_sha)
+            let dist_skey: str = marrow.core.store_key("disttool", "2.0.0", t, dist_sha)
+            assert std.sys.Fs.exists(std.path.join(marrow.store.store_packages_dir(store_root), "ghtool-1.0.0-$t-$gh_skey/ghtool"))?
+            assert std.sys.Fs.exists(std.path.join(marrow.store.store_packages_dir(store_root), "disttool-2.0.0-$t-$dist_skey/disttool"))?
+
+            // 2. Warm sync requires ZERO artifact IO, ZERO network, ZERO rehash (even if cached blobs are deleted or corrupted!)
+            marrow.store.remove_file_if_exists(marrow.store.blob_path(store_root, gh_sha))
+            std.sys.write_text(marrow.store.blob_path(store_root, dist_sha), "corrupt-unused-blob")?
+            marrow.store.remove_file_if_exists(log_file)
+
+            let warm_on: ProfileSyncResult = match sync_profile(manifest_path, host, false) {
+                .Ok(r) => r,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln("unexpected warm online sync error: $m")
+                    assert false
+                    return
+                },
+            }
+            assert warm_on.total_packages == 2u64
+            assert warm_on.cached_store == 2u64
+            assert warm_on.restored_blob == 0u64
+            assert warm_on.downloaded == 0u64
+            assert prof_read_log(log_file).is_empty()
+
+            let warm_off: ProfileSyncResult = match sync_profile(manifest_path, host, true) {
+                .Ok(r) => r,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln("unexpected warm offline sync error: $m")
+                    assert false
+                    return
+                },
+            }
+            assert warm_off.cached_store == 2u64
+            assert warm_off.restored_blob == 0u64
+            assert warm_off.downloaded == 0u64
+            assert prof_read_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(std.path.join(xdg_state, "marrow/profile"))?
+            assert !std.sys.Fs.exists(ran_marker)?
+        }
+    }
+}
+
+test "profile_sync_preflight_blocks_network_corrupt_wrong_target_and_retains_current" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-sync-pre-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let home: str = tmp.join("home")?
+        let xdg_state: str = tmp.join("state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let log_file: str = tmp.join("runner.log")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let current_link: str = std.path.join(state_dir, "current")
+        let host: marrow.core.Target = marrow.core.Target.detect()
+        let other: marrow.core.Target = non_host_target(host)
+        let t: str = host.as_str()
+        let ot: str = other.as_str()
+
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        // Active gen-1 package (keep)
+        let keep_body: str = "#!/bin/sh\necho keep\n"
+        let keep_sha: str = marrow.core.sha256_str(keep_body)
+        std.sys.write_text(
+            std.path.join(reg_dir, "keep.toml"),
+            host_raw_recipe_toml("keep", "1.0.0", "keep-{version}", "[\"keep\"]", keep_sha),
+        )?
+
+        // Cold valid package (alpha) that must NEVER be downloaded if beta fails preflight
+        let alpha_body: str = "#!/bin/sh\necho alpha\n"
+        let alpha_sha: str = marrow.core.sha256_str(alpha_body)
+        let alpha_url: str = "https://github.com/example/alpha/releases/download/v1.0.0/alpha-1.0.0"
+        let alpha_skey: str = marrow.core.store_key("alpha", "1.0.0", t, alpha_sha)
+        let alpha_pdir: str = std.path.join(marrow.store.store_packages_dir(store_root), "alpha-1.0.0-$t-$alpha_skey")
+        std.sys.write_text(
+            std.path.join(reg_dir, "alpha.toml"),
+            host_raw_recipe_toml("alpha", "1.0.0", "alpha-{version}", "[\"alpha\"]", alpha_sha),
+        )?
+
+        // Bad download package (corrupt download test)
+        let bad_dl_expected_sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let bad_dl_url: str = "https://github.com/example/baddl/releases/download/v1.0.0/baddl-1.0.0"
+        let bad_dl_skey: str = marrow.core.store_key("baddl", "1.0.0", t, bad_dl_expected_sha)
+        let bad_dl_pdir: str = std.path.join(marrow.store.store_packages_dir(store_root), "baddl-1.0.0-$t-$bad_dl_skey")
+        std.sys.write_text(
+            std.path.join(reg_dir, "baddl.toml"),
+            host_raw_recipe_toml("baddl", "1.0.0", "baddl-{version}", "[\"baddl\"]", bad_dl_expected_sha),
+        )?
+
+        // Preflight-failing recipes
+        let sha_x: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        std.sys.write_text(
+            std.path.join(reg_dir, "collide.toml"),
+            host_raw_recipe_toml("collide", "1.0.0", "collide-{version}", "[\"Alpha\"]", sha_x),
+        )?
+        std.sys.write_text(
+            std.path.join(reg_dir, "unsafebin.toml"),
+            host_raw_recipe_toml("unsafebin", "1.0.0", "unsafebin-{version}", "[\"../evil\"]", sha_x),
+        )?
+        std.sys.write_text(
+            std.path.join(reg_dir, "wrongtgt.toml"),
+            """
+name = "wrongtgt"
+version = "1.0.0"
+tag = "v1.0.0"
+repo = "example/wrongtgt"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["wrongtgt"]
+
+[assets]
+$ot = "wrongtgt-{version}"
+
+[sha256]
+$ot = "$sha_x"
+""",
+        )?
+        std.sys.write_text(
+            std.path.join(reg_dir, "httpurl.toml"),
+            host_raw_recipe_toml("httpurl", "1.0.0", "http://insecure.example/httpurl-{version}", "[\"httpurl\"]", sha_x),
+        )?
+        std.sys.write_text(
+            std.path.join(reg_dir, "nosha.toml"),
+            host_raw_recipe_toml("nosha", "1.0.0", "nosha-{version}", "[\"nosha\"]", ""),
+        )?
+        std.sys.write_text(
+            std.path.join(reg_dir, "srcbuild.toml"),
+            """
+name = "srcbuild"
+version = "1.0.0"
+tag = "v1.0.0"
+repo = "example/srcbuild"
+source_kind = "source-build"
+attestation = "none"
+bins = ["srcbuild"]
+
+[assets]
+$t = "srcbuild-{version}"
+
+[sha256]
+$t = "$sha_x"
+""",
+        )?
+        let beta_sha: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        std.sys.write_text(
+            std.path.join(reg_dir, "beta.toml"),
+            host_raw_recipe_toml("beta", "1.0.0", "beta-{version}", "[\"beta\"]", beta_sha),
+        )?
+
+        let cfg: FakeSyncConfig = FakeSyncConfig {
+            log_file: log_file.clone(),
+            url1: alpha_url,
+            body1: alpha_body.clone(),
+            url2: bad_dl_url,
+            body2: "tampered-download-bytes",
+            tar_bin_name: "",
+            tar_bin_body: "",
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileSyncFakeRunner(cfg) } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+
+            // Seed keep in store and activate gen-1 so we can prove every failure retains current -> gen-1
+            let (_, _) = seed_store_pkg(store_root, "keep", "1.0.0", keep_sha, "keep", keep_body)?
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nkeep = \"1.0.0\"\n")?
+            assert switch_profile(manifest_path, host).is_ok()
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+            // 1. Direct non-host target guard fails with zero commands and retains gen-1
+            marrow.store.remove_file_if_exists(log_file)
+            let r_wrong_host: Result<ProfileSyncResult, str> = sync_profile(manifest_path, other, false)
+            assert r_wrong_host.is_err()
+            if r_wrong_host is .Err(m) {
+                assert m.contains("host target")
+            }
+            assert prof_read_log(log_file).is_empty()
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+            // 2. Preflight failures on second package MUST happen BEFORE alpha ever downloads (zero curl!)
+            let preflight_cases: [str; 8] = [
+                "alpha = \"1.0.0\"\ncollide = \"1.0.0\"\n",
+                "alpha = \"1.0.0\"\nunsafebin = \"1.0.0\"\n",
+                "alpha = \"1.0.0\"\nwrongtgt = \"1.0.0\"\n",
+                "alpha = \"1.0.0\"\nhttpurl = \"1.0.0\"\n",
+                "alpha = \"1.0.0\"\nnosha = \"1.0.0\"\n",
+                "alpha = \"1.0.0\"\nsrcbuild = \"1.0.0\"\n",
+                "alpha = \"1.0.0\"\nmissingpkg = \"1.0.0\"\n",
+                "alpha = \"1.0.0\"\nbeta = \"9.9.9\"\n",
+            ]
+            for i in 0u64..preflight_cases.len {
+                std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\n${preflight_cases[i]}")?
+                marrow.store.remove_file_if_exists(log_file)
+                let res: Result<ProfileSyncResult, str> = sync_profile(manifest_path, host, false)
+                assert res.is_err()
+                assert prof_read_log(log_file).is_empty()
+                assert !std.sys.Fs.exists(alpha_pdir)?
+                assert std.sys.Fs.read_link(current_link)? == "gen-1"
+            }
+
+            // 3. Insecure http:// mirror in [registries].mirrors fails preflight before network
+            std.sys.write_text(
+                manifest_path,
+                "[registries]\ndefault = \"reg\"\nmirrors = [\"http://bad-mirror.example/\"]\n\n[packages]\nalpha = \"1.0.0\"\n",
+            )?
+            marrow.store.remove_file_if_exists(log_file)
+            assert sync_profile(manifest_path, host, false).is_err()
+            assert prof_read_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(alpha_pdir)?
+
+            // 4. Corrupt cached blob on beta rejects online AND offline sync BEFORE alpha downloads
+            std.sys.Fs.make_dir_all(marrow.store.blobs_dir(store_root))?
+            let beta_blob: str = marrow.store.blob_path(store_root, beta_sha)
+            std.sys.write_text(beta_blob, "corrupted-beta-bytes")?
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nalpha = \"1.0.0\"\nbeta = \"1.0.0\"\n")?
+            marrow.store.remove_file_if_exists(log_file)
+            let r_corrupt_on: Result<ProfileSyncResult, str> = sync_profile(manifest_path, host, false)
+            assert r_corrupt_on.is_err()
+            if r_corrupt_on is .Err(m) {
+                assert m.contains("beta")
+                assert m.contains("SHA-256 mismatch")
+            }
+            assert prof_read_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(alpha_pdir)?
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+
+            let r_corrupt_off: Result<ProfileSyncResult, str> = sync_profile(manifest_path, host, true)
+            assert r_corrupt_off.is_err()
+            assert prof_read_log(log_file).is_empty()
+
+            // Non-regular cached blob (symlink) rejected before extraction or network (both online and offline)
+            marrow.store.remove_file_if_exists(beta_blob)
+            let decoy: str = tmp.join("decoy-blob")?
+            std.sys.write_text(decoy, "decoy")?
+            std.sys.Fs.symlink(decoy, beta_blob)?
+            marrow.store.remove_file_if_exists(log_file)
+            let r_sym_blob_on: Result<ProfileSyncResult, str> = sync_profile(manifest_path, host, false)
+            assert r_sym_blob_on.is_err()
+            if r_sym_blob_on is .Err(m) {
+                assert m.contains("beta")
+                assert m.contains("regular file")
+            }
+            assert prof_read_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(alpha_pdir)?
+
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nbeta = \"1.0.0\"\n")?
+            let r_sym_blob_off: Result<ProfileSyncResult, str> = sync_profile(manifest_path, host, true)
+            assert r_sym_blob_off.is_err()
+            if r_sym_blob_off is .Err(m) {
+                assert m.contains("beta")
+                assert m.contains("regular file")
+            }
+            assert prof_read_log(log_file).is_empty()
+            marrow.store.remove_file_if_exists(beta_blob)
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nalpha = \"1.0.0\"\nbeta = \"1.0.0\"\n")?
+
+            // 5. Symlink planted at store package dir fails preflight before network
+            let beta_skey: str = marrow.core.store_key("beta", "1.0.0", t, beta_sha)
+            let beta_pdir: str = std.path.join(marrow.store.store_packages_dir(store_root), "beta-1.0.0-$t-$beta_skey")
+            std.sys.Fs.symlink(tmp.path(), beta_pdir)?
+            marrow.store.remove_file_if_exists(log_file)
+            let r_sym_dir: Result<ProfileSyncResult, str> = sync_profile(manifest_path, host, false)
+            assert r_sym_dir.is_err()
+            if r_sym_dir is .Err(m) {
+                assert m.contains("real directory")
+            }
+            assert prof_read_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(alpha_pdir)?
+            std.sys.Fs.remove(beta_pdir)?
+
+            // 6. Corrupt online download fails checksum verification, cleans temp file, creates no blob/store, retains gen-1
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nbaddl = \"1.0.0\"\n")?
+            marrow.store.remove_file_if_exists(log_file)
+            let r_baddl: Result<ProfileSyncResult, str> = sync_profile(manifest_path, host, false)
+            assert r_baddl.is_err()
+            if r_baddl is .Err(m) {
+                assert m.contains("SHA-256 mismatch")
+                assert m.contains("baddl")
+            }
+            assert !std.sys.Fs.exists(marrow.store.blob_path(store_root, bad_dl_expected_sha))?
+            assert !std.sys.Fs.exists(std.path.join(marrow.store.blobs_dir(store_root), ".tmp-baddl-63"))?
+            assert !std.sys.Fs.exists(bad_dl_pdir)?
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+            assert !std.sys.Fs.exists(std.path.join(state_dir, "gen-2"))?
+        }
+    }
+}
+
+test "profile_sync_ignores_cwd_registry_and_project_files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/sync-iso-xdg")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/tmp/sync-iso-state")
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/sync-iso-cache")
+
+        let tool_body: str = "#!/bin/sh\necho cwd-tool\n"
+        let sha: str = marrow.core.sha256_str(tool_body)
+        // Plant project manifest, lockfile, and ./packages/cwd-only.toml in CWD
+        std.sys.Fs.make_dir_all("packages")?
+        std.sys.write_text("marrow.toml", "[project]\nname = \"proj\"\n[packages]\ncwd-only = \"1.0.0\"\n")?
+        std.sys.write_text("marrow.lock", "version = 1\ntarget = \"linux-x86_64\"\n")?
+        std.sys.write_text("packages/cwd-only.toml", host_raw_recipe_toml("cwd-only", "1.0.0", "cwd-only-{version}", "[\"cwd-only\"]", sha))?
+
+        std.sys.Fs.make_dir_all("/tmp/sync-iso-xdg/marrow")?
+        std.sys.write_text(
+            "/tmp/sync-iso-xdg/marrow/marrow.profile.toml",
+            "[profile]\nname = \"iso\"\n\n[packages]\ncwd-only = \"1.0.0\"\n",
+        )?
+
+        let a_on: Vec<str> = Vec.new<str>()
+        a_on.push("profile")
+        a_on.push("sync")
+        assert dispatch(a_on) == 1u8
+        let err_on: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_on.contains("cwd-only")
+        assert err_on.contains("not found")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let a_off: Vec<str> = Vec.new<str>()
+        a_off.push("profile")
+        a_off.push("sync")
+        a_off.push("--offline")
+        assert dispatch(a_off) == 1u8
+        let err_off: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_off.contains("cwd-only")
+        assert err_off.contains("not found")
+
+        // CWD project files untouched and no state/envs/lock generated
+        assert std.sys.Fs.read_text("marrow.lock")? == "version = 1\ntarget = \"linux-x86_64\"\n"
+        assert !std.sys.Fs.exists("/tmp/sync-iso-state/marrow/profile")?
+        assert !std.sys.Fs.exists("/tmp/sync-iso-cache/envs")?
+        assert !std.sys.Fs.exists("/tmp/sync-iso-xdg/marrow/marrow.lock")?
+    }
+}
+
+test "profile_sync_offline_then_switch_and_rollback" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-sync-off-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let home: str = tmp.join("home")?
+        let xdg_cfg: str = tmp.join("xdg-cfg")?
+        let xdg_state: str = tmp.join("xdg-state")?
+        let store_root: str = tmp.join("marrow-home")?
+        let reg_dir: str = tmp.join("reg")?
+        let manifest_path: str = tmp.join("marrow.profile.toml")?
+        let log_file: str = tmp.join("runner.log")?
+        let ran_marker: str = tmp.join("ran-marker")?
+        let state_dir: str = std.path.join(xdg_state, "marrow/profile")
+        let current_link: str = std.path.join(state_dir, "current")
+        let host: marrow.core.Target = marrow.core.Target.detect()
+        let t: str = host.as_str()
+
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(xdg_cfg)?
+        std.sys.Fs.make_dir_all(reg_dir)?
+
+        // tool-a: raw binary cached blob; tool-b: tar.gz cached blob
+        let tool_a_body: str = "#!/bin/sh\ntouch '$ran_marker'\necho tool-a\n"
+        let sha_a: str = marrow.core.sha256_str(tool_a_body)
+        let tool_b_archive: str = "synthetic-tar-gz-bytes-for-tool-b-2.0.0"
+        let sha_b: str = marrow.core.sha256_str(tool_b_archive)
+        let tool_b_body: str = "#!/bin/sh\ntouch '$ran_marker'\necho tool-b\n"
+
+        std.sys.write_text(
+            std.path.join(reg_dir, "tool-a.toml"),
+            host_raw_recipe_toml("tool-a", "1.0.0", "tool-a-{version}-bin", "[\"tool-a\"]", sha_a),
+        )?
+        std.sys.write_text(
+            std.path.join(reg_dir, "tool-b.toml"),
+            host_raw_recipe_toml("tool-b", "2.0.0", "tool-b-{version}.tar.gz", "[\"tool-b\"]", sha_b),
+        )?
+
+        let cfg: FakeSyncConfig = FakeSyncConfig {
+            log_file: log_file.clone(),
+            url1: "",
+            body1: "",
+            url2: "",
+            body2: "",
+            tar_bin_name: "tool-b",
+            tar_bin_body: tool_b_body.clone(),
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileSyncFakeRunner(cfg) } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg_cfg)
+            std.sys.Env.Test.set("XDG_STATE_HOME", xdg_state)
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+
+            // 1. Offline sync with missing blob refuses cleanly with zero commands and no state
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ntool-a = \"1.0.0\"\n")?
+            let a_miss: Vec<str> = Vec.new<str>()
+            a_miss.push("profile")
+            a_miss.push("sync")
+            a_miss.push("--offline")
+            a_miss.push(manifest_path.clone())
+            assert dispatch(a_miss) == 1u8
+            let err_miss: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err_miss.contains("tool-a")
+            assert err_miss.contains("offline")
+            assert prof_read_log(log_file).is_empty()
+            assert !std.sys.Fs.exists(state_dir)?
+            std.sys.Stdio.Capture.clear_stderr()
+
+            // 2. Seed verified cached blob for tool-a -> switch still fails before sync (blob cached, not extracted)
+            std.sys.Fs.make_dir_all(marrow.store.blobs_dir(store_root))?
+            std.sys.write_text(marrow.store.blob_path(store_root, sha_a), tool_a_body)?
+            assert switch_profile(manifest_path, host).is_err()
+            assert !std.sys.Fs.exists(state_dir)?
+
+            // 3. Offline sync (path before --offline) restores tool-a from verified blob without activating
+            marrow.store.remove_file_if_exists(log_file)
+            let a_off_a: Vec<str> = Vec.new<str>()
+            a_off_a.push("profile")
+            a_off_a.push("sync")
+            a_off_a.push(manifest_path.clone())
+            a_off_a.push("--offline")
+            assert dispatch(a_off_a) == 0u8
+            let out_a: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out_a.contains("profile: synced 1 package(s) for $t (store: 0, blob: 1, downloaded: 0)")
+            assert !prof_read_log(log_file).contains("curl")
+            assert !std.sys.Fs.exists(state_dir)?
+            assert !std.sys.Fs.exists(marrow.store.envs_dir(store_root))?
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // 4. Switch now succeeds -> gen-1
+            let sw1: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+                .Ok(r) => r,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln("unexpected sw1 error after offline sync: $m")
+                    assert false
+                    return
+                },
+            }
+            assert sw1.changed && sw1.generation == "gen-1"
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+            assert std.sys.Fs.exists(std.path.join(current_link, "bin/tool-a"))?
+
+            // 5. Update manifest to tool-b, seed verified tar.gz blob -> offline sync prepares store without changing current
+            std.sys.write_text(marrow.store.blob_path(store_root, sha_b), tool_b_archive)?
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\ntool-b = \"2.0.0\"\n")?
+            marrow.store.remove_file_if_exists(log_file)
+            let a_off_b: Vec<str> = Vec.new<str>()
+            a_off_b.push("profile")
+            a_off_b.push("sync")
+            a_off_b.push("--offline")
+            a_off_b.push(manifest_path.clone())
+            assert dispatch(a_off_b) == 0u8
+            let out_b: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out_b.contains("profile: synced 1 package(s) for $t (store: 0, blob: 1, downloaded: 0)")
+            let log_b: str = prof_read_log(log_file)
+            assert log_b.contains("capture:tar:")
+            assert !log_b.contains("curl")
+            // Still on gen-1 until explicit switch!
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+            assert !std.sys.Fs.exists(std.path.join(state_dir, "gen-2"))?
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // 6. Switch to tool-b -> gen-2, then rollback -> gen-1
+            let sw2: ProfileSwitchResult = match switch_profile(manifest_path, host) {
+                .Ok(r) => r,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln("unexpected sw2 error after offline sync: $m")
+                    assert false
+                    return
+                },
+            }
+            assert sw2.changed && sw2.generation == "gen-2"
+            assert std.sys.Fs.read_link(current_link)? == "gen-2"
+            assert std.sys.Fs.exists(std.path.join(current_link, "bin/tool-b"))?
+
+            let rb: ProfileSwitchResult = match rollback_profile(host) {
+                .Ok(r) => r,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln("unexpected rollback error: $m")
+                    assert false
+                    return
+                },
+            }
+            assert rb.changed && rb.generation == "gen-1"
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+            assert std.sys.Fs.exists(std.path.join(current_link, "bin/tool-a"))?
+
+            // 7. Warm offline sync with blob deleted runs zero commands and keeps gen-1
+            marrow.store.remove_file_if_exists(marrow.store.blob_path(store_root, sha_b))
+            marrow.store.remove_file_if_exists(log_file)
+            let warm_b: ProfileSyncResult = match sync_profile(manifest_path, host, true) {
+                .Ok(r) => r,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln("unexpected warm offline sync error: $m")
+                    assert false
+                    return
+                },
+            }
+            assert warm_b.cached_store == 1u64
+            assert warm_b.restored_blob == 0u64
+            assert warm_b.downloaded == 0u64
+            assert prof_read_log(log_file).is_empty()
+            assert std.sys.Fs.read_link(current_link)? == "gen-1"
+            assert !std.sys.Fs.exists(ran_marker)?
         }
     }
 }
