@@ -1,0 +1,393 @@
+namespace marrow.core
+
+@derive(Eq, Show)
+pub struct RustToolchainRequest {
+    pub channel: str,
+    pub profile: str,
+}
+
+pub fn parse_rust_toolchain(input: str) -> RustToolchainRequest fails { CoreError } {
+    validate_rust_toolchain_structure(input)?
+
+    let doc: TomlDoc = parse_toml(input)?
+    if !doc.root.is_empty() {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "unexpected directives before [toolchain] section in rust-toolchain.toml",
+        }
+    }
+    if doc.sections.len() != 1u64 {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "rust-toolchain.toml must contain exactly one [toolchain] section",
+        }
+    }
+    let .Some(sec) = doc.get_section("toolchain") else {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "missing required [toolchain] section in rust-toolchain.toml",
+        }
+    }
+
+    let entries: [TomlEntry] = sec.entries.view_of()
+    let .Some(channel) = entry_str(entries, "channel") else {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "missing required string key 'channel' in [toolchain]",
+        }
+    }
+    let .Some(profile) = entry_str(entries, "profile") else {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "missing required string key 'profile' in [toolchain]",
+        }
+    }
+
+    validate_dated_nightly(channel)?
+    if profile != "default" {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "unsupported toolchain profile '$profile' (only explicit profile = \"default\" is supported)",
+        }
+    }
+
+    RustToolchainRequest { channel, profile }
+}
+
+priv fn validate_rust_toolchain_structure(input: str) fails { CoreError } {
+    let n: u64 = input.len()
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
+    let saw_toolchain: bool = false
+    let saw_channel: bool = false
+    let saw_profile: bool = false
+
+    while pos < n {
+        let eol: u64 = pos
+        while eol < n && input.byte(eol) != '\n' {
+            eol += 1u64
+        }
+        let content_end: u64 = if eol > pos && input.byte(eol - 1u64) == '\r' {
+            eol - 1u64
+        } else {
+            eol
+        }
+
+        for i in pos..content_end {
+            if input.byte(i) == '\r' {
+                fail CoreError.Toml {
+                    line,
+                    message: "unexpected carriage return in rust-toolchain.toml (use LF or CRLF line endings)",
+                }
+            }
+        }
+
+        let cur: u64 = pos
+        skip_line_ws(input, mut cur, content_end)
+        if cur < content_end && input.byte(cur) != '#' {
+            if input.byte(cur) == '[' {
+                cur += 1u64
+                if cur < content_end && input.byte(cur) == '[' {
+                    fail CoreError.Toml {
+                        line,
+                        message: "array tables ('[[...]]') are not supported in rust-toolchain.toml",
+                    }
+                }
+                let sec_name: str = scan_toolchain_key(input, mut cur, content_end, line)?
+                skip_line_ws(input, mut cur, content_end)
+                if cur < content_end && input.byte(cur) == '.' {
+                    fail CoreError.Toml {
+                        line,
+                        message: "nested or dotted table sections are not supported in rust-toolchain.toml (only [toolchain] is supported)",
+                    }
+                }
+                if cur >= content_end || input.byte(cur) != ']' {
+                    fail CoreError.Toml {
+                        line,
+                        message: "expected ']' to close table header in rust-toolchain.toml",
+                    }
+                }
+                cur += 1u64
+                skip_line_ws(input, mut cur, content_end)
+                if cur < content_end && input.byte(cur) != '#' {
+                    fail CoreError.Toml {
+                        line,
+                        message: "unexpected trailing tokens after table header in rust-toolchain.toml",
+                    }
+                }
+                if sec_name != "toolchain" {
+                    fail CoreError.Toml {
+                        line,
+                        message: "unexpected section '[$sec_name]' in rust-toolchain.toml (only [toolchain] is supported)",
+                    }
+                }
+                if saw_toolchain {
+                    fail CoreError.Toml {
+                        line,
+                        message: "duplicate [toolchain] table in rust-toolchain.toml",
+                    }
+                }
+                saw_toolchain = true
+            } else {
+                if !saw_toolchain {
+                    fail CoreError.Toml {
+                        line,
+                        message: "unexpected directive before [toolchain] section in rust-toolchain.toml",
+                    }
+                }
+                let key: str = scan_toolchain_key(input, mut cur, content_end, line)?
+                skip_line_ws(input, mut cur, content_end)
+                if cur < content_end && input.byte(cur) == '.' {
+                    fail CoreError.Toml {
+                        line,
+                        message: "dotted keys are not supported in rust-toolchain.toml",
+                    }
+                }
+                if cur >= content_end || input.byte(cur) != '=' {
+                    fail CoreError.Toml {
+                        line,
+                        message: "expected '=' after key '$key' in rust-toolchain.toml",
+                    }
+                }
+                cur += 1u64
+                skip_line_ws(input, mut cur, content_end)
+                if cur >= content_end {
+                    fail CoreError.Toml {
+                        line,
+                        message: "missing value for key '$key' in [toolchain]",
+                    }
+                }
+
+                if key == "channel" {
+                    if saw_channel {
+                        fail CoreError.Toml {
+                            line,
+                            message: "duplicate key 'channel' in [toolchain]",
+                        }
+                    }
+                    saw_channel = true
+                } else if key == "profile" {
+                    if saw_profile {
+                        fail CoreError.Toml {
+                            line,
+                            message: "duplicate key 'profile' in [toolchain]",
+                        }
+                    }
+                    saw_profile = true
+                } else if key == "targets" || key == "components" {
+                    fail CoreError.Toml {
+                        line,
+                        message: "unsupported override '$key' in [toolchain] (only 'channel' and 'profile' are supported)",
+                    }
+                } else {
+                    fail CoreError.Toml {
+                        line,
+                        message: "unexpected key '$key' in [toolchain] (only 'channel' and 'profile' are supported)",
+                    }
+                }
+
+                let vb: u8 = input.byte(cur)
+                if vb == '"' {
+                    if cur + 2u64 < content_end && input.byte(cur + 1u64) == '"' && input.byte(cur + 2u64) == '"' {
+                        fail CoreError.Toml {
+                            line,
+                            message: "multiline strings are not supported for '$key' in [toolchain]",
+                        }
+                    }
+                } else if vb == '\'' {
+                    if cur + 2u64 < content_end && input.byte(cur + 1u64) == '\'' && input.byte(cur + 2u64) == '\'' {
+                        fail CoreError.Toml {
+                            line,
+                            message: "multiline literal strings are not supported for '$key' in [toolchain]",
+                        }
+                    }
+                } else {
+                    fail CoreError.Toml {
+                        line,
+                        message: "value for '$key' in [toolchain] must be a single-line quoted string",
+                    }
+                }
+            }
+        }
+
+        pos = if eol < n { eol + 1u64 } else { n }
+        line += 1u64
+    }
+
+    if !saw_toolchain {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "missing required [toolchain] section in rust-toolchain.toml",
+        }
+    }
+}
+
+priv fn skip_line_ws(s: str, mut pos: u64, end: u64) {
+    while pos < end {
+        let b: u8 = s.byte(pos)
+        if b == ' ' || b == '\t' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_toolchain_bare_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn scan_toolchain_key(s: str, mut pos: u64, end: u64, line: u64) -> str fails { CoreError } {
+    skip_line_ws(s, mut pos, end)
+    if pos >= end {
+        fail CoreError.Toml { line, message: "unexpected end of line while parsing key" }
+    }
+    let b: u8 = s.byte(pos)
+    if b == '"' {
+        pos += 1u64
+        if pos + 1u64 < end && s.byte(pos) == '"' && s.byte(pos + 1u64) == '"' {
+            fail CoreError.Toml { line, message: "multiline strings are not allowed as keys" }
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while pos < end {
+            let c: u8 = s.byte(pos)
+            if c == '"' {
+                pos += 1u64
+                return try {
+                    out.to_str()?
+                } catch {
+                    std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in key" },
+                }
+            }
+            if c == '\\' {
+                pos += 1u64
+                if pos >= end {
+                    fail CoreError.Toml { line, message: "unterminated escape sequence in key" }
+                }
+                let esc: u8 = s.byte(pos)
+                pos += 1u64
+                if esc == '"' {
+                    out.push_byte('"')
+                } else if esc == '\\' {
+                    out.push_byte('\\')
+                } else if esc == 'n' {
+                    out.push_byte('\n')
+                } else if esc == 'r' {
+                    out.push_byte('\r')
+                } else if esc == 't' {
+                    out.push_byte('\t')
+                } else if esc == 'b' {
+                    out.push_byte(8u8)
+                } else if esc == 'f' {
+                    out.push_byte(12u8)
+                } else {
+                    fail CoreError.Toml { line, message: "unsupported escape sequence in key" }
+                }
+            } else {
+                out.push_byte(c)
+                pos += 1u64
+            }
+        }
+        fail CoreError.Toml { line, message: "unterminated quoted key" }
+    }
+    if b == '\'' {
+        pos += 1u64
+        if pos + 1u64 < end && s.byte(pos) == '\'' && s.byte(pos + 1u64) == '\'' {
+            fail CoreError.Toml { line, message: "multiline literal strings are not allowed as keys" }
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while pos < end {
+            let c: u8 = s.byte(pos)
+            if c == '\'' {
+                pos += 1u64
+                return try {
+                    out.to_str()?
+                } catch {
+                    std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in literal key" },
+                }
+            }
+            out.push_byte(c)
+            pos += 1u64
+        }
+        fail CoreError.Toml { line, message: "unterminated literal key" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < end && is_toolchain_bare_key_byte(s.byte(pos)) {
+        out.push_byte(s.byte(pos))
+        pos += 1u64
+    }
+    if out.is_empty() {
+        fail CoreError.Toml { line, message: "expected key name" }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => fail CoreError.Toml { line, message: "invalid UTF-8 in key" },
+    }
+}
+
+priv fn validate_dated_nightly(channel: str) fails { CoreError } {
+    if !channel.starts_with("nightly-") || channel.len() != 18u64 {
+        if channel.contains("/") || channel.contains("\\") {
+            fail CoreError.Toml {
+                line: 1u64,
+                message: "toolchain path '$channel' is not supported (expected exact dated nightly-YYYY-MM-DD)",
+            }
+        }
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "unsupported toolchain channel '$channel' (expected exact dated nightly-YYYY-MM-DD)",
+        }
+    }
+    if channel.byte(12u64) != '-' || channel.byte(15u64) != '-' {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "invalid nightly channel '$channel' (expected exact dated nightly-YYYY-MM-DD)",
+        }
+    }
+    let year: u64 = parse_ascii_uint(channel, 8u64, 4u64)?
+    let month: u64 = parse_ascii_uint(channel, 13u64, 2u64)?
+    let day: u64 = parse_ascii_uint(channel, 16u64, 2u64)?
+    if year < 1u64 || month < 1u64 || month > 12u64 {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "invalid nightly date in channel '$channel': expected a real calendar date (nightly-YYYY-MM-DD)",
+        }
+    }
+    let max_day: u64 = days_in_month(year, month)
+    if day < 1u64 || day > max_day {
+        fail CoreError.Toml {
+            line: 1u64,
+            message: "invalid nightly date in channel '$channel': expected a real calendar date (nightly-YYYY-MM-DD)",
+        }
+    }
+}
+
+priv fn parse_ascii_uint(s: str, start: u64, count: u64) -> u64 fails { CoreError } {
+    let val: u64 = 0u64
+    for i in start..(start + count) {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            fail CoreError.Toml {
+                line: 1u64,
+                message: "invalid nightly channel '$s' (expected ASCII digits in nightly-YYYY-MM-DD)",
+            }
+        }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    val
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    (year % 4u64 == 0u64 && year % 100u64 != 0u64) || (year % 400u64 == 0u64)
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        if is_leap_year(year) { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+}
