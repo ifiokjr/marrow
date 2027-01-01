@@ -27,6 +27,11 @@ pub service CommandRunner default CommandRunner.Live {
     }
     fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError }
     fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError }
+    // Like run_capture, but the child sees only these `KEY=VALUE` entries and
+    // is killed once `timeout_ns` has passed.
+    fn run_capture_isolated(program: str, _args: Vec<str>, _env: Vec<str>, _timeout_ns: u64) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "running '$program' in an isolated environment requires the live runner" }
+    }
     fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError }
     // Like run_inherit, but the child reads `stdin` instead of this process's input.
     fn run_inherit_stdin(
@@ -84,6 +89,21 @@ pub layer CommandRunner.Live: CommandRunner needs { std.sys.Fs, std.sys.Clock, s
         }
         let code: u8 = exit_to_u8(out.status)
         RunnerOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+    }
+
+    fn run_capture_isolated(program: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64) -> RunnerOutput fails { StoreError } {
+        let cmd: std.sys.Command = std.sys.command(program)
+        for i in 0u64..args.len() {
+            std.sys.arg(mut cmd, args[i])
+        }
+        cmd.env = .Some(env.clone())
+        std.sys.timeout(mut cmd, timeout_ns)
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
+        }
+        RunnerOutput { exit_code: exit_to_u8(out.status), stdout: out.stdout, stderr: out.stderr }
     }
 
     fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError } {

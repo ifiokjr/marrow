@@ -215,20 +215,22 @@ priv layer FakeGhRunner(api_body: str, gh_stdout: str, gh_exit: u8, log: str): C
             try { std.sys.write_text("$log.curl", std.text.join(args, "\n"))? } catch { e => fail io_err(e) }
             return RunnerOutput { exit_code: 0u8, stdout: api_body.clone(), stderr: "" }
         }
-        if program == "/usr/bin/env" {
-            try {
-                let bundle_at = 0u64
-                for i in 0u64..args.len() {
-                    if args[i] == "--bundle" { bundle_at = i + 1u64 }
-                }
-                std.sys.write_text(log, "${std.text.join(args, "\n")}\n--bundle-content--\n${std.sys.Fs.read_text(args[bundle_at])?}")?
-            } catch {
-                std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
-                std.Malformed { .. } => fail StoreError.Core { detail: "bundle file is not UTF-8" },
-            }
-            return RunnerOutput { exit_code: gh_exit, stdout: gh_stdout.clone(), stderr: "noise\nError: verifying with issuer \"sigstore.dev\"\n" }
-        }
         RunnerOutput { exit_code: 1u8, stdout: "", stderr: "unexpected command: $program" }
+    }
+
+    fn run_capture_isolated(program: str, args: Vec<str>, env: Vec<str>, _timeout_ns: u64) -> RunnerOutput fails { StoreError } {
+        try {
+            let bundle_at = 0u64
+            for i in 0u64..args.len() {
+                if args[i] == "--bundle" { bundle_at = i + 1u64 }
+            }
+            let bundles = std.sys.Fs.read_text(args[bundle_at])?
+            std.sys.write_text(log, "${std.text.join(env, "\n")}\n$program\n${std.text.join(args, "\n")}\n--bundle-content--\n$bundles")?
+        } catch {
+            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+            std.Malformed { .. } => fail StoreError.Core { detail: "bundle file is not UTF-8" },
+        }
+        RunnerOutput { exit_code: gh_exit, stdout: gh_stdout.clone(), stderr: "noise\nError: verifying with issuer \"sigstore.dev\"\n" }
     }
 
     fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
@@ -300,8 +302,8 @@ test "verify_package_attestation_runs_the_pinned_gh_in_a_clean_environment" {
             assert std.sys.Fs.read_text(blob)? == ARTIFACT
             let bundles = "$store/attestations/.bundles-tool-77.jsonl"
             assert std.sys.Fs.read_text(log)? == std.text.join([
-                "-i", "HOME=$store/attestations/gh", "GH_CONFIG_DIR=$store/attestations/gh/config", "PATH=/usr/bin:/bin",
-                "GH_NO_UPDATE_NOTIFIER=1", "HTTPS_PROXY=http://proxy.example:3128",
+                "HOME=$store/attestations/gh", "GH_CONFIG_DIR=$store/attestations/gh/config", "PATH=/usr/bin:/bin",
+                "GH_NO_UPDATE_NOTIFIER=1", "GH_TELEMETRY=false", "DO_NOT_TRACK=1", "HTTPS_PROXY=http://proxy.example:3128",
                 "/store/gh/bin/gh", "attestation", "verify", blob.clone(), "--bundle", bundles.clone(),
                 "--repo", "acme/tool", "--signer-workflow", "acme/tool/.github/workflows/release.yml",
                 "--source-ref", "refs/tags/v1.2.3", "--predicate-type", "https://slsa.dev/provenance/v1",

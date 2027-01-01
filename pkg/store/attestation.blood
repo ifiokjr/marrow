@@ -3,6 +3,7 @@ namespace marrow.store
 pub const SLSA_PROVENANCE_V1: str = "https://slsa.dev/provenance/v1"
 priv const ACTIONS_ISSUER: str = "https://token.actions.githubusercontent.com"
 priv const MAX_ATTESTATION_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const VERIFY_TIMEOUT_NS: u64 = 120u64 * 1_000_000_000u64
 pub const SKIP_ATTESTATION_FLAG: str = "--dangerously-skip-attestation-verification"
 
 /// What a lock does with a package whose recipe pins a signer.
@@ -367,28 +368,28 @@ pub fn prepare_attestation_verifier(store_root: str) -> AttestationVerifier need
 }
 
 // gh sees none of the caller's environment: no token, host override or
-// config. It keeps its Sigstore trust root cache under the store.
-priv fn gh_verify_args(
-    verifier: AttestationVerifier,
-    home: str,
-    blob: str,
-    bundles: str,
-    expected: ExpectedSigner,
-) -> Vec<str> needs { std.sys.Env } {
-    let args: Vec<str> = ["-i", "HOME=$home", "GH_CONFIG_DIR=$home/config", "PATH=/usr/bin:/bin", "GH_NO_UPDATE_NOTIFIER=1"]
+// config. It keeps its Sigstore trust root cache under the store. Telemetry is
+// off because this environment would otherwise drop the user's own opt-out.
+priv fn gh_verify_env(home: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [
+        "HOME=$home", "GH_CONFIG_DIR=$home/config", "PATH=/usr/bin:/bin", "GH_NO_UPDATE_NOTIFIER=1",
+        "GH_TELEMETRY=false", "DO_NOT_TRACK=1",
+    ]
     for name in ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
         if std.sys.Env.var(name) is .Some(value) {
-            if !value.is_empty() { args.push("$name=$value") }
+            if !value.is_empty() { env.push("$name=$value") }
         }
     }
-    for arg in [
-        verifier.gh.clone(), "attestation", "verify", blob.clone(), "--bundle", bundles.clone(),
+    env
+}
+
+priv fn gh_verify_args(blob: str, bundles: str, expected: ExpectedSigner) -> Vec<str> {
+    let args: Vec<str> = [
+        "attestation", "verify", blob.clone(), "--bundle", bundles.clone(),
         "--repo", expected.repository.clone(), "--signer-workflow", expected.signer_workflow.clone(),
         "--source-ref", expected.source_ref.clone(), "--predicate-type", SLSA_PROVENANCE_V1,
         "--cert-oidc-issuer", ACTIONS_ISSUER, "--format", "json",
-    ] {
-        args.push(arg.clone())
-    }
+    ]
     if expected.runner == "github-hosted" { args.push("--deny-self-hosted-runners") }
     args
 }
@@ -434,7 +435,7 @@ pub fn verify_package_attestation(
     }
     defer remove_file_if_exists(bundles)
 
-    let out = CommandRunner.run_capture("/usr/bin/env", gh_verify_args(verifier, home, blob, bundles, expected), "")?
+    let out = CommandRunner.run_capture_isolated(verifier.gh, gh_verify_args(blob, bundles, expected), gh_verify_env(home), VERIFY_TIMEOUT_NS)?
     if out.exit_code != 0u8 {
         fail StoreError.Core {
             detail: "the pinned GitHub CLI rejected the attestation for '$pkg_name' (sha256:$digest), expected signer ${signer_uri_prefix(expected)}${expected.source_ref}: ${last_line(out.stderr)}",
