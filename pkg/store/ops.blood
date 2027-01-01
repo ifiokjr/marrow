@@ -81,9 +81,15 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
-priv fn parse_project_manifest(text: str) -> marrow.core.Manifest fails { StoreError } {
+@derive(Copy)
+priv enum ProjectUse {
+    Environment,
+    Activation,
+}
+
+priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Manifest fails { StoreError } {
     let manifest = try {
-        marrow.core.parse_manifest(text)?
+        if usage is .Activation { marrow.core.parse_activation_manifest(text)? } else { marrow.core.parse_manifest(text)? }
     } catch {
         e => fail StoreError.Core { detail: e.message() },
     }
@@ -110,7 +116,7 @@ pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str,
         std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
         std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
     }
-    let manifest = parse_project_manifest(manifest_text)?
+    let manifest = parse_project_manifest(manifest_text, .Environment)?
 
     let lock_path: str = std.path.join(project_root, "marrow.lock")
     let lock_exists: bool = try {
@@ -1620,7 +1626,7 @@ priv fn activate_env_with_mode(
     }
 
     let manifest: marrow.core.Manifest = try {
-        parse_project_manifest(manifest_text)?
+        parse_project_manifest(manifest_text, .Activation)?
     } catch {
         e => {
             if synced_only {
@@ -1858,42 +1864,6 @@ pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus nee
         hook_count: manifest.hooks.len(),
         store_root,
     }
-}
-
-pub fn install_git_hooks(cwd: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
-    let .Some(project_root) = find_project_root(cwd) else {
-        fail StoreError.NoProject { start_dir: cwd.clone() }
-    }
-    let (_, manifest, _, _) = load_project_files(project_root)?
-    let git_dir: str = std.path.join(project_root, ".git")
-    let git_exists: bool = try {
-        std.sys.Fs.exists(git_dir)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !git_exists {
-        fail StoreError.NotGitRepo { root: project_root }
-    }
-    let hooks_dir: str = std.path.join(git_dir, "hooks")
-    ensure_dir(hooks_dir)?
-
-    let installed: Vec<str> = Vec.new<str>()
-    for i in 0u64..manifest.hooks.len() {
-        let h: marrow.core.HookSpec = manifest.hooks[i].clone()
-        if h.name.is_empty() || h.name.contains("/") || h.name.contains("..") {
-            continue
-        }
-        let hook_path: str = std.path.join(hooks_dir, h.name)
-        let is_script: bool = manifest.find_script(h.target).is_some()
-        let body: str = if is_script {
-            "#!/bin/sh\n# Managed by marrow\nset -e\nexec marrow run ${sh_single_quote(h.target)} \"$$@\"\n"
-        } else {
-            "#!/bin/sh\n# Managed by marrow\nset -e\nexec marrow exec -- sh -c ${sh_single_quote(h.target)} \"$$@\"\n"
-        }
-        write_executable_file(hook_path, body)?
-        installed.push(h.name)
-    }
-    installed
 }
 
 pub fn cache_status() -> CacheStatus needs { std.sys.Fs, std.sys.Env } {
