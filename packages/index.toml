@@ -66,3 +66,8 @@ schema_version = 1
 "ouch" = { version = "0.8.3", manifest = "ouch.toml" }
 "tealdeer" = { version = "1.9.1", manifest = "tealdeer.toml" }
 "fish" = { version = "4.10.0", manifest = "fish.toml" }
+"kubectl" = { version = "1.38.0", manifest = "kubectl.toml" }
+"helm" = { version = "4.3.3", manifest = "helm.toml" }
+"act" = { version = "0.2.99", manifest = "act.toml" }
+"kdlfmt" = { version = "0.1.7", manifest = "kdlfmt.toml" }
+"sqld" = { version = "0.24.32", manifest = "sqld.toml" }

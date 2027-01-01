@@ -1,0 +1,23 @@
+name = "kdlfmt"
+version = "0.1.7"
+tag = "v0.1.7"
+description = "Formatter for KDL documents"
+homepage = "https://github.com/hougesen/kdlfmt"
+license = "MIT"
+repo = "hougesen/kdlfmt"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "sha256.sum"
+bins = ["kdlfmt"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "kdlfmt-aarch64-apple-darwin.tar.xz"
+linux-x86_64 = "kdlfmt-x86_64-unknown-linux-musl.tar.xz"
+linux-arm64 = "kdlfmt-aarch64-unknown-linux-gnu.tar.xz"
+
+[sha256]
+darwin-arm64 = "286170db398d3d2bb35eac0dc02d0585a56b05427b65ebb1a38835ab3a51663e"
+linux-x86_64 = "4ce87b6bdef4bd7925f62148f6f6189354ab7eaabe7f1e16894c6c529e8b4388"
+linux-arm64 = "2ddbcc630e6a8d93b900fb5252b5182736064fc03f3876fbf8544b9d94f0fb70"

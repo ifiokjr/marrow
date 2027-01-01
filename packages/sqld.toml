@@ -1,0 +1,23 @@
+name = "sqld"
+version = "0.24.32"
+tag = "libsql-server-v0.24.32"
+description = "libSQL server: SQLite-compatible database served over HTTP and WebSockets"
+homepage = "https://turso.tech/libsql"
+license = "MIT"
+repo = "tursodatabase/libsql"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["sqld"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "libsql-server-aarch64-apple-darwin.tar.xz"
+linux-x86_64 = "libsql-server-x86_64-unknown-linux-gnu.tar.xz"
+linux-arm64 = "libsql-server-aarch64-unknown-linux-gnu.tar.xz"
+
+[sha256]
+darwin-arm64 = "ced2a9d65a5d4b6bd72c67e98ad6c63139e2a139d91769f07fdd15be935381dd"
+linux-x86_64 = "71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f"
+linux-arm64 = "37f9eee45b388a30192907ecf4565b93df945c079331657073b5b3caf8bb1cd0"
