@@ -456,7 +456,7 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 
 ## 4. `marrow.profile.toml` (Tier 2 — User Profile, Partial)
 
-Lives at `$XDG_CONFIG_HOME/marrow/marrow.profile.toml`, falling back to `~/.config/marrow/marrow.profile.toml` (or an explicit path passed to `marrow profile plan [path]` / `marrow profile sync [path]` / `marrow profile switch [path]`). Currently, read-only tool planning, explicit store preparation (`profile sync`), and reversible package-only bin generations are implemented for the host target; declarative shell, environment, and dotfile management are planned, so this is not yet a full Home Manager replacement.
+Lives at `$XDG_CONFIG_HOME/marrow/marrow.profile.toml`, falling back to `~/.config/marrow/marrow.profile.toml` (or an explicit path passed to `marrow profile plan [path]` / `marrow profile sync [path]` / `marrow profile switch [path]`). Currently, read-only tool planning, explicit store preparation (`profile sync`), reversible bin generations, literal environment variables (`[env]`), and per-shell init snippets (`[shell.init]`) are implemented for the host target; dotfile management (`[files]`) is planned, so this is not yet a full Home Manager replacement.
 
 ### Supported Example
 
@@ -476,6 +476,19 @@ bat = "0.27.0"
 starship = "1.28.1"
 atuin = "18.30.1"
 gh = "2.108.0"
+
+[env]
+EDITOR = "nvim"
+PAGER = "less -FRX"
+
+[shell.init]
+zsh = """
+eval "$(starship init zsh)"
+eval "$(atuin init zsh)"
+"""
+bash = 'eval "$(starship init bash)"'
+fish = "starship init fish | source"
+nu = "use ~/.cache/starship/init.nu"
 ```
 
 `marrow profile plan [path] [--target <triple>]` is read-only. It resolves registries strictly from:
@@ -484,7 +497,16 @@ gh = "2.108.0"
 2. `[registries].default` resolved relative to the profile manifest directory (or verbatim when absolute).
 3. A bundled `packages/` directory next to the `marrow` executable (`<exe_dir>/../packages` and `<exe_dir>/packages`).
 
-User profile planning, syncing, and switching never consult an implicit current project directory or fall back to `./packages` relative to the current working directory. `plan` verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. It performs no network requests, writes no files, and executes no hooks or shell init.
+User profile planning, syncing, and switching never consult an implicit current project directory or fall back to `./packages` relative to the current working directory. `plan` verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. When present, it also lists `[env]` variable names and `[shell.init]` shells (never values). It performs no network requests, writes no files, and executes no hooks or shell init.
+
+#### `[env]` and `[shell.init]`
+
+- `[env]` maps variable names to literal string values. Names must match `[A-Za-z_][A-Za-z0-9_]*`; `PATH`, `PWD`, `OLDPWD`, `_`, and `MARROW_*` are reserved. Values must be strings and must not contain NUL, LF, or CR. Empty strings are values. Nothing is expanded: `$`, backticks, quotes, and backslashes are exported verbatim.
+- `[shell.init]` maps `zsh`, `bash`, `fish`, or `nu` to trusted init code that is copied verbatim (NUL is rejected). Any other shell key, a bare `[shell]` table, `[env.*]` subtables, non-string values, root keys, and unknown keys or sections fail the whole command before anything is written. Error messages name the offending key but never echo values.
+- `[profile].shell`, when set, must be one of the same four shells (`zsh`, `bash`, `fish`, `nu`); any other value fails the whole command.
+- There is no templating, conditionals, or per-host selection.
+- For a profile that has either section, generations also contain four pre-rendered, owner-only (`0600`) snapshots: `gen-<N>/shell.zsh`, `shell.bash`, `shell.fish`, and `shell.nu`. Each holds the literal exports for that shell (single-quoted for POSIX shells and fish, escaped double-quoted for Nushell) followed by that shell's init snippet. The generation metadata records each snapshot's SHA-256 (`shell.zsh=`, `shell.bash=`, `shell.fish=`, `shell.nu=`, all four in that order, after the headers and before the bins), and the fingerprint covers the same digests. Every generation load (`sync`, `switch`, and `rollback`) requires the `shell.*` files to be exactly the recorded ones: regular files (not symlinks) whose bytes match their digests. A missing, edited, or non-regular snapshot, or any `shell.*` file in a generation that records none, makes the generation invalid. Package-only profiles render no snapshots, so their fingerprints and generations are unchanged, and older snapshot-free generations remain valid.
+- `marrow hook <shell>` starts with one guarded line, using only shell builtins, that loads `<state_dir>/current/shell.<shell>` once at startup. No process is spawned and nothing runs per prompt or per directory change (`marrow env --synced-only` is unchanged). A missing snapshot, for example with no profile or an older package-only generation, is a silent no-op. For Nushell, `source` is resolved at parse time, so the hook uses a `const` that is `null` when the file is absent. Snapshots apply to fresh shells; already-running shells keep their environment.
 
 `marrow profile sync [path] [--offline]` explicitly prepares pinned prebuilt host packages in the normal content-addressed store without activating them:
 
@@ -493,45 +515,36 @@ User profile planning, syncing, and switching never consult an implicit current 
 - Treats already-installed real store package directories as warm cache hits with no artifact I/O, no blob reads or rehashing, and no network requests.
 - In `--offline` mode, restores missing store packages strictly from regular-file cached blobs whose bytes match the pinned SHA-256, failing closed on missing or corrupt blobs without network activity.
 - In online mode, reuses verified cached blobs or downloads pinned prebuilt artifacts using Marrow's existing HTTPS-only and GitHub-only `GITHUB_TOKEN` protections, verifying SHA-256 digests before atomic store extraction.
-- Never runs hooks, source builds, or installed tools, and never writes shell rc files, profile state directories, generations, or `current` (leaving any active `current` generation untouched on success or failure).
+- Never runs hooks, source builds, or installed tools, and never writes shell rc files or flips `current` (leaving any active `current` generation untouched on success or failure). For a package-only profile it writes no profile state directories or generations.
+- For a profile with `[env]` or `[shell.init]`, resolves the state directory before any network access. After the store is ready, it stages a *prepared* generation using the same validation, writer lock, and staging path as `switch`: bins plus the four shell snapshots, with `prev` set to the active generation. It does not flip `current`. Re-running sync reuses a matching prepared generation, and does nothing when the active generation already matches.
 
-`marrow profile switch [path]` activates an immutable package-only bin generation for already-installed pinned packages on the host target only:
+`marrow profile switch [path]` activates an immutable bin generation for already-installed pinned packages on the host target only:
 
-- Uses the same scoped recipe discovery as `profile plan`, performs no network requests, executes no recipes or target artifacts, and makes no shell/dotfile/service changes.
+- Uses the same scoped recipe discovery as `profile plan`, performs no network requests, executes no recipes or target artifacts, and makes no dotfile or service changes. It never writes shell rc files; shell state changes only through the generation's snapshots.
 - Fails before creating or changing `current` if any pinned package is absent from the store (reporting what is missing), if a package root in the store is a symlink (including a symlink to a sibling package) rather than a direct real directory, if any declared binary name is unsafe or collides (exact or case-insensitive), if any declared binary is missing, dangling, escapes its package directory, is not a regular file, or is not effectively executable for the current user, or if `current` is a foreign or corrupt entry. Valid internal symlinks that resolve to an effectively executable regular file inside the same package directory (such as `npm`) are retained.
 - Stages immutable generations under `$XDG_STATE_HOME/marrow/profile/gen-<N>` (falling back to `$HOME/.local/state/marrow/profile/gen-<N>`; the selected base variable must be an absolute path) using exclusive temporary staging paths (never wiping preexisting foreign paths) and atomically replaces the relative `current` symlink only after every declared binary passes validation.
-- Serializes concurrent `profile switch` and `profile rollback` writers per profile state directory via a non-blocking exclusive OS file lock (`flock`) on `<state_dir>/.lock` held from before reading `current` through commit/flip; concurrent contenders fail clearly as busy without altering `current` or generation history. The OS releases the lock automatically on writer exit or crash, while foreign non-regular entries at `<state_dir>/.lock` (symlinks, directories, special files) fail closed without deletion (safe recovery: confirm no `marrow profile` writer is running, then inspect and move or remove the foreign entry manually).
-- Repeat `switch` calls on the same valid inputs are a no-op (no new generation is created and `current` is untouched) only when the active generation passes validation, has well-formed unique metadata headers, and its recorded bin list matches the planned binaries; malformed or mismatched metadata is rejected.
+- When the profile has `[env]` or `[shell.init]`, a valid prepared generation newer than `current` is adopted by flipping `current` only. To qualify, it must pass full generation validation, match the fingerprint, bin list, and recorded snapshot digests, and record the active generation as `prev`. Otherwise `switch` stages and activates a new generation directly, so `sync` is not required first.
+- Serializes concurrent `profile sync` generation preparation, `profile switch`, and `profile rollback` writers per profile state directory via a non-blocking exclusive OS file lock (`flock`) on `<state_dir>/.lock` held from before reading `current` through commit/flip; concurrent contenders fail clearly as busy without altering `current` or generation history. The OS releases the lock automatically on writer exit or crash, while foreign non-regular entries at `<state_dir>/.lock` (symlinks, directories, special files) fail closed without deletion (safe recovery: confirm no `marrow profile` writer is running, then inspect and move or remove the foreign entry manually).
+- Repeat `switch` calls on the same valid inputs are a no-op (no new generation is created and `current` is untouched) only when the active generation passes validation, has well-formed unique metadata headers, its recorded bin list matches the planned binaries, and (for profiles with `[env]`/`[shell.init]`) its snapshots match their recorded digests and the plan; malformed, mismatched, or modified state is rejected.
 
 `marrow profile rollback` restores the previous generation recorded in the active generation's immutable metadata without reading the current source manifest:
 
 - Performs no network requests and never executes target artifacts.
 - Acquires the same per-state-directory `<state_dir>/.lock` writer lock before reading `current` (failing clearly as busy on contention and creating no state on a cold missing profile state directory).
-- Validates that `current` is a managed symlink to a real `gen-<N>` directory with well-formed unique metadata headers (never following foreign links), revalidates the previous generation's metadata, `bin/` entries, direct real store package roots (rejecting sibling package-root symlinks), canonical store targets inside each package directory, and effective executable permissions, leaving `current` unchanged on any validation failure.
-- Atomically flips `current` back to `gen-<M>` using an exclusive temporary symlink without wiping preexisting foreign staging paths.
+- Validates that `current` is a managed symlink to a real `gen-<M>` directory with well-formed unique metadata headers (never following foreign links), revalidates the previous generation's metadata, `bin/` entries, direct real store package roots (rejecting sibling package-root symlinks), canonical store targets inside each package directory, effective executable permissions, and shell snapshots against their recorded digests (missing, edited, non-regular, or unexpected `shell.*` files fail), leaving `current` unchanged on any validation failure.
+- Atomically flips `current` back to `gen-<M>` using an exclusive temporary symlink without wiping preexisting foreign staging paths. Fresh shells then load that generation's snapshots. If it is a package-only generation, they load none.
 
 ### Planned (Not Yet Supported)
 
-The sections below are rejected with explicit errors today, along with root keys, unknown keys/sections, and invalid or unavailable pins:
+The section below is rejected with an explicit error today, along with root keys, unknown keys/sections, and invalid or unavailable pins:
 
 ```toml
-[env]
-EDITOR = "nvim"
-PAGER = "less -FRX"
-
 [files]
 ".gitconfig" = { source = "dotfiles/gitconfig", mode = "0644" }
 ".config/starship.toml" = { source = "dotfiles/starship.toml", mode = "0644" }
-
-[shell.init]
-zsh = """
-eval "$(marrow hook zsh)"
-eval "$(starship init zsh)"
-eval "$(atuin init zsh)"
-"""
 ```
 
-Managing `[env]`, `[files]`, and `[shell.init]` in profile generations remains planned.
+Managing `[files]` in profile generations remains planned.
 
 ---
 
