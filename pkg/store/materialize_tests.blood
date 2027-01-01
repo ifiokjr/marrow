@@ -1189,27 +1189,60 @@ priv layer MaskedOpenModeFs(mode_mask: u32): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-priv fn raw_test_read_log(log_file: str) -> str needs { std.sys.Fs } {
-    let text_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(log_file)?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+priv layer FailCloseFs: std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.IoError { path: "close", kind: std.sys.IoKind.Other { code: 5i32 } }
     }
-    text_opt ?? ""
+    ..
 }
 
-priv fn raw_test_append_log(log_file: str, line: str) needs { std.sys.Fs } {
-    let prev: str = raw_test_read_log(log_file)
-    let _ = try {
-        std.sys.write_text(log_file, "$prev$line\n")?
-        true
+priv layer TamperPathAfterWriteFs(target_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        if std.sys.Fs.exists(target_path)? {
+            std.sys.Fs.remove(target_path)?
+            let rep: std.os.Fd = std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(target_path),
+                std.sys.OpenHow.CreateNew,
+                493u32,
+            )?
+            let w: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.write_all(rep, bytes)?
+            }
+            std.sys.Fs.close_quiet(move rep)
+            if w is .Err(e) {
+                fail e
+            }
+        }
+    }
+    ..
+}
+
+priv fn raw_test_read_log(log_file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(log_file)? {
+        return ""
+    }
+    std.sys.Fs.read_text(log_file)?
+}
+
+priv fn raw_test_append_log(log_file: str, line: str) needs { std.sys.Fs } fails { StoreError } {
+    let prev: str = try {
+        raw_test_read_log(log_file)?
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "invalid UTF-8 in test log '$log_file' at byte $at" },
+    }
+    try {
+        std.sys.write_text(log_file, "$prev$line\n")?
+    } catch {
+        e => fail io_err(e),
     }
 }
 
 @derive(Copy, Eq)
 priv enum ChmodTestBehavior {
+    ForbidAny,
     Live,
     NoopOk,
     FailExit,
@@ -1226,9 +1259,21 @@ priv layer RawExtractTestRunner(
 ): CommandRunner needs { std.sys.Fs, std.sys.Process } {
     fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
         let joined: str = std.text.join(args, " ")
-        raw_test_append_log(log_file, "capture:$program:$joined")
+        if behavior == .ForbidAny {
+            fail StoreError.CommandFailed {
+                program: program.clone(),
+                code: 99u8,
+                stderr: "forbidden command in fast path: $program $joined",
+            }
+        }
+        raw_test_append_log(log_file, "capture:$program:$joined")?
         if program == "chmod" {
             match behavior {
+                .ForbidAny => fail StoreError.CommandFailed {
+                    program: program.clone(),
+                    code: 99u8,
+                    stderr: "forbidden chmod in fast path",
+                },
                 .Live => {
                     let cmd: std.sys.Command = std.sys.command(program)
                     for i in 0u64..args.len() {
@@ -1329,30 +1374,31 @@ test "extract_raw_binary_skips_chmod_when_created_executable_and_preserves_umask
         // Reference file created with CreateNew 0o755 under the active process umask.
         let ref_probe: str = tmp.join("umask-ref")?
         let ref_bytes: Vec<u8> = std.bytes.of_str(payload)
-        let ref_staged: StagedRawBinary = write_new_raw_binary_checked_io(ref_probe, ref_bytes.view_of())?
-        assert ref_staged.is_regular
+        write_new_executable_bytes_io(ref_probe, ref_bytes.view_of())?
+        let ref_st: std.sys.Stat = std.sys.Fs.lstat(ref_probe)?
+        assert ref_st.kind == std.sys.FileKind.File
 
-        // 1. Declared bin: succeeds with zero chmod calls and preserves exact umask mode.
+        // 1. Declared bin: runner explicitly forbids any chmod/subprocess on the fast path.
         let bins: Vec<str> = Vec.new<str>()
         bins.push("jq")
         let pkg: marrow.core.LockPackage = test_pkg("jq", "https://example.invalid/jq-macos-arm64", move bins, "fast0001")
-        provide { RawExtractTestRunner(log_file, ChmodTestBehavior.Live, "") } {
-            let store_dir: str = extract_blob_to_store(blob_file, pkg, store_root)?
-            let out_bin: str = std.path.join(store_dir, "jq")
-            let st: std.sys.Stat = std.sys.Fs.lstat(out_bin)?
-            assert st.kind == std.sys.FileKind.File
-            assert std.sys.Fs.read_text(out_bin)? == payload
-            assert !std.sys.Fs.exists(raw_stage_path_for(store_root, pkg))?
-            if is_unix_target() && has_required_raw_binary_mode(ref_staged.mode) {
-                assert raw_test_read_log(log_file).is_empty()
-                assert (st.mode & 0x0fffu16) == (ref_staged.mode & 0x0fffu16)
-                assert has_required_raw_binary_mode(st.mode)
+        if !is_unix_target() || is_valid_script_wrapper_mode(ref_st.mode) {
+            provide { RawExtractTestRunner(log_file, ChmodTestBehavior.ForbidAny, "") } {
+                let store_dir: str = extract_blob_to_store(blob_file, pkg, store_root)?
+                let out_bin: str = std.path.join(store_dir, "jq")
+                let st: std.sys.Stat = std.sys.Fs.lstat(out_bin)?
+                assert st.kind == std.sys.FileKind.File
+                assert std.sys.Fs.read_text(out_bin)? == payload
+                assert !std.sys.Fs.exists(raw_stage_path_for(store_root, pkg))?
+                assert !std.sys.Fs.exists(log_file)?
+                if is_unix_target() {
+                    assert (st.mode & 0x0fffu16) == (ref_st.mode & 0x0fffu16)
+                    assert is_valid_script_wrapper_mode(st.mode)
+                }
             }
-        }
 
-        // 2. Empty bins fallback to pkg.name also succeeds under CommandRunner.Noop (no chmod spawned).
-        let fb_pkg: marrow.core.LockPackage = test_pkg("shfmt", "https://example.invalid/shfmt-arm64", Vec.new<str>(), "fast0002")
-        if !is_unix_target() || has_required_raw_binary_mode(ref_staged.mode) {
+            // 2. Empty bins fallback to pkg.name also succeeds under CommandRunner.Noop (no chmod spawned).
+            let fb_pkg: marrow.core.LockPackage = test_pkg("shfmt", "https://example.invalid/shfmt-arm64", Vec.new<str>(), "fast0002")
             provide { CommandRunner.Noop } {
                 let fb_dir: str = extract_blob_to_store(blob_file, fb_pkg, store_root)?
                 let fb_bin: str = std.path.join(fb_dir, "shfmt")
@@ -1360,19 +1406,55 @@ test "extract_raw_binary_skips_chmod_when_created_executable_and_preserves_umask
                 assert fb_st.kind == std.sys.FileKind.File
                 assert std.sys.Fs.read_text(fb_bin)? == payload
                 if is_unix_target() {
-                    assert (fb_st.mode & 0x0fffu16) == (ref_staged.mode & 0x0fffu16)
+                    assert (fb_st.mode & 0x0fffu16) == (ref_st.mode & 0x0fffu16)
                 }
             }
+
+            // 3. Fast path still validates pathname identity while fd is open before close.
+            if is_unix_target() {
+                let t_bins: Vec<str> = Vec.new<str>()
+                t_bins.push("tamper")
+                let t_pkg: marrow.core.LockPackage = test_pkg("tamper", "https://example.invalid/tamper-arm64", move t_bins, "fast0003")
+                let t_dest: str = std.path.join(raw_stage_path_for(store_root, t_pkg), "tamper")
+                provide { TamperPathAfterWriteFs(t_dest), RawExtractTestRunner(log_file, ChmodTestBehavior.ForbidAny, "") } {
+                    let r_tamper: Result<str, StoreError> = try {
+                        extract_blob_to_store(blob_file, t_pkg, store_root)?
+                    }
+                    match r_tamper {
+                        .Ok(_) => assert false,
+                        .Err(e) => assert e.message().contains("changed during staging"),
+                    }
+                }
+                assert !std.sys.Fs.exists(raw_stage_path_for(store_root, t_pkg))?
+                assert !std.sys.Fs.exists(pkg_store_dir(store_root, t_pkg))?
+            }
+
+            // 4. Close failure on RawBinary staging is propagated and cleans up without publishing.
+            let c_bins: Vec<str> = Vec.new<str>()
+            c_bins.push("closetest")
+            let c_pkg: marrow.core.LockPackage = test_pkg("closetest", "https://example.invalid/closetest-arm64", move c_bins, "fast0004")
+            provide { FailCloseFs, RawExtractTestRunner(log_file, ChmodTestBehavior.ForbidAny, "") } {
+                let r_close: Result<str, StoreError> = try {
+                    extract_blob_to_store(blob_file, c_pkg, store_root)?
+                }
+                match r_close {
+                    .Ok(_) => assert false,
+                    .Err(e) => assert e.message().contains("close"),
+                }
+            }
+            assert !std.sys.Fs.exists(raw_stage_path_for(store_root, c_pkg))?
+            assert !std.sys.Fs.exists(pkg_store_dir(store_root, c_pkg))?
         }
 
-        // 3. write_new_raw_binary_checked_io never follows, truncates, or unlinks symlinks.
+        // 5. open_new_executable_bytes_io never follows, truncates, or unlinks symlinks.
         let keep_target: str = tmp.join("immutable-target")?
         let keep_body: str = "#!/bin/sh\necho keep-me\n"
         write_executable_file(keep_target, keep_body)?
         let live_link: str = tmp.join("live-link")?
         std.sys.Fs.symlink(keep_target, live_link)?
-        let r_live: Result<StagedRawBinary, std.sys.IoError> = try {
-            write_new_raw_binary_checked_io(live_link, ref_bytes.view_of())?
+        let r_live: Result<(), std.sys.IoError> = try {
+            let fd: std.os.Fd = open_new_executable_bytes_io(live_link, ref_bytes.view_of())?
+            std.sys.Fs.close(move fd)?
         }
         match r_live {
             .Ok(_) => assert false,
@@ -1384,8 +1466,9 @@ test "extract_raw_binary_skips_chmod_when_created_executable_and_preserves_umask
         let dangling_target: str = tmp.join("never-created")?
         let dangling_link: str = tmp.join("dangling-link")?
         std.sys.Fs.symlink(dangling_target, dangling_link)?
-        let r_dang: Result<StagedRawBinary, std.sys.IoError> = try {
-            write_new_raw_binary_checked_io(dangling_link, ref_bytes.view_of())?
+        let r_dang: Result<(), std.sys.IoError> = try {
+            let fd: std.os.Fd = open_new_executable_bytes_io(dangling_link, ref_bytes.view_of())?
+            std.sys.Fs.close(move fd)?
         }
         match r_dang {
             .Ok(_) => assert false,
@@ -1412,10 +1495,12 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
         // Reference mode produced by real CreateNew 0o755 under active process umask.
         let ref_probe: str = tmp.join("umask-ref")?
         let ref_bytes: Vec<u8> = std.bytes.of_str(payload)
-        let ref_staged: StagedRawBinary = write_new_raw_binary_checked_io(ref_probe, ref_bytes.view_of())?
+        write_new_executable_bytes_io(ref_probe, ref_bytes.view_of())?
+        let ref_st: std.sys.Stat = std.sys.Fs.lstat(ref_probe)?
 
-        // 1. Masked creation (0o666 -> 0644/0600) triggers chmod +x fallback and restores umask-compliant exec mode.
-        if has_required_raw_binary_mode(ref_staged.mode) {
+        // 1. Masked creation (0o666 -> 0644/0600) triggers chmod +x fallback while fd stays open
+        //    and restores umask-compliant executable mode.
+        if is_valid_script_wrapper_mode(ref_st.mode) {
             let log_live: str = tmp.join("log-live")?
             let b1: Vec<str> = Vec.new<str>()
             b1.push("tool")
@@ -1425,11 +1510,11 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
                 let out_bin: str = std.path.join(sdir, "tool")
                 let st: std.sys.Stat = std.sys.Fs.lstat(out_bin)?
                 assert st.kind == std.sys.FileKind.File
-                assert has_required_raw_binary_mode(st.mode)
-                assert (st.mode & 0x0fffu16) == (ref_staged.mode & 0x0fffu16)
+                assert is_valid_script_wrapper_mode(st.mode)
+                assert (st.mode & 0x0fffu16) == (ref_st.mode & 0x0fffu16)
                 assert std.sys.Fs.read_text(out_bin)? == payload
             }
-            let log_text: str = raw_test_read_log(log_live)
+            let log_text: str = raw_test_read_log(log_live)?
             assert log_text.contains("capture:chmod:-- +x ")
             assert !std.sys.Fs.exists(raw_stage_path_for(store_root, p1))?
         }
@@ -1449,7 +1534,7 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
                 .Err(e) => assert e.message().contains("not executable"),
             }
         }
-        assert raw_test_read_log(log_noop).contains("capture:chmod:-- +x ")
+        assert raw_test_read_log(log_noop)?.contains("capture:chmod:-- +x ")
         assert !std.sys.Fs.exists(raw_stage_path_for(store_root, p2))?
         assert !std.sys.Fs.exists(pkg_store_dir(store_root, p2))?
 
@@ -1467,7 +1552,7 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
                 .Err(e) => assert e.message().contains("not executable"),
             }
         }
-        assert raw_test_read_log(log_655).contains("capture:chmod:-- +x ")
+        assert raw_test_read_log(log_655)?.contains("capture:chmod:-- +x ")
         assert !std.sys.Fs.exists(raw_stage_path_for(store_root, p3))?
         assert !std.sys.Fs.exists(pkg_store_dir(store_root, p3))?
 
@@ -1485,7 +1570,7 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
                 .Err(e) => assert e.message().contains("not executable"),
             }
         }
-        assert raw_test_read_log(log_300).contains("capture:chmod:-- +x ")
+        assert raw_test_read_log(log_300)?.contains("capture:chmod:-- +x ")
         assert !std.sys.Fs.exists(raw_stage_path_for(store_root, p4))?
         assert !std.sys.Fs.exists(pkg_store_dir(store_root, p4))?
 
@@ -1506,6 +1591,7 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
                 },
             }
         }
+        assert raw_test_read_log(log_fail)?.contains("capture:chmod:-- +x ")
         assert !std.sys.Fs.exists(raw_stage_path_for(store_root, p5))?
         assert !std.sys.Fs.exists(pkg_store_dir(store_root, p5))?
 
@@ -1523,10 +1609,12 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
                 .Err(e) => assert e.message().contains("chmod"),
             }
         }
+        assert raw_test_read_log(log_io)?.contains("capture:chmod:-- +x ")
         assert !std.sys.Fs.exists(raw_stage_path_for(store_root, p6))?
         assert !std.sys.Fs.exists(pkg_store_dir(store_root, p6))?
 
-        // 7. Symlink or inode swap during chmod fallback: MUST reject, clean up, and leave external target untouched.
+        // 7. Symlink or unlink+recreate swap during chmod fallback (with original fd kept open,
+        //    pinning the original inode so unlink+recreate cannot reuse it): MUST reject and clean up.
         let ext_exec: str = tmp.join("external-exec")?
         let ext_body: str = "#!/bin/sh\necho external-unmodified\n"
         write_executable_file(ext_exec, ext_body)?
@@ -1541,9 +1629,10 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
             }
             match r7 {
                 .Ok(_) => assert false,
-                .Err(e) => assert e.message().contains("changed during chmod"),
+                .Err(e) => assert e.message().contains("changed during staging"),
             }
         }
+        assert raw_test_read_log(log_sym)?.contains("capture:chmod:-- +x ")
         assert !std.sys.Fs.exists(raw_stage_path_for(store_root, p7))?
         assert !std.sys.Fs.exists(pkg_store_dir(store_root, p7))?
         assert std.sys.Fs.read_text(ext_exec)? == ext_body
@@ -1558,9 +1647,10 @@ test "extract_raw_binary_restrictive_mode_falls_back_to_chmod_and_refuses_nonexe
             }
             match r8 {
                 .Ok(_) => assert false,
-                .Err(e) => assert e.message().contains("changed during chmod"),
+                .Err(e) => assert e.message().contains("changed during staging"),
             }
         }
+        assert raw_test_read_log(log_ino)?.contains("capture:chmod:-- +x ")
         assert !std.sys.Fs.exists(raw_stage_path_for(store_root, p8))?
         assert !std.sys.Fs.exists(pkg_store_dir(store_root, p8))?
     }
@@ -1584,7 +1674,7 @@ test "extract_archive_keeps_chmod_behavior_and_raw_binary_memfs_skips_chmod" {
             let sdir: str = extract_blob_to_store(blob_file, pkg, store_root)?
             assert std.sys.Fs.exists(std.path.join(sdir, "rg"))?
         }
-        let log_text: str = raw_test_read_log(log_file)
+        let log_text: str = raw_test_read_log(log_file)?
         assert log_text.contains("capture:tar:")
         assert log_text.contains("capture:chmod:+x ")
     }
