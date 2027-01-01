@@ -38,7 +38,9 @@ base = "main"
 branch_prefix = "chore"
 title = "chore(release): prepare Marrow release"
 labels = []
-verified_commits = true
+# In 0.27.1 the GitHub API replacement drops release.json and adds the local
+# manifest. Keep the complete Git commit produced by CommitRelease.
+verified_commits = false
 auto_merge = false
 
 [source.releases]
