@@ -93,7 +93,8 @@ test "solana_and_anchor_live_sync_and_offline_replay" {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("MARROW_HOME", "$root/cache")
             std.sys.Env.Test.set("MARROW_REGISTRY", "packages")
-            lock_project(root, false, target)?
+            // A test binary has no catalog beside it, so the pinned verifier is unavailable.
+            lock_project_with(root, false, target, .Skip)?
             let report = sync_project(root, false, target)?
             assert report.linked_bins == 12u64
             for (name, version) in [
