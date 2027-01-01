@@ -663,8 +663,8 @@ priv fn check_store_pkg_dir_hit(pdir: str, pkg_name: str) -> bool needs { std.sy
     false
 }
 
-pub fn verify_cached_blob(
-    store_root: str,
+priv fn verify_cached_blob_path(
+    dest: str,
     pkg_name: str,
     expected_sha256: str,
 ) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
@@ -675,7 +675,6 @@ pub fn verify_cached_blob(
         }
     }
     let expected_lower: str = std.text.ascii_lower_str(trimmed)
-    let dest: str = blob_path(store_root, expected_lower)
 
     let st_opt: Option<std.sys.Stat> = try {
         .Some(std.sys.Fs.lstat(dest)?)
@@ -708,7 +707,22 @@ pub fn verify_cached_blob(
             detail: "corrupt cached blob for package '$pkg_name' at '$dest': SHA-256 mismatch (expected $expected_lower, got $actual); run `marrow cache gc` and re-sync online",
         }
     }
-    .Some(dest)
+    .Some(dest.clone())
+}
+
+pub fn verify_cached_blob(
+    store_root: str,
+    pkg_name: str,
+    expected_sha256: str,
+) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let trimmed: str = expected_sha256.trim()
+    if !marrow.core.is_valid_sha256_hex(trimmed) {
+        fail StoreError.Core {
+            detail: "invalid expected SHA-256 digest for package '$pkg_name'",
+        }
+    }
+    let expected_lower: str = std.text.ascii_lower_str(trimmed)
+    verify_cached_blob_path(blob_path(store_root, expected_lower), pkg_name, expected_lower)?
 }
 
 pub fn fetch_and_verify_blob(
@@ -718,13 +732,41 @@ pub fn fetch_and_verify_blob(
     expected_sha256: str,
     github_token: Option<str>,
 ) -> (str, bool) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    fetch_and_verify_blob_with_timeout(
+        store_root,
+        pkg_name,
+        urls,
+        expected_sha256,
+        github_token,
+        BLOB_LOCK_WAIT_TIMEOUT_NS,
+    )?
+}
+
+priv fn fetch_and_verify_blob_with_timeout(
+    store_root: str,
+    pkg_name: str,
+    urls: [str],
+    expected_sha256: str,
+    github_token: Option<str>,
+    lock_wait_timeout_ns: u64,
+) -> (str, bool) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     if verify_cached_blob(store_root, pkg_name, expected_sha256)? is .Some(cached) {
         // Verified warm blob hit — zero network!
         return (cached, true)
     }
+    if urls.len == 0u64 {
+        fail StoreError.DownloadFailed { url: "", detail: "no artifact URLs configured" }
+    }
 
     let expected_lower: str = std.text.ascii_lower_str(expected_sha256.trim())
     let dest: str = blob_path(store_root, expected_lower)
+
+    let lock_fd: Option<std.os.Fd> = acquire_blob_lock_bounded(dest, expected_lower, lock_wait_timeout_ns)?
+    defer close_blob_lock(move lock_fd)
+
+    if verify_cached_blob_path(dest, pkg_name, expected_lower)? is .Some(cached) {
+        return (cached, true)
+    }
 
     ensure_dir(blobs_dir(store_root))?
     let pid: u32 = CommandRunner.pid()
@@ -913,9 +955,29 @@ priv fn download_single_blob_task(
     task: BlobDownloadTask,
     github_token: Option<str>,
 ) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    download_single_blob_task_with_timeout(task, github_token, BLOB_LOCK_WAIT_TIMEOUT_NS)?
+}
+
+priv fn download_single_blob_task_with_timeout(
+    task: BlobDownloadTask,
+    github_token: Option<str>,
+    lock_wait_timeout_ns: u64,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     if task.urls.is_empty() {
         fail StoreError.DownloadFailed { url: "", detail: "no artifact URLs configured" }
     }
+    let lock_fd: Option<std.os.Fd> = acquire_blob_lock_bounded(
+        task.dest_blob,
+        task.expected_lower,
+        lock_wait_timeout_ns,
+    )?
+    defer close_blob_lock(move lock_fd)
+
+    if verify_cached_blob_path(task.dest_blob, task.pkg_name, task.expected_lower)? is .Some(_) {
+        mark_blob_cache_hit(task.tmp_file)?
+        return
+    }
+
     let last_err: StoreError = StoreError.DownloadFailed {
         url: task.urls[0].clone(),
         detail: "download failed",
@@ -944,9 +1006,10 @@ priv fn run_blob_download_tasks(
     bdir: str,
     mut tasks: Vec<BlobDownloadTask>,
     github_token: Option<str>,
-) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+) -> Vec<bool> needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let cache_hits: Vec<bool> = Vec.with_capacity<bool>(tasks.len())
     if tasks.is_empty() {
-        return
+        return cache_hits
     }
     let stage = create_exclusive_download_dir(bdir)?
     defer cleanup_exclusive_download_dir(stage)
@@ -954,12 +1017,15 @@ priv fn run_blob_download_tasks(
         let short_sha = tasks[i].expected_lower[0..16].clone()
         tasks[i].tmp_file = std.path.join(stage, "blob-$i-$short_sha")
     }
-    if tasks.len() > 1u64 && CommandRunner.download_blobs_batch(tasks, github_token, MAX_CONCURRENT_DOWNLOADS)? {
-        return
+    if !(tasks.len() > 1u64 && CommandRunner.download_blobs_batch(tasks, github_token, MAX_CONCURRENT_DOWNLOADS)?) {
+        for i in 0u64..tasks.len() {
+            download_single_blob_task(tasks[i], github_token)?
+        }
     }
     for i in 0u64..tasks.len() {
-        download_single_blob_task(tasks[i], github_token)?
+        cache_hits.push(was_blob_cache_hit(tasks[i].tmp_file))
     }
+    cache_hits
 }
 
 // Sync runs once per invocation. Favor code size for this installation path.
@@ -1140,8 +1206,10 @@ priv fn sync_project_with_mode(
                 plan_steps.push(MissedSyncStep.DownloadedOwner { pkg_idx, task_idx })
             }
 
-            if !download_tasks.is_empty() {
+            let task_cache_hits: Vec<bool> = if !download_tasks.is_empty() {
                 run_blob_download_tasks(bdir, mut download_tasks, std.sys.Env.var("GITHUB_TOKEN"))?
+            } else {
+                Vec.new<bool>()
             }
 
             for s_idx in 0u64..plan_steps.len() {
@@ -1152,7 +1220,11 @@ priv fn sync_project_with_mode(
                     },
                     .DownloadedOwner { pkg_idx, task_idx } => {
                         let _ = extract_blob_to_store(download_tasks[task_idx].dest_blob, lock.packages[pkg_idx], store_root)?
-                        downloaded += 1u64
+                        if task_idx < task_cache_hits.len() && task_cache_hits[task_idx] {
+                            cache_hits += 1u64
+                        } else {
+                            downloaded += 1u64
+                        }
                     },
                     .SharedDownload { pkg_idx, task_idx } => {
                         let _ = extract_blob_to_store(download_tasks[task_idx].dest_blob, lock.packages[pkg_idx], store_root)?

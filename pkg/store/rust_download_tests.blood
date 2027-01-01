@@ -71,3 +71,51 @@ test "rust_download_failed_and_corrupt_transfers_leave_no_ready_state" {
         }
     }
 }
+
+test "rust_download_deduplicates_duplicate_hashes_before_transfer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-dedup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store = tmp.path()
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", .DarwinArm64)?
+        let blobs = blobs_dir(store)
+        std.sys.Fs.make_dir_all(blobs)?
+
+        // 1. Two missing components sharing the exact same hash -> deduplicates to 1 serial download.
+        let dup_payload = "shared-rust-archive"
+        let dup_hash = marrow.core.sha256_str(dup_payload)
+        let dup_components: Vec<marrow.registry.RustDistComponent> = [
+            dist.components[0].clone(),
+            dist.components[1].clone(),
+        ]
+        dup_components[0].xz_hash = dup_hash.clone()
+        dup_components[1].xz_hash = dup_hash.clone()
+        let log1 = "$store/log1"
+        provide { CountingModeRunner(log1, dup_payload) } {
+            download_missing_rust_archives(store, dup_components.view_of())?
+            assert std.sys.Fs.read_text(log1)? == "serial:curl\n"
+            assert std.sys.Fs.read_text(blob_path(store, dup_hash))? == dup_payload
+            assert std.sys.Fs.list(blobs)?.len() == 1u64
+        }
+
+        // 2. Three missing components (two duplicate + one distinct) -> batch sees only count=2.
+        remove_file_if_exists(blob_path(store, dup_hash))
+        let other_payload = "distinct-rust-archive"
+        let other_hash = marrow.core.sha256_str(other_payload)
+        let mixed: Vec<marrow.registry.RustDistComponent> = [
+            dist.components[0].clone(),
+            dist.components[1].clone(),
+            dist.components[2].clone(),
+        ]
+        mixed[0].xz_hash = dup_hash.clone()
+        mixed[1].xz_hash = dup_hash.clone()
+        mixed[2].xz_hash = other_hash.clone()
+        let log2 = "$store/log2"
+        provide { CountingModeRunner(log2, dup_payload) } {
+            // CountingModeRunner returns false from batch and writes dup_payload (so other_hash
+            // mismatches after serial fallback); check batch received exactly 2 deduplicated tasks.
+            let _ = try download_missing_rust_archives(store, mixed.view_of())
+            assert std.sys.Fs.read_text(log2)?.starts_with("batch:count=2:max=4\n")
+        }
+    }
+}

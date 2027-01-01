@@ -14,14 +14,18 @@ priv fn download_missing_rust_archives(
             rust_require_file(path, false)?
             continue
         }
+        let hash_lower = std.text.ascii_lower_str(hash.trim())
+        if find_download_task_by_hash(tasks.view_of(), hash_lower).is_some() {
+            continue
+        }
         tasks.push(BlobDownloadTask {
             pkg_name: component.name.clone(),
             expected_sha256: hash.clone(),
-            expected_lower: hash.clone(),
-            dest_blob: blob_path(store_root, hash),
+            expected_lower: hash_lower.clone(),
+            dest_blob: blob_path(store_root, hash_lower),
             tmp_file: "",
             urls: [component.url.clone()],
         })
     }
-    run_blob_download_tasks(blobs_dir(store_root), mut tasks, .None)?
+    let _ = run_blob_download_tasks(blobs_dir(store_root), mut tasks, .None)?
 }
