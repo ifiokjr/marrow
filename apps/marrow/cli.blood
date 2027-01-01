@@ -42,7 +42,7 @@ COMMANDS:
   cache <status|path|verify|gc> [--json]     Inspect, verify, or clean the content-addressed store
   profile <plan|sync|switch|rollback> [path] Plan, sync, switch, or roll back user profile packages
   hooks <install [--force]|uninstall>        Install or remove Git hook shims for [hooks]
-  migrate devenv [path] [--target <triple>]  Convert a devenv.nix file into starter marrow.toml
+  migrate devenv [path] [--json] [--check]   Convert a DevEnv project into starter marrow.toml and report what was not translated
   bench [--iterations N] [--json]            Benchmark manifest/lock parse + env activation
   doctor [--json]                            Check host target, tools, project, and cache health
 
@@ -1039,13 +1039,15 @@ priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
 }
 
+priv const MIGRATE_USAGE: str = "usage: marrow migrate devenv [path] [--write] [--target <triple>] [--json] [--check]"
+
 priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
-        write_stderr("usage: marrow migrate devenv [path] [--write] [--target <triple>]")
+        write_stderr(MIGRATE_USAGE)
         return 2u8
     }
     if args[0] == "-h" || args[0] == "--help" {
-        write_stdout("usage: marrow migrate devenv [path] [--write] [--target <triple>]\n")
+        write_stdout("$MIGRATE_USAGE\n")
         return 0u8
     }
     if args[0] != "devenv" {
@@ -1055,12 +1057,20 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
 
     let src_path: str = "devenv.nix"
     let write_out: bool = false
+    let as_json: bool = false
+    let check: bool = false
     let target_override: Option<str> = .None
     let i: u64 = 1u64
     while i < args.len {
         let a: str = args[i]
         if a == "--write" || a == "-w" {
             write_out = true
+            i += 1u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a == "--check" {
+            check = true
             i += 1u64
         } else if a == "--target" {
             if i + 1u64 >= args.len {
@@ -1073,7 +1083,7 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             target_override = .Some(a[9..a.len()].clone())
             i += 1u64
         } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow migrate devenv [path] [--write] [--target <triple>]\n")
+            write_stdout("$MIGRATE_USAGE\n")
             return 0u8
         } else if !a.starts_with("-") {
             src_path = a.clone()
@@ -1082,6 +1092,10 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             write_stderr("error: unexpected flag '$a' for `marrow migrate devenv`")
             return 2u8
         }
+    }
+    if check && write_out {
+        write_stderr("error: --check reports without writing marrow.toml; drop --write or --check")
+        return 2u8
     }
 
     let target: marrow.core.Target = match resolve_target_arg(target_override) {
@@ -1092,15 +1106,35 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         },
     }
 
-    let nix_text: str = try {
-        std.sys.Fs.read_text(src_path)?
+    // devenv.yaml and devenv.lock sit beside devenv.nix. They hold the inputs
+    // and the revisions the packages were pinned at; a missing one is empty.
+    // The directory part of the path as written, with its separator; empty for a bare file name.
+    let dir_end: u64 = src_path.len()
+    while dir_end > 0u64 && src_path.byte(dir_end - 1u64) != '/' && src_path.byte(dir_end - 1u64) != '\\' {
+        dir_end -= 1u64
+    }
+    let files: Vec<str> = Vec.new<str>()
+    let texts: Vec<str> = Vec.new<str>()
+    let reading: str = src_path.clone()
+    try {
+        for name in ["", "devenv.yaml", "devenv.lock"] {
+            if !name.is_empty() {
+                reading = "${src_path[0u64..dir_end]}${name}"
+            }
+            if name.is_empty() || std.sys.Fs.exists(reading)? {
+                texts.push(std.sys.Fs.read_text(reading)?)
+                files.push(reading.clone())
+            } else {
+                texts.push("")
+            }
+        }
     } catch {
         std.sys.IoError { path, kind } => {
             write_stderr("error: could not read '$path': ${kind.message()}")
             return 1u8
         },
         std.Malformed { at } => {
-            write_stderr("error: '$src_path' is not valid UTF-8 at byte $at")
+            write_stderr("error: '$reading' is not valid UTF-8 at byte $at")
             return 1u8
         },
     }
@@ -1123,8 +1157,9 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         pins.push(marrow.core.PackagePin { name: r.name, version: r.version })
     }
 
-    let result: marrow.core.MigrationResult = marrow.core.migrate_devenv_with_pins_for_target(nix_text, pins.view_of(), target)
+    let result: marrow.core.MigrationResult = marrow.core.migrate_devenv_project(texts[0], texts[1], texts[2], pins.view_of(), target)
     let incomplete: bool = !result.unresolved.is_empty()
+    let not_translated: u64 = result.count(.NotTranslated)
 
     if write_out {
         let dest: str = std.path.join(cwd, "marrow.toml")
@@ -1136,27 +1171,34 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
                 return 1u8
             },
         }
-        if incomplete {
-            write_stdout("migrated $src_path -> $dest (incomplete: ${result.unresolved.len()} unresolved item(s))\n")
-        } else {
-            write_stdout("migrated $src_path -> $dest\n")
+        if !as_json {
+            if incomplete {
+                write_stdout("migrated $src_path -> $dest (incomplete: ${result.unresolved.len()} unresolved item(s))\n")
+            } else {
+                write_stdout("migrated $src_path -> $dest\n")
+            }
         }
-    } else {
-        write_stdout(result.manifest)
     }
-
-    if incomplete {
-        write_stderr("warning: incomplete migration (${result.unresolved.len()} unresolved item(s) require manual resolution):")
+    if as_json {
+        // One document on stdout: the report and the manifest it describes.
+        write_stdout(result.report_json(files.view_of(), target.as_str()))
+    } else {
+        if !write_out && !check {
+            write_stdout(result.manifest)
+        }
+        if incomplete && !check {
+            write_stderr("warning: incomplete migration (${result.unresolved.len()} unresolved item(s) require manual resolution):")
+        }
         if recipes.is_empty() {
             write_stderr("note: no package recipes found in local registry (searched: ${std.text.join(dirs, ", ")})")
         }
-        for i in 0u64..result.unresolved.len() {
-            let issue: marrow.core.MigrationIssue = result.unresolved[i].clone()
-            write_stderr("  - ${issue.message()}")
-        }
-        return 1u8
+        write_stderr(result.report_text().trim())
     }
-    0u8
+
+    if check {
+        return if not_translated > 0u64 { 1u8 } else { 0u8 }
+    }
+    if incomplete { 1u8 } else { 0u8 }
 }
 
 priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
