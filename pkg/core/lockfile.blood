@@ -12,6 +12,9 @@ pub struct LockPackage {
     pub bins: Vec<str>,
     pub strip_components: u64,
     pub store_key: str,
+    pub schema_version: u64 = 1u64,
+    pub has_wrap: bool = false,
+    pub wrap: Vec<str> = Vec.new<str>(),
 }
 
 @derive(Eq, Show)
@@ -23,6 +26,135 @@ pub struct Lockfile {
     pub python_tools: Vec<PythonToolLock> = Vec.new<PythonToolLock>(),
     pub npm_tools: Vec<NpmToolPin> = Vec.new<NpmToolPin>(),
     pub go_tools: Vec<GoReleasePin> = Vec.new<GoReleasePin>(),
+}
+
+@cold
+priv fn parse_lock_pkg_schema(
+    entries: [TomlEntry],
+    bins: [str],
+    source_kind: str,
+    url: str,
+    mut wrap: Vec<str>,
+) -> str {
+    let pkg_schema: u64 = match find_entry_view(entries, "schema_version") {
+        .None => 1u64,
+        .Some(.Int(v)) => {
+            if v > MAX_RECIPE_SCHEMA.to_i64() {
+                return join3("schema_version ", u64_to_str(v.to_u64()), " was written by a newer marrow; upgrade marrow")
+            }
+            if v < 1i64 {
+                return "invalid schema_version"
+            }
+            v.to_u64()
+        },
+        .Some(_) => return "invalid schema_version",
+    }
+    let has_wrap: bool = find_entry_view(entries, "wrap").is_some()
+    if has_wrap {
+        if pkg_schema < 2u64 {
+            return err_quote("requires schema_version = 2:", "wrap")
+        }
+        let .Some(raw_wrap) = entry_str_array(entries, "wrap") else {
+            return "'wrap' must be a string array"
+        }
+        if validate_wrap_entries(raw_wrap.view_of()) is .Some(werr) {
+            return werr
+        }
+        copy_str_vec(mut wrap, raw_wrap.view_of())
+    }
+    if validate_bins_list(bins, pkg_schema, has_wrap) is .Some(berr) {
+        return berr
+    }
+    if source_kind == "source-build" {
+        if has_wrap {
+            return "'wrap' cannot be combined with source-build"
+        }
+        for i in 0u64..bins.len {
+            if find_eq(bins[i], true).is_some() {
+                return err_quote("source-build disallows bin mapping", bins[i])
+            }
+        }
+    } else if pkg_schema < 2u64 && is_single_file_bz2(url) {
+        return err_quote("requires schema_version = 2:", url)
+    }
+    ""
+}
+
+@cold
+priv fn lock_pkg_err(sname: str, detail: str) -> CoreError {
+    CoreError.InvalidLockfile { message: join3("package section '", sname, detail) }
+}
+
+@cold
+priv fn check_lock_pkg_component(sname: str, field: str, value: str) fails { CoreError } {
+    if !is_valid_path_component(value) {
+        fail CoreError.InvalidLockfile {
+            message: "package section '$sname' has invalid $field '$value': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+        }
+    }
+}
+
+@cold
+priv fn mismatch_key_err(sname: str, supplied: str, expected: str) -> CoreError {
+    CoreError.InvalidLockfile {
+        message: "package section '$sname' has invalid or mismatched store_key '$supplied' (expected '$expected')",
+    }
+}
+
+@cold
+priv fn parse_lock_package_section(
+    sname: str,
+    lock_target: str,
+    entries: [TomlEntry],
+) -> LockPackage fails { CoreError } {
+    let fallback_name: str = sname[8..sname.len()].clone()
+    let name: str = entry_str(entries, "name") ?? fallback_name
+    let version: str = entry_str(entries, "version") ?? ""
+    let target: str = entry_str(entries, "target") ?? lock_target.clone()
+    let url: str = entry_str(entries, "url") ?? ""
+    let sha256: str = entry_str(entries, "sha256") ?? ""
+    let source_kind: str = entry_str(entries, "source_kind") ?? "github-release"
+    let bins: Vec<str> = entry_str_array(entries, "bins") ?? Vec.new<str>()
+    let wrap: Vec<str> = Vec.new<str>()
+    let serr: str = parse_lock_pkg_schema(entries, bins.view_of(), source_kind, url, mut wrap)
+    if !serr.is_empty() {
+        fail CoreError.InvalidLockfile { message: join3(sname, ": ", serr) }
+    }
+    let pkg_schema: u64 = (entry_i64(entries, "schema_version") ?? 1i64).to_u64()
+    let has_wrap: bool = find_entry_view(entries, "wrap").is_some()
+    if name.is_empty() || version.is_empty() {
+        fail lock_pkg_err(sname, "' missing name or version")
+    }
+    check_lock_pkg_component(sname, "name", name)?
+    check_lock_pkg_component(sname, "version", version)?
+    check_lock_pkg_component(sname, "target", target)?
+    if !is_valid_sha256_hex(sha256) {
+        fail lock_pkg_err(sname, join3("' has invalid sha256 digest '", sha256, "': expected 64 hex characters"))
+    }
+    let expected_key: str = store_key(name, version, target, sha256, pkg_schema)
+    match find_entry_view(entries, "store_key") {
+        .None => {},
+        .Some(.Str(supplied)) => if supplied != expected_key {
+            fail mismatch_key_err(sname, supplied, expected_key)
+        },
+        .Some(_) => fail lock_pkg_err(sname, "' field 'store_key' must be a string"),
+    }
+    let strip_i: i64 = entry_i64(entries, "strip_components") ?? 0i64
+    LockPackage {
+        name,
+        version,
+        target,
+        url,
+        sha256,
+        source_kind,
+        attestation: entry_str(entries, "attestation") ?? "none",
+        bins: move bins,
+        strip_components: if strip_i < 0i64 { 0u64 } else { strip_i.to_u64() },
+        store_key: expected_key,
+        schema_version: pkg_schema,
+        has_wrap,
+        wrap: move wrap,
+    }
 }
 
 pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
@@ -72,72 +204,7 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
                 fail CoreError.InvalidLockfile { message: "unexpected tool lock table [$sname]" }
             }
         } else if sname.starts_with("package.") {
-            let entries: [TomlEntry] = doc.sections[i].entries.view_of()
-            let fallback_name: str = sname[8..sname.len()].clone()
-            let name: str = entry_str(entries, "name") ?? fallback_name
-            let version: str = entry_str(entries, "version") ?? ""
-            let target: str = entry_str(entries, "target") ?? lock_target.clone()
-            let url: str = entry_str(entries, "url") ?? ""
-            let sha256: str = entry_str(entries, "sha256") ?? ""
-            let source_kind: str = entry_str(entries, "source_kind") ?? "github-release"
-            let attestation: str = entry_str(entries, "attestation") ?? "none"
-            let bins: Vec<str> = entry_str_array(entries, "bins") ?? Vec.new<str>()
-            let strip_i: i64 = entry_i64(entries, "strip_components") ?? 0i64
-            let strip_components: u64 = if strip_i < 0i64 { 0u64 } else { strip_i.to_u64() }
-            if name.is_empty() || version.is_empty() {
-                fail CoreError.InvalidLockfile { message: "package section '$sname' missing name or version" }
-            }
-            if !is_valid_path_component(name) {
-                fail CoreError.InvalidLockfile {
-                    message: "package section '$sname' has invalid name '$name': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
-                }
-            }
-            if !is_valid_path_component(version) {
-                fail CoreError.InvalidLockfile {
-                    message: "package section '$sname' has invalid version '$version': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
-                }
-            }
-            if !is_valid_path_component(target) {
-                fail CoreError.InvalidLockfile {
-                    message: "package section '$sname' has invalid target '$target': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
-                }
-            }
-            if !is_valid_sha256_hex(sha256) {
-                fail CoreError.InvalidLockfile {
-                    message: "package section '$sname' has invalid sha256 digest '$sha256': expected 64 hex characters",
-                }
-            }
-            let expected_key: str = store_key(name, version, target, sha256)
-            for j in 0u64..entries.len {
-                if entries[j].key == "store_key" {
-                    match entries[j].value {
-                        .Str(supplied) => {
-                            if supplied != expected_key {
-                                fail CoreError.InvalidLockfile {
-                                    message: "package section '$sname' has invalid or mismatched store_key '$supplied' (expected '$expected_key')",
-                                }
-                            }
-                        },
-                        _ => {
-                            fail CoreError.InvalidLockfile {
-                                message: "package section '$sname' field 'store_key' must be a string",
-                            }
-                        },
-                    }
-                }
-            }
-            pkgs.push(LockPackage {
-                name,
-                version,
-                target,
-                url,
-                sha256,
-                source_kind,
-                attestation,
-                bins: move bins,
-                strip_components,
-                store_key: expected_key,
-            })
+            pkgs.push(parse_lock_package_section(sname, lock_target, doc.sections[i].entries.view_of())?)
         }
     }
 
@@ -161,6 +228,21 @@ priv fn write_lock_string(mut out: std.bytes.Bytes, key: str, value: str) {
     buf_push_str(mut out, " = \"")
     buf_push_str(mut out, toml_escape_str(value))
     buf_push_byte(mut out, '"')
+}
+
+@inline(never)
+priv fn write_lock_str_array(mut out: std.bytes.Bytes, key: str, items: [str]) {
+    buf_push_str(mut out, key)
+    buf_push_str(mut out, " = [")
+    for j in 0u64..items.len {
+        if j > 0u64 {
+            buf_push_str(mut out, ", ")
+        }
+        buf_push_byte(mut out, '"')
+        buf_push_str(mut out, toml_escape_str(items[j]))
+        buf_push_byte(mut out, '"')
+    }
+    buf_push_byte(mut out, ']')
 }
 
 pub fn serialize_lockfile(lock: Lockfile) -> str {
@@ -198,6 +280,10 @@ pub fn serialize_lockfile(lock: Lockfile) -> str {
         buf_push_str(mut out, "\n[package.")
         buf_push_str(mut out, toml_format_key(p.name))
         buf_push_byte(mut out, ']')
+        if p.schema_version >= 2u64 {
+            buf_push_str(mut out, "\nschema_version = ")
+            out.push_u64(p.schema_version)
+        }
         write_lock_string(mut out, "\nname", p.name)
         write_lock_string(mut out, "\nversion", p.version)
         write_lock_string(mut out, "\ntarget", p.target)
@@ -205,17 +291,12 @@ pub fn serialize_lockfile(lock: Lockfile) -> str {
         write_lock_string(mut out, "\nsha256", p.sha256)
         write_lock_string(mut out, "\nsource_kind", p.source_kind)
         write_lock_string(mut out, "\nattestation", p.attestation)
-        buf_push_str(mut out, "\nbins = [")
-        for j in 0u64..p.bins.len() {
-            if j > 0u64 {
-                buf_push_str(mut out, ", ")
-            }
-            buf_push_byte(mut out, '"')
-            buf_push_str(mut out, toml_escape_str(p.bins[j]))
-            buf_push_byte(mut out, '"')
-        }
-        buf_push_str(mut out, "]\nstrip_components = ")
+        write_lock_str_array(mut out, "\nbins", p.bins.view_of())
+        buf_push_str(mut out, "\nstrip_components = ")
         out.push_u64(p.strip_components)
+        if p.schema_version >= 2u64 && p.has_wrap {
+            write_lock_str_array(mut out, "\nwrap", p.wrap.view_of())
+        }
         write_lock_string(mut out, "\nstore_key", p.store_key)
         buf_push_byte(mut out, '\n')
     }
@@ -238,6 +319,12 @@ pub fn lock_package_matches_spec(
     target: Target,
     cli_from_source: bool,
 ) -> bool {
+    if pkg.schema_version < 1u64 || pkg.schema_version > MAX_RECIPE_SCHEMA {
+        return false
+    }
+    if pkg.schema_version < 2u64 && pkg.has_wrap {
+        return false
+    }
     if !is_valid_path_component(spec.name) || !is_valid_path_component(pkg.name) {
         return false
     }
@@ -263,18 +350,26 @@ pub fn lock_package_matches_spec(
     if !is_valid_sha256_hex(pkg.sha256) {
         return false
     }
-    let expected_key: str = store_key(pkg.name, pkg.version, pkg.target, pkg.sha256)
+    if validate_bins_list(pkg.bins.view_of(), pkg.schema_version, pkg.has_wrap).is_some() {
+        return false
+    }
+    if pkg.has_wrap && validate_wrap_entries(pkg.wrap.view_of()).is_some() {
+        return false
+    }
+    let expected_key: str = store_key(pkg.name, pkg.version, pkg.target, pkg.sha256, pkg.schema_version)
     if pkg.store_key != expected_key {
         return false
     }
     if is_source {
-        if pkg.url.is_empty() {
+        if pkg.url.is_empty() || pkg.has_wrap {
             return false
         }
         let expected_sha: str = sha256_str("source-build:${pkg.name}:${pkg.version}:${pkg.url}")
         if !std.text.eq_ignore_ascii_case(pkg.sha256, expected_sha) {
             return false
         }
+    } else if pkg.schema_version < 2u64 && is_single_file_bz2(pkg.url) {
+        return false
     }
     true
 }

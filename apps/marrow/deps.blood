@@ -199,11 +199,21 @@ priv fn build_safe_path(primary_bin_dir: str, secondary_bin_dir: Option<str>) ->
 
 priv fn pkg_provides_bin(pkg: marrow.core.LockPackage, bin_name: str) -> bool {
     for i in 0u64..pkg.bins.len() {
-        if pkg.bins[i] == bin_name {
+        if marrow.core.bin_command_name(pkg.bins[i]) == bin_name {
             return true
         }
     }
     false
+}
+
+@inline(never)
+priv fn find_locked_pkg_bin(pdir: str, pkg: marrow.core.LockPackage, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    for i in 0u64..pkg.bins.len() {
+        if marrow.core.bin_command_name(pkg.bins[i]) == bin_name {
+            return marrow.store.find_package_bin(pdir, pkg.bins[i])
+        }
+    }
+    .None
 }
 
 priv fn find_manifest_package(manifest: marrow.core.Manifest, name: str) -> Option<marrow.core.PackageSpec> {
@@ -264,13 +274,13 @@ priv fn resolve_locked_executable(
     if !marrow.core.is_valid_sha256_hex(pkg.sha256) {
         return .Err("marrow.lock package '${pkg.name}' providing '$bin_name' has an invalid sha256 digest")
     }
-    let expected_store_key: str = marrow.core.store_key(pkg.name, pkg.version, pkg.target, pkg.sha256)
+    let expected_store_key: str = marrow.core.store_key(pkg.name, pkg.version, pkg.target, pkg.sha256, pkg.schema_version)
     if pkg.store_key != expected_store_key {
         return .Err("marrow.lock package '${pkg.name}' providing '$bin_name' has a mismatched store_key")
     }
 
     let pdir: str = marrow.store.pkg_store_dir(store_root, pkg)
-    let .Some(store_bin) = marrow.store.find_binary_in_dir(pdir, bin_name) else {
+    let .Some(store_bin) = find_locked_pkg_bin(pdir, pkg, bin_name) else {
         return .Err("pinned '$bin_name' binary from package '${pkg.name}' not found in store '$pdir'; run `marrow sync` first")
     }
     let .Some(resolved_pdir) = resolve_path(pdir) else {

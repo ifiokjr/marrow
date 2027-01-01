@@ -1,0 +1,166 @@
+namespace marrow.registry
+
+priv const SAMPLE_SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const SAMPLE_SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+test "recipe_schema_v2_targets_strip_bins_precedence_and_wrap" {
+    let text: str = """
+schema_version = 2
+name = "demo"
+version = "2.0.0"
+tag = "v2.0.0"
+repo = "org/demo"
+bins = ["demo=bin/demo"]
+strip_components = 1
+
+[bins_by_version]
+"1.0.0" = ["demo=old/demo"]
+
+[wrap]
+DEMO_DATA = "share/demo"
+
+[target.darwin-arm64]
+asset = "demo-{version}-mac.tar.gz"
+sha256 = "$SAMPLE_SHA_A"
+strip_components = 2
+
+[target.linux-x86_64]
+asset = "demo-{version}-linux.tar.gz"
+sha256 = "$SAMPLE_SHA_B"
+bins = ["demo=linux/demo", "demo-ctl=linux/ctl"]
+"""
+    let r: Recipe = parse_recipe(text, "demo")?
+    assert r.schema_version == 2u64
+    assert r.has_wrap
+    assert r.wrap.len() == 1u64
+    assert r.wrap[0] == "DEMO_DATA=share/demo"
+
+    // [target.<t>] populates Recipe.assets and Recipe.sha256 for resolution.
+    assert r.asset_for(marrow.core.Target.DarwinArm64) == .Some("demo-{version}-mac.tar.gz")
+    assert r.asset_for(marrow.core.Target.LinuxX86_64) == .Some("demo-{version}-linux.tar.gz")
+    assert r.sha256_for(marrow.core.Target.DarwinArm64) == .Some(SAMPLE_SHA_A)
+    assert r.sha256_for(marrow.core.Target.LinuxX86_64) == .Some(SAMPLE_SHA_B)
+
+    // Per-target strip_components overrides top-level value.
+    assert r.strip_components_for(marrow.core.Target.DarwinArm64) == 2u64
+    assert r.strip_components_for(marrow.core.Target.LinuxX86_64) == 1u64
+
+    // Precedence: [bins_by_version] > [target.<t>].bins > top-level bins.
+    let v1_linux: Vec<str> = r.prebuilt_bins_for(marrow.core.Target.LinuxX86_64, "1.0.0")
+    assert v1_linux.len() == 1u64 && v1_linux[0] == "demo=old/demo"
+
+    let v2_linux: Vec<str> = r.prebuilt_bins_for(marrow.core.Target.LinuxX86_64, "2.0.0")
+    assert v2_linux.len() == 2u64 && v2_linux[0] == "demo=linux/demo" && v2_linux[1] == "demo-ctl=linux/ctl"
+
+    let v2_mac: Vec<str> = r.prebuilt_bins_for(marrow.core.Target.DarwinArm64, "2.0.0")
+    assert v2_mac.len() == 1u64 && v2_mac[0] == "demo=bin/demo"
+
+    // command_names exposes command names, not name=path mappings.
+    let cmds: Vec<str> = r.command_names()
+    assert cmds.len() == 2u64
+    assert cmds[0] == "demo"
+    assert cmds[1] == "demo-ctl"
+}
+
+test "recipe_schema_gate_and_v1_rejections" {
+    // schema_version = 3 fails with the exact required upgrade message.
+    let v3: Result<Recipe, RegistryError> = try parse_recipe("""
+schema_version = 3
+name = "future"
+version = "1.0.0"
+""", "future")
+    assert v3 is .Err(RegistryError.Parse { message, .. })
+        && message == "recipe 'future' uses schema_version 3, this marrow reads up to 2, upgrade marrow"
+
+    // Schema 1 rejects [target.*], [wrap], name=path, and single-file .bz2 with schema_version = 2 message.
+    let v1_cases: [str; 4] = [
+        "name = \"t\"\nversion = \"1.0.0\"\n[target.linux-x86_64]\nasset = \"t.tar.gz\"\n",
+        "name = \"t\"\nversion = \"1.0.0\"\nbins = [\"t=bin/t\"]\n[assets]\nlinux-x86_64 = \"t.tar.gz\"\n",
+        "name = \"t\"\nversion = \"1.0.0\"\n[wrap]\n[assets]\nlinux-x86_64 = \"t.tar.gz\"\n",
+        "name = \"t\"\nversion = \"1.0.0\"\n[assets]\nlinux-x86_64 = \"t.bz2\"\n",
+    ]
+    for i in 0u64..v1_cases.len {
+        let res: Result<Recipe, RegistryError> = try parse_recipe(v1_cases[i], "t")
+        assert res is .Err(RegistryError.Parse { name, message })
+            && name == "t"
+            && message.contains("schema_version = 2")
+    }
+}
+
+test "recipe_schema_v2_validation_rejections" {
+    let cases: [(str, str); 16] = [
+        // Command name with '/', '..', or '='
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"a/b=bin/x\"]\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "a/b=bin/x"),
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"..=bin/x\"]\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "..=bin/x"),
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"a=b=bin/x\"]\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "a=b=bin/x"),
+        // name=path absolute or containing '..'
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=/usr/bin/r\"]\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "r=/usr/bin/r"),
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=bin/../r\"]\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "r=bin/../r"),
+        // [wrap] value absolute or containing '..'
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=bin/r\"]\n[wrap]\nDIR = \"/etc\"\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "DIR=/etc"),
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=bin/r\"]\n[wrap]\nDIR = \"a/../b\"\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "DIR=a/../b"),
+        // Invalid [wrap] variable name
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=bin/r\"]\n[wrap]\n\"1BAD\" = \"lib\"\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "1BAD"),
+        // Duplicate commands
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=bin/a\", \"r=bin/b\"]\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "duplicate binary name"),
+        // Duplicate [wrap] variables
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=bin/r\"]\n[wrap]\nFOO = \"a\"\nFOO = \"b\"\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "FOO"),
+        // [assets] and [sha256] rejected in schema 2
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\n[assets]\nlinux-x86_64 = \"r.tar.gz\"\n", "assets"),
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\n[sha256]\nlinux-x86_64 = \"$SAMPLE_SHA_A\"\n", "sha256"),
+        // [wrap] without explicit name=path
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r\"]\n[wrap]\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "name=path"),
+        // Unknown key in [target.<t>] names the key
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\nbogus_key = 1\n", "bogus_key"),
+        // [wrap] or name=path rejected with [source_build]
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=bin/r\"]\n[wrap]\n[source_build]\nkind = \"shell\"\ncmd = \"true\"\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "source_build"),
+        ("schema_version = 2\nname = \"r\"\nversion = \"1.0.0\"\nbins = [\"r=bin/r\"]\n[source_build]\nkind = \"shell\"\ncmd = \"true\"\n[target.linux-x86_64]\nasset = \"r.tar.gz\"\n", "source_build"),
+    ]
+    for i in 0u64..cases.len {
+        let (src, needle) = cases[i]
+        let res: Result<Recipe, RegistryError> = try parse_recipe(src, "r")
+        assert res is .Err(RegistryError.Parse { name, message })
+            && name == "r"
+            && message.contains(needle)
+    }
+}
+
+test "bundled_schema_v2_recipes_parse_and_search_by_command_name" {
+    provide { std.sys.Host } {
+        let dirs: [str; 1] = ["packages"]
+
+        let git: Recipe = load_recipe(dirs, "git")?
+        assert git.schema_version == 2u64
+        assert git.has_wrap && git.wrap.len() == 2u64
+        assert git.command_names()[0] == "git"
+
+        let luals: Recipe = load_recipe(dirs, "lua-language-server")?
+        assert luals.schema_version == 2u64
+        assert luals.has_wrap && luals.wrap.is_empty()
+
+        let restic: Recipe = load_recipe(dirs, "restic")?
+        assert restic.schema_version == 2u64
+        assert !restic.has_wrap
+
+        // Search must match command name, not the internal path in name=path.
+        let hit: Vec<Recipe> = search_recipes(dirs, "git")?
+        assert !hit.is_empty()
+        let miss: Vec<Recipe> = search_recipes(dirs, "bin/git")?
+        assert miss.is_empty()
+    }
+}
+
+test "recipe_keeps_explanatory_errors_for_name_version_and_sha256" {
+    let cases: [(str, str); 3] = [
+        ("name = \"a/b\"\nversion = \"1.0.0\"\n", "invalid package name 'a/b': must be a single path component"),
+        ("name = \"t\"\nversion = \"1/0\"\n", "invalid package version '1/0': must be a single path component"),
+        (
+            "name = \"t\"\nversion = \"1.0.0\"\n[assets]\nlinux-x86_64 = \"t.tar.gz\"\n[sha256]\nlinux-x86_64 = \"abc\"\n",
+            "invalid sha256 digest for target 'linux-x86_64': expected 64 hex characters",
+        ),
+    ]
+    for i in 0u64..cases.len {
+        let res: Result<Recipe, RegistryError> = try parse_recipe(cases[i].0, "t")
+        assert res is .Err(RegistryError.Parse { message, .. }) && message.contains(cases[i].1)
+    }
+}

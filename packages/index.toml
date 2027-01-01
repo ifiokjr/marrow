@@ -105,3 +105,6 @@ schema_version = 1
 "anchor" = { version = "1.2.2", manifest = "anchor.toml" }
 "flutter" = { version = "3.50.4", manifest = "flutter.toml" }
 "dart" = { version = "3.14.5", manifest = "dart.toml" }
+"git" = { version = "2.56.1", manifest = "git.toml" }
+"lua-language-server" = { version = "3.19.4", manifest = "lua-language-server.toml" }
+"restic" = { version = "0.20.0", manifest = "restic.toml" }

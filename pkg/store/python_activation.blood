@@ -126,9 +126,17 @@ priv fn require_tool_environment(
         for pkg in file.packages {
             let dir = pkg_store_dir(store, pkg)
             check_wheel_path(dir)?
-            for name in pkg.bins {
-                let .Some(path) = find_binary_in_dir(dir, name) else { fail StoreError.Core { detail: invalid } }
-                if !link_matches("$bin/$name", path) { fail StoreError.Core { detail: invalid } }
+            for entry in pkg.bins {
+                let cmd = marrow.core.bin_command_name(entry)
+                let .Some(path) = find_package_bin(dir, entry) else { fail StoreError.Core { detail: invalid } }
+                if pkg.has_wrap {
+                    scripts.push(PlannedScript {
+                        name: cmd,
+                        wrapper: render_package_wrapper(dir, path, pkg.wrap.view_of()),
+                    })
+                } else if !link_matches("$bin/$cmd", path) {
+                    fail StoreError.Core { detail: invalid }
+                }
             }
         }
     }

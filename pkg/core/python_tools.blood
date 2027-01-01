@@ -46,7 +46,7 @@ priv fn is_lower_hex(s: str) -> bool {
 }
 
 @inline(never)
-priv fn join3(a: str, b: str, c: str) -> str {
+pub fn join3(a: str, b: str, c: str) -> str {
     let out = std.bytes.Bytes.new()
     buf_push_str(mut out, a)
     buf_push_str(mut out, b)

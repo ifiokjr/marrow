@@ -405,7 +405,7 @@ priv fn resolve_project_lock(
         match resolved.kind {
             .SourceBuild => {
                 let sha: str = marrow.core.sha256_str("source-build:${recipe.name}:$effective_version:${resolved.source_build_cmd}")
-                let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), sha)
+                let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), sha, recipe.schema_version)
                 lock.packages.push(marrow.core.LockPackage {
                     name: recipe.name.clone(),
                     version: effective_version,
@@ -415,8 +415,9 @@ priv fn resolve_project_lock(
                     source_kind: "source-build",
                     attestation: "none",
                     bins: recipe.bins.clone(),
-                    strip_components: recipe.strip_components,
+                    strip_components: recipe.strip_components_for(target),
                     store_key: skey,
+                    schema_version: recipe.schema_version,
                 })
             },
             .Prebuilt => {
@@ -442,7 +443,7 @@ priv fn resolve_project_lock(
                     store_root,
                     github_token,
                 )?
-                let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), digest)
+                let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), digest, recipe.schema_version)
                 lock.packages.push(marrow.core.LockPackage {
                     name: recipe.name.clone(),
                     version: effective_version,
@@ -451,9 +452,12 @@ priv fn resolve_project_lock(
                     sha256: digest,
                     source_kind: recipe.source_kind.clone(),
                     attestation: recipe.attestation.clone(),
-                    bins: recipe.prebuilt_bins(effective_version),
-                    strip_components: recipe.strip_components,
+                    bins: recipe.prebuilt_bins_for(target, effective_version),
+                    strip_components: recipe.strip_components_for(target),
                     store_key: skey,
+                    schema_version: recipe.schema_version,
+                    has_wrap: recipe.has_wrap,
+                    wrap: recipe.wrap.clone(),
                 })
             },
         }

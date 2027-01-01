@@ -29,13 +29,13 @@ test "project_tool_recipes_match_index_and_pin_every_target" {
             marrow.core.Target.LinuxX86_64,
             marrow.core.Target.LinuxArm64,
         ]
-        let names: [str; 22] = [
+        let names: [str; 25] = [
             "cargo-audit", "pina", "sbpf-linker", "swiftlint", "ninja", "fvm", "protobuf",
             "geckodriver", "cargo-make", "trunk", "tailwindcss_4", "cargo-semver-checks",
             "maturin", "osv-scanner", "sops", "lychee", "bazelisk", "doctl", "nats-server",
-            "leptoskit", "cvc5", "z3",
+            "leptoskit", "cvc5", "z3", "git", "lua-language-server", "restic",
         ]
-        for i in 0u64..22u64 {
+        for i in 0u64..25u64 {
             assert_project_tool(names[i], all)?
         }
     }

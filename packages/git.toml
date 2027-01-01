@@ -1,0 +1,34 @@
+schema_version = 2
+name = "git"
+version = "2.56.1"
+tag = "v2.56.1-1"
+description = "Distributed version control system"
+homepage = "https://git-scm.com"
+license = "GPL-2.0-only"
+repo = "desktop/dugite-native"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["git=bin/git"]
+strip_components = 0
+mirrors = []
+
+# dugite-native builds Git with prefix '/', so git-core helpers and templates
+# need GIT_EXEC_PATH and GIT_TEMPLATE_DIR pointing into the store root.
+# No CA bundle variable is set so SSL_CERT_FILE and GIT_SSL_CAINFO keep their
+# normal meaning; on Linux, HTTPS requires libcurl.so.4 on the host.
+[wrap]
+GIT_EXEC_PATH = "libexec/git-core"
+GIT_TEMPLATE_DIR = "share/git-core/templates"
+
+[target.darwin-arm64]
+asset = "dugite-native-v{version}-43cd244-macOS-arm64.tar.gz"
+sha256 = "50d3cc0c2370304a137f52083912607b458fd05b2e1fed323379a8d264b5582a"
+
+[target.linux-x86_64]
+asset = "dugite-native-v{version}-43cd244-ubuntu-x64.tar.gz"
+sha256 = "ec5d29407d0cf0a0cbd00bbd89b79a91a8213c03581893fcc5e3709387c9ca19"
+
+[target.linux-arm64]
+asset = "dugite-native-v{version}-43cd244-ubuntu-arm64.tar.gz"
+sha256 = "6b6ee4dd181bc513d4a5b63be9ddfd11c629c870a6bcd4fa5485ab9348f6e8be"

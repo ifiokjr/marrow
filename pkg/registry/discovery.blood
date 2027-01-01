@@ -155,7 +155,7 @@ pub fn search_recipes(dirs: [str], query: str) -> Vec<Recipe> needs { std.sys.Fs
         let r: Recipe = all[i].clone()
         let hit: bool = std.text.ascii_lower_str(r.name).contains(q)
             || std.text.ascii_lower_str(r.description).contains(q)
-            || bins_match(r.bins.view_of(), q)
+            || recipe_bins_match(r, q)
         if hit {
             matched.push(move r)
         }
@@ -163,9 +163,21 @@ pub fn search_recipes(dirs: [str], query: str) -> Vec<Recipe> needs { std.sys.Fs
     matched
 }
 
+priv fn recipe_bins_match(r: Recipe, q_lower: str) -> bool {
+    if bins_match(r.bins.view_of(), q_lower) {
+        return true
+    }
+    for i in 0u64..r.target_bins.len() {
+        if bins_match(r.target_bins[i].bins.view_of(), q_lower) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn bins_match(bins: [str], q_lower: str) -> bool {
     for i in 0u64..bins.len {
-        if std.text.ascii_lower_str(bins[i]).contains(q_lower) {
+        if std.text.ascii_lower_str(marrow.core.bin_command_name(bins[i])).contains(q_lower) {
             return true
         }
     }

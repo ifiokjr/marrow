@@ -1,0 +1,26 @@
+schema_version = 2
+name = "restic"
+version = "0.20.0"
+tag = "v0.20.0"
+description = "Fast, secure, efficient backup program"
+homepage = "https://restic.net"
+license = "BSD-2-Clause"
+repo = "restic/restic"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "SHA256SUMS"
+bins = ["restic"]
+strip_components = 0
+mirrors = []
+
+[target.darwin-arm64]
+asset = "restic_{version}_darwin_arm64.bz2"
+sha256 = "0962c515acd9fb6937a658e9d8505200f72a6a0c6a2d334c0290b8002377dfb7"
+
+[target.linux-x86_64]
+asset = "restic_{version}_linux_amd64.bz2"
+sha256 = "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7"
+
+[target.linux-arm64]
+asset = "restic_{version}_linux_arm64.bz2"
+sha256 = "1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef"
