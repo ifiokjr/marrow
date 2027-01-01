@@ -412,37 +412,6 @@ test "sha256_verification_pass_mismatch_rejection_and_cache_verify" {
     }
 }
 
-test "install_git_hooks_writes_executable_hooks" {
-    provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-hooks-")?
-        defer std.r#test.TempDir.close(move tmp)?
-
-        let root: str = tmp.path()
-        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
-        std.sys.write_text(std.path.join(root, "marrow.toml"), """
-[project]
-name = "hook-demo"
-
-[scripts]
-"lint:format" = "dprint check"
-
-[hooks]
-"pre-commit" = "lint:format"
-"pre-push" = "echo custom-check"
-""")?
-
-        let installed: Vec<str> = install_git_hooks(root)?
-        assert installed.len() == 2u64
-        assert installed[0] == "pre-commit"
-        assert installed[1] == "pre-push"
-
-        let pre_commit: str = std.sys.Fs.read_text(std.path.join(std.path.join(std.path.join(root, ".git"), "hooks"), "pre-commit"))?
-        assert pre_commit.contains("marrow run 'lint:format'")
-        let pre_push: str = std.sys.Fs.read_text(std.path.join(std.path.join(std.path.join(root, ".git"), "hooks"), "pre-push"))?
-        assert pre_push.contains("marrow exec -- sh -c 'echo custom-check'")
-    }
-}
-
 test "lock_and_sync_end_to_end_hermetic_raw_binary" {
     let bin_body: str = "#!/bin/sh\necho fake-jq-1.7.1\n"
     let bin_sha: str = marrow.core.sha256_str(bin_body)

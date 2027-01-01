@@ -1,0 +1,25 @@
+name = "prek"
+version = "0.6.2"
+tag = "v0.6.2"
+description = "Fast pre-commit compatible Git hook runner written in Rust"
+homepage = "https://prek.j178.dev"
+license = "MIT"
+repo = "j178/prek"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["prek"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "prek-aarch64-apple-darwin.tar.gz"
+darwin-x86_64 = "prek-x86_64-apple-darwin.tar.gz"
+linux-x86_64 = "prek-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "prek-aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "81e19d8896b08786084373f37a85181df9972c7f0cc8ed4efd1f7034e3f64bc5"
+darwin-x86_64 = "b1bcbbd6266271e8054e0675ad66d7065a218b2a8aa27e3d47196c16afdda264"
+linux-x86_64 = "5153e6944cf40e8df272b0cdc0e738d0c2af8fd00ab0182f1b8e497c15d0db8d"
+linux-arm64 = "3081cc84fdd3e6b774564c866deaf9ac181efb07f72cd507df81e3b607a649d6"
