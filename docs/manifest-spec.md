@@ -94,30 +94,41 @@ jq = "1.8.2"
 
 Each key corresponds to `<registry>/<package-name>.toml`. The version value must match the package manifest version (or resolved catalog version when locking).
 
-#### Standalone tools (manifest syntax only)
+#### Standalone npm and Python tools
 
-**This build parses these declarations but cannot install or run them yet.**
-Projects with a nonempty tool table get an error from `lock`, `sync`, manual activation, `exec` and `run`. The automatic shell hook leaves the project inactive. An older package-only lock cannot satisfy these requests.
+Use exact upstream versions to put commands on the project `PATH`. The [runnable example](../README.md#run-npm-and-python-commands-in-an-empty-folder) needs only this `marrow.toml` to start.
+
+```toml
+[tools.npm]
+cowsay = "1.6.0"
+
+[tools.python]
+httpie = "3.2.4"
+```
+
+Each key names a package. Only the requested package supplies commands, even when a dependency also ships executables. Use one table per provider and one entry per package. Ranges, tags like `latest`, custom aliases and install commands are rejected.
+
+- **npm** accepts lowercase names, including quoted `"@scope/name"`, and exact semantic versions. Packages and dependencies must come from the public npm registry. Install scripts are disabled. Each `bin` must be a plain Node script with a `#!/usr/bin/env node` or `#!/usr/bin/node` shebang. All declared names are exposed, including `cowthink` for `cowsay`. The names `node` and `npm` are reserved for npm tools.
+- **Python** accepts distribution names and exact PEP 440 versions. Names are lowercased and runs of `.`, `-` and `_` become one hyphen, so `My_Tool` and `my.tool` conflict. The whole dependency graph needs compatible PyPI wheels. Marrow exposes the distribution's `console_scripts`, such as `http`, `https` and `httpie`.
+
+Tools must provide at least one command. Sync rejects duplicate names, including case-only differences, across tools, package binaries, project scripts and Rust toolchain commands.
+
+1. Run `marrow lock` on the native macOS or Linux host to pin dependencies and private runtimes in `marrow.lock`. Marrow uses its own catalog's Node/npm and uv/CPython without adding those runtimes to `PATH`.
+2. Run `marrow sync` to install or verify the locked trees and publish command wrappers. A missing or stale tool lock requires an explicit `marrow lock` first.
+3. On directory entry the shell hook checks the matching snapshot, wrappers, aliases and local launcher metadata. It skips the full dependency scan and never downloads or installs tools. A missing or stale snapshot stays inactive.
+
+For an older npm snapshot without the command record, run `marrow sync --offline` in the project, then leave and re-enter. A matching lock and intact local installations suffice. `marrow lock --offline` can reuse existing pins but cannot resolve new tools.
+
+Standalone tools need no `package.json`, `pyproject.toml` or native lockfile and leave project dependencies alone. Use `[ecosystems.npm]` and `marrow deps npm` separately for a project's own locked npm dependencies.
+
+#### Standalone Go tools (lock only)
 
 ```toml
 [tools.go]
 "github.com/google/yamlfmt/cmd/yamlfmt" = "v0.21.0"
-"example.org/project/v2/cmd/check" = { version = "v2.1.0", from_source = true }
-
-[tools.python]
-ruff = "0.12.0"
-
-[tools.npm]
-"@biomejs/biome" = "2.0.0"
 ```
 
-Each key names an upstream tool within its provider. No Marrow catalog entry, language manifest or SDK is required to parse it. The key does not assign a local executable name.
-
-- Go accepts a quoted full command import path and an exact `v`-prefixed semantic version, including pseudo-versions. Only the Go inline table can request a source build. The default is `from_source = false`.
-- Python accepts distribution names and exact PEP 440 versions such as `1.0rc1` or `1.0.post2`. Names are lowercased and runs of `.`, `-` and `_` become one hyphen, so `My_Tool` and `my.tool` conflict.
-- npm accepts lowercase package names, including quoted `"@scope/name"` keys, and exact semantic versions.
-
-Use one table per provider and one entry per upstream name. Version ranges, tags such as `latest`, aliases and install commands are rejected.
+`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the target. `from_source = true` is unsupported. A project containing a Go tool cannot sync or activate, even alongside npm or Python tools. Keep this declaration separate from the runnable example.
 
 #### `[ecosystems.<name>]`
 Controls language-ecosystem binary exposure and dependency management. Supported ecosystems: `pnpm`, `npm`, `deno`, `go`, `rust`.
