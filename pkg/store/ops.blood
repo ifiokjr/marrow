@@ -1907,7 +1907,7 @@ pub fn install_git_hooks(cwd: str) -> Vec<str> needs { std.sys.Fs } fails { Stor
 pub fn cache_status() -> CacheStatus needs { std.sys.Fs, std.sys.Env } {
     let root: str = resolve_store_root()
     let (blob_count, blob_bytes) = count_files_and_bytes(blobs_dir(root))
-    let package_count: u64 = count_non_temp_entries(store_packages_dir(root))
+    let package_count: u64 = count_non_temp_entries(store_packages_dir(root)) + count_non_temp_entries(flutter_sdks_dir(root))
     let env_count: u64 = count_non_temp_entries(envs_dir(root))
     CacheStatus {
         store_root: root,
@@ -1971,6 +1971,7 @@ pub fn cache_gc() -> CacheGcReport needs { std.sys.Fs, std.sys.Env } {
     // Remove .tmp-* staging files/dirs in blobs, store, and envs
     removed_temps += remove_temp_entries(blobs_dir(root))
     removed_temps += remove_temp_entries(store_packages_dir(root))
+    removed_temps += remove_temp_entries(flutter_sdks_dir(root))
     removed_temps += remove_temp_entries(envs_dir(root))
     removed_temps += gc_rust_stages(root) ?? 0u64
 

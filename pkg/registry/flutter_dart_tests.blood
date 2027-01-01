@@ -1,0 +1,34 @@
+namespace marrow.registry
+
+test "flutter_and_dart_resolve_published_google_archives" {
+    provide { std.sys.Host } {
+        let index = std.sys.Fs.read_text("packages/index.toml")?
+        let dirs: [str; 1] = ["packages"]
+        let flutter = load_recipe(dirs, "flutter")?
+        let dart = load_recipe(dirs, "dart")?
+        assert flutter.bins.len() == 2u64 && flutter.bins[0] == "flutter" && flutter.bins[1] == "dart"
+        assert dart.bins.len() == 1u64 && dart.bins[0] == "dart"
+        let mirrors = Vec.new<str>()
+        let cases: Vec<(str, marrow.core.Target, str)> = [
+            ("flutter", .DarwinArm64, "flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.4-stable.zip"),
+            ("flutter", .LinuxX86_64, "flutter_infra_release/releases/stable/linux/flutter_linux_3.50.4-stable.tar.xz"),
+            ("dart", .DarwinArm64, "dart-archive/channels/stable/release/3.14.5/sdk/dartsdk-macos-arm64-release.zip"),
+            ("dart", .LinuxX86_64, "dart-archive/channels/stable/release/3.14.5/sdk/dartsdk-linux-x64-release.zip"),
+            ("dart", .LinuxArm64, "dart-archive/channels/stable/release/3.14.5/sdk/dartsdk-linux-arm64-release.zip"),
+        ]
+        for (name, target, path) in cases {
+            let recipe = load_recipe(dirs, name)?
+            assert recipe.source_kind == "official-dist"
+            assert index.contains("\"$name\" = { version = \"${recipe.version}\", manifest = \"$name.toml\" }")
+            let asset = resolve_artifact(recipe, target, "", mirrors.view_of(), false)?
+            let url = "https://storage.googleapis.com/$path"
+            assert asset.urls.len() == 1u64 && asset.urls[0] == url
+            assert asset.pinned_sha256.is_some()
+            if name == "dart" {
+                assert asset.checksum_url == .Some("$url.sha256sum")
+            }
+        }
+        let linux_arm = try resolve_artifact(flutter, .LinuxArm64, "", mirrors.view_of(), false)
+        assert linux_arm.is_err()
+    }
+}

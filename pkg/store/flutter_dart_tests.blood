@@ -1,0 +1,96 @@
+namespace marrow.store
+
+test "flutter_offline_extraction_shares_writable_sdk_and_preserves_blob" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-flutter-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let home = "$root/cache"
+        std.sys.Fs.make_dir_all("$root/flutter/bin/cache")?
+        for bin in ["flutter", "dart"] {
+            write_executable_file("$root/flutter/bin/$bin", "#!/bin/sh\nexit 0\n")?
+        }
+        let archive = "$root/sdk.tar.xz"
+        let tar = CommandRunner.run_capture("tar", ["-cJf", archive.clone(), "flutter"], root)?
+        assert tar.exit_code == 0u8
+        let bytes = std.sys.Fs.read(archive)?
+        let sha = marrow.core.sha256_bytes(bytes.view_of())
+        std.sys.Fs.make_dir_all(blobs_dir(home))?
+        std.sys.Fs.rename(archive, blob_path(home, sha))?
+        std.sys.Fs.make_dir_all("$root/packages")?
+        std.sys.write_text("$root/packages/flutter.toml", """
+name = "flutter"
+version = "1.0.0"
+source_kind = "official-dist"
+bins = ["flutter", "dart"]
+[assets]
+linux-x86_64 = "https://storage.googleapis.com/sdk.tar.xz"
+[sha256]
+linux-x86_64 = "$sha"
+""")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", home)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
+            let sdk = ""
+            for project in ["first", "second"] {
+                let dir = "$root/$project"
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.write_text("$dir/marrow.toml", "[packages]\nflutter = \"1.0.0\"\n")?
+                let report = sync_project_offline(dir, .LinuxX86_64)?
+                assert report.downloaded == 0u64 && report.linked_bins == 2u64
+                let bin = "${report.env_dir}/bin"
+                let flutter = std.sys.Fs.read_link("$bin/flutter")?
+                assert flutter.starts_with("$home/flutter-sdks/") && flutter.ends_with("/flutter/bin/flutter")
+                if project == "first" {
+                    sdk = std.path.parent(flutter)?
+                    std.sys.write_text("$sdk/cache/stamp", "warm")?
+                }
+                assert flutter == "$sdk/flutter"
+                assert std.sys.Fs.read_link("$bin/dart")? == "$sdk/dart"
+                assert std.sys.Fs.read_text("$sdk/cache/stamp")? == "warm"
+            }
+            assert cache_status().package_count == 1u64
+            assert verify_cached_blob(home, "flutter", sha)?.is_some()
+        }
+    }
+}
+
+// Opt in with a disposable MARROW_TEST_FLUTTER_DART directory. The caller
+// may seed its blobs/sha256 directory and is responsible for cleanup.
+@timeout(ms: 1200000)
+test "flutter_dart_live_native_sdk_versions" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let request = prepare_curl_request("https://storage.googleapis.com/sdk.zip", .None, true, .Some("test"))?
+        assert !request.use_github_auth
+        let .Some(home) = std.sys.Env.var("MARROW_TEST_FLUTTER_DART") else { return }
+        let target = marrow.core.Target.detect()
+        let tmp = std.r#test.TempDir.with_prefix("marrow-sdk-live-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let registry = std.sys.Fs.resolve("packages")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", home)
+            std.sys.Env.Test.set("MARROW_REGISTRY", registry)
+            for name in ["dart", "flutter"] {
+                if name == "flutter" && target == .LinuxArm64 { continue }
+                let recipe = marrow.registry.load_recipe([registry.clone()], name)?
+                let dir = "$root/$name"
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.write_text("$dir/marrow.toml", "[packages]\n$name = \"${recipe.version}\"\n")?
+                let _ = lock_project(dir, true, target)?
+                let synced = sync_project(dir, false, target)?
+                let replay = sync_project_offline(dir, target)?
+                assert replay.cache_hits == 1u64 && replay.env_dir == synced.env_dir
+                for bin in recipe.bins {
+                    let out = CommandRunner.run_capture("${synced.env_dir}/bin/$bin", ["--version"], dir)?
+                    assert out.exit_code == 0u8
+                    if bin == name {
+                        assert out.stdout.contains(recipe.version)
+                    } else {
+                        assert out.stdout.contains("Dart SDK version: 3.14.4")
+                    }
+                }
+            }
+        }
+    }
+}
