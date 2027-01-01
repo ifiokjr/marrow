@@ -94,3 +94,246 @@ test "flutter_dart_live_native_sdk_versions" {
         }
     }
 }
+
+priv const FLUTTER_LINUX_MANIFEST_URL: str = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
+priv const FLUTTER_MACOS_MANIFEST_URL: str = "https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json"
+
+priv fn setup_flutter_dart_fixture_project(
+    root: str,
+    pkg_name: str,
+    version: str,
+) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let home = "$root/cache"
+    let reg = "$root/packages"
+    let proj = "$root/proj"
+    std.sys.Fs.make_dir_all(reg)?
+    std.sys.Fs.make_dir_all(proj)?
+    let recipe_text = std.sys.Fs.read_text("packages/$pkg_name.toml")?
+    std.sys.write_text("$reg/$pkg_name.toml", recipe_text)?
+    std.sys.write_text("$proj/marrow.toml", """
+[registries]
+default = "packages"
+
+[packages]
+$pkg_name = "$version"
+""")?
+    (home, proj)
+}
+
+test "flutter_and_dart_lock_from_local_manifest_fixtures_without_archive_download" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-flutter-idx-ok-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let (home, proj) = setup_flutter_dart_fixture_project(root, "flutter", "3.47.0")?
+        let mac_arm_sha = "bd59c85d032a9d81f31ada8c00858bc4f75eded9615b6584390eb13c6ee5083b"
+        let lin_x64_sha = "26cd99d3d94b1367e6b50535a18aeef0282c10a535bbe3ec493534dcdab75296"
+
+        let mac_json = """
+{
+  "base_url": "https://storage.googleapis.com/flutter_infra_release/releases",
+  "releases": [
+    {"channel":"stable","version":"3.47.0-1.0.pre","dart_sdk_arch":"arm64","archive":"stable/macos/flutter_macos_arm64_3.47.0-1.0.pre-stable.zip","sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+    {"channel":"beta","version":"3.47.0","dart_sdk_arch":"arm64","archive":"beta/macos/flutter_macos_arm64_3.47.0-beta.zip","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+    {"channel":"stable","version":"3.47.0","dart_sdk_arch":"x64","archive":"stable/macos/flutter_macos_3.47.0-stable.zip","sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
+    {"channel":"stable","version":"3.47.0","dart_sdk_arch":"arm64","archive":"stable/macos/flutter_macos_arm64_3.47.0-stable.zip","sha256":"$mac_arm_sha"}
+  ]
+}
+"""
+        provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(FLUTTER_MACOS_MANIFEST_URL, 0u8, mac_json, false, "") } {
+            std.sys.Env.Test.set("MARROW_HOME", home)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
+            let lock = lock_project(proj, false, .DarwinArm64)?
+            assert lock.packages.len() == 1u64
+            assert lock.packages[0].version == "3.47.0"
+            assert lock.packages[0].sha256 == mac_arm_sha
+            assert !std.sys.Fs.exists(blobs_dir(home))?
+        }
+
+        remove_file_if_exists("$proj/marrow.lock")
+        let lin_json = """
+{
+  "base_url": "https://storage.googleapis.com/flutter_infra_release/releases",
+  "releases": [
+    {"channel":"stable","version":"3.47.0-1.0.pre","dart_sdk_arch":"x64","archive":"stable/linux/flutter_linux_3.47.0-1.0.pre-stable.tar.xz","sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+    {"channel":"beta","version":"3.47.0","dart_sdk_arch":"x64","archive":"beta/linux/flutter_linux_3.47.0-beta.tar.xz","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+    {"channel":"stable","version":"3.47.0","dart_sdk_arch":"x64","archive":"stable/linux/flutter_linux_3.47.0-stable.tar.xz","sha256":"$lin_x64_sha"}
+  ]
+}
+"""
+        provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(FLUTTER_LINUX_MANIFEST_URL, 0u8, lin_json, false, "") } {
+            std.sys.Env.Test.set("MARROW_HOME", home)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
+            let lock = lock_project(proj, false, .LinuxX86_64)?
+            assert lock.packages.len() == 1u64
+            assert lock.packages[0].version == "3.47.0"
+            assert lock.packages[0].sha256 == lin_x64_sha
+            assert !std.sys.Fs.exists(blobs_dir(home))?
+        }
+
+        let dart_lin_sha = "d43b9d3a21b82ef2a37d31945b99e6b88f5f8dc44ec191b473fd629d78d0b994"
+        let dart_lin_cs = "https://storage.googleapis.com/dart-archive/channels/stable/release/3.10.9/sdk/dartsdk-linux-x64-release.zip.sha256sum"
+        let (dhome, dproj) = setup_flutter_dart_fixture_project("$root/dart-ok", "dart", "3.10.9")?
+        provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(dart_lin_cs, 0u8, "$dart_lin_sha *dartsdk-linux-x64-release.zip\n", false, "") } {
+            std.sys.Env.Test.set("MARROW_HOME", dhome)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/dart-ok/packages")
+            let lock = lock_project(dproj, false, .LinuxX86_64)?
+            assert lock.packages.len() == 1u64
+            assert lock.packages[0].version == "3.10.9"
+            assert lock.packages[0].sha256 == dart_lin_sha
+            assert !std.sys.Fs.exists(blobs_dir(dhome))?
+        }
+    }
+}
+
+test "flutter_manifest_negative_missing_version_prefix_channel_and_arch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-flutter-idx-miss-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let (home, proj) = setup_flutter_dart_fixture_project(root, "flutter", "3.47.0")?
+        let lock_path = "$proj/marrow.lock"
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let body = """
+{
+  "base_url": "https://storage.googleapis.com/flutter_infra_release/releases",
+  "releases": [
+    {"channel":"stable","version":"3.47.0-1.0.pre","dart_sdk_arch":"arm64","archive":"stable/macos/flutter_macos_arm64_3.47.0-1.0.pre-stable.zip","sha256":"$sha"},
+    {"channel":"beta","version":"3.47.0","dart_sdk_arch":"arm64","archive":"beta/macos/flutter_macos_arm64_3.47.0-beta.zip","sha256":"$sha"},
+    {"channel":"stable","version":"3.47.0","dart_sdk_arch":"x64","archive":"stable/macos/flutter_macos_3.47.0-stable.zip","sha256":"$sha"},
+    {"channel":"stable","version":"3.47.0","archive":"stable/macos/flutter_macos_3.47.0-stable.zip","sha256":"$sha"}
+  ]
+}
+"""
+        provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(FLUTTER_MACOS_MANIFEST_URL, 0u8, body, false, "") } {
+            std.sys.Env.Test.set("MARROW_HOME", home)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
+            let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .DarwinArm64)
+            assert res is .Err(e) && e.message().contains("3.47.0") && !e.message().contains("unexpected artifact download")
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(home))?
+        }
+    }
+}
+
+test "flutter_manifest_negative_duplicate_match" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-flutter-idx-dup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let (home, proj) = setup_flutter_dart_fixture_project(root, "flutter", "3.47.0")?
+        let lock_path = "$proj/marrow.lock"
+        let sha = "bd59c85d032a9d81f31ada8c00858bc4f75eded9615b6584390eb13c6ee5083b"
+        let body = """
+{
+  "base_url": "https://storage.googleapis.com/flutter_infra_release/releases",
+  "releases": [
+    {"channel":"stable","version":"3.47.0","dart_sdk_arch":"arm64","archive":"stable/macos/flutter_macos_arm64_3.47.0-stable.zip","sha256":"$sha"},
+    {"channel":"stable","version":"3.47.0","dart_sdk_arch":"arm64","archive":"stable/macos/flutter_macos_arm64_3.47.0-stable.zip","sha256":"$sha"}
+  ]
+}
+"""
+        provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(FLUTTER_MACOS_MANIFEST_URL, 0u8, body, false, "") } {
+            std.sys.Env.Test.set("MARROW_HOME", home)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
+            let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .DarwinArm64)
+            assert res is .Err(e) && e.message().contains("3.47.0") && !e.message().contains("unexpected artifact download")
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(home))?
+        }
+    }
+}
+
+test "flutter_manifest_negative_malformed_hash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-flutter-idx-hash-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let (home, proj) = setup_flutter_dart_fixture_project(root, "flutter", "3.47.2")?
+        let lock_path = "$proj/marrow.lock"
+        let bad_hashes: [str; 5] = [
+            "\"447878859D01CA9BFDB99A85F245AF07ED8A15FEDCD9D189C4749E8E92D1F185\"",
+            "\"447878859d01ca9bfdb99a85f245af07ed8a15fedcd9d189c4749e8e92d1f18\"",
+            "\"447878859d01ca9bfdb99a85f245af07ed8a15fedcd9d189c4749e8e92d1f1850\"",
+            "\"zzzz78859d01ca9bfdb99a85f245af07ed8a15fedcd9d189c4749e8e92d1f185\"",
+            "null",
+        ]
+        for bad in bad_hashes {
+            let body = """
+{
+  "base_url": "https://storage.googleapis.com/flutter_infra_release/releases",
+  "releases": [
+    {"channel":"stable","version":"3.47.2","dart_sdk_arch":"x64","archive":"stable/linux/flutter_linux_3.47.2-stable.tar.xz","sha256":$bad}
+  ]
+}
+"""
+            provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(FLUTTER_LINUX_MANIFEST_URL, 0u8, body, false, "") } {
+                std.sys.Env.Test.set("MARROW_HOME", home)
+                std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
+                let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .LinuxX86_64)
+                assert res is .Err(e) && e.message().contains("3.47.2") && !e.message().contains("unexpected artifact download")
+                assert !std.sys.Fs.exists(lock_path)?
+                assert !std.sys.Fs.exists(blobs_dir(home))?
+            }
+        }
+    }
+}
+
+test "flutter_and_dart_negative_unreachable_and_unparsable_manifests" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-flutter-idx-bad-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let (home, proj) = setup_flutter_dart_fixture_project(root, "flutter", "3.47.4")?
+        let lock_path = "$proj/marrow.lock"
+
+        // Unreachable Flutter manifest (HTTP 404 / curl exit 22)
+        provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(FLUTTER_LINUX_MANIFEST_URL, 22u8, "", false, "") } {
+            std.sys.Env.Test.set("MARROW_HOME", home)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
+            let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .LinuxX86_64)
+            assert res is .Err(e) && e.message().contains("3.47.4") && !e.message().contains("unexpected artifact download")
+            assert !std.sys.Fs.exists(lock_path)?
+            assert !std.sys.Fs.exists(blobs_dir(home))?
+        }
+
+        // Unparsable Flutter manifests (truncated JSON, missing releases array, trailing garbage, non-object item)
+        let bad_bodies: [str; 4] = [
+            "{\"releases\":[",
+            "{\"base_url\":\"https://storage.googleapis.com/flutter_infra_release/releases\"}",
+            "{\"releases\":[]} trailing",
+            "{\"releases\":[\"not-an-object\"]}",
+        ]
+        for body in bad_bodies {
+            provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(FLUTTER_LINUX_MANIFEST_URL, 0u8, body, false, "") } {
+                std.sys.Env.Test.set("MARROW_HOME", home)
+                std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
+                let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .LinuxX86_64)
+                assert res is .Err(e) && e.message().contains("3.47.4") && !e.message().contains("unexpected artifact download")
+                assert !std.sys.Fs.exists(lock_path)?
+                assert !std.sys.Fs.exists(blobs_dir(home))?
+            }
+        }
+
+        // Unreachable and malformed Dart .sha256sum
+        let (dhome, dproj) = setup_flutter_dart_fixture_project("$root/dart-bad", "dart", "3.10.9")?
+        let dart_cs = "https://storage.googleapis.com/dart-archive/channels/stable/release/3.10.9/sdk/dartsdk-linux-x64-release.zip.sha256sum"
+        provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(dart_cs, 22u8, "", false, "") } {
+            std.sys.Env.Test.set("MARROW_HOME", dhome)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/dart-bad/packages")
+            let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(dproj, false, .LinuxX86_64)
+            assert res is .Err(e) && e.message().contains("3.10.9") && !e.message().contains("unexpected artifact download")
+            assert !std.sys.Fs.exists("$dproj/marrow.lock")?
+            assert !std.sys.Fs.exists(blobs_dir(dhome))?
+        }
+        provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(dart_cs, 0u8, "not-a-sha256 *dartsdk-linux-x64-release.zip\n", false, "") } {
+            std.sys.Env.Test.set("MARROW_HOME", dhome)
+            std.sys.Env.Test.set("MARROW_REGISTRY", "$root/dart-bad/packages")
+            let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(dproj, false, .LinuxX86_64)
+            assert res is .Err(e) && e.message().contains("3.10.9") && !e.message().contains("unexpected artifact download")
+            assert !std.sys.Fs.exists("$dproj/marrow.lock")?
+            assert !std.sys.Fs.exists(blobs_dir(dhome))?
+        }
+    }
+}
+
