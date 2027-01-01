@@ -50,6 +50,7 @@ httpie = "3.2.4"
 
 [env]
 APP_ENV = "development"
+DATA_DIR = "{root}/data"   # {root} and {package:<name>} expand, $VARS do not
 
 [scripts]
 hello = "echo hello"
