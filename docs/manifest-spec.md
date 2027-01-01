@@ -124,14 +124,14 @@ For an older npm snapshot without the command record, run `marrow sync --offline
 
 Standalone tools need no `package.json`, `pyproject.toml` or native lockfile and leave project dependencies alone. Use `[ecosystems.npm]` and `marrow deps npm` separately for a project's own locked npm dependencies.
 
-#### Standalone Go tools (lock only)
+#### Standalone Go tools
 
 ```toml
 [tools.go]
 "github.com/google/yamlfmt/cmd/yamlfmt" = "v0.21.0"
 ```
 
-`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the native Linux or macOS target. `from_source = true` is unsupported. A project containing a Go tool cannot sync or activate, even alongside npm or Python tools. Keep this declaration separate from the runnable example.
+`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the native Linux or macOS target. `marrow sync` verifies the archive and embedded Go build info, caches the executable in the store, and links the command onto the project `PATH`; activation checks the link and metadata offline alongside npm and Python tools. `from_source = true` and `--from-source` are unsupported.
 
 #### `[ecosystems.<name>]`
 Controls language-ecosystem binary exposure and dependency management. Supported ecosystems: `pnpm`, `npm`, `deno`, `go`, `rust`.
