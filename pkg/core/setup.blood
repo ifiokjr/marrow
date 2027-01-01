@@ -130,6 +130,7 @@ pub fn match_setup_pattern(pattern: str, rel_path: str) -> bool {
     pi == p_segs.len()
 }
 
+@inline(never)
 priv fn parse_setup_step(section: TomlSection) -> SetupSpec fails { CoreError } {
     let name = section.name[6..section.name.len()].clone()
     if !valid_process_name(name) {

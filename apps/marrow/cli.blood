@@ -326,6 +326,10 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     marrow.core.buf_push_str(mut b, rep.env_dir)
     marrow.core.buf_push_byte(mut b, '\n')
     write_stdout(b.to_str() ?? "")
+    let due_line: str = marrow.store.sync_setup_due_line(project_root)
+    if !due_line.is_empty() {
+        write_stdout(due_line)
+    }
     0u8
 }
 

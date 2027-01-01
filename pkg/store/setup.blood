@@ -19,18 +19,13 @@ priv struct SetupInputCache {
     path: str,
 }
 
-priv struct SetupDepToken {
-    name: str,
-    token: str,
-}
-
 priv struct SetupRecord {
     token: str,
     shell: str,
     cmd: str,
     fp: str,
     snap_ns: i64,
-    deps: Vec<SetupDepToken>,
+    deps: Vec<marrow.core.EnvVar>,
     inputs: Vec<SetupInputCache>,
 }
 
@@ -157,6 +152,7 @@ priv fn read_line_end(data: str, pos: u64) -> Option<u64> {
     .None
 }
 
+@inline(never)
 priv fn read_setup_record(path: str) -> Option<SetupRecord> needs { std.sys.Fs } {
     let data = try {
         std.sys.Fs.read_text(path)?
@@ -173,7 +169,7 @@ priv fn read_setup_record(path: str) -> Option<SetupRecord> needs { std.sys.Fs }
     let fp = ""
     let has_snap = false
     let snap_ns: i64 = 0i64
-    let deps = Vec.new<SetupDepToken>()
+    let deps = Vec.new<marrow.core.EnvVar>()
     let inputs = Vec.new<SetupInputCache>()
 
     while pos < n {
@@ -204,7 +200,7 @@ priv fn read_setup_record(path: str) -> Option<SetupRecord> needs { std.sys.Fs }
                 if body.byte(i) == '\t' { tab = i; break }
             }
             if tab == body.len() { return .None }
-            deps.push(SetupDepToken { name: body[0..tab].clone(), token: body[(tab + 1u64)..body.len()].clone() })
+            deps.push(marrow.core.EnvVar { key: body[0..tab].clone(), value: body[(tab + 1u64)..body.len()].clone() })
         } else if line.starts_with("in=") {
             let entry = parse_input_cache_line(line[3..line.len()])?
             inputs.push(move entry)
@@ -218,6 +214,16 @@ priv fn read_setup_record(path: str) -> Option<SetupRecord> needs { std.sys.Fs }
     .Some(SetupRecord { token, shell, cmd, fp, snap_ns, deps: move deps, inputs: move inputs })
 }
 
+priv fn buf_push_i64(mut b: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        marrow.core.buf_push_byte(mut b, '-')
+        b.push_u64((-v).to_u64())
+    } else {
+        b.push_u64(v.to_u64())
+    }
+}
+
+@inline(never)
 priv fn write_setup_record(dir: str, name: str, rec: SetupRecord) needs { std.sys.Fs } fails { StoreError } {
     let b = std.bytes.Bytes.new()
     marrow.core.buf_push_str(mut b, "v=1\ntoken=")
@@ -227,16 +233,17 @@ priv fn write_setup_record(dir: str, name: str, rec: SetupRecord) needs { std.sy
     marrow.core.buf_push_str(mut b, "\nfp=")
     marrow.core.buf_push_str(mut b, rec.fp)
     marrow.core.buf_push_str(mut b, "\nsnap=")
-    marrow.core.buf_push_str(mut b, "${rec.snap_ns}\ncmd_len=")
+    buf_push_i64(mut b, rec.snap_ns)
+    marrow.core.buf_push_str(mut b, "\ncmd_len=")
     b.push_u64(rec.cmd.len())
     marrow.core.buf_push_byte(mut b, '\n')
     marrow.core.buf_push_str(mut b, rec.cmd)
     marrow.core.buf_push_byte(mut b, '\n')
     for d in rec.deps {
         marrow.core.buf_push_str(mut b, "dep=")
-        marrow.core.buf_push_str(mut b, d.name)
+        marrow.core.buf_push_str(mut b, d.key)
         marrow.core.buf_push_byte(mut b, '\t')
-        marrow.core.buf_push_str(mut b, d.token)
+        marrow.core.buf_push_str(mut b, d.value)
         marrow.core.buf_push_byte(mut b, '\n')
     }
     for e in rec.inputs {
@@ -249,7 +256,10 @@ priv fn write_setup_record(dir: str, name: str, rec: SetupRecord) needs { std.sy
         marrow.core.buf_push_byte(mut b, ' ')
         b.push_u64(e.inode_hi)
         marrow.core.buf_push_byte(mut b, ' ')
-        marrow.core.buf_push_str(mut b, "${e.mtime_ns} ${e.ctime_ns} ")
+        buf_push_i64(mut b, e.mtime_ns)
+        marrow.core.buf_push_byte(mut b, ' ')
+        buf_push_i64(mut b, e.ctime_ns)
+        marrow.core.buf_push_byte(mut b, ' ')
         marrow.core.buf_push_str(mut b, e.sha256)
         marrow.core.buf_push_byte(mut b, ' ')
         marrow.core.buf_push_str(mut b, e.path)
@@ -283,6 +293,38 @@ priv fn prefix_covers(parent: str, child: str) -> bool {
     child.starts_with("$parent/")
 }
 
+priv fn check_no_symlink_ancestors(
+    root: str,
+    step_name: str,
+    pattern: str,
+    dir_rel: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    if dir_rel.is_empty() { return }
+    let n = dir_rel.len()
+    for i in 0u64..=n {
+        if i == n || dir_rel.byte(i) == '/' {
+            if i == 0u64 { continue }
+            let cur = dir_rel[0..i].clone()
+            let .Some(st) = lstat_opt(std.path.join(root, cur)) else { return }
+            if st.kind == std.sys.FileKind.Symlink {
+                fail StoreError.Core {
+                    detail: "setup step '$step_name' input '$pattern' goes through the symbolic link '$cur'",
+                }
+            }
+            if st.kind != std.sys.FileKind.Dir { return }
+        }
+    }
+}
+
+priv fn plain_parent_dir(path: str) -> str {
+    let last_slash = path.len()
+    for i in 0u64..path.len() {
+        if path.byte(i) == '/' { last_slash = i }
+    }
+    if last_slash == path.len() { "" } else { path[0..last_slash].clone() }
+}
+
+@inline(never)
 priv fn walk_prefix_for_patterns(
     root: str,
     prefix: str,
@@ -306,18 +348,19 @@ priv fn walk_prefix_for_patterns(
         for entry in entries {
             if entry.name == "." || entry.name == ".." || entry.name == ".git" { continue }
             let rel = if rel_dir.is_empty() { entry.name.clone() } else { "$rel_dir/${entry.name}" }
-            let is_dir = if entry.kind == std.sys.FileKind.Dir {
-                true
-            } else if entry.kind == std.sys.FileKind.Other {
+            let kind = if entry.kind == std.sys.FileKind.Other {
                 match lstat_opt(std.path.join(root, rel)) {
-                    .Some(s) => s.kind == std.sys.FileKind.Dir,
-                    .None => false,
+                    .Some(s) => s.kind,
+                    .None => continue,
                 }
             } else {
-                false
+                entry.kind
             }
-            if is_dir {
+            if kind == std.sys.FileKind.Dir {
                 stack.push(rel)
+                continue
+            }
+            if kind != std.sys.FileKind.File && kind != std.sys.FileKind.Symlink {
                 continue
             }
             if seen.contains(rel) { continue }
@@ -334,6 +377,7 @@ priv fn walk_prefix_for_patterns(
     }
 }
 
+@inline(never)
 priv fn collect_step_inputs(
     root: str,
     step_name: str,
@@ -346,6 +390,7 @@ priv fn collect_step_inputs(
 
     for pat in patterns {
         if !marrow.core.pattern_has_wildcard(pat) {
+            check_no_symlink_ancestors(root, step_name, pat, plain_parent_dir(pat))?
             let .Some(st) = lstat_opt(std.path.join(root, pat)) else {
                 if missing.is_none() { missing = .Some(pat.clone()) }
                 continue
@@ -359,6 +404,7 @@ priv fn collect_step_inputs(
             }
         } else {
             let pfx = marrow.core.pattern_literal_prefix(pat)
+            check_no_symlink_ancestors(root, step_name, pat, pfx)?
             let covered = for existing in prefixes {
                 if prefix_covers(existing, pfx) { break true }
             } else { false }
@@ -372,29 +418,21 @@ priv fn collect_step_inputs(
     (move out, missing)
 }
 
-priv fn find_cached_input(prev: Option<SetupRecord>, path: str) -> Option<view SetupInputCache> {
-    let .Some(rec) = prev else { return .None }
-    for i in 0u64..rec.inputs.len() {
-        if rec.inputs[i].path == path {
-            return rec.inputs.get_view(i)
-        }
-    }
-    .None
-}
-
+@inline(never)
 priv fn compute_step_fingerprint(
     root: str,
     step_name: str,
     patterns: [str],
     prev: Option<SetupRecord>,
-) -> (str, i64, Vec<SetupInputCache>, Option<str>, bool) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    let snap_ns = std.sys.Clock.wall().ns
+    now_ns: i64,
+) -> (str, i64, Vec<SetupInputCache>, Option<str>, bool) needs { std.sys.Fs } fails { StoreError } {
     let (paths, missing) = collect_step_inputs(root, step_name, patterns)?
     let prev_snap_ns: i64 = match prev {
         .Some(rec) => rec.snap_ns,
         .None => 0i64,
     }
     let cache = Vec.new<SetupInputCache>()
+    let hashed_paths = Vec.new<str>()
     let kinds = Vec.new<u8>()
     let hashes = Vec.new<str>()
     let cache_dirty = match prev {
@@ -402,30 +440,47 @@ priv fn compute_step_fingerprint(
         .None => false,
     }
     let racy_cutoff = prev_snap_ns - SETUP_RACY_WINDOW_NS
+    let cache_idx: u64 = 0u64
 
     for rel in paths {
+        if rel.contains("\n") {
+            fail StoreError.Core { detail: "setup step '$step_name' matched an input path containing a newline" }
+        }
         let abs = std.path.join(root, rel)
-        let .Some(st) = lstat_opt(abs) else { continue }
+        let .Some(st) = lstat_opt(abs) else {
+            cache_dirty = true
+            continue
+        }
         let kind: u8 = if st.kind == std.sys.FileKind.Symlink {
             'l'
         } else if st.kind == std.sys.FileKind.File {
             'f'
         } else {
+            cache_dirty = true
             continue
         }
         let mtime_ns = st.modified.ns
         let ctime_ns = st.changed.ns
-        let reused: Option<str> = match find_cached_input(prev, rel) {
-            .Some(old) => {
-                let same_id = old.kind == kind
-                    && old.len == st.len
-                    && old.inode == st.inode
-                    && old.inode_hi == st.inode_hi
-                    && old.mtime_ns == mtime_ns
-                    && old.ctime_ns == ctime_ns
-                let racy = mtime_ns > racy_cutoff || (ctime_ns != 0i64 && ctime_ns > racy_cutoff)
-                if same_id && !racy {
-                    .Some(old.sha256.clone())
+        let reused: Option<str> = match prev {
+            .Some(rec) => {
+                while cache_idx < rec.inputs.len() && rec.inputs[cache_idx].path < rel {
+                    cache_idx += 1u64
+                }
+                if cache_idx < rec.inputs.len() && rec.inputs[cache_idx].path == rel {
+                    let old = rec.inputs[cache_idx]
+                    cache_idx += 1u64
+                    let same_id = old.kind == kind
+                        && old.len == st.len
+                        && old.inode == st.inode
+                        && old.inode_hi == st.inode_hi
+                        && old.mtime_ns == mtime_ns
+                        && old.ctime_ns == ctime_ns
+                    let racy = mtime_ns > racy_cutoff || (ctime_ns != 0i64 && ctime_ns > racy_cutoff)
+                    if same_id && !racy {
+                        .Some(old.sha256.clone())
+                    } else {
+                        .None
+                    }
                 } else {
                     .None
                 }
@@ -453,6 +508,7 @@ priv fn compute_step_fingerprint(
                 }
             },
         }
+        hashed_paths.push(rel.clone())
         kinds.push(kind)
         hashes.push(sha256.clone())
         cache.push(SetupInputCache {
@@ -466,17 +522,18 @@ priv fn compute_step_fingerprint(
             path: rel.clone(),
         })
     }
-    let fp = marrow.core.setup_fingerprint(patterns, paths.view_of(), kinds.view_of(), hashes.view_of())
-    (fp, snap_ns, move cache, missing, cache_dirty)
+    let fp = marrow.core.setup_fingerprint(patterns, hashed_paths.view_of(), kinds.view_of(), hashes.view_of())
+    (fp, now_ns, move cache, missing, cache_dirty)
 }
 
-priv fn find_dep_token(deps: [SetupDepToken], name: str) -> Option<str> {
+priv fn find_dep_token(deps: [marrow.core.EnvVar], name: str) -> Option<str> {
     for d in deps {
-        if d.name == name { return .Some(d.token.clone()) }
+        if d.key == name { return .Some(d.value.clone()) }
     }
     .None
 }
 
+@inline(never)
 priv fn evaluate_setup_step(
     root: str,
     rec_dir: str,
@@ -485,12 +542,13 @@ priv fn evaluate_setup_step(
     cmd: str,
     due_deps: Set<str>,
     ran_steps: Set<str>,
-    effective_tokens: [SetupDepToken],
+    effective_tokens: [marrow.core.EnvVar],
     force: bool,
-) -> SetupEval needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    now_ns: i64,
+) -> SetupEval needs { std.sys.Fs } fails { StoreError } {
     let record = read_setup_record(setup_record_path(rec_dir, spec.name))
     let (fp, snap_ns, inputs, missing_input, cache_dirty) = compute_step_fingerprint(
-        root, spec.name, spec.inputs.view_of(), record,
+        root, spec.name, spec.inputs.view_of(), record, now_ns,
     )?
     if force {
         return SetupEval { reason: "forced", missing_input, fp, snap_ns, inputs: move inputs, cache_dirty, record: move record }
@@ -528,6 +586,7 @@ priv fn evaluate_setup_step(
     SetupEval { reason: "", missing_input, fp, snap_ns, inputs: move inputs, cache_dirty, record: .Some(move rec) }
 }
 
+@inline(never)
 priv fn acquire_setup_lock(rec_dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
     let lock_path = std.path.join(rec_dir, ".lock")
     let announced = false
@@ -546,52 +605,38 @@ priv fn acquire_setup_lock(rec_dir: str) -> Option<std.os.Fd> needs { std.sys.Fs
     }
 }
 
+@inline(never)
 priv fn collect_due_steps(
     root: str,
     manifest: marrow.core.Manifest,
     plan: [marrow.core.SetupSpec],
     rec_dir: str,
-) -> Vec<SetupDepToken> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+) -> Vec<marrow.core.EnvVar> needs { std.sys.Fs } fails { StoreError } {
     let due_deps = Set.new<str>()
     let ran_steps = Set.new<str>()
-    let effective_tokens = Vec.new<SetupDepToken>()
-    let due = Vec.new<SetupDepToken>()
+    let effective_tokens = Vec.new<marrow.core.EnvVar>()
+    let due = Vec.new<marrow.core.EnvVar>()
     for spec in plan {
         let (shell, cmd) = resolve_setup_command(manifest, spec)
         let ev = evaluate_setup_step(
-            root, rec_dir, spec, shell, cmd, due_deps, ran_steps, effective_tokens.view_of(), false,
+            root, rec_dir, spec, shell, cmd, due_deps, ran_steps, effective_tokens.view_of(), false, 0i64,
         )?
         if !ev.reason.is_empty() {
             let _ = due_deps.insert(spec.name.clone())
-            due.push(SetupDepToken { name: spec.name.clone(), token: ev.reason })
+            due.push(marrow.core.EnvVar { key: spec.name.clone(), value: ev.reason })
         } else if ev.record is .Some(rec) {
-            effective_tokens.push(SetupDepToken { name: spec.name.clone(), token: rec.token.clone() })
+            effective_tokens.push(marrow.core.EnvVar { key: spec.name.clone(), value: rec.token.clone() })
         }
     }
     due
 }
 
-pub fn sync_setup_due_line(project_root: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let loaded = try {
-        load_project_files(project_root)?
-    } catch {
-        StoreError.NoProject { .. }
-        | StoreError.UnsupportedShell { .. }
-        | StoreError.ChecksumMismatch { .. }
-        | StoreError.MissingChecksum { .. }
-        | StoreError.DownloadFailed { .. }
-        | StoreError.ExtractFailed { .. }
-        | StoreError.CommandFailed { .. }
-        | StoreError.ScriptNotFound { .. }
-        | StoreError.NotGitRepo { .. }
-        | StoreError.Core { .. }
-        | StoreError.Registry { .. }
-        | StoreError.Io { .. } => return "",
-    }
-    let (_, manifest, _, _) = move loaded
-    if manifest.setup.is_empty() { return "" }
-    let rec_dir = setup_record_dir(resolve_store_root(), project_root)
+@inline(never)
+pub fn sync_setup_due_line(project_root: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let due = try {
+        let (_, manifest, _, _) = load_project_files(project_root)?
+        if manifest.setup.is_empty() { return "" }
+        let rec_dir = setup_record_dir(resolve_store_root(), project_root)
         collect_due_steps(project_root, manifest, manifest.setup.view_of(), rec_dir)?
     } catch {
         StoreError.NoProject { .. }
@@ -609,7 +654,7 @@ pub fn sync_setup_due_line(project_root: str) -> str needs { std.sys.Fs, std.sys
     }
     if due.is_empty() { return "" }
     let names = Vec.new<str>()
-    for item in due { names.push(item.name.clone()) }
+    for item in due { names.push(item.key.clone()) }
     "setup due: ${std.text.join(names, ", ")} (run `marrow setup`)\n"
 }
 
@@ -623,6 +668,7 @@ priv fn setup_write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
+@inline(never)
 pub fn run_setup(
     cwd: str,
     target: marrow.core.Target,
@@ -643,7 +689,7 @@ pub fn run_setup(
             return 0u8
         }
         for item in due {
-            setup_write_stdout("${item.name}: ${item.token}\n")
+            setup_write_stdout("${item.key}: ${item.value}\n")
         }
         return 1u8
     }
@@ -660,17 +706,18 @@ pub fn run_setup(
 
     let ekey = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
     require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
-    let env_map = build_child_env(project_root, ekey, manifest, store_root)?
+    let env_map = build_child_env(project_root, ekey, manifest, store_root, maybe_lock)?
 
     let due_deps = Set.new<str>()
     let ran_steps = Set.new<str>()
-    let effective_tokens = Vec.new<SetupDepToken>()
+    let effective_tokens = Vec.new<marrow.core.EnvVar>()
     let token_seq: u64 = 0u64
 
     for spec in plan {
         let (shell, cmd) = resolve_setup_command(manifest, spec)
+        let now_ns = std.sys.Clock.wall().ns
         let ev = evaluate_setup_step(
-            project_root, rec_dir, spec, shell, cmd, due_deps, ran_steps, effective_tokens.view_of(), opts.force,
+            project_root, rec_dir, spec, shell, cmd, due_deps, ran_steps, effective_tokens.view_of(), opts.force, now_ns,
         )?
         if ev.reason.is_empty() {
             if ev.record is .Some(rec) {
@@ -686,7 +733,7 @@ pub fn run_setup(
                     }
                     write_setup_record(rec_dir, spec.name, refreshed)?
                 }
-                effective_tokens.push(SetupDepToken { name: spec.name.clone(), token: rec.token.clone() })
+                effective_tokens.push(marrow.core.EnvVar { key: spec.name.clone(), value: rec.token.clone() })
             }
             std.sys.Stdio.eprintln("setup ${spec.name}: up to date")
             continue
@@ -710,11 +757,11 @@ pub fn run_setup(
         }
         token_seq += 1u64
         let new_token = "${std.sys.Clock.wall().ns}-${std.os.current_pid()}-$token_seq"
-        let dep_tokens = Vec.new<SetupDepToken>()
+        let dep_tokens = Vec.new<marrow.core.EnvVar>()
         for dep in spec.depends_on {
-            dep_tokens.push(SetupDepToken {
-                name: dep.clone(),
-                token: find_dep_token(effective_tokens.view_of(), dep) ?? "",
+            dep_tokens.push(marrow.core.EnvVar {
+                key: dep.clone(),
+                value: find_dep_token(effective_tokens.view_of(), dep) ?? "",
             })
         }
         let rec = SetupRecord {
@@ -728,7 +775,7 @@ pub fn run_setup(
         }
         write_setup_record(rec_dir, spec.name, rec)?
         let _ = ran_steps.insert(spec.name.clone())
-        effective_tokens.push(SetupDepToken { name: spec.name.clone(), token: new_token })
+        effective_tokens.push(marrow.core.EnvVar { key: spec.name.clone(), value: new_token })
     }
     0u8
 }

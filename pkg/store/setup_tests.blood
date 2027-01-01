@@ -50,7 +50,7 @@ test "setup_racy_entry_rule_and_separate_root_records" {
         assert dir_a != dir_b
 
         let now_ns = std.sys.Clock.wall().ns
-        let (fp1, _, cache1, _, dirty1) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .None)?
+        let (fp1, _, cache1, _, dirty1) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .None, now_ns)?
         assert dirty1
         assert cache1.len() == 1u64
 
@@ -61,10 +61,10 @@ test "setup_racy_entry_rule_and_separate_root_records" {
             cmd: "echo hi",
             fp: fp1.clone(),
             snap_ns: now_ns,
-            deps: Vec.new<SetupDepToken>(),
+            deps: Vec.new<marrow.core.EnvVar>(),
             inputs: cache1.clone(),
         }
-        let (fp2, _, _, _, dirty2) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(racy_rec))?
+        let (fp2, _, _, _, dirty2) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(racy_rec), now_ns)?
         assert fp2 == fp1
         assert dirty2
 
@@ -75,10 +75,10 @@ test "setup_racy_entry_rule_and_separate_root_records" {
             cmd: "echo hi",
             fp: fp1.clone(),
             snap_ns: now_ns + 10000000000i64,
-            deps: Vec.new<SetupDepToken>(),
+            deps: Vec.new<marrow.core.EnvVar>(),
             inputs: cache1,
         }
-        let (fp3, _, _, _, dirty3) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(old_rec))?
+        let (fp3, _, _, _, dirty3) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(old_rec), now_ns + 10000000000i64)?
         assert fp3 == fp1
         assert !dirty3
     }
@@ -143,6 +143,209 @@ outputs = ["never-created"]
             // Missing output after exit 0 fails and leaves nothing recorded
             assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: false, force: false, names: ["noout"] })? == 1u8
             assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["noout"] })? == 1u8
+        }
+    }
+}
+
+test "setup_defect1_non_regular_fifo_not_in_inputs_or_fingerprint" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-fifo-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/a.txt", "a")?
+        std.sys.write_text("$root/src/z.txt", "z")?
+        let rc = CommandRunner.run_inherit("mkfifo", ["$root/src/m.txt"], root, .None)?
+        assert rc == 0u8
+
+        let (paths, missing) = collect_step_inputs(root, "s", ["src/*"])?
+        assert missing.is_none()
+        assert paths.len() == 2u64
+        assert paths[0] == "src/a.txt" && paths[1] == "src/z.txt"
+
+        let (fp, _, cache, _, _) = compute_step_fingerprint(root, "s", ["src/*"], .None, 0i64)?
+        assert cache.len() == 2u64
+        let expected_fp = marrow.core.setup_fingerprint(
+            ["src/*"],
+            ["src/a.txt", "src/z.txt"],
+            ['f', 'f'],
+            [marrow.core.sha256_str("a"), marrow.core.sha256_str("z")],
+        )
+        assert fp == expected_fp
+    }
+}
+
+test "setup_defect2_rejects_symlink_ancestor_in_inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-symanc-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("$outside/sub")?
+        std.sys.write_text("$outside/sub/file.txt", "secret")?
+        std.sys.Fs.symlink(outside, "$root/link")?
+        std.sys.Fs.symlink("target-val", "$root/leaf-link")?
+
+        // Plain path through symlink ancestor must fail naming step, pattern, and link.
+        let r1 = try collect_step_inputs(root, "prep", ["link/sub/file.txt"])
+        match r1 {
+            .Err(e) => {
+                let msg = e.message()
+                assert msg.contains("setup step 'prep' input 'link/sub/file.txt' goes through the symbolic link 'link'")
+            },
+            .Ok(_) => assert false,
+        }
+
+        // Wildcard prefix through symlink ancestor must also fail.
+        let r2 = try collect_step_inputs(root, "prep", ["link/sub/**"])
+        match r2 {
+            .Err(e) => {
+                let msg = e.message()
+                assert msg.contains("setup step 'prep' input 'link/sub/**' goes through the symbolic link 'link'")
+            },
+            .Ok(_) => assert false,
+        }
+
+        // A symlink as the LAST component of a plain path stays allowed.
+        let (paths, missing) = collect_step_inputs(root, "prep", ["leaf-link"])?
+        assert missing.is_none()
+        assert paths.len() == 1u64 && paths[0] == "leaf-link"
+    }
+}
+
+test "setup_defect3_rejects_newline_in_matched_input_path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-nl-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/a\nb.txt", "hi")?
+
+        let res = try compute_step_fingerprint(root, "gen", ["src/*"], .None, 0i64)
+        match res {
+            .Err(e) => {
+                let msg = e.message()
+                assert msg.contains("gen") && msg.contains("newline")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "setup_input_cmd_force_failure_restore_and_multiline_record" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-setup-b7-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all(root)?
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let target = marrow.core.Target.detect()
+
+            // (a) Input change reruns only that step and its dependent, skipping unrelated.
+            std.sys.write_text("$root/a.txt", "1")?
+            std.sys.write_text("$root/u.txt", "1")?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "b7"
+
+[setup.base]
+run = "echo base >> run.log"
+inputs = ["a.txt"]
+
+[setup.dep]
+run = "echo dep >> run.log"
+depends_on = ["base"]
+
+[setup.other]
+run = "echo other >> run.log"
+inputs = ["u.txt"]
+""")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            std.sys.write_text("$root/run.log", "")?
+            std.sys.write_text("$root/a.txt", "2")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            assert std.sys.Fs.read_text("$root/run.log")? == "base\ndep\n"
+
+            // (c) Forcing only a dependency makes its dependent due with 'dependency ran again'.
+            assert run_setup(root, target, SetupOptions { force: true, names: ["base"] })? == 0u8
+            let (_, m1, _, _) = load_project_files(root)?
+            let due_c = collect_due_steps(root, m1, m1.setup.view_of(), setup_record_dir(store, root))?
+            assert due_c.len() == 1u64 && due_c[0].key == "dep" && due_c[0].value == "dependency 'base' ran again"
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+
+            // (b) Command change reruns.
+            std.sys.write_text("$root/run.log", "")?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "b7"
+
+[setup.base]
+run = "echo base2 >> run.log"
+inputs = ["a.txt"]
+
+[setup.dep]
+run = "echo dep >> run.log"
+depends_on = ["base"]
+
+[setup.other]
+run = "echo other >> run.log"
+inputs = ["u.txt"]
+""")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            assert std.sys.Fs.read_text("$root/run.log")? == "base2\ndep\n"
+
+            // (e) Failed rerun deletes record before run: even restoring old input leaves step due.
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "b7"
+
+[setup.base]
+run = "echo try >> run.log; if [ -f fail.flag ]; then exit 23; fi"
+inputs = ["a.txt"]
+
+[setup.dep]
+run = "echo dep >> run.log"
+depends_on = ["base"]
+""")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            std.sys.write_text("$root/run.log", "")?
+            std.sys.write_text("$root/fail.flag", "1")?
+            std.sys.write_text("$root/a.txt", "3")?
+            // (d) Failing command returns exit status 23, is not recorded, later step does not run.
+            assert run_setup(root, target, SetupOptions {})? == 23u8
+            assert std.sys.Fs.read_text("$root/run.log")? == "try\n"
+            std.sys.write_text("$root/a.txt", "2")?
+            assert run_setup(root, target, SetupOptions { check: true })? == 1u8
+
+            // (f) Record survives round trip with a multi-line command.
+            let rec_dir = setup_record_dir(store, root)
+            let multi = "echo line1\necho line2\n"
+            let rec = SetupRecord {
+                token: "tok-1",
+                shell: "sh",
+                cmd: multi.clone(),
+                fp: marrow.core.sha256_str("fp"),
+                snap_ns: 12345i64,
+                deps: Vec.new<marrow.core.EnvVar>(),
+                inputs: Vec.new<SetupInputCache>(),
+            }
+            write_setup_record(rec_dir, "multi", rec)?
+            let loaded = read_setup_record(setup_record_path(rec_dir, "multi"))
+            match loaded {
+                .Some(r) => assert r.cmd == multi && r.token == "tok-1" && r.snap_ns == 12345i64,
+                .None => assert false,
+            }
         }
     }
 }
