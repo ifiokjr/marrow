@@ -49,7 +49,7 @@ priv struct SectionDoc {
 
 priv const SUMMARY: str = "isolated, deterministic project development environments"
 
-priv const COMMANDS: [CommandDoc; 37] = [
+priv const COMMANDS: [CommandDoc; 38] = [
     CommandDoc { name: "help", args: "[command|manifest] [--json]", summary: "Show help for marrow, one command, or marrow.toml" },
     CommandDoc { name: "version", args: "", summary: "Print the marrow version" },
     CommandDoc { name: "init", args: "[--template rust|deno|pnpm|minimal] [--force]", summary: "Create a starter marrow.toml in the current directory" },
@@ -65,6 +65,7 @@ priv const COMMANDS: [CommandDoc; 37] = [
     CommandDoc { name: "hook", args: "<zsh|bash|fish|nu>", summary: "Print the shell hook that activates projects on cd" },
     CommandDoc { name: "exec", args: "-- <cmd...>", summary: "Run a command inside the project environment" },
     CommandDoc { name: "run", args: "<script> [args...]", summary: "Run a [scripts] entry inside the project environment" },
+    CommandDoc { name: "up", args: "[name...]", summary: "Start project processes and their dependencies in the foreground" },
     CommandDoc { name: "which", args: "<tool>", summary: "Print the path a tool resolves to in the environment" },
     CommandDoc { name: "status", args: "[--json]", summary: "Show project, lock and environment state and what to run next" },
     CommandDoc { name: "pkg", args: "<list|info|search> [...] [--json]", summary: "Inspect the package catalog" },
@@ -125,7 +126,7 @@ priv const FLAGS: [FlagDoc; 30] = [
     FlagDoc { cmd: "version", name: "--version", short: "-V", kind: "bool", values: "", default: "", summary: "Same as the version command" },
 ]
 
-priv const EXAMPLES: [ExampleDoc; 25] = [
+priv const EXAMPLES: [ExampleDoc; 27] = [
     ExampleDoc { cmd: "help", run: "marrow help sync" },
     ExampleDoc { cmd: "help", run: "marrow help --json" },
     ExampleDoc { cmd: "init", run: "marrow init --template minimal" },
@@ -137,6 +138,8 @@ priv const EXAMPLES: [ExampleDoc; 25] = [
     ExampleDoc { cmd: "hook", run: "eval \"$$(marrow hook zsh)\"" },
     ExampleDoc { cmd: "exec", run: "marrow exec -- jq --version" },
     ExampleDoc { cmd: "run", run: "marrow run test" },
+    ExampleDoc { cmd: "up", run: "marrow up" },
+    ExampleDoc { cmd: "up", run: "marrow up web" },
     ExampleDoc { cmd: "which", run: "marrow which jq" },
     ExampleDoc { cmd: "status", run: "marrow status --json" },
     ExampleDoc { cmd: "pkg list", run: "marrow pkg list" },
@@ -154,12 +157,13 @@ priv const EXAMPLES: [ExampleDoc; 25] = [
 ]
 
 /// Exit codes every command shares. `ExitDoc` rows with an empty `cmd`.
-priv const EXITS: [ExitDoc; 11] = [
+priv const EXITS: [ExitDoc; 12] = [
     ExitDoc { cmd: "", code: "0", meaning: "Success" },
     ExitDoc { cmd: "", code: "1", meaning: "Failed; stderr starts with error: and names the command to run next" },
     ExitDoc { cmd: "", code: "2", meaning: "Usage error; stderr shows the usage line" },
     ExitDoc { cmd: "exec", code: "command", meaning: "The command's own exit code" },
     ExitDoc { cmd: "run", code: "script", meaning: "The script's own exit code" },
+    ExitDoc { cmd: "up", code: "1", meaning: "A process failed and the others were stopped" },
     ExitDoc { cmd: "which", code: "1", meaning: "The tool is neither in the environment nor on PATH" },
     ExitDoc { cmd: "status", code: "0", meaning: "Also when the environment is not ready; read env_ready and next" },
     ExitDoc { cmd: "env", code: "0", meaning: "Also when nothing is synced; --synced-only then prints nothing" },
@@ -168,7 +172,7 @@ priv const EXITS: [ExitDoc; 11] = [
     ExitDoc { cmd: "cache verify", code: "1", meaning: "A cached blob is corrupt; run marrow cache gc" },
 ]
 
-priv const SECTIONS: [SectionDoc; 11] = [
+priv const SECTIONS: [SectionDoc; 12] = [
     SectionDoc { name: "project", example: "name = \"my-app\"", summary: "Project name and description" },
     SectionDoc { name: "isolation", example: "mode = \"overlay\"", summary: "overlay puts tools ahead of PATH; strict replaces PATH" },
     SectionDoc { name: "registries", example: "default = \"packages\"", summary: "Catalog directory and download mirrors" },
@@ -179,6 +183,7 @@ priv const SECTIONS: [SectionDoc; 11] = [
     SectionDoc { name: "ecosystems.*", example: "enabled = true", summary: "pnpm, npm, deno, go or rust: expose project bins and enable marrow deps" },
     SectionDoc { name: "env", example: "APP_ENV = \"development\"", summary: "Variables exported while the environment is active" },
     SectionDoc { name: "scripts", example: "test = \"cargo test\"", summary: "Commands on PATH by name inside the project; also marrow run" },
+    SectionDoc { name: "processes.*", example: "cmd = \"pnpm dev\"", summary: "Long-running commands that marrow up starts; cwd, env, depends_on" },
     SectionDoc { name: "hooks", example: "\"pre-commit\" = \"test\"", summary: "Git hooks that run a script or command; marrow hooks install" },
 ]
 

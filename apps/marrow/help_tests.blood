@@ -56,7 +56,7 @@ test "help_table_has_a_row_for_every_dispatched_command" {
             names.push(early[i].split("\"")[0].clone())
         }
 
-        assert names.len() >= 19u64
+        assert names.len() >= 20u64
         for i in 0u64..names.len() {
             if find_command(names[i]).is_none() {
                 std.r#test.fail_msg("marrow dispatches '${names[i]}' but COMMANDS in apps/marrow/help.blood has no row for it")
@@ -104,8 +104,9 @@ test "help_for_every_row_matches_its_own_help_flag" {
         assert out.starts_with("usage: marrow $name")
         assert out.contains(COMMANDS[i].summary)
 
-        // `version` prints the version whatever follows it.
-        if name != "version" {
+        // `version` prints the version whatever follows it, and `main` routes
+        // `up` before `dispatch` sees it.
+        if name != "version" && name != "up" {
             let (flag_code, flag_out, _) = run_words("$name --help")
             assert flag_code == 0u8
             assert flag_out == out
@@ -165,11 +166,12 @@ test "help_manifest_lists_the_tables_and_names_the_ignored_ones" {
     tables.push("tools.python")
     tables.push("ecosystems.pnpm")
     tables.push("services.postgres")
-    tables.push("processes")
+    tables.push("processes.web")
+    tables.push("containers")
     let ignored: Vec<str> = unknown_manifest_tables(tables.view_of())
     assert ignored.len() == 2u64
     assert ignored[0] == "services.postgres"
-    assert ignored[1] == "processes"
+    assert ignored[1] == "containers"
 }
 
 test "help_usage_errors_exit_two_and_point_at_help" {
