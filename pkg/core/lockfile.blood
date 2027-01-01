@@ -137,7 +137,7 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
         fail CoreError.InvalidLockfile { message: "unexpected Python wheel table" }
     }
     if !python_tools.is_empty() {
-        python_tools.sort_by { a, b => std.text.cmp(a.graph().root.name, b.graph().root.name) }
+        sort_python_tools(mut python_tools)
     }
     Lockfile {
         version: version_i.to_u64(), target: lock_target, packages: move pkgs,
