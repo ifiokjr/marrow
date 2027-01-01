@@ -575,15 +575,14 @@ priv fn resolve_package_sha256(
 
     download_from_ordered_urls(resolved.urls.view_of(), tmp_file, github_token)?
 
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(tmp_file)?
+    let hex: str = try {
+        sha256_file(tmp_file)?
     } catch {
         e => {
             remove_file_if_exists(tmp_file)
             fail io_err(e)
         },
     }
-    let hex: str = marrow.core.sha256_bytes(bytes.view_of())
     let dest_blob: str = blob_path(store_root, hex)
     let blob_exists: bool = try {
         std.sys.Fs.exists(dest_blob)?
@@ -696,15 +695,14 @@ priv fn verify_cached_blob_path(
         }
     }
 
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(dest)?
+    let actual: str = try {
+        sha256_file(dest)?
     } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
         e => fail StoreError.Core {
             detail: "cached blob for package '$pkg_name' at '$dest' is unreadable (${e.kind.message()}); run `marrow cache gc` and re-sync online",
         },
     }
-    let actual: str = marrow.core.sha256_bytes(bytes.view_of())
     if !std.text.eq_ignore_ascii_case(actual, expected_lower) {
         fail StoreError.Core {
             detail: "corrupt cached blob for package '$pkg_name' at '$dest': SHA-256 mismatch (expected $expected_lower, got $actual); run `marrow cache gc` and re-sync online",
@@ -784,15 +782,14 @@ priv fn fetch_and_verify_blob_with_timeout(
         fail e
     }
 
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(tmp_file)?
+    let actual: str = try {
+        sha256_file(tmp_file)?
     } catch {
         e => {
             remove_file_if_exists(tmp_file)
             fail io_err(e)
         },
     }
-    let actual: str = marrow.core.sha256_bytes(bytes.view_of())
     if !std.text.eq_ignore_ascii_case(actual, expected_lower) {
         remove_file_if_exists(tmp_file)
         fail StoreError.ChecksumMismatch {
