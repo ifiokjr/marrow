@@ -1,0 +1,883 @@
+{
+  "schema_version": "0.12",
+  "kind": "monochange.releaseRecord",
+  "created_at": "2027-01-01T11:45:17Z",
+  "command": "release-pr",
+  "version": "0.1.1",
+  "versions": {
+    "marrow": "0.1.1"
+  },
+  "release_targets": [
+    {
+      "id": "marrow",
+      "kind": "package",
+      "version": "0.1.1",
+      "version_format": "primary",
+      "tag": true,
+      "release": true,
+      "tag_name": "v0.1.1",
+      "rendered_title": "v0.1.1 (2027-01-01)",
+      "rendered_changelog_title": "[0.1.1](https://github.com/ifiokjr/marrow/releases/tag/v0.1.1) (2027-01-01)",
+      "members": [
+        "marrow"
+      ],
+      "floating_tags": [
+        "marrow-latest"
+      ]
+    }
+  ],
+  "released_packages": [
+    "marrow"
+  ],
+  "changed_files": [
+    "CHANGELOG.md",
+    "apps/marrow/package.blood",
+    "pkg/core/lib.blood"
+  ],
+  "package_publications": [],
+  "updated_changelogs": [
+    "CHANGELOG.md"
+  ],
+  "deleted_changesets": [
+    ".changeset/catalog-profile-tools.md",
+    ".changeset/env-references.md",
+    ".changeset/go-tools.md",
+    ".changeset/init-templates.md",
+    ".changeset/installer-first-run.md",
+    ".changeset/project-tools.md",
+    ".changeset/solana-tools.md"
+  ],
+  "changesets": [
+    {
+      "path": ".changeset/catalog-profile-tools.md",
+      "summary": "Install more everyday command-line tools",
+      "details": "The catalog now has 25 more prebuilt tools for user profiles and projects, including fzf, Nushell, zoxide, tmux, Neovim, lazygit, kubectl and Helm.\nMost support Apple silicon Macs and Linux on x86_64 and arm64. fish has Linux builds only, and tuckr has an x86_64 Linux build only.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": "minor"
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "b161f9e57e83ed8c6cdf13042840125a7455b95d",
+            "short_sha": "b161f9e",
+            "url": "https://github.com/ifiokjr/marrow/commit/b161f9e57e83ed8c6cdf13042840125a7455b95d",
+            "authored_at": "2027-01-01T11:37:03Z",
+            "committed_at": "2027-01-01T11:37:03Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#147",
+            "title": "feat(catalog): add 52 project and everyday tools",
+            "url": "https://github.com/ifiokjr/marrow/pull/147",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "b161f9e57e83ed8c6cdf13042840125a7455b95d",
+            "short_sha": "b161f9e",
+            "url": "https://github.com/ifiokjr/marrow/commit/b161f9e57e83ed8c6cdf13042840125a7455b95d",
+            "authored_at": "2027-01-01T11:37:03Z",
+            "committed_at": "2027-01-01T11:37:03Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#147",
+            "title": "feat(catalog): add 52 project and everyday tools",
+            "url": "https://github.com/ifiokjr/marrow/pull/147",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".changeset/env-references.md",
+      "summary": "Point environment variables at the project and its packages",
+      "details": "Write `{root}` or `{package:<name>}` in an `[env]` value to export the project root or a declared package's install directory, and list project directories in `PATH = [\"{root}/.bin\"]` to add them to the search path.\n`marrow sync` resolves the references on each machine, so entering the directory stays as fast as before. Write `{{` and `}}` for literal braces.\nActivation also exports `MARROW_ENV_DIR` next to `MARROW_PROJECT_ROOT`. Run `marrow sync` once in each project after upgrading.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": "minor"
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "b01d96ad0e5b96795a07765a7ef9db71ba6daf5e",
+            "short_sha": "b01d96a",
+            "url": "https://github.com/ifiokjr/marrow/commit/b01d96ad0e5b96795a07765a7ef9db71ba6daf5e",
+            "authored_at": "2027-01-01T11:42:57Z",
+            "committed_at": "2027-01-01T11:42:57Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#146",
+            "title": "feat(env): reference the project root and package directories",
+            "url": "https://github.com/ifiokjr/marrow/pull/146",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "b01d96ad0e5b96795a07765a7ef9db71ba6daf5e",
+            "short_sha": "b01d96a",
+            "url": "https://github.com/ifiokjr/marrow/commit/b01d96ad0e5b96795a07765a7ef9db71ba6daf5e",
+            "authored_at": "2027-01-01T11:42:57Z",
+            "committed_at": "2027-01-01T11:42:57Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#146",
+            "title": "feat(env): reference the project root and package directories",
+            "url": "https://github.com/ifiokjr/marrow/pull/146",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".changeset/go-tools.md",
+      "summary": "Sync and activate standalone Go tools",
+      "details": "Declare Go CLI tools under `[tools.go]` alongside npm and Python tools, then run `marrow lock` and `marrow sync` to install them into the project environment.\n`marrow sync` verifies each locked prebuilt GitHub release archive and its embedded Go build information, caches the executable in the store, and links its command onto the project `PATH`.\nShell activation, `marrow exec`, and `marrow run` verify the linked executable offline without downloading or building from source.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": "minor"
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "c2561d70b9c2094abbb3c87a6621640ec719aff5",
+            "short_sha": "c2561d7",
+            "url": "https://github.com/ifiokjr/marrow/commit/c2561d70b9c2094abbb3c87a6621640ec719aff5",
+            "authored_at": "2027-01-01T11:35:30Z",
+            "committed_at": "2027-01-01T11:35:30Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#145",
+            "title": "feat(tools): sync and activate standalone Go tools",
+            "url": "https://github.com/ifiokjr/marrow/pull/145",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "c2561d70b9c2094abbb3c87a6621640ec719aff5",
+            "short_sha": "c2561d7",
+            "url": "https://github.com/ifiokjr/marrow/commit/c2561d70b9c2094abbb3c87a6621640ec719aff5",
+            "authored_at": "2027-01-01T11:35:30Z",
+            "committed_at": "2027-01-01T11:35:30Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#145",
+            "title": "feat(tools): sync and activate standalone Go tools",
+            "url": "https://github.com/ifiokjr/marrow/pull/145",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".changeset/init-templates.md",
+      "summary": "Align init templates with bundled recipes",
+      "details": "The `minimal`, `rust`, `deno`, and `pnpm` templates created by `marrow init` now pin the same package versions as the bundled recipes, drop the unavailable `just` package from `rust`, and declare `pnpm` in `pnpm`.\nEach template also includes a `check` script that runs right after `marrow sync` in an empty project.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "patch",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": "patch"
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "cdb0669ffe876a55daec22114fddf3898ad3b0d3",
+            "short_sha": "cdb0669",
+            "url": "https://github.com/ifiokjr/marrow/commit/cdb0669ffe876a55daec22114fddf3898ad3b0d3",
+            "authored_at": "2027-01-01T11:45:02Z",
+            "committed_at": "2027-01-01T11:45:02Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#148",
+            "title": "fix(init): align starter templates with bundled recipes and stabilize fixture tests",
+            "url": "https://github.com/ifiokjr/marrow/pull/148",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "cdb0669ffe876a55daec22114fddf3898ad3b0d3",
+            "short_sha": "cdb0669",
+            "url": "https://github.com/ifiokjr/marrow/commit/cdb0669ffe876a55daec22114fddf3898ad3b0d3",
+            "authored_at": "2027-01-01T11:45:02Z",
+            "committed_at": "2027-01-01T11:45:02Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#148",
+            "title": "fix(init): align starter templates with bundled recipes and stabilize fixture tests",
+            "url": "https://github.com/ifiokjr/marrow/pull/148",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": []
+      }
+    },
+    {
+      "path": ".changeset/installer-first-run.md",
+      "summary": "Make the installer work on a first run",
+      "details": "`curl -fsSL https://raw.githubusercontent.com/ifiokjr/marrow/main/scripts/install.sh | sh` now installs the latest release without calling the rate-limited GitHub API.\nWhen GitHub CLI is missing or logged out, the installer continues after the SHA-256 check and says that build provenance was not checked. A failed provenance check still stops the install.\nEach failed download names the file and URL.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "patch",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": "patch"
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "ed687ba330316d47246ed73a59593b795795665f",
+            "short_sha": "ed687ba",
+            "url": "https://github.com/ifiokjr/marrow/commit/ed687ba330316d47246ed73a59593b795795665f",
+            "authored_at": "2027-01-01T11:32:41Z",
+            "committed_at": "2027-01-01T11:32:41Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#143",
+            "title": "fix(install): install the latest release without the GitHub API or a gh login",
+            "url": "https://github.com/ifiokjr/marrow/pull/143",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "ed687ba330316d47246ed73a59593b795795665f",
+            "short_sha": "ed687ba",
+            "url": "https://github.com/ifiokjr/marrow/commit/ed687ba330316d47246ed73a59593b795795665f",
+            "authored_at": "2027-01-01T11:32:41Z",
+            "committed_at": "2027-01-01T11:32:41Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#143",
+            "title": "fix(install): install the latest release without the GitHub API or a gh login",
+            "url": "https://github.com/ifiokjr/marrow/pull/143",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".changeset/project-tools.md",
+      "summary": "Add 27 project tools to the catalog",
+      "details": "Pin Rust, Solana, Swift, build, security and infrastructure tools in `[packages]`, including `cargo-audit`, `pina`, `surfpool`, `swiftlint`, `ninja`, `protobuf` and `sops`.\nEvery recipe pins a SHA-256 for each platform it covers. Most support Apple silicon and both Linux architectures, while `cmake` and `swiftformat` are macOS only for now.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": "minor"
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "b161f9e57e83ed8c6cdf13042840125a7455b95d",
+            "short_sha": "b161f9e",
+            "url": "https://github.com/ifiokjr/marrow/commit/b161f9e57e83ed8c6cdf13042840125a7455b95d",
+            "authored_at": "2027-01-01T11:37:03Z",
+            "committed_at": "2027-01-01T11:37:03Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#147",
+            "title": "feat(catalog): add 52 project and everyday tools",
+            "url": "https://github.com/ifiokjr/marrow/pull/147",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "b161f9e57e83ed8c6cdf13042840125a7455b95d",
+            "short_sha": "b161f9e",
+            "url": "https://github.com/ifiokjr/marrow/commit/b161f9e57e83ed8c6cdf13042840125a7455b95d",
+            "authored_at": "2027-01-01T11:37:03Z",
+            "committed_at": "2027-01-01T11:37:03Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#147",
+            "title": "feat(catalog): add 52 project and everyday tools",
+            "url": "https://github.com/ifiokjr/marrow/pull/147",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".changeset/solana-tools.md",
+      "summary": "Pin Solana and Anchor in your project",
+      "details": "Add `solana = \"4.4.2\"` and `anchor = \"1.2.2\"` under `[packages]` in `marrow.toml` on Linux x86_64 or Apple silicon.\nSolana 4.4.2 includes the local test validator and both SBF commands. Solana 4.5.0-rc.1 omits the SBF commands.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": "minor"
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "05428f54ca7174e029869405e2856250701ffb04",
+            "short_sha": "05428f5",
+            "url": "https://github.com/ifiokjr/marrow/commit/05428f54ca7174e029869405e2856250701ffb04",
+            "authored_at": "2027-01-01T11:31:17Z",
+            "committed_at": "2027-01-01T11:31:17Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#144",
+            "title": "feat(catalog): pin the Solana CLI and Anchor",
+            "url": "https://github.com/ifiokjr/marrow/pull/144",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "05428f54ca7174e029869405e2856250701ffb04",
+            "short_sha": "05428f5",
+            "url": "https://github.com/ifiokjr/marrow/commit/05428f54ca7174e029869405e2856250701ffb04",
+            "authored_at": "2027-01-01T11:31:17Z",
+            "committed_at": "2027-01-01T11:31:17Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#144",
+            "title": "feat(catalog): pin the Solana CLI and Anchor",
+            "url": "https://github.com/ifiokjr/marrow/pull/144",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    }
+  ],
+  "changelogs": [
+    {
+      "owner_id": "marrow",
+      "owner_kind": "package",
+      "output": "default",
+      "stream": "default",
+      "path": "CHANGELOG.md",
+      "format": "monochange",
+      "notes": {
+        "title": "[0.1.1](https://github.com/ifiokjr/marrow/releases/tag/v0.1.1) (2027-01-01)",
+        "summary": [],
+        "sections": [
+          {
+            "title": "Features",
+            "collapsed": false,
+            "entries": [
+              "#### Install more everyday command-line tools\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #147](https://github.com/ifiokjr/marrow/pull/147) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nThe catalog now has 25 more prebuilt tools for user profiles and projects, including fzf, Nushell, zoxide, tmux, Neovim, lazygit, kubectl and Helm.\nMost support Apple silicon Macs and Linux on x86_64 and arm64. fish has Linux builds only, and tuckr has an x86_64 Linux build only.",
+              "#### Point environment variables at the project and its packages\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #146](https://github.com/ifiokjr/marrow/pull/146) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nWrite `{root}` or `{package:<name>}` in an `[env]` value to export the project root or a declared package's install directory, and list project directories in `PATH = [\"{root}/.bin\"]` to add them to the search path.\n`marrow sync` resolves the references on each machine, so entering the directory stays as fast as before. Write `{{` and `}}` for literal braces.\nActivation also exports `MARROW_ENV_DIR` next to `MARROW_PROJECT_ROOT`. Run `marrow sync` once in each project after upgrading.",
+              "#### Sync and activate standalone Go tools\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #145](https://github.com/ifiokjr/marrow/pull/145) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nDeclare Go CLI tools under `[tools.go]` alongside npm and Python tools, then run `marrow lock` and `marrow sync` to install them into the project environment.\n`marrow sync` verifies each locked prebuilt GitHub release archive and its embedded Go build information, caches the executable in the store, and links its command onto the project `PATH`.\nShell activation, `marrow exec`, and `marrow run` verify the linked executable offline without downloading or building from source.",
+              "#### Add 27 project tools to the catalog\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #147](https://github.com/ifiokjr/marrow/pull/147) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nPin Rust, Solana, Swift, build, security and infrastructure tools in `[packages]`, including `cargo-audit`, `pina`, `surfpool`, `swiftlint`, `ninja`, `protobuf` and `sops`.\nEvery recipe pins a SHA-256 for each platform it covers. Most support Apple silicon and both Linux architectures, while `cmake` and `swiftformat` are macOS only for now.",
+              "#### Pin Solana and Anchor in your project\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #144](https://github.com/ifiokjr/marrow/pull/144) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nAdd `solana = \"4.4.2\"` and `anchor = \"1.2.2\"` under `[packages]` in `marrow.toml` on Linux x86_64 or Apple silicon.\nSolana 4.4.2 includes the local test validator and both SBF commands. Solana 4.5.0-rc.1 omits the SBF commands."
+            ]
+          },
+          {
+            "title": "Fixes",
+            "collapsed": false,
+            "entries": [
+              "#### Align init templates with bundled recipes\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #148](https://github.com/ifiokjr/marrow/pull/148)\n\nThe `minimal`, `rust`, `deno`, and `pnpm` templates created by `marrow init` now pin the same package versions as the bundled recipes, drop the unavailable `just` package from `rust`, and declare `pnpm` in `pnpm`.\nEach template also includes a `check` script that runs right after `marrow sync` in an empty project.",
+              "#### Make the installer work on a first run\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #143](https://github.com/ifiokjr/marrow/pull/143) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\n`curl -fsSL https://raw.githubusercontent.com/ifiokjr/marrow/main/scripts/install.sh | sh` now installs the latest release without calling the rate-limited GitHub API.\nWhen GitHub CLI is missing or logged out, the installer continues after the SHA-256 check and says that build provenance was not checked. A failed provenance check still stops the install.\nEach failed download names the file and URL."
+            ]
+          }
+        ]
+      },
+      "rendered": "## [0.1.1](https://github.com/ifiokjr/marrow/releases/tag/v0.1.1) (2027-01-01)\n\n### Features\n\n#### Install more everyday command-line tools\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #147](https://github.com/ifiokjr/marrow/pull/147) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nThe catalog now has 25 more prebuilt tools for user profiles and projects, including fzf, Nushell, zoxide, tmux, Neovim, lazygit, kubectl and Helm.\nMost support Apple silicon Macs and Linux on x86_64 and arm64. fish has Linux builds only, and tuckr has an x86_64 Linux build only.\n\n#### Point environment variables at the project and its packages\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #146](https://github.com/ifiokjr/marrow/pull/146) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nWrite `{root}` or `{package:<name>}` in an `[env]` value to export the project root or a declared package's install directory, and list project directories in `PATH = [\"{root}/.bin\"]` to add them to the search path.\n`marrow sync` resolves the references on each machine, so entering the directory stays as fast as before. Write `{{` and `}}` for literal braces.\nActivation also exports `MARROW_ENV_DIR` next to `MARROW_PROJECT_ROOT`. Run `marrow sync` once in each project after upgrading.\n\n#### Sync and activate standalone Go tools\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #145](https://github.com/ifiokjr/marrow/pull/145) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nDeclare Go CLI tools under `[tools.go]` alongside npm and Python tools, then run `marrow lock` and `marrow sync` to install them into the project environment.\n`marrow sync` verifies each locked prebuilt GitHub release archive and its embedded Go build information, caches the executable in the store, and links its command onto the project `PATH`.\nShell activation, `marrow exec`, and `marrow run` verify the linked executable offline without downloading or building from source.\n\n#### Add 27 project tools to the catalog\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #147](https://github.com/ifiokjr/marrow/pull/147) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nPin Rust, Solana, Swift, build, security and infrastructure tools in `[packages]`, including `cargo-audit`, `pina`, `surfpool`, `swiftlint`, `ninja`, `protobuf` and `sops`.\nEvery recipe pins a SHA-256 for each platform it covers. Most support Apple silicon and both Linux architectures, while `cmake` and `swiftformat` are macOS only for now.\n\n#### Pin Solana and Anchor in your project\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #144](https://github.com/ifiokjr/marrow/pull/144) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nAdd `solana = \"4.4.2\"` and `anchor = \"1.2.2\"` under `[packages]` in `marrow.toml` on Linux x86_64 or Apple silicon.\nSolana 4.4.2 includes the local test validator and both SBF commands. Solana 4.5.0-rc.1 omits the SBF commands.\n\n### Fixes\n\n#### Align init templates with bundled recipes\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #148](https://github.com/ifiokjr/marrow/pull/148)\n\nThe `minimal`, `rust`, `deno`, and `pnpm` templates created by `marrow init` now pin the same package versions as the bundled recipes, drop the unavailable `just` package from `rust`, and declare `pnpm` in `pnpm`.\nEach template also includes a `check` script that runs right after `marrow sync` in an empty project.\n\n#### Make the installer work on a first run\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #143](https://github.com/ifiokjr/marrow/pull/143) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\n`curl -fsSL https://raw.githubusercontent.com/ifiokjr/marrow/main/scripts/install.sh | sh` now installs the latest release without calling the rate-limited GitHub API.\nWhen GitHub CLI is missing or logged out, the installer continues after the SHA-256 check and says that build provenance was not checked. A failed provenance check still stops the install.\nEach failed download names the file and URL."
+    }
+  ],
+  "provider": {
+    "kind": "github",
+    "owner": "ifiokjr",
+    "repo": "marrow",
+    "host": null
+  }
+}
