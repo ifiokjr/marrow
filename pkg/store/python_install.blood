@@ -1,0 +1,86 @@
+namespace marrow.store
+
+priv fn check_python_executable(path: str) needs { std.sys.Fs } fails { StoreError } {
+    if !path.starts_with("/") || path == "/" || std.path.normalize(path) != path {
+        fail StoreError.Core { detail: "expected an absolute normalized Python runtime path" }
+    }
+    for i in 0u64..path.len() {
+        if path.byte(i) < 32u8 { fail StoreError.Core { detail: "invalid Python runtime path" } }
+    }
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind != .File || st.nlink != 1u64 || st.len == 0u64
+            || !is_valid_script_wrapper_mode(st.mode) || std.sys.Fs.resolve(path)? != path {
+            fail StoreError.Core { detail: "invalid Python runtime executable '$path'" }
+        }
+    } catch {
+        std.sys.IoError { path: file, kind } => fail StoreError.Io { path: file, detail: kind.message() },
+        e => fail e,
+    }
+}
+
+priv fn run_offline_uv(uv: str, work: str, command: Vec<str>) needs { CommandRunner } fails { StoreError } {
+    let args: Vec<str> = [
+        "-i", "HOME=$work", "TMPDIR=$work", "UV_CONCURRENT_INSTALLS=2",
+        uv.clone(), "--offline", "--no-config", "--no-cache", "--no-python-downloads",
+        "--no-managed-python", "--color", "never",
+    ]
+    for arg in command { args.push(arg.clone()) }
+    let out = CommandRunner.run_capture("/usr/bin/env", args, work)?
+    if out.exit_code != 0u8 {
+        fail StoreError.CommandFailed { program: uv.clone(), code: out.exit_code, stderr: out.stderr.clone() }
+    }
+    // Pinned uv reports missing or incompatible dependencies under --strict
+    // as warnings with exit status zero. Never probe the populated interpreter.
+    for line in std.text.split_views(out.stderr, "\n") {
+        if line.starts_with("warning:") { fail StoreError.Core { detail: line.to_owned() } }
+    }
+}
+
+priv fn check_python_stage(stage: str, python: str) needs { std.sys.Fs } fails { StoreError } {
+    let valid = try {
+        let root = std.sys.Fs.lstat(stage)?
+        root.kind == .Dir && (root.mode & 511u16) == 448u16
+            && std.sys.Fs.lstat("$stage/bin")?.kind == .Dir
+            && link_matches("$stage/bin/python", python)
+            && std.sys.Fs.lstat("$stage/pyvenv.cfg")?.kind == .File
+    } catch {
+        e => fail io_err(e),
+    }
+    if !valid { fail StoreError.Core { detail: "invalid staged Python environment" } }
+}
+
+/// Stage one locked tool under an existing private scratch directory. The caller
+/// verifies the lock against the host and supplies its verified runtime paths.
+/// Only wheel acquisition may go online. The caller owns the returned venv and
+/// must keep its base interpreter available after renaming it.
+pub fn stage_python_tool(
+    uv: str,
+    python: str,
+    pin: marrow.core.PythonToolLock,
+    scratch: str,
+    store_root: str,
+    offline: bool,
+) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    // env would parse an executable containing '=' as another assignment.
+    if uv.contains("=") || uv == python {
+        fail StoreError.Core { detail: "invalid uv executable path" }
+    }
+    check_python_executable(uv)?
+    check_python_executable(python)?
+    let house = prepare_python_wheels(pin.graph(), scratch, store_root, offline)?
+    defer cleanup_exclusive_download_dir(house.dir)
+    let stage = create_exclusive_download_dir(scratch)?
+    errdefer cleanup_exclusive_download_dir(stage)
+    run_offline_uv(uv, house.dir, [
+        "venv", "--no-project", "--no-index", "--relocatable", "--python", python.clone(), stage.clone(),
+    ])?
+    check_python_stage(stage, python)?
+    run_offline_uv(uv, house.dir, [
+        "pip", "sync", "--python", "$stage/bin/python", "--no-index", "--no-sources",
+        "--no-build", "--require-hashes", "--strict", "--link-mode", "copy",
+        "--find-links", house.wheels.clone(), house.requirements.clone(),
+    ])?
+    check_python_stage(stage, python)?
+    stage
+}
