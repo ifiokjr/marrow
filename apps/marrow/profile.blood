@@ -621,6 +621,9 @@ priv fn resolve_profile_package(
     } catch {
         e => return .Err(e.message()),
     }
+    if recipe.schema_version > 1u64 {
+        return .Err(cat3("package '", pin.name, "' uses recipe schema_version 2, which is not supported in profiles yet"))
+    }
 
     if recipe.name != pin.name {
         return .Err(cat3("recipe name mismatch for pin '", pin.name, cat3("': recipe declares '", recipe.name, "'")))

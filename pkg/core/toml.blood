@@ -45,6 +45,7 @@ pub fn TomlSection.get(sec: TomlSection, key: str) -> Option<view TomlValue> {
     find_entry_view(sec.entries.view_of(), key)
 }
 
+@inline(never)
 pub fn find_entry_view(entries: [TomlEntry], key: str) -> Option<view TomlValue> {
     for i in 0u64..entries.len {
         if entries[i].key == key {
@@ -155,9 +156,13 @@ pub fn parse_toml(input: str) -> TomlDoc fails { CoreError } {
     parse_toml_with_strict_tables(input, "")?
 }
 
+pub fn parse_recipe_toml(input: str) -> TomlDoc fails { CoreError } {
+    parse_toml_with_strict_tables(input, "target", false, true)?
+}
+
 // Opt selected namespaces into unique tables, keys and inline fields. Preserve
 // the existing merge behavior for all other readers and sections.
-priv fn parse_toml_with_strict_tables(input: str, namespace_key: str, processes: bool = false) -> TomlDoc fails { CoreError } {
+priv fn parse_toml_with_strict_tables(input: str, namespace_key: str, processes: bool = false, recipe_wrap: bool = false) -> TomlDoc fails { CoreError } {
     let strict = false
     let root: Vec<TomlEntry> = Vec.new<TomlEntry>()
     let sections: Vec<TomlSection> = Vec.new<TomlSection>()
@@ -182,11 +187,13 @@ priv fn parse_toml_with_strict_tables(input: str, namespace_key: str, processes:
             let sec_name: str = parse_dotted_key(input, mut pos, line)?
             let process = processes && (sec_name == "processes" || sec_name.starts_with("processes."))
             let setup = processes && (sec_name == "setup" || sec_name.starts_with("setup."))
-            strict = process || setup || (!namespace_key.is_empty() && (sec_name == namespace_key || sec_name.starts_with("$namespace_key.")))
+            let wrap = recipe_wrap && sec_name == "wrap"
+            strict = process || setup || wrap || (!namespace_key.is_empty() && (sec_name == namespace_key || sec_name.starts_with("$namespace_key.")))
             if strict {
                 let first = start
                 let key = parse_key(input, mut first, line)?
-                if is_array_table || (if process { key != "processes" } else if setup { key != "setup" } else { key != namespace_key }) {
+                let expected = if process { "processes" } else if setup { "setup" } else if wrap { "wrap" } else { namespace_key }
+                if is_array_table || key != expected {
                     fail CoreError.Toml { line, message: "expected a [$sec_name] table" }
                 }
             }

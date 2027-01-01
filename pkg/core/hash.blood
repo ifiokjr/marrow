@@ -6,10 +6,12 @@ pub fn sha256_bytes(data: [u8]) -> str {
     std.enc.hex_32(h.finish())
 }
 
+@inline(never)
 pub fn sha256_str(s: str) -> str {
     sha256_bytes(s)
 }
 
+@inline(never)
 pub fn short_hash(hex: str) -> str {
     if hex.len() <= 16u64 {
         return hex.clone()
@@ -50,9 +52,9 @@ pub fn sha256_update_len_field(mut h: std.crypto.Sha256, prefix: str, sep: str, 
     h.update(value)
 }
 
-pub fn store_key(name: str, version: str, target: str, sha256: str) -> str {
+pub fn store_key(name: str, version: str, target: str, sha256: str, schema_version: u64 = 1u64) -> str {
     let h: std.crypto.Sha256 = std.crypto.Sha256.new()
-    h.update("marrow:store:v1\n")
+    h.update(if schema_version >= 2u64 { "marrow:store:v2\n" } else { "marrow:store:v1\n" })
     h.update(name)
     h.update("\n")
     h.update(version)
@@ -72,6 +74,7 @@ pub fn env_key(manifest_text: str, lock_text: str, target: str, project_root: st
     finish_short_hash(mut h)
 }
 
+@inline(never)
 pub fn is_valid_sha256_hex(hex: str) -> bool {
     if hex.len() != 64u64 {
         return false
