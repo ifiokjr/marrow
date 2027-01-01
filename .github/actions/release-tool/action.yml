@@ -1,0 +1,39 @@
+name: Install release tool
+description: Verify a native Blood or monochange archive against the Marrow catalog
+inputs:
+  tool:
+    description: blood or monochange
+    required: true
+  target:
+    description: Marrow catalog target
+    default: linux-x86_64
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TOOL: ${{ inputs.tool }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        recipe="packages/$TOOL.toml"
+        version=$(awk -F'"' '/^version =/ {print $2}' "$recipe")
+        repo=$(awk -F'"' '/^repo =/ {print $2}' "$recipe")
+        asset=$(awk -v t="$TARGET" '/^\[/{section=$1} section=="[assets]" && $1==t {gsub(/"/,"",$3); print $3}' "$recipe")
+        digest=$(awk -v t="$TARGET" '/^\[/{section=$1} section=="[sha256]" && $1==t {gsub(/"/,"",$3); print $3}' "$recipe")
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -n "$asset" && "$digest" =~ ^[a-f0-9]{64}$ ]]
+        if [[ "$TOOL" == blood ]]; then
+          pin=$(awk -F'"' '/^[[:space:]]*toolchain:/ {print $2}' workspace.blood)
+          [[ "$pin" == "$version" ]] || { echo "Expected Blood $pin, catalog has $version" >&2; exit 1; }
+        fi
+
+        dest="$RUNNER_TEMP/release-tool"
+        mkdir "$dest"
+        cd "$dest"
+        curl -fsSL --proto '=https' "https://github.com/$repo/releases/download/v$version/${asset/\{version\}/$version}" -o tool.tar.gz
+        echo "$digest  tool.tar.gz" | shasum -a 256 -c -
+        tar -xzf tool.tar.gz
+        actual=$("./$TOOL" --version)
+        echo "$actual"
+        read -r name installed _ <<< "$actual"
+        [[ "$name" == "$TOOL" && "$installed" == "$version" ]]

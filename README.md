@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Fast, deterministic development environments and version-pinned prebuilt packages, built with Blood.</strong>
+  <strong>Project environments and version-pinned packages, built with Blood.</strong>
 </p>
 
 <p align="center">
@@ -20,17 +20,28 @@
 
 ---
 
-**marrow** replaces Nix/DevEnv-style project environments with a simpler TOML manifest, prebuilt cached GitHub Release artifacts, and zero-prefix isolated environment activation when you `cd` into a project.
+**marrow** reads a project’s `marrow.toml`, locks package versions and checksums, and builds a directory of tools and scripts. A shell hook adds them to `PATH` when you enter a synced project.
 
-Built in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`), marrow compiles to a single sub-megabyte native binary with explicit capability services and deterministic offline tests.
+[Blood](https://github.com/anomalyco/blood) (`v0.0.28`) compiles the CLI to a single native binary. Release builds are about 1.9 MB on macOS arm64 and 2.1 MB on Linux x86_64. Package recipes and downloaded tools are separate.
 
 ## Why marrow
 
-- **Instant isolated environment view on `cd`** — `marrow hook` runs `marrow env --synced-only` to activate only a previously explicitly synced `~/.cache/marrow/envs/<env-key>/` snapshot for that exact project root, manifest, lockfile, and host target, cleanly restoring your previous `PATH` and env vars when leaving or entering an unsynced/modified project.
-- **Zero-prefix tools and scripts** — project binaries, `[scripts]` (shell, bash, nu, deno), and ecosystem bins (`node_modules/.bin` for `pnpm`/`npm`, Deno bin dirs) run directly by name without `pnpm`, `npx`, or `marrow run` prefixes.
-- **Prebuilt artifacts by default** — resolves upstream GitHub Releases with pinned SHA-256 checksums and provenance metadata (`github-provenance` / `checksum`), caches blobs content-addressed under `~/.cache/marrow/blobs/sha256`, and falls back to mirrors or explicit `--from-source` builds only when requested.
-- **Flat TOML, zero expression evaluation** — no lazy Nix evaluation, no daemon IPC, no massive `print-dev-env` shell dumps. Warm activation hashes `marrow.toml` + `marrow.lock` + target and reads a pre-rendered shell snapshot.
-- **One coherent roadmap** — project environments (`marrow.toml`, replacing DevEnv) first, extending to user profiles (`marrow.profile.toml`, replacing Home Manager) and machine configs (`marrow.machine.toml`, replacing nix-darwin / NixOS). Linux (`x86_64`, `arm64`) and macOS (`arm64`) first; Windows planned.
+- **Directory activation** — The hook calls `marrow env --synced-only`. The snapshot must match the project root, manifest, lockfile and host target. By default, leaving or entering an unsynced project restores the previous `PATH` and managed variables.
+- **Direct commands** — Run package binaries and project scripts by name. Use `marrow run` for scripts that share a name with a shell builtin. You can also expose `node_modules/.bin` and Deno bin directories.
+- **Cached downloads** — Marrow checks prebuilt artifacts against locked SHA-256 digests before extraction. Recipes can specify mirrors. Source builds require explicit opt-in.
+- **Local activation** — Marrow parses the manifest and reads a saved shell snapshot without downloading or installing tools.
+- **Scope** — Projects and package-only user profiles are available on macOS and Linux. Package coverage varies by target. Windows support, dotfile management and machine configuration are planned.
+
+## Install
+
+On Linux (x86_64 or arm64) or Apple silicon macOS, run the installer with `sh`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ifiokjr/marrow/main/scripts/install.sh -o install-marrow.sh &&
+  sh install-marrow.sh
+```
+
+Pass a version such as `sh install-marrow.sh 0.1.0` to pin a release. The installer checks SHA-256 and verifies build provenance if `gh` is installed. Put `~/.local/bin` on your `PATH` and add the printed hook line to your shell configuration.
 
 ## Quickstart
 
@@ -62,23 +73,19 @@ Once a `marrow` binary exists, Marrow provisions its own pinned Blood `0.0.28` (
 ### Use in a project
 
 ```sh
-# 1. Initialize a manifest (templates: rust, deno, pnpm, minimal)
+# Start in an empty directory with marrow on PATH.
 marrow init --template pnpm
 
-# Or migrate an existing DevEnv project
-marrow migrate devenv ./devenv.nix > marrow.toml
-
-# 2. Lock and sync prebuilt release artifacts into ~/.cache/marrow
+# Review the starter versions. The first lock needs network access.
 marrow lock
 marrow sync
 
-# 3. Enable automatic zero-prefix activation on cd (zsh, bash, fish, or nu)
-eval "$(marrow hook zsh)"
-
-# 4. Run tools, project scripts, and node_modules/.bin directly — no prefix needed
-lint:format
+# Activate in Bash. The hook also runs at the next prompt after a directory change.
+eval "$(marrow hook bash)"
 jq --version
 ```
+
+The templates use older versions than the bundled recipes. The Rust template also references `just`, which needs a separate recipe or removal before locking. The pnpm template exposes `node_modules/.bin` and defines scripts that call pnpm. Add `pnpm` to `[packages]` to pin the manager itself. For an existing DevEnv project, see [migration](docs/migration-from-devenv.md) before creating a manifest.
 
 ### Run npm and Python commands in an empty folder
 
@@ -159,26 +166,30 @@ dev = "pnpm run dev"
 
 | Command | Description |
 | --- | --- |
-| `marrow init [--template rust\|deno\|pnpm\|minimal]` | Scaffold a starter `marrow.toml` |
-| `marrow lock [--offline]` | Resolve pinned versions and SHA-256 digests into `marrow.lock` |
-| `marrow sync [--offline] [--from-source]` | Download, verify, extract, and materialize the isolated env (`--offline` reconstructs strictly from verified local cache without network or source builds) |
-| `marrow deps [npm [--offline]\|pnpm\|deno\|cargo [--offline]\|go [--offline]]` | Install frozen dependencies with scripts disabled or fetch locked Cargo or [Go dependencies](docs/manifest-spec.md#go-modules). Use `--offline` with npm, Cargo or Go to require cached dependencies. |
-| `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json] [--synced-only]` | Emit activation or restore script (`--synced-only` restricts to synced local snapshots) |
-| `marrow hook <zsh\|bash\|fish\|nu>` | Print shell hook for automatic `cd` activation |
-| `marrow exec -- <cmd...>` | Execute a command inside the isolated environment |
-| `marrow run <script> [args...]` | Execute a declared `[scripts]` entry |
-| `marrow which <tool>` | Resolve a tool inside the active project environment |
-| `marrow status [--json]` | Show current project, env key, and cache readiness |
-| `marrow pkg <list\|info\|search> [...] [--json]` | Inspect the package catalog |
-| `marrow cache <status\|path\|verify\|gc> [--json]` | Inspect, verify SHA-256 integrity, or garbage-collect cache |
-| `marrow hooks install` | Install executable `.git/hooks/*` from `[hooks]` |
-| `marrow migrate devenv [path]` | Convert a `devenv.nix` file into a starter `marrow.toml` |
-| `marrow bench [--iterations N] [--json]` | Measure manifest/lock hash and warm env activation latency |
-| `marrow doctor [--json]` | Verify host target, store health, and required OS tools |
+| `marrow init [--template rust\|deno\|pnpm\|minimal] [--force]` | Create `marrow.toml` (default `minimal`). Use `--force` to overwrite it. |
+| `marrow lock [--offline] [--target <triple>]` | Resolve versions and digests into `marrow.lock` for one target. Standalone tools require the native host. |
+| `marrow sync [--offline\|--from-source] [--target <triple>]` | Prepare packages and the project environment. Offline mode requires local artifacts or installations. |
+| `marrow deps [npm [--offline]\|pnpm\|deno\|cargo [--offline]\|go [--offline]]` | Install frozen dependencies with scripts disabled or fetch locked Cargo or [Go dependencies](docs/manifest-spec.md#go-modules). |
+| `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json] [--synced-only]` | Print activation or deactivation code, or use `--json` for state. |
+| `marrow hook <zsh\|bash\|fish\|nu>` | Print the shell’s directory hook. |
+| `marrow exec -- <cmd...>` | Run a command in the project environment from the current directory. |
+| `marrow run <script> [args...]` | Run a declared script from the project root. |
+| `marrow up [name...]` | Start all [project processes](docs/manifest-spec.md#processesname) or the named processes and their dependencies in the foreground. |
+| `marrow which <tool>` | Search project bin directories, then the system paths allowed by the isolation mode. |
+| `marrow status [--json]` | Show project, environment key and readiness. |
+| `marrow pkg <list\|info <name>\|search <query>> [--json]` | Inspect local package recipes. |
+| `marrow cache <status\|path\|verify\|gc> [--json]` | Inspect the cache, verify blobs or remove temporary entries, incomplete environments and corrupt blobs. |
+| `marrow profile <plan\|sync\|switch\|rollback>` | Plan packages with `plan [path] [--target <triple>]`, prepare them with `sync [path] [--offline]`, activate installed binaries with `switch [path]` or restore the previous generation with `rollback`. |
+| `marrow hooks <install [--force]\|uninstall>` | Install one shim per `[hooks]` entry where Git reads hooks, leaving any hook Marrow did not write alone unless `--force` saves it, or remove the shims and restore what was saved. |
+| `marrow migrate devenv [path] [--write] [--target <triple>]` | Print a starter manifest or overwrite `./marrow.toml` with `--write`. |
+| `marrow bench [--iterations N] [--json]` | Time manifest parsing, key computation and snapshot lookup in a project. |
+| `marrow doctor [--json]` | Report the target, host tools, project files and cache integrity. |
+
+Use `marrow --help` (`-h`) for the command list and `marrow --version` (`-V`) for the version. Short options include `-t` for `--template`, `-f` for `--force`, `-s` for `--shell`, `-w` for `--write` and `-n` for `--iterations`.
 
 ## Package catalog
 
-`packages/` ships with live-verified GitHub Release manifests indexed in [`packages/index.toml`](packages/index.toml), covering the Blood compiler (`blood`, `0.0.28` across `darwin-arm64`, `linux-x86_64`, and `linux-arm64`) and core developer tools (`ripgrep`, `fd`, `bat`, `jq`, `ast-grep`, `hyperfine`, `dprint`, `gitleaks`, `shfmt`, `taplo`, `actionlint`, `zizmor`, `gh`, `biome`, `deno`, `bun`, `pnpm`, `uv`, `starship`, `atuin`, `cargo-nextest`, `mdt`, `monosecret`, `monostyle`).
+The [catalog](packages/index.toml) contains 44 packages, including compilers, runtimes, package managers, search tools, formatters, linters and CI utilities. Each recipe lists the available targets and release artifacts.
 
 ## Docs & identity
 

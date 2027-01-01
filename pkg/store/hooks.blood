@@ -1,0 +1,342 @@
+namespace marrow.store
+
+// Every Marrow shim carries this line. A hook file without it is someone else's.
+priv const HOOK_MARKER: str = "\n# marrow-managed-hook\n"
+// Before shims, the installer wrote the check itself into a file that began like this.
+priv const HOOK_MARKER_V0: str = "#!/bin/sh\n# Managed by marrow\nset -e\nexec marrow "
+priv const HOOK_SAVED_SUFFIX: str = ".marrow-saved"
+priv const HOOK_STDIN_MAX: u64 = 16u64 * 1024u64 * 1024u64
+// Far below ARG_MAX on macOS and Linux, with room for the environment.
+priv const HOOK_FILES_BATCH_BYTES: u64 = 128u64 * 1024u64
+
+@derive(Eq, Show)
+pub struct HookInstallReport {
+    pub hooks_dir: str,
+    pub installed: Vec<str>,
+    /// Hooks Marrow did not write, moved to `<name>.marrow-saved`.
+    pub saved: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct HookUninstallReport {
+    pub hooks_dir: str,
+    pub removed: Vec<str>,
+    pub restored: Vec<str>,
+    /// Saved hooks left in place because another hook now has their name.
+    pub kept: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct HookRunReport {
+    pub code: u8,
+    /// The check that stopped the hook, or empty.
+    pub failed: str,
+}
+
+@derive(Copy, Eq)
+priv enum HookOwner {
+    Nobody,
+    Marrow,
+    Other,
+}
+
+/// Where Git looks for this checkout's hooks: the directory shared by every
+/// linked worktree, or `core.hooksPath` when it is set.
+priv fn git_hooks_dir(root: str, at_top: bool) -> str needs { CommandRunner } fails { StoreError } {
+    // No --path-format: Git before 2.31 echoes unknown options back as if they were paths.
+    let args: Vec<str> = ["rev-parse", "--show-prefix", "--git-path", "hooks"]
+    let out: RunnerOutput = CommandRunner.run_capture("git", args, root)?
+    if out.exit_code != 0u8 {
+        fail StoreError.NotGitRepo { root: root.clone() }
+    }
+    let lines: Vec<str> = std.text.split(out.stdout, "\n")
+    if lines.len() < 2u64 || lines[1].is_empty() {
+        fail StoreError.Core { detail: "git did not report a hooks directory for '$root'" }
+    }
+    // Git runs hooks from the top of the work tree, where the shim looks for marrow.toml.
+    if at_top && !lines[0].is_empty() {
+        fail StoreError.Core {
+            detail: "marrow.toml must be at the top of the Git work tree to install hooks ('$root' is '${lines[0]}' below it)",
+        }
+    }
+    if is_absolute_path(lines[1]) {
+        lines[1].clone()
+    } else {
+        std.path.normalize(std.path.join(root, lines[1]))
+    }
+}
+
+priv fn hook_owner(path: str) -> HookOwner needs { std.sys.Fs } {
+    // lstat: a dangling symlink is still someone's hook.
+    let present: bool = try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present {
+        return .Nobody
+    }
+    let body: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Other,
+    }
+    if body.contains(HOOK_MARKER) || body.starts_with(HOOK_MARKER_V0) {
+        .Marrow
+    } else {
+        .Other
+    }
+}
+
+/// The shim only names the hook. The checks are read from the marrow.toml of
+/// the checkout that is committing, since linked worktrees share this file.
+pub fn render_git_hook_shim(hook: str, marrow_bin: str) -> str {
+    let quoted_hook: str = sh_single_quote(hook)
+    let quoted_bin: str = sh_single_quote(marrow_bin)
+    "#!/bin/sh\n# marrow-managed-hook\n# Written by `marrow hooks install`. `marrow hooks uninstall` removes it.\nmarrow=$quoted_bin\n[ -x \"$$marrow\" ] || marrow=marrow\nexec \"$$marrow\" hooks run $quoted_hook \"$$@\"\n"
+}
+
+priv fn rename_hook(from: str, to: str) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+/// Install one shim per `[hooks]` entry. Shims for hooks this checkout no
+/// longer declares stay: another worktree may still declare them.
+pub fn install_git_hooks(cwd: str, force: bool) -> HookInstallReport needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let .Some(project_root) = find_project_root(cwd) else {
+        fail StoreError.NoProject { start_dir: cwd.clone() }
+    }
+    let (_, manifest, _, _) = load_project_files(project_root)?
+    let hooks_dir: str = git_hooks_dir(project_root, true)?
+    let installed: Vec<str> = Vec.new<str>()
+    let saved: Vec<str> = Vec.new<str>()
+
+    // Decide everything before changing anything.
+    let foreign: Vec<str> = Vec.new<str>()
+    for hook in manifest.hooks {
+        let path: str = std.path.join(hooks_dir, hook.name)
+        if hook_owner(path) != .Other {
+            continue
+        }
+        if force && hook_owner("$path$HOOK_SAVED_SUFFIX") != .Nobody {
+            fail StoreError.Core {
+                detail: "cannot save '$path': '$path$HOOK_SAVED_SUFFIX' already holds an earlier hook; move one of them away first",
+            }
+        }
+        foreign.push(hook.name.clone())
+    }
+    if !foreign.is_empty() && !force {
+        let names: str = std.text.join(foreign, ", ")
+        fail StoreError.Core {
+            detail: "not replacing hooks Marrow did not write in '$hooks_dir': $names. Run them from [hooks], or use `marrow hooks install --force` to move each to <name>$HOOK_SAVED_SUFFIX until `marrow hooks uninstall`",
+        }
+    }
+
+    if !manifest.hooks.is_empty() {
+        ensure_dir(hooks_dir)?
+    }
+    let marrow_bin: str = CommandRunner.self_path()
+    for hook in manifest.hooks {
+        let path: str = std.path.join(hooks_dir, hook.name)
+        if foreign.contains(hook.name) {
+            rename_hook(path, "$path$HOOK_SAVED_SUFFIX")?
+            saved.push(hook.name.clone())
+        }
+        // Rename into place: writing through a symlinked hook would edit its target.
+        let staging: str = "$path.marrow-tmp"
+        write_executable_file(staging, render_git_hook_shim(hook.name, marrow_bin))?
+        rename_hook(staging, path)?
+        installed.push(hook.name.clone())
+    }
+    HookInstallReport { hooks_dir, installed: move installed, saved: move saved }
+}
+
+/// Remove every Marrow shim and move saved hooks back. Works from any
+/// directory of the repository, with or without a marrow.toml.
+pub fn uninstall_git_hooks(cwd: str) -> HookUninstallReport needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let hooks_dir: str = git_hooks_dir(cwd, false)?
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(hooks_dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+
+    let removed: Vec<str> = Vec.new<str>()
+    let restored: Vec<str> = Vec.new<str>()
+    let kept: Vec<str> = Vec.new<str>()
+    // Shims go first so a saved hook can move back into place.
+    for name in names {
+        let path: str = std.path.join(hooks_dir, name)
+        if !name.ends_with(HOOK_SAVED_SUFFIX) && hook_owner(path) == .Marrow {
+            try {
+                std.sys.Fs.remove(path)?
+            } catch {
+                e => fail io_err(e),
+            }
+            removed.push(name.clone())
+        }
+    }
+    for name in names {
+        if !name.ends_with(HOOK_SAVED_SUFFIX) {
+            continue
+        }
+        let hook: str = name[0..(name.len() - HOOK_SAVED_SUFFIX.len())].clone()
+        let path: str = std.path.join(hooks_dir, hook)
+        if hook_owner(path) == .Nobody {
+            rename_hook(std.path.join(hooks_dir, name), path)?
+            restored.push(hook)
+        } else {
+            kept.push(name.clone())
+        }
+    }
+    HookUninstallReport { hooks_dir, removed: move removed, restored: move restored, kept: move kept }
+}
+
+/// Git writes to the standard input of these hooks. Each check gets a copy.
+priv fn git_hook_reads_stdin(hook: str) -> bool {
+    hook == "pre-push" || hook == "post-rewrite" || hook == "pre-receive" || hook == "post-receive"
+        || hook == "reference-transaction"
+}
+
+/// Staged paths that still exist, relative to the work tree top. Git applies
+/// the pathspecs against the index this commit uses (`GIT_INDEX_FILE`).
+priv fn staged_files(project_root: str, pathspecs: [str]) -> Vec<str> needs { CommandRunner } fails { StoreError } {
+    let args: Vec<str> = ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT", "--"]
+    for i in 0u64..pathspecs.len {
+        args.push(pathspecs[i].clone())
+    }
+    let out: RunnerOutput = CommandRunner.run_capture("git", args, project_root)?
+    if out.exit_code != 0u8 {
+        fail StoreError.CommandFailed { program: "git diff --cached", code: out.exit_code, stderr: out.stderr.trim() }
+    }
+    let files: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    for i in 0u64..out.stdout.len() {
+        if out.stdout.byte(i) == 0u8 {
+            if i > start {
+                files.push(out.stdout[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    files
+}
+
+priv fn run_hook_command(
+    shell: str,
+    cmd: str,
+    name: str,
+    hook_args: [str],
+    files: [str],
+    project_root: str,
+    env_map: std.sys.EnvMap,
+    stdin: Option<std.bytes.Bytes>,
+) -> u8 needs { CommandRunner } fails { StoreError } {
+    let argv: Vec<str> = ["-c", cmd.clone(), name.clone()]
+    for i in 0u64..hook_args.len {
+        argv.push(hook_args[i].clone())
+    }
+    for i in 0u64..files.len {
+        argv.push(files[i].clone())
+    }
+    match stdin {
+        .Some(input) => CommandRunner.run_inherit_stdin(shell, argv, project_root, .Some(env_map.clone()), input)?,
+        .None => CommandRunner.run_inherit(shell, argv, project_root, .Some(env_map.clone()))?,
+    }
+}
+
+/// Run the checks `[hooks]` declares for `hook` in order, inside the project
+/// environment, stopping at the first failure.
+pub fn run_git_hook(
+    cwd: str,
+    target: marrow.core.Target,
+    hook: str,
+    args: Vec<str>,
+) -> HookRunReport needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, CommandRunner } fails { StoreError } {
+    // Linked worktrees and branches share the shim, so a checkout that
+    // declares nothing for this hook must pay for this lookup and no more.
+    let passed: HookRunReport = HookRunReport { code: 0u8, failed: "" }
+    let .Some(project_root) = find_project_root(cwd) else {
+        return passed
+    }
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    let checks: Vec<marrow.core.HookCheck> = Vec.new<marrow.core.HookCheck>()
+    for spec in manifest.hooks {
+        if spec.name == hook {
+            checks = spec.checks.clone()
+        }
+    }
+    if checks.is_empty() {
+        return passed
+    }
+
+    let store_root: str = resolve_store_root()
+    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
+    // Without its packages an overlay environment would quietly run whatever
+    // formatter or linter the ambient PATH holds.
+    let synced: bool = manifest.packages.is_empty() || try {
+        std.sys.Fs.exists(env_ready_path(store_root, ekey))?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !synced {
+        fail StoreError.Core { detail: "the project environment is not synced for this marrow.toml; run `marrow sync`, then retry" }
+    }
+    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
+    let stdin: Option<std.bytes.Bytes> = if git_hook_reads_stdin(hook) {
+        try {
+            .Some(std.sys.Stdio.read_all_bytes(HOOK_STDIN_MAX)?)
+        } catch {
+            e => fail io_err(e),
+        }
+    } else {
+        .None
+    }
+
+    for check in checks {
+        let (shell, cmd, name) = match manifest.find_script(check.run) {
+            .Some(spec) => (if spec.shell.is_empty() { "sh" } else { spec.shell.clone() }, spec.cmd.clone(), spec.name.clone()),
+            .None => ("sh", check.run.clone(), hook.clone()),
+        }
+        let files: Vec<str> = if check.files.is_empty() {
+            Vec.new<str>()
+        } else {
+            staged_files(project_root, check.files.view_of())?
+        }
+        if !check.files.is_empty() && files.is_empty() && !check.always {
+            continue
+        }
+        // One invocation unless the names would overflow the argument list.
+        let start: u64 = 0u64
+        loop {
+            let end: u64 = start
+            let bytes: u64 = 0u64
+            while end < files.len() && (end == start || bytes + files[end].len() < HOOK_FILES_BATCH_BYTES) {
+                bytes += files[end].len() + 1u64
+                end += 1u64
+            }
+            let code: u8 = run_hook_command(
+                shell, cmd, name, args.view_of(), files.view_of()[start..end], project_root, env_map, stdin,
+            )?
+            if code != 0u8 {
+                return HookRunReport { code, failed: check.run.clone() }
+            }
+            start = end
+            if start >= files.len() {
+                break
+            }
+        }
+    }
+    passed
+}
