@@ -115,6 +115,44 @@ test "rust_sync_offline_shares_name_claims_and_reports_with_packages_and_scripts
     }
 }
 
+test "rust_darwin_default_bypasses_stale_v1_without_relocking_or_repairing_it" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-default-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let store = "$root/store"
+        let target = marrow.core.Target.DarwinArm64
+        let dist = marrow.registry.resolve_rust_dist("1.98.0", "default", target)?
+        let old_key = "v1-1.98.0-default-darwin-arm64-${dist.manifest_sha256}"
+        let old = "$store/rust-sysroots/$old_key"
+        let key = rust_sysroot_key(dist)
+        assert key == "v2-ee2e6fbda56ad3afa9b9debb87333cf8d40fd8b501ec33f3bd26d1f6600f3f3c"
+        let dest = "$store/rust-sysroots/$key"
+        let lib = "lib/rustlib/${dist.host_triple}/lib/libLLVM.dylib"
+        std.sys.write_text("$root/marrow.toml", RUST_ACTIVATION_PROJECT)?
+        std.sys.write_text("$root/rust-toolchain.toml", "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n")?
+        make_rust_layout(old, dist.host_triple)?
+        make_darwin_rust_tools(old, dist.host_triple)?
+        std.sys.write_text("$old/.marrow-complete", "$old_key\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let _ = lock_project(root, true, target)?
+            let lock = std.sys.Fs.read_text("$root/marrow.lock")?
+            assert_rust_sync_unpublished(root, "blobs")?
+            make_rust_layout("$store/stage", dist.host_triple)?
+            make_darwin_rust_tools("$store/stage", dist.host_triple)?
+            assert publish_rust_sysroot("$store/stage", dest, dist)?
+            let report = sync_project_offline(root, target)?
+            assert std.sys.Fs.read_link("${report.env_dir}/bin/rustc")? == "$dest/bin/rustc"
+            assert std.sys.Fs.read_link("$dest/$lib")? == "../../../libLLVM.dylib"
+            assert project_status(root, target)?.env_ready
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == lock
+            assert std.sys.Fs.read_text("$old/.marrow-complete")? == "$old_key\n"
+            assert !std.sys.Fs.exists("$old/$lib")?
+        }
+    }
+}
+
 test "rust_selection_materializes_and_verifies_only_selected_bins_and_payloads" {
     provide { std.sys.Host, CommandRunner.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-rust-tools-")?

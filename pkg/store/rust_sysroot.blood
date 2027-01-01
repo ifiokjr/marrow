@@ -10,16 +10,17 @@ priv fn rust_darwin_llvm_layout(dist: marrow.registry.ResolvedRustDist) -> Optio
         }
         if component.name == "llvm-tools-preview" { bundled = true }
     }
-    if !bundled && dist.target == .DarwinArm64 && dist.profile == "minimal"
-        && dist.channel == marrow.core.RUST_STABLE_1_98_0_CHANNEL {
+    // Both profiles ship the same rust-objcopy in the rustc archive.
+    if !bundled && dist.target == .DarwinArm64 && dist.channel == marrow.core.RUST_STABLE_1_98_0_CHANNEL {
         return .Some(("rust-objcopy", "darwin-native-objcopy-v1"))
     }
     .None
 }
 
 priv fn rust_sysroot_key(dist: marrow.registry.ResolvedRustDist) -> str {
+    let llvm = rust_darwin_llvm_layout(dist)
     let defaults = marrow.core.rust_default_components()
-    let legacy = dist.profile == "default" && dist.components.len() == defaults.len
+    let legacy = llvm.is_none() && dist.profile == "default" && dist.components.len() == defaults.len
     if legacy {
         for i in 0u64..defaults.len {
             if dist.components[i].name != defaults[i] { legacy = false }
@@ -34,7 +35,7 @@ priv fn rust_sysroot_key(dist: marrow.registry.ResolvedRustDist) -> str {
     let identity = std.bytes.Bytes.new()
     identity.push_str("marrow:rust:v2\n${dist.host_triple}\n${dist.channel}\n${dist.profile}\n${dist.manifest_sha256}\n")
     // Rebuild pre-fix layouts beside the old immutable sysroot, even offline.
-    if rust_darwin_llvm_layout(dist) is .Some((_, tag)) { identity.push_str("$tag\n") }
+    if llvm is .Some((_, tag)) { identity.push_str("$tag\n") }
     for component in dist.components {
         identity.push_str("${component.name}\n${component.xz_hash}\n")
     }
