@@ -34,9 +34,22 @@ pub fn store_packages_dir(root: str) -> str {
     std.path.join(root, "store")
 }
 
+priv fn flutter_sdks_dir(root: str) -> str {
+    std.path.join(root, "flutter-sdks")
+}
+
+// Flutter updates bin/cache even on ordinary invocations. Keep the verified
+// blob pristine and share one writable extraction per locked SDK.
+priv fn package_parent(root: str, pkg: marrow.core.LockPackage) -> str {
+    if pkg.name == "flutter" && pkg.source_kind == "official-dist" {
+        return flutter_sdks_dir(root)
+    }
+    store_packages_dir(root)
+}
+
 pub fn pkg_store_dir(root: str, pkg: marrow.core.LockPackage) -> str {
     let dir_name: str = "${pkg.name}-${pkg.version}-${pkg.target}-${pkg.store_key}"
-    std.path.join(store_packages_dir(root), dir_name)
+    std.path.join(package_parent(root, pkg), dir_name)
 }
 
 pub fn envs_dir(root: str) -> str {

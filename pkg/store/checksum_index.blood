@@ -1,0 +1,152 @@
+namespace marrow.store
+
+@cold
+priv fn decode_json_str(raw: [u8]) -> str {
+    if raw.len < 2u64 || raw[0] != '"' { return "" }
+    let inner: [u8] = raw[1..raw.len - 1u64]
+    let out = std.bytes.Bytes.with_capacity(inner.len)
+    let i: u64 = 0u64
+    while i < inner.len {
+        if inner[i] == '\\' {
+            let .Some(esc) = std.json.decode_escape_at(inner, i, .Replace) else { return "" }
+            if esc.cp >= 128u32 { return "" }
+            out.push_byte(esc.cp.to_u8())
+            i = esc.next
+        } else {
+            out.push_byte(inner[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@cold
+priv fn archive_matches_expected(base_url: str, archive: str, expected_url: str) -> bool {
+    if is_absolute_url(archive) { return archive == expected_url }
+    if base_url.is_empty() { return false }
+    let b_len: u64 = if base_url.ends_with("/") { base_url.len() - 1u64 } else { base_url.len() }
+    let a_start: u64 = if archive.starts_with("/") { 1u64 } else { 0u64 }
+    let a_len: u64 = archive.len() - a_start
+    if expected_url.len() != b_len + 1u64 + a_len || expected_url.byte(b_len) != '/' { return false }
+    for i in 0u64..b_len {
+        if expected_url.byte(i) != base_url.byte(i) { return false }
+    }
+    for i in 0u64..a_len {
+        if expected_url.byte(b_len + 1u64 + i) != archive.byte(a_start + i) { return false }
+    }
+    true
+}
+
+@cold
+priv fn parse_checksum_index_json(
+    body: str,
+    idx: marrow.registry.ChecksumIndex,
+    version: str,
+    expected_url: str,
+) -> Result<str, str> {
+    let bytes: [u8] = body
+    let p = std.json.Pull.new(bytes)
+    let match_count: u64 = 0u64
+    let sha_val: str = ""
+    let archive_val: str = ""
+    let base_url: str = ""
+    let parsed_ok: bool = try {
+        p.enter_object()?
+        let items_seen: bool = false
+        let base_seen: bool = false
+        let ok: bool = true
+        while pull_next_key(mut p)? is .Some(key) {
+            let root_tag: u8 = if key_is(key, "releases") { 1u8 }
+                else if key_is(key, "base_url") { 2u8 }
+                else { 0u8 }
+            if root_tag == 1u8 {
+                if items_seen { ok = false; break }
+                items_seen = true
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(kind) {
+                    if !(kind is .Object) { ok = false; break }
+                    p.enter_object()?
+                    let seen: u8 = 0u8
+                    let dup: bool = false
+                    let ver_ok: bool = false
+                    let chan_ok: bool = idx.channel.is_empty()
+                    let arch_ok: bool = idx.arch.is_empty()
+                    let entry_sha: str = ""
+                    let entry_archive: str = ""
+                    while pull_next_key(mut p)? is .Some(ekey) {
+                        let tag: u8 = if key_is(ekey, "version") { 1u8 }
+                            else if !idx.channel.is_empty() && key_is(ekey, "channel") { 2u8 }
+                            else if !idx.arch.is_empty() && key_is(ekey, idx.arch_key) { 4u8 }
+                            else if key_is(ekey, "sha256") { 8u8 }
+                            else if !idx.archive_key.is_empty() && key_is(ekey, idx.archive_key) { 16u8 }
+                            else { 0u8 }
+                        let raw: [u8] = pull_raw(mut p)?
+                        if tag != 0u8 {
+                            if (seen & tag) != 0u8 { dup = true }
+                            seen = seen | tag
+                            if tag == 1u8 { ver_ok = raw_str_eq(raw, version) }
+                            else if tag == 2u8 { chan_ok = raw_str_eq(raw, idx.channel) }
+                            else if tag == 4u8 { arch_ok = raw_str_eq(raw, idx.arch) }
+                            else if tag == 8u8 { entry_sha = raw_sha256_hex(raw, false) ?? "" }
+                            else if tag == 16u8 { entry_archive = decode_json_str(raw) }
+                        }
+                    }
+                    if dup { ok = false; break }
+                    if ver_ok && chan_ok && arch_ok {
+                        match_count += 1u64
+                        if match_count == 1u64 {
+                            sha_val = entry_sha
+                            archive_val = entry_archive
+                        }
+                    }
+                }
+                if !ok { break }
+            } else if root_tag == 2u8 {
+                let raw: [u8] = pull_raw(mut p)?
+                if base_seen || raw.len < 2u64 || raw[0] != '"' { ok = false; break }
+                base_seen = true
+                base_url = decode_json_str(raw)
+            } else {
+                let _ = pull_raw(mut p)?
+            }
+        }
+        ok && items_seen && p.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !parsed_ok { return .Err("failed to parse upstream checksum manifest") }
+    if match_count == 0u64 { return .Err("version not found in upstream checksum manifest") }
+    if match_count > 1u64 { return .Err("multiple matching entries in upstream checksum manifest") }
+    if sha_val.is_empty() { return .Err("malformed SHA-256 hash in upstream checksum manifest (expected 64 lowercase hex characters)") }
+    if !idx.archive_key.is_empty() {
+        if archive_val.is_empty() { return .Err("missing archive path in upstream checksum manifest") }
+        if !archive_matches_expected(base_url, archive_val, expected_url) { return .Err("archive URL mismatch in upstream checksum manifest") }
+    }
+    .Ok(sha_val)
+}
+
+@cold
+priv fn fetch_checksum_index_digest(
+    pkg_name: str,
+    version: str,
+    resolved: marrow.registry.ResolvedArtifact,
+    idx: marrow.registry.ChecksumIndex,
+    github_token: Option<str>,
+) -> str needs { CommandRunner } fails { StoreError } {
+    let safe_url: str = safe_https_url(idx.url) ?? "<invalid-url>"
+    let target_ctx: str = "for '$pkg_name' version '$version' in '$safe_url'"
+    let body: str = try {
+        fetch_text(idx.url, github_token)?
+    } catch {
+        e => fail StoreError.Core {
+            detail: "failed to fetch upstream checksum manifest $target_ctx: ${e.message()}",
+        },
+    }
+    let expected_url: str = if !resolved.urls.is_empty() { resolved.urls[0].clone() } else { "" }
+    match parse_checksum_index_json(body, idx, version, expected_url) {
+        .Ok(digest) => digest,
+        .Err(reason) => fail StoreError.Core {
+            detail: "$reason $target_ctx",
+        },
+    }
+}

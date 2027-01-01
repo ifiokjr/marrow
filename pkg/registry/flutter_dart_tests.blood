@@ -1,0 +1,99 @@
+namespace marrow.registry
+
+test "flutter_and_dart_resolve_published_google_archives" {
+    provide { std.sys.Host } {
+        let index = std.sys.Fs.read_text("packages/index.toml")?
+        let dirs: [str; 1] = ["packages"]
+        let flutter = load_recipe(dirs, "flutter")?
+        let dart = load_recipe(dirs, "dart")?
+        assert flutter.bins.len() == 2u64 && flutter.bins[0] == "flutter" && flutter.bins[1] == "dart"
+        assert dart.bins.len() == 1u64 && dart.bins[0] == "dart"
+        let mirrors = Vec.new<str>()
+        let cases: Vec<(str, marrow.core.Target, str)> = [
+            ("flutter", .DarwinArm64, "flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.4-stable.zip"),
+            ("flutter", .LinuxX86_64, "flutter_infra_release/releases/stable/linux/flutter_linux_3.50.4-stable.tar.xz"),
+            ("dart", .DarwinArm64, "dart-archive/channels/stable/release/3.14.5/sdk/dartsdk-macos-arm64-release.zip"),
+            ("dart", .LinuxX86_64, "dart-archive/channels/stable/release/3.14.5/sdk/dartsdk-linux-x64-release.zip"),
+            ("dart", .LinuxArm64, "dart-archive/channels/stable/release/3.14.5/sdk/dartsdk-linux-arm64-release.zip"),
+        ]
+        for (name, target, path) in cases {
+            let recipe = load_recipe(dirs, name)?
+            assert recipe.source_kind == "official-dist"
+            assert index.contains("\"$name\" = { version = \"${recipe.version}\", manifest = \"$name.toml\" }")
+            let asset = resolve_artifact(recipe, target, "", mirrors.view_of(), false)?
+            let url = "https://storage.googleapis.com/$path"
+            assert asset.urls.len() == 1u64 && asset.urls[0] == url
+            assert asset.pinned_sha256.is_some()
+            if name == "dart" {
+                assert asset.checksum_url == .Some("$url.sha256sum")
+            }
+        }
+        let linux_arm = try resolve_artifact(flutter, .LinuxArm64, "", mirrors.view_of(), false)
+        assert linux_arm.is_err()
+    }
+}
+
+test "checksum_index_resolves_per_target_and_rejects_invalid_entries" {
+    provide { std.sys.Host } {
+        let dirs: [str; 1] = ["packages"]
+        let flutter = load_recipe(dirs, "flutter")?
+        let dart = load_recipe(dirs, "dart")?
+        let mirrors = Vec.new<str>()
+
+        let mac = resolve_artifact(flutter, .DarwinArm64, "3.47.7", mirrors.view_of(), false)?
+        assert mac.pinned_sha256.is_none()
+        assert mac.checksum_url.is_none()
+        assert mac.checksum_index is .Some(midx)
+            && midx.url == "https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json"
+            && midx.channel == "stable"
+            && midx.arch_key == "dart_sdk_arch"
+            && midx.arch == "arm64"
+            && midx.archive_key == "archive"
+
+        let lin = resolve_artifact(flutter, .LinuxX86_64, "3.47.7", mirrors.view_of(), false)?
+        assert lin.pinned_sha256.is_none()
+        assert lin.checksum_url.is_none()
+        assert lin.checksum_index is .Some(lidx)
+            && lidx.url == "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
+            && lidx.channel == "stable"
+            && lidx.arch_key == "dart_sdk_arch"
+            && lidx.arch == "x64"
+            && lidx.archive_key == "archive"
+
+        let dart_lin = resolve_artifact(dart, .LinuxX86_64, "3.10.9", mirrors.view_of(), false)?
+        assert dart_lin.pinned_sha256.is_none()
+        assert dart_lin.checksum_index.is_none()
+        assert dart_lin.checksum_url == .Some("https://storage.googleapis.com/dart-archive/channels/stable/release/3.10.9/sdk/dartsdk-linux-x64-release.zip.sha256sum")
+
+        let custom = parse_recipe("""
+name = "sdk"
+version = "1.0.0"
+source_kind = "official-dist"
+bins = ["sdk"]
+
+[assets]
+linux-x86_64 = "https://dist.example/{version}/sdk-{arch}.tar.gz"
+
+[checksum_index]
+linux-x86_64 = { url = "https://dist.example/index-{os}.json", channel = "{version}", arch_key = "cpu", arch = "x64" }
+""", "sdk")?
+        let custom_res = resolve_artifact(custom, .LinuxX86_64, "2.3.4", mirrors.view_of(), false)?
+        assert custom_res.checksum_index is .Some(cidx)
+            && cidx.url == "https://dist.example/index-linux.json"
+            && cidx.channel == "{version}"
+            && cidx.arch_key == "cpu"
+            && cidx.arch == "x64"
+            && cidx.archive_key == ""
+
+        let bad_recipes: [str; 4] = [
+            "name = \"bad\"\nversion = \"1.0.0\"\n[checksum_index]\nlinux-x86_64 = \"https://dist.example/i.json\"\n",
+            "name = \"bad\"\nversion = \"1.0.0\"\n[checksum_index]\nlinux-x86_64 = { channel = \"stable\" }\n",
+            "name = \"bad\"\nversion = \"1.0.0\"\n[checksum_index]\nlinux-x86_64 = { url = \"https://dist.example/i.json\", unknown = \"x\" }\n",
+            "name = \"bad\"\nversion = \"1.0.0\"\n[checksum_index]\nlinux-x86_64 = { url = \"https://dist.example/i.json\", arch_key = \"\", arch = \"x64\" }\n",
+        ]
+        for bad in bad_recipes {
+            let parsed = try parse_recipe(bad, "bad")
+            assert parsed.is_err()
+        }
+    }
+}

@@ -389,9 +389,10 @@ pub fn extract_blob_to_store(
         return final_dir
     }
 
-    ensure_dir(store_packages_dir(store_root))?
+    let parent = package_parent(store_root, pkg)
+    ensure_dir(parent)?
     let pid: u32 = CommandRunner.pid()
-    let stage_dir: str = std.path.join(store_packages_dir(store_root), ".tmp-${pkg.name}-${pkg.store_key}-$pid")
+    let stage_dir: str = std.path.join(parent, ".tmp-${pkg.name}-${pkg.store_key}-$pid")
     remove_if_exists(stage_dir)
     ensure_dir(stage_dir)?
 
