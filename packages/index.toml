@@ -103,3 +103,6 @@ schema_version = 1
 "ltex-ls-plus" = { version = "19.0.0", manifest = "ltex-ls-plus.toml" }
 "solana" = { version = "4.4.2", manifest = "solana.toml" }
 "anchor" = { version = "1.2.2", manifest = "anchor.toml" }
+"git" = { version = "2.56.1", manifest = "git.toml" }
+"lua-language-server" = { version = "3.19.4", manifest = "lua-language-server.toml" }
+"restic" = { version = "0.20.0", manifest = "restic.toml" }
