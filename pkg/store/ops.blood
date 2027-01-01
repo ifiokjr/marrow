@@ -96,7 +96,10 @@ priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Mani
     for tool in manifest.tools {
         if tool.provider == .Python || tool.provider == .Npm { continue }
         if usage is .ExplicitLock {
-            fail StoreError.Core { detail: "[tools.${tool.provider.as_str()}] '${tool.name}' cannot be locked: unsupported tool provider" }
+            if tool.provider == .Go && tool.from_source {
+                fail StoreError.Core { detail: "[tools.go] '${tool.name}' cannot be locked: from_source = true is unsupported" }
+            }
+            continue
         }
         fail StoreError.Core {
             detail: "[tools.${tool.provider.as_str()}] '${tool.name}' version '${tool.version}' cannot be installed: standalone tool execution is not supported in this build of Marrow",
@@ -312,11 +315,16 @@ pub fn lock_project(
     let rust = resolve_project_rust_lock(project_root, manifest, target)?
     let python = Vec.new<marrow.core.ToolSpec>()
     let npm = Vec.new<marrow.core.ToolSpec>()
+    let go = Vec.new<marrow.core.ToolSpec>()
     for spec in manifest.tools {
-        if spec.provider == .Python { python.push(spec.clone()) }
-        if spec.provider == .Npm { npm.push(spec.clone()) }
+        match spec.provider {
+            .Python => python.push(spec.clone()),
+            .Npm => npm.push(spec.clone()),
+            .Go => go.push(spec.clone()),
+        }
     }
     let store_root = resolve_store_root()
+    let go_tools = resolve_go_locks(go.view_of(), existing_lock, target, offline)?
     let python_tools = resolve_python_locks(python.view_of(), existing_lock, target, store_root, offline)?
     let npm_tools = resolve_npm_locks(npm.view_of(), existing_lock, target, store_root, offline)?
     let (lock, serialized) = resolve_project_lock(
@@ -329,6 +337,7 @@ pub fn lock_project(
             rust: move rust,
             python_tools: move python_tools,
             npm_tools: move npm_tools,
+            go_tools: move go_tools,
         },
         target,
         LockOptions {

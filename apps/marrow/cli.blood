@@ -230,7 +230,7 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             return 1u8
         },
     }
-    let counts = lock_counts(lock.packages.len(), lock.python_tools.len() + lock.npm_tools.len())
+    let counts = lock_counts(lock.packages.len(), lock.python_tools.len() + lock.npm_tools.len() + lock.go_tools.len())
     let path = std.path.join(project_root, "marrow.lock")
     write_stdout("locked $counts for ${lock.target} -> $path\n")
     0u8
