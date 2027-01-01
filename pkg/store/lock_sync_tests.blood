@@ -504,6 +504,54 @@ store_key = "$evil_skey"
     }
 }
 
+test "cargo_run_bin_offline_lock_uses_target_pins_and_requires_source_opt_in" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-cargo-run-bin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let text = std.sys.Fs.read_text("packages/cargo-run-bin.toml")?
+        let recipe = marrow.registry.parse_recipe(text, "cargo-run-bin")?
+        std.sys.Fs.make_dir_all("$root/packages")?
+        std.sys.write_text("$root/packages/cargo-run-bin.toml", text)?
+        std.sys.write_text("$root/marrow.toml", "[packages]\ncargo-run-bin = \"1.7.5\"\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            for target in [
+                marrow.core.Target.DarwinArm64,
+                marrow.core.Target.DarwinX86_64,
+                marrow.core.Target.LinuxArm64,
+                marrow.core.Target.LinuxX86_64,
+            ] {
+                let lock = lock_project(root, true, target)?
+                assert marrow.core.parse_lockfile(std.sys.Fs.read_text("$root/marrow.lock")?)? == lock
+                assert lock.target == target.as_str()
+                assert lock.packages.len() == 1u64
+                let pkg = lock.packages[0]
+                assert pkg.target == lock.target
+                assert pkg.source_kind == "github-release"
+                assert pkg.attestation == "github-provenance"
+                assert pkg.url == "https://github.com/ifiokjr/marrow/releases/download/cargo-run-bin-v1.7.5/cargo-run-bin-1.7.5-${lock.target}.tar.gz"
+                assert recipe.sha256_for(target) == .Some(pkg.sha256.clone())
+                assert pkg.bins.len() == 1u64 && pkg.bins[0] == "cargo-bin"
+                assert pkg.strip_components == 0u64
+            }
+            let previous = std.sys.Fs.read_text("$root/marrow.lock")?
+            let missing: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, true, .WindowsX86_64)
+            assert missing is .Err(StoreError.Registry { .. })
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == previous
+
+            std.sys.write_text("$root/marrow.toml", """
+[packages]
+cargo-run-bin = { version = "1.7.5", from_source = true }
+""")?
+            let source = lock_project(root, true, .LinuxArm64)?
+            assert source.packages[0].source_kind == "source-build"
+            assert source.packages[0].url == "cargo install --locked --version =1.7.5 cargo-run-bin"
+            assert !std.sys.Fs.exists("$root/store")?
+        }
+    }
+}
+
 test "sync_and_lock_preserve_offline_reuse_and_latest_pins" {
     let jq_old_bin: str = "#!/bin/sh\necho jq-1.7.1\n"
     let jq_old_sha: str = marrow.core.sha256_str(jq_old_bin)
