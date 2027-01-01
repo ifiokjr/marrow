@@ -1,0 +1,223 @@
+namespace marrow.core
+
+@derive(Copy, Eq, Show)
+pub enum ToolProvider {
+    Go,
+    Python,
+    Npm,
+}
+
+pub fn ToolProvider.as_str(provider: ToolProvider) -> str {
+    match provider {
+        .Go => "go",
+        .Python => "python",
+        .Npm => "npm",
+    }
+}
+
+/// The provider and full upstream name identify a tool, independently of
+/// which executables it exports. Python distribution names are normalized.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub provider: ToolProvider,
+    pub name: str,
+    pub version: str,
+    pub from_source: bool = false,
+}
+
+priv fn parse_tools(doc: TomlDoc) -> Vec<ToolSpec> fails { CoreError } {
+    let tools = Vec.new<ToolSpec>()
+    if doc.get_root("tools").is_some() {
+        fail CoreError.InvalidManifest { message: "declare tools under [tools.go], [tools.python] or [tools.npm]" }
+    }
+    for section in doc.sections {
+        if section.name == "tools" && section.entries.is_empty() { continue }
+        if section.name != "tools" && !section.name.starts_with("tools.") { continue }
+        let provider: ToolProvider = match section.name {
+            "tools.go" => .Go,
+            "tools.python" => .Python,
+            "tools.npm" => .Npm,
+            _ => fail CoreError.InvalidManifest { message: "unknown [${section.name}], expected [tools.go], [tools.python] or [tools.npm]" },
+        }
+        let names = Set.new<str>()
+        for entry in section.entries {
+            let label = "[${section.name}] '${entry.key}'"
+            let name = tool_name(provider, entry.key) ?? ""
+            if name.is_empty() {
+                fail CoreError.InvalidManifest { message: "invalid upstream name for $label" }
+            }
+            if !names.insert(name.clone()) {
+                fail CoreError.InvalidManifest { message: "duplicate tool $label (normalized name '$name')" }
+            }
+            let from_source = false
+            let version: str = match entry.value {
+                .Str(pin) => pin.clone(),
+                .Table(fields) if provider == .Go => {
+                    for field in fields {
+                        if field.key == "from_source" {
+                            let .Bool(enabled) = field.value else {
+                                fail CoreError.InvalidManifest { message: "$label requires a boolean from_source" }
+                            }
+                            from_source = enabled
+                        } else if field.key != "version" {
+                            fail CoreError.InvalidManifest { message: "unknown field '${field.key}' for $label" }
+                        }
+                    }
+                    entry_str(fields.view_of(), "version") ?? ""
+                },
+                _ => fail CoreError.InvalidManifest { message: "$label requires an exact version string" },
+            }
+            let valid = match provider {
+                .Go => version.starts_with("v") && exact_semver(version[1..version.len()], true),
+                .Npm => exact_semver(version, false),
+                .Python => exact_python_version(std.text.ascii_lower_str(version)),
+            }
+            if !valid {
+                let format = match provider {
+                    .Go => "v-prefixed semantic",
+                    .Npm => "semantic",
+                    .Python => "PEP 440",
+                }
+                fail CoreError.InvalidManifest { message: "$label requires an exact $format version, got '$version'" }
+            }
+            tools.push(ToolSpec { provider, name, version, from_source })
+        }
+    }
+    tools
+}
+
+priv fn tool_name(provider: ToolProvider, raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    if provider == .Python {
+        if !std.text.is_ascii_alnum(raw.byte(0)) || !std.text.is_ascii_alnum(raw.byte(raw.len() - 1u64)) {
+            return .None
+        }
+        let out = std.bytes.Bytes.new()
+        let separator = false
+        for i in 0u64..raw.len() {
+            let b = raw.byte(i)
+            if std.text.is_ascii_alnum(b) {
+                if separator { out.push_byte('-') }
+                out.push_byte(std.text.ascii_lower(b))
+                separator = false
+            } else if b == '-' || b == '_' || b == '.' {
+                separator = true
+            } else {
+                return .None
+            }
+        }
+        return .Some(out.to_str() ?? "")
+    }
+
+    let go = provider == .Go
+    let scoped = raw.starts_with("@")
+    let start: u64 = if scoped { 1u64 } else { 0u64 }
+    let path = raw[start..raw.len()].clone()
+    let parts = std.text.split_views(path, "/")
+    if go {
+        if scoped || parts.len() < 2u64 || !valid_archive_dns_name(parts[0]) { return .None }
+    } else if raw.len() > 214u64 || parts.len() != (if scoped { 2u64 } else { 1u64 }) {
+        return .None
+    }
+    for part in parts {
+        if part.is_empty() || part.starts_with(".") || part.starts_with("-") { return .None }
+        if go && (part.ends_with(".") || part.contains("..")) { return .None }
+        if !go && !scoped && part.starts_with("_") { return .None }
+        for i in 0u64..part.len() {
+            let b = part.byte(i)
+            if !is_bare_key_byte(b) && b != '.' && !(go && b == '~') { return .None }
+            if !go && std.text.is_ascii_upper(b) { return .None }
+        }
+    }
+    .Some(raw.clone())
+}
+
+priv fn take_digits(s: str, mut pos: u64) -> bool {
+    let start = pos
+    while pos < s.len() && std.text.is_ascii_digit(s.byte(pos)) { pos += 1u64 }
+    pos > start
+}
+
+priv fn take_char(s: str, mut pos: u64, b: u8) -> bool {
+    if pos == s.len() || s.byte(pos) != b { return false }
+    pos += 1u64
+    true
+}
+
+priv fn exact_semver(s: str, go: bool) -> bool {
+    let pos = 0u64
+    for i in 0u64..3u64 {
+        if i > 0u64 && !take_char(s, mut pos, '.') { return false }
+        let start = pos
+        if !take_digits(s, mut pos) || (pos > start + 1u64 && s.byte(start) == '0') { return false }
+    }
+    if take_char(s, mut pos, '-') && !semver_identifiers(s, mut pos, true) { return false }
+    if take_char(s, mut pos, '+') {
+        if go { return s[pos..s.len()] == "incompatible" }
+        if !semver_identifiers(s, mut pos, false) { return false }
+    }
+    pos == s.len()
+}
+
+priv fn semver_identifiers(s: str, mut pos: u64, prerelease: bool) -> bool {
+    loop {
+        let start = pos
+        let numeric = true
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if !std.text.is_ascii_alnum(b) && b != '-' { break }
+            if !std.text.is_ascii_digit(b) { numeric = false }
+            pos += 1u64
+        }
+        if start == pos || (prerelease && numeric && pos > start + 1u64 && s.byte(start) == '0') { return false }
+        if !take_char(s, mut pos, '.') { return true }
+    }
+}
+
+// PEP 440 orders optional prerelease, post-release and development
+// segments. Long spellings must match before their single-letter forms.
+priv fn python_suffix(s: str, mut pos: u64, labels: [str]) {
+    let next = pos
+    let _ = python_separator(s, mut next)
+    for label in labels {
+        if s[next..s.len()].starts_with(label) {
+            pos = next + label.len()
+            let before = pos
+            let _ = python_separator(s, mut pos)
+            if !take_digits(s, mut pos) { pos = before }
+            return
+        }
+    }
+}
+
+priv fn python_separator(s: str, mut pos: u64) -> bool {
+    take_char(s, mut pos, '.') || take_char(s, mut pos, '_') || take_char(s, mut pos, '-')
+}
+
+priv fn exact_python_version(s: str) -> bool {
+    let pos = 0u64
+    let _ = take_char(s, mut pos, 'v')
+    if !take_digits(s, mut pos) { return false }
+    if take_char(s, mut pos, '!') && !take_digits(s, mut pos) { return false }
+    while pos + 1u64 < s.len() && s.byte(pos) == '.' && std.text.is_ascii_digit(s.byte(pos + 1u64)) {
+        pos += 1u64
+        let _ = take_digits(s, mut pos)
+    }
+    python_suffix(s, mut pos, ["alpha", "beta", "preview", "pre", "rc", "a", "b", "c"])
+    if pos + 1u64 < s.len() && s.byte(pos) == '-' && std.text.is_ascii_digit(s.byte(pos + 1u64)) {
+        pos += 1u64
+        let _ = take_digits(s, mut pos)
+    } else {
+        python_suffix(s, mut pos, ["post", "rev", "r"])
+    }
+    python_suffix(s, mut pos, ["dev"])
+    if take_char(s, mut pos, '+') {
+        loop {
+            let start = pos
+            while pos < s.len() && std.text.is_ascii_alnum(s.byte(pos)) { pos += 1u64 }
+            if start == pos { return false }
+            if !python_separator(s, mut pos) { break }
+        }
+    }
+    pos == s.len()
+}

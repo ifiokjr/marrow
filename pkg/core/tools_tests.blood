@@ -1,0 +1,70 @@
+namespace marrow.core
+
+test "standalone_tools_keep_upstream_identities_separate_from_packages_and_bins" {
+    let manifest = parse_manifest("""
+[tools.go]
+"github.com/google/yamlfmt/cmd/yamlfmt" = "v0.21.0"
+"example.org/Other/v2/cmd/yamlfmt" = { version = "v2.0.1-0.20240301120000-abcdef012345", from_source = true }
+[tools.npm]
+"@acme.tools/check-cli" = "1.0.0-rc.2+build.12"
+check = "2.1.0"
+[tools.python]
+"Acme._-Check" = "1!2.0rc1.post2.dev3+local.4"
+check = "1.2.post3"
+""")?
+    assert manifest.packages.is_empty() && manifest.ecosystems.is_empty()
+    assert manifest.tools.len() == 6u64
+    assert manifest.tools[0] == ToolSpec { provider: .Go, name: "github.com/google/yamlfmt/cmd/yamlfmt", version: "v0.21.0" }
+    assert manifest.tools[1].from_source && manifest.tools[1].name == "example.org/Other/v2/cmd/yamlfmt"
+    assert manifest.tools[1].version == "v2.0.1-0.20240301120000-abcdef012345"
+    assert manifest.tools[2] == ToolSpec { provider: .Npm, name: "@acme.tools/check-cli", version: "1.0.0-rc.2+build.12" }
+    assert manifest.tools[3].provider == .Npm && manifest.tools[3].name == "check"
+    assert manifest.tools[4] == ToolSpec { provider: .Python, name: "acme-check", version: "1!2.0rc1.post2.dev3+local.4" }
+    assert manifest.tools[5].provider == .Python && manifest.tools[5].name == "check"
+    let lock = Lockfile { target: "darwin-arm64" }
+    assert !lockfile_matches_manifest(lock, manifest, .DarwinArm64, false)
+    let empty = parse_manifest("[tools.go]\n[tools.python]\n[tools.npm]")?
+    assert lockfile_matches_manifest(lock, empty, .DarwinArm64, false)
+}
+
+test "standalone_tools_validate_versions_for_each_provider" {
+    for pin in ["1", "2.1", "1.0a2", "2.0-rc.1", "3.1.post1", "1.0-2", "1.0.dev4", "2!1.0+linux_x86.64"] {
+        let m = parse_manifest("[tools.python]\nthing = '$pin'")?
+        assert m.tools[0].version == pin
+    }
+    for pin in ["", "latest", ">=1.2", "1.*", "1.", "1..2", "1.2+abc..2", "1.2rc.", "release", "1/2", "1.0.dev2.post3", "1.2;echo"] {
+        let result = try parse_manifest("[tools.python]\nthing = '$pin'")
+        assert result.is_err()
+    }
+    for pin in ["", "1", "1.2", "latest", "01.2.3", "1.2.3-01", "1.2.3+", "1.2.3-rc..1", "1.2.*", "^1.2.3", "1.2.3 || 1.2.4", "1.2.3\n"] {
+        let npm = try parse_manifest("[tools.npm]\nthing = '$pin'")
+        let go = try parse_manifest("[tools.go]\n'example.org/pkg' = 'v$pin'")
+        assert npm.is_err() && go.is_err()
+    }
+    let go = parse_manifest("[tools.go]\n'example.org/pkg' = 'v2.0.0+incompatible'")?
+    assert !go.tools[0].from_source
+}
+
+test "standalone_tools_reject_ambiguous_declarations_and_non_names" {
+    for invalid in [
+        "[tools.ruby]", "[tools.go.extra]", "[[tools.go]]", "['tools.go']", "tools = {}", "[tools]\ngo = {}",
+        "[tools.npm]\na = '1.2.3'\n[tools.npm]", "[tools.npm]\na = '1.2.3'\n'a' = '2.0.0'",
+        "[tools.python]\n'A__b.C' = '1'\na-b-c = '2'", "[tools.python]\n'foo[bar]' = '1.0'",
+        "[tools.python]\nfoo = { version = '1' }", "[tools.npm]\na = false", "[tools.go]\n'example.org/a' = '1.2.3'",
+    ] {
+        let result = try parse_manifest(invalid)
+        assert result.is_err()
+    }
+    for name in ["tool", "../a", "example.org//a", "example.org/../a", "example.org/a@v1", "example.org/...", "https://example.org/a", "-exec/a", "example.org/a b"] {
+        let result = try parse_manifest("[tools.go]\n'$name' = 'v1.2.3'")
+        assert result.is_err()
+    }
+    for name in ["", "@scope", "@/a", "@scope/", "dir/a", "@scope/a/b", ".bin", "a;echo", "a@1", "a b", "../a"] {
+        let result = try parse_manifest("[tools.npm]\n'$name' = '1.2.3'")
+        assert result.is_err()
+    }
+    for fields in ["from_source = true", "version = 1", "version = 'v1.2.3', cmd = 'sh'", "version = 'v1.2.3', from_source = 'true'", "version = 'v1.2.3', from_source = true, from_source = false"] {
+        let result = try parse_manifest("[tools.go]\n'example.org/a' = { $fields }")
+        assert result.is_err()
+    }
+}

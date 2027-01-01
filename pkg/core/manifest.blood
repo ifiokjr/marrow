@@ -79,6 +79,7 @@ pub struct Manifest {
     pub isolation: IsolationConfig,
     pub registries: RegistriesConfig,
     pub packages: Vec<PackageSpec>,
+    pub tools: Vec<ToolSpec> = Vec.new<ToolSpec>(),
     pub ecosystems: Vec<EcosystemConfig>,
     /// Present only for an explicit, enabled [ecosystems.rust] toolchain.
     pub rust_toolchain: Option<str> = .None,
@@ -124,7 +125,8 @@ pub fn is_valid_path_component(value: str) -> bool {
 }
 
 pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
-    let doc: TomlDoc = parse_toml(text)?
+    let doc: TomlDoc = parse_toml_with_strict_tables(text, "tools")?
+    let tools = parse_tools(doc)?
 
     let project_name: str = ""
     let project_desc: str = ""
@@ -269,6 +271,7 @@ pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
         isolation: IsolationConfig { mode: iso_mode, restore: iso_restore },
         registries: RegistriesConfig { default: reg_default, mirrors: move reg_mirrors },
         packages: move packages,
+        tools: move tools,
         ecosystems: move ecosystems,
         rust_toolchain,
         env: move env_vars,
