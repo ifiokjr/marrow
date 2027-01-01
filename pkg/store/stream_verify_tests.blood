@@ -1,0 +1,170 @@
+namespace marrow.store
+
+// Several std.sys.COPY_CHUNK buffers plus a ragged tail, so streaming code
+// crosses chunk boundaries and handles a short final read.
+priv const STREAM_TEST_LEN: u64 = 3u64 * 65_536u64 + 4_321u64
+
+priv fn stream_test_payload() -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STREAM_TEST_LEN + 24u64)
+    let i: u64 = 0u64
+    while out.len() < STREAM_TEST_LEN {
+        out.push_u64(i)
+        out.push_byte(',')
+        i += 1u64
+    }
+    out.truncate(STREAM_TEST_LEN)
+    out.to_str() ?? ""
+}
+
+// Payload bytes are digits and commas, so 'X' always changes the content.
+priv fn stream_test_flip(s: str, at: u64) -> str {
+    "${s[0u64..at]}X${s[at + 1u64..s.len()]}"
+}
+
+test "streaming_sha256_matches_in_memory_digest_across_chunks" {
+    let payload: str = stream_test_payload()
+    assert payload.len() == STREAM_TEST_LEN
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-stream-sha-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let big: str = tmp.join("big")?
+        std.sys.write_text(big, payload)?
+        assert sha256_file(big)? == marrow.core.sha256_str(payload)
+        let empty: str = tmp.join("empty")?
+        std.sys.write_text(empty, "")?
+        assert sha256_file(empty)? == marrow.core.sha256_str("")
+        let missing = try sha256_file(tmp.join("missing")?)
+        assert missing is .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. })
+    }
+}
+
+test "streaming_blob_verification_rejects_one_flipped_byte_and_removes_bad_download" {
+    let payload: str = stream_test_payload()
+    let good_sha: str = marrow.core.sha256_str(payload)
+    let bad: str = stream_test_flip(payload, STREAM_TEST_LEN - 7u64)
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-stream-verify-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store: str = tmp.join("store")?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        let stage: str = create_exclusive_download_dir(blobs_dir(store))?
+        defer cleanup_exclusive_download_dir(stage)
+        let task = BlobDownloadTask {
+            pkg_name: "big",
+            expected_sha256: good_sha.clone(),
+            expected_lower: good_sha.clone(),
+            dest_blob: blob_path(store, good_sha),
+            tmp_file: "$stage/blob-0",
+            urls: ["https://example.invalid/big.tar.gz"],
+        }
+
+        // 1. Sync download path: a byte flipped in the last partial chunk fails
+        //    with the same error as before, removes the download and publishes nothing.
+        std.sys.write_text(task.tmp_file, bad)?
+        let rejected = try verify_and_publish_blob_file(task, task.tmp_file)
+        assert rejected == .Err(StoreError.ChecksumMismatch {
+            pkg: "big",
+            expected: good_sha.clone(),
+            actual: marrow.core.sha256_str(bad),
+        })
+        assert !std.sys.Fs.exists(task.tmp_file)?
+        assert !std.sys.Fs.exists(task.dest_blob)?
+
+        // 2. Matching multi-chunk content is published by rename.
+        std.sys.write_text(task.tmp_file, payload)?
+        verify_and_publish_blob_file(task, task.tmp_file)?
+        assert !std.sys.Fs.exists(task.tmp_file)?
+        assert std.sys.Fs.read_text(task.dest_blob)? == payload
+
+        // 3. Cached blob: verified by streaming, then a byte flipped in the first
+        //    chunk is rejected with the existing cache corruption error.
+        assert verify_cached_blob(store, "big", good_sha)? == .Some(task.dest_blob.clone())
+        std.sys.write_text(task.dest_blob, stream_test_flip(payload, 10u64))?
+        let corrupt = try verify_cached_blob(store, "big", good_sha)
+        let .Err(StoreError.Core { detail }) = corrupt else { assert false; return }
+        assert detail.contains("SHA-256 mismatch")
+        assert detail.contains(marrow.core.sha256_str(stream_test_flip(payload, 10u64)))
+    }
+}
+
+test "streaming_fetch_and_verify_removes_mismatched_multi_chunk_download" {
+    let payload: str = stream_test_payload()
+    let good_sha: str = marrow.core.sha256_str(payload)
+    let bad: str = stream_test_flip(payload, 65_536u64)
+    let urls: [str; 1] = ["https://example.invalid/big.bin"]
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-stream-fetch-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store: str = tmp.join("store")?
+        provide { FakeDownloadRunner(bad) } {
+            let mismatch = try fetch_and_verify_blob(store, "big", urls, good_sha, .None)
+            assert mismatch == .Err(StoreError.ChecksumMismatch {
+                pkg: "big",
+                expected: good_sha.clone(),
+                actual: marrow.core.sha256_str(bad),
+            })
+            assert !std.sys.Fs.exists(std.path.join(blobs_dir(store), ".tmp-big-99"))?
+            assert !std.sys.Fs.exists(blob_path(store, good_sha))?
+        }
+        provide { FakeDownloadRunner(payload) } {
+            let (path, hit) = fetch_and_verify_blob(store, "big", urls, good_sha, .None)?
+            assert !hit
+            assert std.sys.Fs.read_text(path)? == payload
+            let (again, hit_again) = fetch_and_verify_blob(store, "big", urls, good_sha, .None)?
+            assert hit_again && again == path
+        }
+    }
+}
+
+test "streaming_wheel_copy_writes_exactly_the_hashed_bytes" {
+    let payload: str = stream_test_payload()
+    let good_sha: str = marrow.core.sha256_str(payload)
+    let bad: str = stream_test_flip(payload, 2u64 * 65_536u64 + 1u64)
+    let wheel: str = "big-1-py3-none-any.whl"
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-stream-wheel-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store: str = tmp.join("store")?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        let task = BlobDownloadTask {
+            pkg_name: wheel.clone(),
+            expected_sha256: good_sha.clone(),
+            expected_lower: good_sha.clone(),
+            dest_blob: blob_path(store, good_sha),
+            tmp_file: "",
+            urls: ["https://example.invalid/$wheel"],
+        }
+
+        std.sys.write_text(task.dest_blob, payload)?
+        let good_dir: str = tmp.join("good")?
+        std.sys.Fs.create_dir_mode(good_dir, 448u32)?
+        copy_python_wheel(task, good_dir)?
+        assert std.sys.Fs.read_text("$good_dir/$wheel")? == payload
+
+        std.sys.write_text(task.dest_blob, bad)?
+        let bad_dir: str = tmp.join("bad")?
+        std.sys.Fs.create_dir_mode(bad_dir, 448u32)?
+        let rejected = try copy_python_wheel(task, bad_dir)
+        assert rejected == .Err(StoreError.ChecksumMismatch {
+            pkg: wheel.clone(),
+            expected: good_sha.clone(),
+            actual: marrow.core.sha256_str(bad),
+        })
+        assert std.sys.Fs.list(bad_dir)?.is_empty()
+    }
+}
+
+test "streaming_raw_binary_stage_copies_multi_chunk_blob" {
+    let payload: str = stream_test_payload()
+    let body: str = "#!/bin/sh\n# $payload\n"
+    provide { std.sys.MemFs, CommandRunner.Noop } {
+        std.sys.Fs.make_dir_all("/cache/blobs/sha256")?
+        let blob: str = "/cache/blobs/sha256/raw-big"
+        std.sys.write_text(blob, body)?
+        let bins: Vec<str> = Vec.new<str>()
+        bins.push("big")
+        let pkg: marrow.core.LockPackage = test_pkg("big", "https://example.invalid/big-linux", move bins, "strm0001")
+        let sdir: str = extract_blob_to_store(blob, pkg, "/cache")?
+        assert std.sys.Fs.read_text(std.path.join(sdir, "big"))? == body
+    }
+}
