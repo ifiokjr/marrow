@@ -1,0 +1,156 @@
+namespace marrow
+
+priv const GO_PROJECT: str = """
+[project]
+name = "go-app"
+[packages]
+go = "1.27.5"
+[ecosystems.go]
+enabled = true
+[isolation]
+mode = "strict"
+[env]
+GOFLAGS = "-modfile=other.mod"
+GOSUMDB = "off"
+PATH = "/wrong"
+"""
+
+priv fn go_fixture(
+    store: str, root: str, target: marrow.core.Target, script: str,
+) -> str needs { std.sys.Fs, marrow.store.CommandRunner } fails { std.sys.IoError, marrow.store.StoreError } {
+    let pkg = make_single_bin_pkg("go", "1.27.5", target)
+    let dir = marrow.store.pkg_store_dir(store, pkg)
+    std.sys.Fs.make_dir_all("$dir/bin")?
+    marrow.store.write_executable_file("$dir/bin/go", script)?
+    let lock = marrow.core.Lockfile {
+        version: 1u64,
+        target: target.as_str(),
+        packages: [pkg],
+    }
+    let (_, bin) = write_project_and_materialize(store, root, GO_PROJECT, lock, target, "")?
+    bin
+}
+
+test "go_deps_only_accepts_explicit_go_and_optional_offline" {
+    let manifest = marrow.core.parse_manifest(GO_PROJECT)?
+    assert select_deps_manager(manifest, .None).is_err()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+        assert dispatch(["deps", "go", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "usage: marrow deps go [--offline]\n"
+        assert dispatch(["deps", "go", "--locked"]) == 2u8
+        assert dispatch(["deps", "go", "--offline", "--offline"]) == 2u8
+        assert dispatch(["deps", "go", "--offline"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.toml")
+    }
+}
+
+test "go_deps_runs_isolated_download_all_then_verify_and_rejects_copy_drift" {
+    let target = marrow.core.Target.DarwinArm64
+    provide { std.sys.Host, marrow.store.CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-go-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store = tmp.join("store dir")?
+        let root = tmp.join("project dir")?
+        let _ = go_fixture(store, root, target, r#"#!/bin/sh
+set -eu
+test "$PATH" = "${0%/*}:/usr/bin:/bin"
+test "$GOENV:$GOWORK:$GOTOOLCHAIN" = off:off:local
+test "$GOAUTH" = off
+test -z "${HOME+x}${GOFLAGS+x}${GOROOT+x}${GOPRIVATE+x}${GONOSUMDB+x}${GOCACHEPROG+x}"
+test "$GOPATH" = "$PWD/.marrow/go/path"
+test "$GOMODCACHE" = "$PWD/.marrow/go/mod"
+test "$GOCACHE" = "$PWD/.marrow/go/cache"
+test "${TMPDIR%/*}" = "$PWD/.marrow/go"
+test "$1" = mod
+test "$3" = "-modfile=$TMPDIR/go.mod"
+cmp go.mod "$TMPDIR/go.mod"
+cmp go.sum "$TMPDIR/go.sum"
+echo "$2 $GOPROXY $GOSUMDB" >> calls
+case "$2" in
+  download)
+    test "$#" = 4
+    test "$4" = all
+    if test -f fail; then exit 39; fi
+    if test -f drift-sum; then echo changed >> "$TMPDIR/go.sum"; fi
+    ;;
+  verify)
+    test "$#" = 3
+    if test -f drift-mod; then echo changed >> "$TMPDIR/go.mod"; fi
+    ;;
+  *) exit 99 ;;
+esac
+"#)?
+        std.sys.Fs.make_dir_all("$root/nested")?
+        std.sys.write_text("$root/go.mod", "module example.invalid/test\n// a => b\n")?
+        std.sys.write_text("$root/go.sum", "original\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            for name in ["PATH", "HOME", "GOAUTH", "GOFLAGS", "GOROOT", "GOTOOLCHAIN", "GOENV", "GOWORK", "GOPATH", "GOMODCACHE", "GOCACHE", "GOPRIVATE", "GONOSUMDB", "GOPROXY", "GOSUMDB", "GOCACHEPROG"] {
+                std.sys.Env.Test.set(name, "/wrong")
+            }
+            assert run_go_deps("$root/nested", target, false) == 0u8
+            assert run_go_deps(root, target, true) == 0u8
+            let online = "https://proxy.golang.org sum.golang.org"
+            assert std.sys.Fs.read_text("$root/calls")? == "download $online\nverify $online\ndownload off off\nverify off off\n"
+            std.sys.write_text("$root/calls", "")?
+            std.sys.write_text("$root/drift-sum", "")?
+            assert run_go_deps(root, target, true) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("download would change")
+            std.sys.Fs.remove("$root/drift-sum")?
+            std.sys.write_text("$root/drift-mod", "")?
+            assert run_go_deps(root, target, true) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("verify would change")
+            std.sys.write_text("$root/fail", "")?
+            assert run_go_deps(root, target, true) == 39u8
+            assert std.sys.Fs.read_text("$root/calls")? == "download off off\ndownload off off\nverify off off\ndownload off off\n"
+            assert std.sys.Fs.read_text("$root/go.mod")? == "module example.invalid/test\n// a => b\n"
+            assert std.sys.Fs.read_text("$root/go.sum")? == "original\n"
+            assert std.sys.Fs.list("$root/.marrow/go")?.len() == 3u64
+        }
+    }
+}
+
+test "go_deps_refuses_unlocked_inputs_and_redirected_state_before_running_go" {
+    let target = marrow.core.Target.DarwinArm64
+    provide { std.sys.Host, marrow.store.CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-go-invalid-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store = tmp.join("store")?
+        let root = tmp.join("project")?
+        let bin = go_fixture(store, root, target, "#!/bin/sh\nexit 98\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.write_text("$root/marrow.toml", GO_PROJECT.replace("enabled = true", "enabled = false"))?
+            assert run_go_deps(root, target, true) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("[ecosystems.go]")
+            std.sys.write_text("$root/marrow.toml", GO_PROJECT.replace("1.27.5", "1.27.4"))?
+            assert run_go_deps(root, target, true) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("stale Go pin")
+            std.sys.write_text("$root/marrow.toml", GO_PROJECT)?
+            for name in ["go.mod", "go.sum"] {
+                assert run_go_deps(root, target, true) == 1u8
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("$root/$name")
+                std.sys.Fs.symlink("$root/marrow.toml", "$root/$name")?
+                assert run_go_deps(root, target, true) == 1u8
+                std.sys.Fs.remove("$root/$name")?
+                std.sys.write_text("$root/$name", "")?
+            }
+            std.sys.write_text("$root/go.mod", "module example.invalid/test\nreplace (\n example.invalid/dep => ../local\n)\n")?
+            assert run_go_deps(root, target, true) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("replace directives")
+            std.sys.write_text("$root/go.mod", "module example.invalid/test\n")?
+            let base = "$root/.marrow/go"
+            for path in ["$root/.marrow", base.clone(), "$base/path", "$base/mod", "$base/cache", "$base/mod/cache"] {
+                std.sys.Fs.symlink(store, path)?
+                assert run_go_deps(root, target, true) == 1u8
+                assert std.sys.Stdio.Capture.stderr_text()?.contains(path)
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.create_dir_mode(path, 448u32)?
+            }
+            std.sys.Fs.remove("$bin/go")?
+            std.sys.Fs.symlink("/bin/true", "$bin/go")?
+            assert run_go_deps(root, target, true) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("does not point to pinned")
+        }
+    }
+}

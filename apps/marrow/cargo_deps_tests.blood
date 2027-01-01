@@ -128,7 +128,7 @@ toolchain = "rust-toolchain.toml"
         a_help.push("deps")
         a_help.push("--help")
         assert dispatch(a_help) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm [--offline]|pnpm|deno|cargo [--offline]|uv [--offline]]")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm [--offline]|pnpm|deno|cargo [--offline]|go [--offline]|uv [--offline]]")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_cargo_help: Vec<str> = Vec.new<str>()

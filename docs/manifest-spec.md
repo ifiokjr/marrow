@@ -95,13 +95,14 @@ jq = "1.8.2"
 Each key corresponds to `<registry>/<package-name>.toml`. The version value must match the package manifest version (or resolved catalog version when locking).
 
 #### `[ecosystems.<name>]`
-Controls language-ecosystem integration for `pnpm`, `npm`, `deno`, `rust`, and `python`.
+Controls language-ecosystem integration for `pnpm`, `npm`, `deno`, `go`, `rust`, and `python`.
 
 | Table | Keys | Description |
 | --- | --- | --- |
 | `[ecosystems.pnpm]` | `enabled: bool`, `expose_bins: bool` | When `enabled` and `expose_bins` are true, exposes `<project>/node_modules/.bin` and pnpm-managed bins inside the environment view. |
 | `[ecosystems.npm]` | `enabled: bool`, `expose_bins: bool` | Exposes `<project>/node_modules/.bin` for npm workspaces. |
 | `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
+| `[ecosystems.go]` | `enabled: bool` | Enables explicit `marrow deps go [--offline]` with the locked Go SDK. |
 | `[ecosystems.rust]` | `enabled: bool`, `toolchain: string` | Set `enabled = true` and `toolchain = "rust-toolchain.toml"` to select the project's locked Rust toolchain. |
 | `[ecosystems.python]` | `enabled: bool` | Enables explicit dependency preparation with `marrow deps uv`. |
 
@@ -141,6 +142,24 @@ Marrow runs `uv lock --check --no-sources` before `uv sync --frozen --no-install
 Run `.marrow/python/venv/bin/python` or a console script under the same `bin/` directly. Marrow leaves `.venv` and shell activation alone. It refuses redirected paths and foreign environments. After changing the interpreter, move the old managed venv aside before preparing a new one.
 
 `marrow deps uv --offline` applies to both commands. It can recreate the venv from `<store>/uv-cache/v1-<SHA-256 of the canonical project root>`. If a wheel is missing, run the online command to populate that project's cache.
+
+#### Go modules
+
+For a single module with public dependencies, declare the SDK and enable Go in `marrow.toml`.
+
+```toml
+[packages]
+go = "1.27.5"
+
+[ecosystems.go]
+enabled = true
+```
+
+Run `marrow lock`, `marrow sync`, then `marrow deps go`. Only the explicit dependency command populates the project cache. It runs `go mod download all` followed by `go mod verify` using private `-modfile` copies of the regular `go.mod` and `go.sum` files at the project root. If Go changes either copy, the command fails and leaves the originals untouched. Review and update the native files separately. Workspaces are ignored and `replace` directives are unsupported.
+
+Online mode uses `https://proxy.golang.org` and `sum.golang.org`. Only use it for module paths you can disclose to those services. Run `marrow deps go --offline` to verify a populated cache without proxy or checksum database access. Missing modules and mismatched hashes fail.
+
+The command uses `GOTOOLCHAIN=local`, `GOENV=off` and `GOWORK=off` and ignores host and project environment overrides. Under `.marrow/go/`, it keeps `GOPATH` in `path/`, `GOMODCACHE` in `mod/` and `GOCACHE` in `cache/`. Keep these directories private (0700) and free of links. No tools are installed.
 
 #### Rust toolchains
 
