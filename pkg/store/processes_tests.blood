@@ -1,0 +1,64 @@
+namespace marrow.store
+
+test "processes_plan_closes_subset_once_and_rejects_symlink_escape" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-processes-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("root")?
+        std.sys.Fs.make_dir_all("$root/app")?
+        std.sys.Fs.symlink(tmp.path(), "$root/out")?
+        let m = marrow.core.parse_manifest("""
+[processes.web]
+cmd = "web"
+cwd = "app"
+depends_on = ["api", "db"]
+[processes.unrelated]
+cmd = "other"
+cwd = "out"
+[processes.api]
+cmd = "api"
+depends_on = ["db"]
+[processes.db]
+cmd = "db"
+""")?
+        let plan = process_plan(root, m.processes.view_of(), ["web", "api", "web"])?
+        assert plan.len() == 3u64
+        assert plan[0].name == "db" && plan[1].name == "api" && plan[2].name == "web"
+        assert plan[2].cwd == std.sys.Fs.resolve("$root/app")?
+        let escape = try process_plan(root, m.processes.view_of(), [])
+        assert escape.is_err()
+        let unknown = try process_plan(root, m.processes.view_of(), ["web", "bad"])
+        assert unknown.is_err()
+    }
+}
+
+@timeout(ms: 10000)
+test "processes_supervise_shell_output_failure_and_success" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-up-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let m = marrow.core.parse_manifest(r#"
+[processes.api]
+cmd = 'printf "%s\n\n" "$PORT"; printf last >&2'
+env = { PORT = "3000" }
+[processes.peer]
+cmd = "exec tail -f /dev/null"
+[processes.fail]
+cmd = "echo failed >&2; exit 17"
+"#)?
+        let env = std.sys.Env.snapshot()
+        let good = process_plan(root, m.processes.view_of(), ["api"])?
+        let bad = process_plan(root, m.processes.view_of(), ["peer", "fail"])?
+        for shell in ["/bin/sh", "/bin/dash"] {
+            if !std.sys.Fs.exists(shell)? { continue }
+            provide { std.sys.Stdio.Capture } {
+                assert supervise(good.view_of(), env, shell)? == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "[api] 3000\n[api] \n[api] last\n"
+                std.sys.Stdio.Capture.clear_stdout()
+                assert supervise(bad.view_of(), env, shell)? == 17u8
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("[fail] failed\n")
+            }
+        }
+    }
+}

@@ -167,6 +167,7 @@ dev = "pnpm run dev"
 | `marrow hook <zsh\|bash\|fish\|nu>` | Print shell hook for automatic `cd` activation |
 | `marrow exec -- <cmd...>` | Execute a command inside the isolated environment |
 | `marrow run <script> [args...]` | Execute a declared `[scripts]` entry |
+| `marrow up [name...]` | Start all [project processes](docs/manifest-spec.md#processesname) or the named processes and their dependencies in the foreground |
 | `marrow which <tool>` | Resolve a tool inside the active project environment |
 | `marrow status [--json]` | Show current project, env key, and cache readiness |
 | `marrow pkg <list\|info\|search> [...] [--json]` | Inspect the package catalog |
