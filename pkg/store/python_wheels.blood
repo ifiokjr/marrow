@@ -36,14 +36,25 @@ priv fn write_wheel_input(path: str, data: [u8]) needs { std.sys.Fs } fails { St
 }
 
 // Hash exactly what we write. Never reopen the blob after verification or
-// expose the store inode to the installer.
+// expose the store inode to the installer. Each chunk is hashed and written
+// from the same buffer; the private copy is removed unless its digest matches.
 priv fn copy_python_wheel(task: BlobDownloadTask, wheels: str) needs { std.sys.Fs } fails { StoreError } {
-    let bytes = read_regular_download_nofollow(task.dest_blob, task.pkg_name)?
-    let actual = marrow.core.sha256_bytes(bytes.view_of())
+    let (src, st) = open_regular_download(task.dest_blob, task.pkg_name)?
+    defer std.sys.Fs.close_quiet(move src)
+    let path = python_join3(wheels, "/", task.pkg_name)
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)? } catch { e => fail io_err(e), }
+    let copied: Result<(str, u64), std.sys.IoError> = try sha256_fd_copy(src, st.len, fd, true)
+    let closed: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    errdefer remove_file_if_exists(path)
+    let (actual, n) = match copied {
+        .Ok(v) => v,
+        .Err(e) => fail io_err(e),
+    }
+    if closed is .Err(e) { fail io_err(e) }
+    check_download_snapshot(task.dest_blob, task.pkg_name, st, n)?
     if actual != task.expected_lower {
         fail StoreError.ChecksumMismatch { pkg: task.pkg_name.clone(), expected: task.expected_lower.clone(), actual }
     }
-    write_wheel_input(python_join3(wheels, "/", task.pkg_name), bytes.view_of())?
 }
 
 @inline(never)
