@@ -322,13 +322,43 @@ depends_on = ["api"]
 
 [processes.api]
 cmd = "pnpm serve"
+ready = "curl -fs http://127.0.0.1:8080/health"
+ready_timeout = 30
 ```
 
 Only `cmd` is required. Marrow runs it with `/bin/sh -c`, the project's environment and standard input connected to `/dev/null`. The working directory defaults to the project root. Supply a relative `cwd` without `..` components. Symlinks must resolve inside the project. The inline `env` table overrides variables for that process only. Use string values and shell variable names. Marrow reserves `PATH`, working directory variables and its activation state.
 
-Names use ASCII letters, digits, underscores and hyphens, up to 255 characters, with no leading hyphen. Unknown fields, missing dependencies and cycles are errors. `depends_on` controls launch order only. A server may still be starting when its dependents run.
+Names use ASCII letters, digits, underscores and hyphens, up to 255 characters, with no leading hyphen. Unknown fields, missing dependencies and cycles are errors.
+
+A process starts only when every process in its `depends_on` is ready. A process without `ready` is ready as soon as it has launched, so `depends_on` alone controls launch order. With `ready`, Marrow runs that command with `/bin/sh -c` in the process's working directory and environment, with standard input from `/dev/null` and its output discarded. It runs the command after starting the process and again about every 200 ms after each failed attempt, until it exits 0. `ready_timeout` is the limit in whole seconds, from 1 to 3600, with a default of 60. It is only valid together with `ready`. If the process exits before it is ready, or the limit passes, Marrow reports `process 'api' exited before it was ready` or `process 'api' was not ready after 30s`, stops everything as for a failed process and exits nonzero.
 
 Marrow prefixes each line of combined stdout and stderr with `[name]`. A successful exit leaves peers running. A failure stops the remaining groups and returns a nonzero status. Ctrl-C and SIGTERM reach each process group. Marrow allows up to one second for shutdown before forcing termination. Keep commands in the foreground so descendants stay in their group.
+
+`marrow up --skip <name>` leaves a process out, for example when CI provides its own database. Repeat the flag to skip several. A skipped process is not started, its `ready` command is not run, and it counts as ready at once. Dependencies needed only by skipped processes are not started either. Unknown names are errors. If nothing is left to start, Marrow prints one line saying so and exits 0.
+
+#### `[services.postgres]`
+
+Runs a local PostgreSQL server as the process `postgres`, built from the `postgresql_16` or `postgresql_19` recipe. The archives contain the server and client tools but no extensions such as PostGIS.
+
+```toml
+[services.postgres]
+version = "16"                    # required: the major version
+port = 8090                       # default 5432
+databases = ["app", "app_test"]   # created on the first run
+init = "db/init.sql"              # run once on the first run
+
+[processes.web]
+cmd = "pnpm dev"
+depends_on = ["postgres"]
+```
+
+`postgres` behaves like any other process: dependents wait until it accepts connections, `marrow up postgres` starts it alone, and a `[processes.postgres]` table next to it is a duplicate name error. It is the only supported service. Unknown keys are errors. Database names use ASCII letters, digits and underscores, do not start with a digit, have at most 63 bytes, and exclude `postgres`, `template0` and `template1`. `init` follows the `cwd` rules: a relative path without `..` components.
+
+The service adds the package `postgresql_<version>` at its catalog version, unless `[packages]` already lists that name, so `marrow lock` pins it and `marrow sync` installs it. It also adds `PGHOST=127.0.0.1` and `PGPORT=<port>` to the project environment, so `psql`, `pg_dump` and most client libraries connect without flags. A key set in `[env]` wins. Run `marrow sync` after adding or changing the service.
+
+State lives in `.marrow/postgres` in the project root. Marrow writes `.marrow/.gitignore` with `*` if it does not exist, so the project's own `.gitignore` needs no change. The first run creates a cluster with `initdb --encoding=UTF8 --locale=C --auth=trust`, whose superuser is your operating system user. It then starts a temporary server, creates `databases` and runs `init` with `psql -v ON_ERROR_STOP=1` against the `postgres` database. Only when all of that succeeds does the cluster move to `.marrow/postgres/data`; an interrupted or failed first run leaves no cluster behind, and the next run starts over. Later runs reuse the cluster, so `databases` and `init` apply to the first run only.
+
+The server listens on `127.0.0.1` at `port` only, plus a Unix socket in `.marrow/postgres` when that path fits the operating system limit. Marrow refuses to start when something already listens on the port, and when the cluster was created by another major version. It never deletes or changes the cluster: to keep the data, set `version` back or dump it with `pg_dump` first; to start empty, move or remove `.marrow/postgres/data` yourself. On Ctrl-C or SIGTERM, Marrow asks PostgreSQL for a fast shutdown and allows it up to 30 seconds.
 
 #### `[setup.<name>]`
 

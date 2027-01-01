@@ -7,8 +7,24 @@ pub struct ProcessSpec {
     pub cwd: str = ".",
     pub env: Vec<EnvVar> = Vec.new<EnvVar>(),
     pub depends_on: Vec<str> = Vec.new<str>(),
+    /// Shell command that exits 0 once dependents may start. Empty: ready at launch.
+    pub ready: str = "",
+    pub ready_timeout: u64 = 60u64,
+    /// Internal: stop with SIGINT whatever signal Marrow received.
+    pub stop_int: bool = false,
+    /// Internal: seconds between the stop signal and SIGKILL.
+    pub stop_timeout: u64 = 1u64,
 }
 
+/// `[services.postgres]`, which runs as the process `postgres`.
+priv struct PostgresService {
+    version: str,
+    port: i64 = 5432,
+    databases: Vec<str> = Vec.new<str>(),
+    init: str = "",
+}
+
+@cold
 priv fn valid_process_name(name: str) -> bool {
     if name.is_empty() || name.len() > 255u64 || name.starts_with("-") { return false }
     for i in 0u64..name.len() {
@@ -17,12 +33,21 @@ priv fn valid_process_name(name: str) -> bool {
     true
 }
 
+// A relative path inside the project, without `..` components.
+@cold
+priv fn valid_project_path(dir: str) -> bool {
+    !dir.is_empty() && !dir.starts_with("/") && !dir.contains("\\") && is_representable_env_value(dir)
+        && !"/$dir/".contains("/../")
+}
+
+@cold
 priv fn parse_process(section: TomlSection) -> ProcessSpec fails { CoreError } {
     let name = section.name[10..section.name.len()].clone()
     if !valid_process_name(name) {
         fail CoreError.InvalidManifest { message: "invalid process name '$name'" }
     }
     let spec = ProcessSpec { name, cmd: "" }
+    let timeout = false
     for entry in section.entries {
         match entry.key {
             "cmd" => {
@@ -30,8 +55,7 @@ priv fn parse_process(section: TomlSection) -> ProcessSpec fails { CoreError } {
             },
             "cwd" => {
                 let dir = entry_str(section.entries.view_of(), "cwd") ?? ""
-                if dir.is_empty() || dir.starts_with("/") || dir.contains("\\") || !is_representable_env_value(dir)
-                    || "/$dir/".contains("/../") {
+                if !valid_project_path(dir) {
                     fail CoreError.InvalidManifest { message: "[${section.name}] cwd must be a relative project directory" }
                 }
                 spec.cwd = dir
@@ -56,18 +80,170 @@ priv fn parse_process(section: TomlSection) -> ProcessSpec fails { CoreError } {
                 }
                 spec.depends_on = move deps
             },
+            "ready" => {
+                spec.ready = entry_str(section.entries.view_of(), "ready") ?? ""
+                if spec.ready.trim().is_empty() || !is_representable_env_value(spec.ready) {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] ready must be a non-empty command string" }
+                }
+            },
+            "ready_timeout" => {
+                let secs = entry_i64(section.entries.view_of(), "ready_timeout") ?? 0
+                if secs < 1 || secs > 3600 {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] ready_timeout must be whole seconds from 1 to 3600" }
+                }
+                spec.ready_timeout = secs.to_u64()
+                timeout = true
+            },
             _ => fail CoreError.InvalidManifest { message: "unknown [${section.name}] key '${entry.key}'" },
         }
     }
     if spec.cmd.trim().is_empty() || !is_representable_env_value(spec.cmd) {
         fail CoreError.InvalidManifest { message: "[${section.name}] requires a non-empty cmd string" }
     }
+    if timeout && spec.ready.is_empty() {
+        fail CoreError.InvalidManifest { message: "[${section.name}] ready_timeout requires ready" }
+    }
     spec
+}
+
+@cold
+priv fn valid_database_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63u64 || (name.byte(0u64) >= '0' && name.byte(0u64) <= '9') { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '-' || !is_bare_key_byte(b) { return false }
+    }
+    name != "postgres" && name != "template0" && name != "template1"
+}
+
+@cold
+priv fn parse_service(doc: TomlDoc) -> Option<PostgresService> fails { CoreError } {
+    let found: Option<PostgresService> = .None
+    for section in doc.sections {
+        if !section.name.starts_with("services.") && (section.name != "services" || section.entries.is_empty()) { continue }
+        if section.name != "services.postgres" {
+            fail CoreError.InvalidManifest { message: "unsupported service [${section.name}]: the only supported service is postgres" }
+        }
+        let pg = PostgresService { version: "" }
+        let entries = section.entries.view_of()
+        for entry in section.entries {
+            let rule = match entry.key {
+                "version" => {
+                    pg.version = entry_str(entries, "version") ?? ""
+                    let digits = for i in 0u64..pg.version.len() {
+                        if pg.version.byte(i) < '0' || pg.version.byte(i) > '9' { break false }
+                    } else { !pg.version.is_empty() }
+                    if digits { "" } else { "a major version such as \"16\"" }
+                },
+                "port" => {
+                    pg.port = entry_i64(entries, "port") ?? 0
+                    if pg.port >= 1 && pg.port <= 65535 { "" } else { "an integer from 1 to 65535" }
+                },
+                "databases" => {
+                    let ok = if entry_str_array(entries, "databases") is .Some(names) {
+                        for name in names {
+                            if !valid_database_name(name) || pg.databases.contains(name) { break false }
+                            pg.databases.push(name.clone())
+                        } else { true }
+                    } else { false }
+                    if ok { "" } else { "distinct names of up to 63 ASCII letters, digits and underscores" }
+                },
+                "init" => {
+                    pg.init = entry_str(entries, "init") ?? ""
+                    if valid_project_path(pg.init) { "" } else { "a relative path inside the project" }
+                },
+                _ => fail CoreError.InvalidManifest { message: "unknown [services.postgres] key '${entry.key}'" },
+            }
+            if !rule.is_empty() {
+                fail CoreError.InvalidManifest { message: "[services.postgres] ${entry.key} must be $rule" }
+            }
+        }
+        if pg.version.is_empty() {
+            fail CoreError.InvalidManifest { message: "[services.postgres] requires version" }
+        }
+        found = .Some(move pg)
+    }
+    if doc.get_root("services").is_some() {
+        fail CoreError.InvalidManifest { message: "expected [services.postgres]" }
+    }
+    found
+}
+
+// The service is a shell script so the binary only carries generic process
+// support. The script runs in the project root; state lives in .marrow/postgres.
+priv const POSTGRES_SH: str = r#"d=$PWD/.marrow/postgres
+umask 077
+mkdir -p "$d" || exit 1
+[ -e .marrow/.gitignore ] || [ -L .marrow/.gitignore ] || echo '*' >.marrow/.gitignore || exit 1
+if [ -f "$d/data/PG_VERSION" ] && read -r have <"$d/data/PG_VERSION" && [ "$have" != "$v" ]; then
+  echo "error: $d/data holds a PostgreSQL $have cluster but [services.postgres] asks for version $v
+To keep the data, set version = \"$have\" again, or dump it with pg_dump first. To start empty, move or remove $d/data yourself." >&2
+  exit 1
+fi
+unset PGHOSTADDR PGSERVICE PGSSLMODE
+psql -V >/dev/null || { echo "error: PostgreSQL $v is not on PATH; run marrow sync" >&2; exit 1; }
+if ! LC_ALL=C PGCONNECT_TIMEOUT=3 psql -Xw -h 127.0.0.1 -p "$p" -d postgres -c '' 2>&1 | grep -q 'Connection refused'; then
+  echo "error: port $p on 127.0.0.1 is already in use; stop that server or set another port in [services.postgres]" >&2
+  exit 1
+fi
+s=
+[ $(( $(printf %s "$d/.s.PGSQL.$p" | wc -c) )) -gt 103 ] || s=\"$(printf '%s\n' "$d" | sed 's/"/""/g')\"
+set -- -p "$p" -c listen_addresses=127.0.0.1 -c "unix_socket_directories=$s"
+if [ ! -d "$d/data" ]; then
+  if [ -e "$d/data.init" ] || [ -L "$d/data.init" ]; then
+    echo "removing $d/data.init left by an interrupted first run"
+    rm -rf "$d/data.init" || exit 1
+  fi
+  pid=
+  fail() {
+    trap '' INT TERM
+    echo "error: $1; $d/data was not created" >&2
+    [ -z "$pid" ] || { kill -INT "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
+    rm -rf "$d/data.init"
+    exit 1
+  }
+  trap 'fail interrupted' INT TERM
+  initdb -D "$d/data.init" --encoding=UTF8 --locale=C --auth=trust || fail "initdb failed"
+  postgres -D "$d/data.init" "$@" &
+  pid=$!
+  n=0
+  until pg_isready -q -h 127.0.0.1 -p "$p"; do
+    kill -0 "$pid" 2>/dev/null || { pid=; fail "the temporary server exited"; }
+    n=$((n + 1))
+    [ "$n" -lt 600 ] || fail "the temporary server did not accept connections"
+    sleep 0.1
+  done
+  u=$(id -un)
+  for db in $dbs; do createdb -h 127.0.0.1 -p "$p" -U "$u" "$db" || fail "could not create database $db"; done
+  [ -z "$i" ] || psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$p" -U "$u" -d postgres -f "./$i" || fail "$i failed"
+  kill -INT "$pid"
+  wait "$pid" || { pid=; fail "the temporary server did not stop cleanly"; }
+  pid=
+  mv "$d/data.init" "$d/data" || fail "could not rename data.init"
+  trap - INT TERM
+fi
+exec postgres -D "$d/data" "$@"
+"#
+
+@cold
+priv fn postgres_process(pg: PostgresService) -> ProcessSpec {
+    // Version, port and database names are validated to be shell-safe words.
+    let init = pg.init.replace("'", "'\\''")
+    let dbs = std.text.join(pg.databases, " ")
+    ProcessSpec {
+        name: "postgres",
+        cmd: "v=${pg.version} p=${pg.port} i='$init' dbs='$dbs'\n${POSTGRES_SH}",
+        ready: "test -f .marrow/postgres/data/PG_VERSION && pg_isready -q -h 127.0.0.1 -p ${pg.port}",
+        ready_timeout: 120u64,
+        stop_int: true,
+        stop_timeout: 30u64,
+    }
 }
 
 // Keep dependencies before dependents, including forward references. An iterative
 // pass avoids unbounded recursion on a manifest supplied by a project.
-priv fn parse_processes(doc: TomlDoc) -> Vec<ProcessSpec> fails { CoreError } {
+@cold
+priv fn parse_processes(doc: TomlDoc, service: Option<PostgresService>) -> Vec<ProcessSpec> fails { CoreError } {
     let specs = Vec.new<ProcessSpec>()
     if doc.get_root("processes").is_some() {
         fail CoreError.InvalidManifest { message: "expected [processes.<name>]" }
@@ -77,6 +253,14 @@ priv fn parse_processes(doc: TomlDoc) -> Vec<ProcessSpec> fails { CoreError } {
             fail CoreError.InvalidManifest { message: "expected [processes.<name>]" }
         }
         if section.name.starts_with("processes.") { specs.push(parse_process(section)?) }
+    }
+    if service is .Some(pg) {
+        for spec in specs {
+            if spec.name == "postgres" {
+                fail CoreError.InvalidManifest { message: "duplicate process name 'postgres': [services.postgres] runs as the process postgres" }
+            }
+        }
+        specs.push(postgres_process(pg))
     }
     if specs.is_empty() { return specs }
     let ordered = Vec.new<ProcessSpec>()

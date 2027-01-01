@@ -36,7 +36,7 @@ COMMANDS:
   exec -- <cmd...>                           Run a command inside the isolated env
   run <script> [args...]                     Run a named [scripts] entry in the env
   setup [--check | --force] [name...]        Prepare a fresh checkout by running due [setup] steps
-  up [name...]                               Start project processes and their dependencies
+  up [--skip <name>]... [name...]            Start project processes and their dependencies
   which <tool>                               Resolve a binary inside the isolated env
   status [--json]                            Show current project and env status
   pkg <list|info|search> [...] [--json]      Inspect package recipes in configured registries

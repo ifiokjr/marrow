@@ -151,8 +151,10 @@ pub fn parse_activation_manifest(text: str) -> Manifest fails { CoreError } {
 }
 
 priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { CoreError } {
-    let doc: TomlDoc = parse_toml_with_strict_tables(text, "tools", processes)?
+    let doc: TomlDoc = parse_toml_with_strict_tables(text, "tools", processes, true)?
     let tools = parse_tools(doc)?
+    // Activation also reads the service: it adds a package and environment variables.
+    let service = parse_service(doc)?
 
     let project_name: str = ""
     let project_desc: str = ""
@@ -267,6 +269,15 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
             }
         }
     }
+    if service is .Some(pg) {
+        let name = "postgresql_${pg.version}"
+        let listed = for spec in packages { if spec.name == name { break true } } else { false }
+        if !listed { packages.push(PackageSpec { name, version: "latest" }) }
+        for var in [EnvVar { key: "PGHOST", value: "127.0.0.1" }, EnvVar { key: "PGPORT", value: "${pg.port}" }] {
+            let set = for e in env_vars { if e.key == var.key { break true } } else { false }
+            if !set { env_vars.push(var.clone()) }
+        }
+    }
 
     let scripts: Vec<ScriptSpec> = Vec.new<ScriptSpec>()
     if doc.get_section("scripts") is .Some(sec) {
@@ -324,7 +335,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         env: move env_vars,
         path_dirs: move path_dirs,
         scripts: move scripts,
-        processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
+        processes: if processes { parse_processes(doc, service)? } else { Vec.new<ProcessSpec>() },
         setup: if processes { parse_setup_steps(doc)? } else { Vec.new<SetupSpec>() },
         hooks: move hooks,
     }

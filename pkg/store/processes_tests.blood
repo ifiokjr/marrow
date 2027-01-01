@@ -21,13 +21,13 @@ depends_on = ["db"]
 [processes.db]
 cmd = "db"
 """)?
-        let plan = process_plan(root, m.processes.view_of(), ["web", "api", "web"])?
+        let plan = process_plan(root, m.processes.view_of(), ["web", "api", "web"], [])?
         assert plan.len() == 3u64
         assert plan[0].name == "db" && plan[1].name == "api" && plan[2].name == "web"
         assert plan[2].cwd == std.sys.Fs.resolve("$root/app")?
-        let escape = try process_plan(root, m.processes.view_of(), [])
+        let escape = try process_plan(root, m.processes.view_of(), [], [])
         assert escape.is_err()
-        let unknown = try process_plan(root, m.processes.view_of(), ["web", "bad"])
+        let unknown = try process_plan(root, m.processes.view_of(), ["web", "bad"], [])
         assert unknown.is_err()
     }
 }
@@ -51,8 +51,8 @@ cmd = "exec tail -f /dev/null"
 cmd = "echo failed >&2; exit 17"
 "#)?
         let env = std.sys.Env.snapshot()
-        let good = process_plan(root, m.processes.view_of(), ["api"])?
-        let bad = process_plan(root, m.processes.view_of(), ["peer", "fail"])?
+        let good = process_plan(root, m.processes.view_of(), ["api"], [])?
+        let bad = process_plan(root, m.processes.view_of(), ["peer", "fail"], [])?
         for shell in ["/bin/sh", "/bin/dash"] {
             if !std.sys.Fs.exists(shell)? { continue }
             provide { std.sys.Stdio.Capture } {
@@ -63,5 +63,163 @@ cmd = "echo failed >&2; exit 17"
                 assert std.sys.Stdio.Capture.stdout_text()?.contains("[fail] failed\n")
             }
         }
+    }
+}
+
+test "processes_plan_skip_drops_processes_and_their_own_dependencies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-processes-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let m = marrow.core.parse_manifest("""
+[processes.db]
+cmd = "db"
+[processes.cache]
+cmd = "cache"
+[processes.api]
+cmd = "api"
+depends_on = ["db", "cache"]
+[processes.web]
+cmd = "web"
+depends_on = ["api", "cache"]
+[processes.worker]
+cmd = "worker"
+""")?
+        let specs = m.processes.view_of()
+        let all = process_plan(root, specs, [], [])?
+        assert all.len() == 5u64
+        // db is needed only by api, cache also by web.
+        let no_api = process_plan(root, specs, [], ["api"])?
+        assert no_api.len() == 3u64
+        assert no_api[0].name == "cache" && no_api[1].name == "web" && no_api[2].name == "worker"
+        let web_only = process_plan(root, specs, ["web"], ["db", "cache"])?
+        assert web_only.len() == 2u64 && web_only[0].name == "api" && web_only[1].name == "web"
+        let none = process_plan(root, specs, ["web"], ["web"])?
+        assert none.is_empty()
+        assert (try process_plan(root, specs, [], ["nope"])).is_err()
+        assert (try process_plan(root, specs, ["nope"], ["web"])).is_err()
+    }
+}
+
+@timeout(ms: 20000)
+test "processes_supervise_waits_for_ready_and_reports_unready_processes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-up-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let m = marrow.core.parse_manifest(r#"
+[processes.db]
+cmd = 'sleep 0.3; : > ready; i=0; while [ ! -f done ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done'
+ready = "test -f ready"
+[processes.web]
+cmd = "test -f ready && echo saw-ready && : > done"
+depends_on = ["db"]
+[processes.early]
+cmd = "echo bye"
+ready = "false"
+[processes.never]
+cmd = "echo waiting; exec tail -f /dev/null"
+ready = "sleep 30"
+ready_timeout = 1
+[processes.after]
+cmd = "echo must-not-start"
+depends_on = ["never"]
+"#)?
+        let env = std.sys.Env.snapshot()
+        let specs = m.processes.view_of()
+        let ordered = process_plan(root, specs, ["web"], [])?
+        let early = process_plan(root, specs, ["early"], [])?
+        let never = process_plan(root, specs, ["after"], [])?
+        let skipped = process_plan(root, specs, ["after"], ["never"])?
+        provide { std.sys.Stdio.Capture } {
+            assert supervise(ordered.view_of(), env, "/bin/sh")? == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "[web] saw-ready\n"
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert supervise(early.view_of(), env, "/bin/sh")? == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("error: process 'early' exited before it was ready")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+
+            let started = std.sys.Clock.now()
+            assert supervise(never.view_of(), env, "/bin/sh")? == 1u8
+            let elapsed = std.sys.Clock.now() - started
+            assert elapsed >= 1000000000u64 && elapsed < 8000000000u64
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("error: process 'never' was not ready after 1s")
+            let never_out = std.sys.Stdio.Capture.stdout_text()?
+            assert never_out.contains("[never] waiting\n") && !never_out.contains("must-not-start")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+
+            // A skipped dependency counts as ready at once.
+            assert supervise(skipped.view_of(), env, "/bin/sh")? == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "[after] must-not-start\n"
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "processes_supervise_stops_with_the_process_signal_and_limit" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-up-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let m = marrow.core.parse_manifest(r#"
+[processes.svc]
+cmd = "trap 'echo got-term; exit 0' TERM; trap 'echo got-int; i=0; while [ $i -lt 30 ]; do sleep 0.05; i=$((i+1)); done; echo done; exit 0' INT; while :; do sleep 0.05; done"
+ready = "true"
+[processes.fail]
+cmd = "exit 3"
+depends_on = ["svc"]
+"#)?
+        let env = std.sys.Env.snapshot()
+        let plan = process_plan(root, m.processes.view_of(), [], [])?
+        // The stop signal and limit are internal; the PostgreSQL service sets them.
+        plan[0].stop_int = true
+        plan[0].stop_timeout = 5u64
+        provide { std.sys.Stdio.Capture } {
+            assert supervise(plan.view_of(), env, "/bin/sh")? == 3u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("[svc] got-int\n") && out.contains("[svc] done\n") && !out.contains("got-term")
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "processes_up_reports_when_everything_is_skipped" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, marrow.store.CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-up-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$root/marrow.toml", "[processes.db]\ncmd = \"exit 1\"\n[processes.web]\ncmd = \"exit 1\"\ndepends_on = [\"db\"]\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert up(root, marrow.core.Target.detect(), [], ["web"])? == 0u8
+            assert std.sys.Stdio.Capture.stderr_text()? == "marrow up: nothing to start, every selected process is skipped\n"
+            assert (try up(root, marrow.core.Target.detect(), [], ["api"])).is_err()
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "processes_postgres_service_refuses_another_major_version" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-up-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let data = "$root/.marrow/postgres/data"
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.write_text("$data/PG_VERSION", "15\n")?
+        let m = marrow.core.parse_manifest("[services.postgres]\nversion = '16'")?
+        let plan = process_plan(root, m.processes.view_of(), [], [])?
+        provide { std.sys.Stdio.Capture } {
+            assert supervise(plan.view_of(), std.sys.Env.snapshot(), "/bin/sh")? == 1u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("[postgres] error: $data holds a PostgreSQL 15 cluster but [services.postgres] asks for version 16\n")
+            assert out.contains("set version = \"15\" again, or dump it with pg_dump first. To start empty, move or remove $data yourself.")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("error: process 'postgres' exited before it was ready")
+        }
+        // Marrow leaves the cluster alone and keeps its state out of git.
+        assert std.sys.Fs.read_text("$data/PG_VERSION")? == "15\n"
+        assert std.sys.Fs.read_text("$root/.marrow/.gitignore")? == "*\n"
     }
 }

@@ -46,3 +46,99 @@ test "processes_migrate_only_static_dotted_exec" {
     assert m.scripts.len() == 1u64 && m.scripts[0].name == "ok"
     assert !text.contains("pkgs.server") && !text.contains("someCommand")
 }
+
+test "processes_ready_keys_are_validated" {
+    let m = parse_manifest("[processes.db]\ncmd = 'x'\nready = 'test -f up'\nready_timeout = 5\n[processes.web]\ncmd = 'y'\nready = 'true'\n[processes.job]\ncmd = 'z'")?
+    assert m.processes[0].ready == "test -f up" && m.processes[0].ready_timeout == 5u64
+    assert m.processes[1].ready == "true" && m.processes[1].ready_timeout == 60u64
+    assert m.processes[2].ready.is_empty() && !m.processes[2].stop_int && m.processes[2].stop_timeout == 1u64
+    for field in [
+        "ready = ''", "ready = '  '", "ready = true", "ready_timeout = 5", "ready = 'x'\nready_timeout = 0",
+        "ready = 'x'\nready_timeout = 3601", "ready = 'x'\nready_timeout = '5'", "ready = 'x'\nready_timeout = 1.5",
+        "ready = 'x'\nready = 'y'",
+    ] {
+        let parsed = try parse_manifest("[processes.web]\ncmd = 'x'\n$field")
+        assert parsed.is_err()
+    }
+    let max = parse_manifest("[processes.web]\ncmd = 'x'\nready = 'x'\nready_timeout = 3600")?
+    assert max.processes[0].ready_timeout == 3600u64
+}
+
+test "processes_postgres_service_is_validated" {
+    let ok = parse_manifest("[services.postgres]\nversion = '16'\nport = 8090\ndatabases = ['app', 'App_test2', '_x']\ninit = 'db/init.sql'")?
+    assert ok.processes.len() == 1u64 && ok.processes[0].name == "postgres"
+    let long = "a".repeat(63u64)
+    assert parse_manifest("[services.postgres]\nversion = '19'\ndatabases = ['$long']")?.processes.len() == 1u64
+    for bad in [
+        "[services.postgres]\nport = 5432", "[services.postgres]\nversion = 16", "[services.postgres]\nversion = ''",
+        "[services.postgres]\nversion = '16.4'", "[services.postgres]\nversion = 'v16'", "[services.postgres]\nversion = '16 '",
+        "[services.postgres]\nversion = '16'\nport = 0", "[services.postgres]\nversion = '16'\nport = 65536",
+        "[services.postgres]\nversion = '16'\nport = '5432'", "[services.postgres]\nversion = '16'\nuser = 'me'",
+        "[services.postgres]\nversion = '16'\ndatabases = 'app'", "[services.postgres]\nversion = '16'\ndatabases = [1]",
+        "[services.postgres]\nversion = '16'\ndatabases = ['app', 'app']", "[services.postgres]\nversion = '16'\ndatabases = ['1app']",
+        "[services.postgres]\nversion = '16'\ndatabases = ['my-app']", "[services.postgres]\nversion = '16'\ndatabases = ['a b']",
+        "[services.postgres]\nversion = '16'\ndatabases = ['']", "[services.postgres]\nversion = '16'\ndatabases = ['${long}a']",
+        "[services.postgres]\nversion = '16'\ndatabases = ['postgres']", "[services.postgres]\nversion = '16'\ndatabases = ['template0']",
+        "[services.postgres]\nversion = '16'\ndatabases = ['template1']", "[services.postgres]\nversion = '16'\ndatabases = ['caf\u{e9}']",
+        "[services.postgres]\nversion = '16'\ninit = '/db/init.sql'", "[services.postgres]\nversion = '16'\ninit = 'db/../../init.sql'",
+        "[services.postgres]\nversion = '16'\ninit = ''", "[services.postgres]\nversion = '16'\ninit = 1",
+        "[services.postgres]\nversion = '16'\nversion = '19'", "[services.postgres]\nversion = '16'\n[services.postgres]",
+        "[[services.postgres]]\nversion = '16'", "[services]\npostgres = { version = '16' }", "services = 1",
+        "[services.postgres.extra]\nversion = '16'", "[services.postgres]\nversion = '16'\n[processes.postgres]\ncmd = 'x'",
+    ] {
+        let parsed = try parse_manifest(bad)
+        assert parsed.is_err()
+    }
+    let other = try parse_manifest("[services.redis]\nversion = '7'")
+    assert other is .Err(e) && e.message().contains("the only supported service is postgres")
+}
+
+test "processes_postgres_service_runs_as_a_ready_process" {
+    let m = parse_manifest(r#"
+[processes.web]
+cmd = "serve"
+depends_on = ["postgres"]
+[services.postgres]
+version = "16"
+port = 8090
+databases = ["app", "app_test"]
+init = "db/it's init.sql"
+"#)?
+    assert m.processes.len() == 2u64
+    let pg = m.processes[0]
+    assert pg.name == "postgres" && m.processes[1].name == "web"
+    assert pg.cwd == "." && pg.depends_on.is_empty() && pg.env.is_empty()
+    assert pg.cmd.starts_with("v=16 p=8090 i='db/it'\\''s init.sql' dbs='app app_test'\n")
+    assert pg.cmd.contains(r#"initdb -D "$d/data.init" --encoding=UTF8 --locale=C --auth=trust"#)
+    assert pg.cmd.contains(r#"exec postgres -D "$d/data" "$@""#)
+    assert pg.ready == "test -f .marrow/postgres/data/PG_VERSION && pg_isready -q -h 127.0.0.1 -p 8090"
+    assert pg.ready_timeout == 120u64 && pg.stop_int && pg.stop_timeout == 30u64
+    let plain = parse_manifest("[services.postgres]\nversion = '19'")?
+    assert plain.processes[0].cmd.starts_with("v=19 p=5432 i='' dbs=''\n")
+}
+
+test "processes_postgres_service_adds_package_and_environment" {
+    let m = parse_manifest("[packages]\njq = '1.8.2'\n[env]\nPG_SHARE = '{package:postgresql_16}/share'\n[services.postgres]\nversion = '16'\nport = 8090")?
+    m.check_env_references()?
+    assert m.packages.len() == 2u64
+    assert m.packages[0].name == "jq" && m.packages[1].name == "postgresql_16" && m.packages[1].version == "latest"
+    assert m.env.len() == 3u64
+    assert m.env[1].key == "PGHOST" && m.env[1].value == "127.0.0.1"
+    assert m.env[2].key == "PGPORT" && m.env[2].value == "8090"
+
+    // An explicit package entry and explicit [env] keys win.
+    let own = parse_manifest("[packages]\npostgresql_19 = '19.0.0'\n[env]\nPGHOST = 'db.local'\n[services.postgres]\nversion = '19'")?
+    assert own.packages.len() == 1u64 && own.packages[0].name == "postgresql_19" && own.packages[0].version == "19.0.0"
+    assert own.env.len() == 2u64
+    assert own.env[0].key == "PGHOST" && own.env[0].value == "db.local"
+    assert own.env[1].key == "PGPORT" && own.env[1].value == "5432"
+
+    // Activation sees the package and environment but builds no processes.
+    let act = parse_activation_manifest("[services.postgres]\nversion = '16'\nport = 6543\n[processes.web]\ncmd = 'x'\ndepends_on = ['postgres']")?
+    assert act.processes.is_empty() && act.packages.len() == 1u64 && act.packages[0].name == "postgresql_16"
+    assert act.env.len() == 2u64 && act.env[1].value == "6543"
+    assert (try parse_activation_manifest("[services.mysql]\nversion = '8'")).is_err()
+
+    let none = parse_manifest("[processes.web]\ncmd = 'x'")?
+    assert none.packages.is_empty() && none.env.is_empty()
+}
