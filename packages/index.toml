@@ -43,6 +43,8 @@ schema_version = 1
 "monochange" = { version = "0.27.1", manifest = "monochange.toml" }
 "node" = { version = "26.15.1", manifest = "node.toml" }
 "nodejs_24" = { version = "24.24.0", manifest = "nodejs_24.toml" }
+"postgresql_16" = { version = "16.16.0", manifest = "postgresql_16.toml" }
+"postgresql_19" = { version = "19.0.0", manifest = "postgresql_19.toml" }
 "go" = { version = "1.27.5", manifest = "go.toml" }
 "rustup" = { version = "1.29.4", manifest = "rustup.toml" }
 "binaryen" = { version = "134.a", manifest = "binaryen.toml" }
