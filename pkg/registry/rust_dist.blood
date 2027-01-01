@@ -8,8 +8,9 @@ pub enum RustDistError {
     UnsupportedChannel { channel: str },
     UnsupportedProfile { profile: str },
     UnsupportedHost { target: str },
-    MissingPin { channel: str, host: str, component: str },
     InvalidDigest { channel: str, host: str, component: str, digest: str },
+    UnavailableComponent { channel: str, host: str, component: str },
+    UnavailableTarget { channel: str, host: str, target: str },
 }
 
 pub fn RustDistError.message(e: RustDistError) -> str {
@@ -20,10 +21,12 @@ pub fn RustDistError.message(e: RustDistError) -> str {
             "unsupported Rust toolchain profile '$profile' for this channel or operation",
         .UnsupportedHost { target } =>
             "unsupported Rust host target '$target' (supported: darwin-arm64, darwin-x86_64, linux-arm64, linux-x86_64)",
-        .MissingPin { channel, host, component } =>
-            "missing pinned archive for channel '$channel', host '$host', component '$component'",
         .InvalidDigest { channel, host, component, digest } =>
             "invalid sha256 digest '$digest' for channel '$channel', host '$host', component '$component'",
+        .UnavailableComponent { channel, host, component } =>
+            "Rust channel '$channel' does not offer component '$component' for host '$host'",
+        .UnavailableTarget { channel, host, target } =>
+            "Rust channel '$channel' does not offer target '$target' for host '$host'",
     }
 }
 
@@ -49,22 +52,26 @@ pub struct ResolvedRustDist {
 
 // --- Lookup over generated rust_dist_pins.blood ---
 
+// One signed channel manifest. Each table holds an `id=sha256` line for every
+// archive that manifest offers: `host` for one host, `shared` for all four.
+// An ID without a line is one the manifest does not offer.
 priv struct RustChannelPin {
     date: str,
     manifest_sha256: str,
-    host: Option<RustHostPins>,
+    host: Option<str>,
+    shared: str,
 }
 
-priv struct RustHostPins {
-    rustc: str,
-    cargo: str,
-    rust_std: str,
-    rust_docs: str,
-    docs_host: str,
-    rustfmt: str,
-    clippy: str,
-    llvm_tools: Option<str> = .None,
-    rust_analyzer: Option<str> = .None,
+priv fn rust_pin_value(table: str, id: str) -> Option<str> {
+    // A multiline string drops its leading newline, so the first entry has none.
+    let key: str = "$id="
+    let start: u64 = if table.starts_with(key) { 0u64 } else {
+        let at: u64 = table.find("\n$key") ?? table.len()
+        if at == table.len() { return .None }
+        at + 1u64
+    }
+    let rest: view str = table[start + key.len()..table.len()]
+    .Some(rest[0..rest.find("\n") ?? rest.len()].clone())
 }
 
 // --- Resolution logic ---
@@ -93,19 +100,44 @@ pub fn resolve_rust_dist(
 }
 
 /// Resolve the exact normalized request offline using only reviewed pins.
+/// Every archive comes from the pins generated from the request channel's own
+/// signed manifest, so no channel can borrow another's components or targets.
 pub fn resolve_rust_request(
     request: marrow.core.RustToolchainRequest,
     target: marrow.core.Target,
 ) -> ResolvedRustDist fails { RustDistError } {
-    // The selection pins below belong exclusively to 1.98.0, even if a
-    // caller changes the public channel or profile after parsing.
-    if request.channel != marrow.core.RUST_STABLE_1_98_0_CHANNEL {
-        let defaults = marrow.core.rust_default_components()
-        if request.profile != RUST_DIST_DEFAULT_PROFILE || request.components() != defaults[0..defaults.len] {
-            fail RustDistError.UnsupportedProfile { profile: request.profile.clone() }
-        }
+    // The profile is public. Check that it still heads the parsed selection.
+    let names: Vec<str> = request.components_for(rust_host_triple(target)?)
+    let profile: [str] = match request.profile {
+        "default" => marrow.core.rust_default_components(),
+        "minimal" => marrow.core.rust_minimal_components(),
+        _ => fail RustDistError.UnsupportedProfile { profile: request.profile.clone() },
     }
-    resolve_rust_archives(request.channel, request.profile, target, request.components())?
+    if names.len() < profile.len || names[0..profile.len] != profile {
+        fail RustDistError.UnsupportedProfile { profile: request.profile.clone() }
+    }
+    resolve_rust_archives(request.channel, request.profile, target, names.view_of())?
+}
+
+// The archive stem, the triple in its name and the pinned hash for one ID.
+priv fn rust_archive_pin(channel: str, host_triple: str, pin: RustChannelPin, id: str) -> (str, str, Option<str>) {
+    let table: str = pin.host ?? ""
+    if id == "rust-src" { return (id.clone(), "", rust_pin_value(pin.shared, id)) }
+    if id == "rust-docs" {
+        // Several manifests serve one documentation archive to both Apple hosts.
+        return (id.clone(), rust_pin_value(table, "docs-host") ?? "", rust_pin_value(table, id))
+    }
+    if !id.starts_with(marrow.core.RUST_TARGET_STD_PREFIX) {
+        let stem: str = if id.ends_with("-preview") { id[0..id.len() - "-preview".len()].clone() } else { id.clone() }
+        return (stem, host_triple.clone(), rust_pin_value(table, id))
+    }
+    let triple: str = id[marrow.core.RUST_TARGET_STD_PREFIX.len()..id.len()].clone()
+    // Another host's standard library is the archive pinned for that host.
+    let hash: Option<str> = match find_channel_pin(channel, triple) {
+        .Some(RustChannelPin { host: .Some(other), .. }) => rust_pin_value(other, "rust-std"),
+        _ => rust_pin_value(pin.shared, id),
+    }
+    ("rust-std", triple, hash)
 }
 
 priv fn resolve_rust_archives(
@@ -132,31 +164,22 @@ priv fn resolve_rust_archives(
         }
     }
 
-    let table: RustHostPins = match pin.host {
-        .Some(t) => t,
-        .None => fail RustDistError.UnsupportedHost { target: target.as_str() },
+    if pin.host.is_none() {
+        fail RustDistError.UnsupportedHost { target: target.as_str() }
     }
 
     let components: Vec<RustDistComponent> = Vec.new<RustDistComponent>()
     for entry_name in order {
-        let archive: (str, str, Option<str>) = match entry_name {
-            "rustc" => ("rustc", host_triple.clone(), Option.Some(table.rustc.clone())),
-            "cargo" => ("cargo", host_triple.clone(), Option.Some(table.cargo.clone())),
-            "rust-std" => ("rust-std", host_triple.clone(), Option.Some(table.rust_std.clone())),
-            "rust-docs" => ("rust-docs", table.docs_host.clone(), Option.Some(table.rust_docs.clone())),
-            "rustfmt-preview" => ("rustfmt", host_triple.clone(), Option.Some(table.rustfmt.clone())),
-            "clippy-preview" => ("clippy", host_triple.clone(), Option.Some(table.clippy.clone())),
-            "llvm-tools-preview" => ("llvm-tools", host_triple.clone(), table.llvm_tools.clone()),
-            "rust-analyzer-preview" => ("rust-analyzer", host_triple.clone(), table.rust_analyzer.clone()),
-            // The dated 1.98.0 manifest shares these three pins across all hosts.
-            "rust-src" => ("rust-src", "", Option.Some(RUST_1_98_0_SRC)),
-            "rust-std-wasm32-unknown-unknown" => ("rust-std", "wasm32-unknown-unknown", Option.Some(RUST_1_98_0_WASM32_UNKNOWN)),
-            "rust-std-wasm32-wasip1" => ("rust-std", "wasm32-wasip1", Option.Some(RUST_1_98_0_WASM32_WASIP1)),
-            _ => ("", "", .None),
-        }
-        let (entry_stem, archive_host, hash) = archive
+        let (entry_stem, archive_host, hash) = rust_archive_pin(channel, host_triple, pin, entry_name)
         let .Some(entry_hash) = hash else {
-            fail RustDistError.MissingPin {
+            if entry_name.starts_with(marrow.core.RUST_TARGET_STD_PREFIX) {
+                fail RustDistError.UnavailableTarget {
+                    channel: channel.clone(),
+                    host: host_triple.clone(),
+                    target: archive_host,
+                }
+            }
+            fail RustDistError.UnavailableComponent {
                 channel: channel.clone(),
                 host: host_triple.clone(),
                 component: entry_name.clone(),

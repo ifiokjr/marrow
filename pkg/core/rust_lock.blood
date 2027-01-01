@@ -119,8 +119,8 @@ pub fn RustLock.from_request(
     if !is_valid_sha256_hex(request.input_sha256) || !is_valid_sha256_hex(manifest_sha256) {
         fail CoreError.InvalidLockfile { message: "invalid [toolchain.rust] input_sha256 or manifest_sha256" }
     }
-    let names = request.components()
-    if components.len != names.len {
+    let names: Vec<str> = request.components_for(host)
+    if components.len != names.len() {
         fail CoreError.InvalidLockfile { message: "unexpected [toolchain.rust] component count" }
     }
     let ordered: Vec<RustLockComponent> = Vec.new<RustLockComponent>()
@@ -174,11 +174,13 @@ priv fn parse_rust_lock(text: str, doc: TomlDoc) -> Option<RustLock> fails { Cor
     // Require every profile field and both halves of every selected pair. The
     // exact count then rules out stray keys, including orphan hashes.
     let selected = Vec.new<str>()
-    for option in rust_selection_options() {
-        let (_, _, id) = option
-        if section.get("${id}_url").is_some() {
-            selected.push(id.clone())
+    for entry in entries {
+        if !entry.key.ends_with("_url") { continue }
+        let id: str = entry.key[0..entry.key.len() - "_url".len()].clone()
+        if !valid_rust_id(id) {
+            fail CoreError.InvalidLockfile { message: "unexpected [toolchain.rust] field '${entry.key}'" }
         }
+        selected.push(move id)
     }
     let request = try {
         validate_rust_channel(channel, 1u64)?
@@ -187,8 +189,9 @@ priv fn parse_rust_lock(text: str, doc: TomlDoc) -> Option<RustLock> fails { Cor
         CoreError.Toml { message, .. } => fail CoreError.InvalidLockfile { message },
         other => fail other,
     }
-    let names = request.components()
-    if entries.len != 5u64 + 2u64 * names.len {
+    let host_triple: str = rust_lock_string(entries, "host_triple")?
+    let names: Vec<str> = request.components_for(host_triple)
+    if entries.len != 5u64 + 2u64 * names.len() {
         fail CoreError.InvalidLockfile { message: "incomplete or unexpected fields in [toolchain.rust]" }
     }
     let components: Vec<RustLockComponent> = Vec.new<RustLockComponent>()
@@ -201,7 +204,7 @@ priv fn parse_rust_lock(text: str, doc: TomlDoc) -> Option<RustLock> fails { Cor
     }
     .Some(RustLock.from_request(
         request,
-        rust_lock_string(entries, "host_triple")?,
+        host_triple,
         rust_lock_string(entries, "manifest_sha256")?,
         components.view_of(),
     )?)
