@@ -1,0 +1,200 @@
+namespace marrow.store
+
+// Offsets are untrusted, even in a digest-verified archive. Bound each table
+// before allocating and use subtraction for all file and VM range checks.
+priv const GO_TABLE_LIMIT: u64 = 65536u64
+priv const GO_INFO_LIMIT: u64 = 262144u64
+priv const GO_MACH_DATA: str = "__DATA\0\0\0\0\0\0\0\0\0\0"
+
+priv fn go_read(
+    fd: std.os.Fd, size: u64, offset: u64, count: u64, limit: u64, mut total: u64,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    if count == 0u64 || count > limit || offset > size || count > size - offset {
+        fail bad_go_binary("oversized or out-of-bounds table or section")
+    }
+    let data = std.bytes.Bytes.with_capacity(count)
+    while data.len() < count {
+        let n = std.sys.Fs.read_at(fd, offset + data.len(), count - data.len(), mut data)?
+        if n == 0u64 { fail bad_go_binary("truncated executable") }
+        total += n
+    }
+    data
+}
+
+@derive(Copy)
+priv struct GoSection {
+    offset: u64,
+    addr: u64,
+    size: u64,
+}
+
+@derive(Copy)
+priv struct GoLoad {
+    file: GoSection,
+    mem_size: u64,
+    writable_data: bool,
+}
+
+// Reject a redirected offset, a partial mapping, or a second mapping of
+// either range. In particular a BSS tail cannot supply build information.
+priv fn go_mapped_section(section: GoSection, loads: Vec<GoLoad>, size: u64) fails { StoreError } {
+    if section.size < 64u64 || section.size > GO_INFO_LIMIT || section.size % 16u64 != 0u64
+        || section.offset % 16u64 != 0u64 || section.addr % 16u64 != 0u64
+        || section.offset > size || section.size > size - section.offset
+        || section.size > std.u64.MAX - section.addr {
+        fail bad_go_binary("invalid build information range")
+    }
+    let found = false
+    for load in loads {
+        let seg = load.file
+        if seg.size > load.mem_size || seg.offset > size || seg.size > size - seg.offset
+            || load.mem_size > std.u64.MAX - seg.addr {
+            fail bad_go_binary("invalid load segment")
+        }
+        let file_overlap = seg.offset < section.offset + section.size && section.offset < seg.offset + seg.size
+        let vm_overlap = seg.addr < section.addr + section.size && section.addr < seg.addr + load.mem_size
+        if !file_overlap && !vm_overlap { continue }
+        if found || !load.writable_data || section.offset < seg.offset || section.addr < seg.addr
+            || section.offset - seg.offset != section.addr - seg.addr
+            || section.offset + section.size > seg.offset + seg.size {
+            fail bad_go_binary("ambiguous or inconsistent build information mapping")
+        }
+        found = true
+    }
+    if !found { fail bad_go_binary("unmapped build information") }
+}
+
+// ELF64 little endian, ordinary (non-extended) section numbering only.
+priv fn go_elf_section(
+    fd: std.os.Fd, size: u64, h: [u8], arm: bool, mut total: u64,
+) -> GoSection needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let cpu = if arm { 183u16 } else { 62u16 }
+    let kind = std.bytes.load_u16_le(h, 16)
+    let entry = std.bytes.load_u64_le(h, 24)
+    let ph = std.bytes.load_u64_le(h, 32)
+    let sh = std.bytes.load_u64_le(h, 40)
+    let programs = std.bytes.load_u16_le(h, 56).to_u64()
+    let sections = std.bytes.load_u16_le(h, 60).to_u64()
+    let strings = std.bytes.load_u16_le(h, 62).to_u64()
+    if std.bytes.load_u32_le(h, 0) != 0x464c457fu32 || h[4] != 2u8 || h[5] != 1u8 || h[6] != 1u8
+        || (h[7] != 0u8 && h[7] != 3u8) || (kind != 2u16 && kind != 3u16)
+        || std.bytes.load_u16_le(h, 18) != cpu || std.bytes.load_u32_le(h, 20) != 1u32
+        || std.bytes.load_u16_le(h, 52) != 64u16 || std.bytes.load_u16_le(h, 54) != 56u16
+        || std.bytes.load_u16_le(h, 58) != 64u16 || strings == 0u64 || strings >= sections
+        || entry == 0u64 || ph < 64u64 || sh < 64u64 || programs > 128u64 {
+        fail bad_go_binary("expected a Linux ELF64 executable for the requested CPU with section headers")
+    }
+    let headers = go_read(fd, size, sh, sections * 64u64, GO_TABLE_LIMIT, mut total)?
+    let table = headers.view_of()
+    let index = strings * 64u64
+    if std.bytes.load_u32_le(table, index + 4u64) != 3u32 {
+        fail bad_go_binary("missing ELF section name table")
+    }
+    let names = go_read(fd, size, std.bytes.load_u64_le(table, index + 24u64),
+        std.bytes.load_u64_le(table, index + 32u64), GO_TABLE_LIMIT, mut total)?
+    let text = names.view_of()
+    if text[0] != 0u8 || text[text.len - 1u64] != 0u8 { fail bad_go_binary("invalid ELF string table") }
+    let info: Option<GoSection> = .None
+    for i in 0u64..sections {
+        let at = i * 64u64
+        let name = std.bytes.load_u32_le(table, at).to_u64()
+        if name >= text.len { fail bad_go_binary("invalid ELF section name offset") }
+        if text.len - name < 14u64 || !bytes_eq_str(text[name..name + 14u64], ".go.buildinfo\0") { continue }
+        if info.is_some() || i == 0u64 || std.bytes.load_u32_le(table, at + 4u64) != 1u32
+            || std.bytes.load_u64_le(table, at + 8u64) != 3u64 {
+            fail bad_go_binary("duplicate or invalid .go.buildinfo")
+        }
+        info = .Some(GoSection {
+            addr: std.bytes.load_u64_le(table, at + 16u64),
+            offset: std.bytes.load_u64_le(table, at + 24u64),
+            size: std.bytes.load_u64_le(table, at + 32u64),
+        })
+    }
+    let .Some(section) = info else { fail bad_go_binary("missing .go.buildinfo") }
+    let pheaders = go_read(fd, size, ph, programs * 56u64, GO_TABLE_LIMIT, mut total)?
+    let p = pheaders.view_of()
+    let loads = Vec.new<GoLoad>()
+    let executable = false
+    for i in 0u64..programs {
+        let at = i * 56u64
+        if std.bytes.load_u32_le(p, at) != 1u32 { continue } // PT_LOAD
+        let flags = std.bytes.load_u32_le(p, at + 4u64)
+        let file = GoSection {
+            offset: std.bytes.load_u64_le(p, at + 8u64),
+            addr: std.bytes.load_u64_le(p, at + 16u64),
+            size: std.bytes.load_u64_le(p, at + 32u64),
+        }
+        let align = std.bytes.load_u64_le(p, at + 48u64)
+        if align > 1u64 && ((align & (align - 1u64)) != 0u64 || file.offset % align != file.addr % align) {
+            fail bad_go_binary("invalid ELF load segment alignment")
+        }
+        if (flags & 1u32) != 0u32 && entry >= file.addr && entry - file.addr < file.size { executable = true }
+        loads.push(GoLoad { file, mem_size: std.bytes.load_u64_le(p, at + 40u64), writable_data: flags == 6u32 })
+    }
+    if !executable { fail bad_go_binary("missing ELF executable entry point") }
+    go_mapped_section(section, loads, size)?
+    section
+}
+
+// A thin MH_EXECUTE must carry an explicit macOS platform command. CPU
+// alone cannot distinguish an iOS device or simulator from macOS.
+priv fn go_mach_section(
+    fd: std.os.Fd, size: u64, h: [u8], arm: bool, mut total: u64,
+) -> GoSection needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let cpu = if arm { 0x0100000cu32 } else { 0x01000007u32 }
+    let count = std.bytes.load_u32_le(h, 16).to_u64()
+    if std.bytes.load_u32_le(h, 0) != 0xfeedfacfu32 || std.bytes.load_u32_le(h, 4) != cpu
+        || std.bytes.load_u32_le(h, 12) != 2u32 || count > 512u64 {
+        fail bad_go_binary("expected a thin Mach-O executable for the requested CPU")
+    }
+    let commands = go_read(fd, size, 32u64, std.bytes.load_u32_le(h, 20).to_u64(), GO_TABLE_LIMIT, mut total)?
+    let data = commands.view_of()
+    let pos = 0u64
+    let mac = false
+    let info: Option<GoSection> = .None
+    let loads = Vec.new<GoLoad>()
+    for _ in 0u64..count {
+        if data.len - pos < 8u64 { fail bad_go_binary("truncated Mach-O load command") }
+        let tag = std.bytes.load_u32_le(data, pos)
+        let len = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        if len < 8u64 || len % 8u64 != 0u64 || len > data.len - pos { fail bad_go_binary("invalid Mach-O load command") }
+        let cmd = data[pos..pos + len]
+        pos += len
+        if tag == 0x32u32 || tag == 0x24u32 { // LC_BUILD_VERSION or LC_VERSION_MIN_MACOSX
+            if mac || (tag == 0x24u32 && len != 16u64)
+                || (tag == 0x32u32 && (len < 24u64 || std.bytes.load_u32_le(cmd, 8) != 1u32
+                    || std.bytes.load_u32_le(cmd, 20).to_u64() != (len - 24u64) / 8u64)) {
+                fail bad_go_binary("expected exactly one macOS platform")
+            }
+            mac = true
+        } else if tag == 0x25u32 || tag == 0x2fu32 || tag == 0x30u32 {
+            fail bad_go_binary("unsupported Apple platform")
+        } else if tag == 0x19u32 { // LC_SEGMENT_64
+            if len < 72u64 { fail bad_go_binary("short Mach-O segment") }
+            let n = std.bytes.load_u32_le(cmd, 64).to_u64()
+            if len != 72u64 + n * 80u64 { fail bad_go_binary("invalid Mach-O section count") }
+            let file = GoSection {
+                addr: std.bytes.load_u64_le(cmd, 24), offset: std.bytes.load_u64_le(cmd, 40),
+                size: std.bytes.load_u64_le(cmd, 48),
+            }
+            let writable = bytes_eq_str(cmd[8..24], GO_MACH_DATA) && std.bytes.load_u32_le(cmd, 60) == 3u32
+                && (std.bytes.load_u32_le(cmd, 56) & 3u32) == 3u32 && std.bytes.load_u32_le(cmd, 68) == 0u32
+            loads.push(GoLoad { file, mem_size: std.bytes.load_u64_le(cmd, 32), writable_data: writable })
+            for i in 0u64..n {
+                let at = 72u64 + 80u64 * i
+                let s = cmd[at..at + 80u64]
+                if !bytes_eq_str(s[0..15], "__go_buildinfo\0") { continue }
+                let offset = std.bytes.load_u32_le(s, 48).to_u64()
+                if info.is_some() || !writable || s[15] != 0u8 || !bytes_eq_str(s[16..32], GO_MACH_DATA)
+                    || std.bytes.load_u32_le(s, 64) != 0u32 || offset < file.offset || offset - file.offset >= file.size {
+                    fail bad_go_binary("duplicate or invalid __go_buildinfo")
+                }
+                info = .Some(GoSection { offset, addr: std.bytes.load_u64_le(s, 32), size: std.bytes.load_u64_le(s, 40) })
+            }
+        }
+    }
+    if !mac || pos != data.len { fail bad_go_binary("missing macOS platform or inconsistent command count") }
+    let .Some(section) = info else { fail bad_go_binary("missing __go_buildinfo") }
+    go_mapped_section(section, loads, size)?
+    section
+}

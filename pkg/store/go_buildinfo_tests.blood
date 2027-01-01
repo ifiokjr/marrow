@@ -1,0 +1,303 @@
+namespace marrow.store
+
+// Optional offline check against the four previously digest-verified Task
+// v3.55.0 archive members. No download, Go installation or execution involved.
+priv fn check_task_release() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { StoreError, std.sys.IoError } {
+    let .Some(root) = std.sys.Env.var("MARROW_TEST_TASK_BINARIES") else { return }
+    for item in [
+        ("darwin_arm64", marrow.core.Target.DarwinArm64), ("darwin_amd64", marrow.core.Target.DarwinX86_64),
+        ("linux_arm64", marrow.core.Target.LinuxArm64), ("linux_amd64", marrow.core.Target.LinuxX86_64),
+    ] {
+        let (name, target) = item
+        let path = "$root/$name"
+        let expected = GoBinaryIdentity {
+            command: "github.com/go-task/task/v3/cmd/task", module: "github.com/go-task/task/v3",
+            version: "v3.55.0", target,
+        }
+        let result = inspect_go_binary(path, expected)?
+        std.sys.Stdio.eprintln("$name ${result.go_version} ${result.bytes_read}/${std.sys.Fs.lstat(path)?.len} bytes")
+        assert result.go_version == "go1.27.4" && result.bytes_read < 16384u64
+    }
+}
+
+priv fn go_fixture_identity(target: marrow.core.Target) -> GoBinaryIdentity {
+    GoBinaryIdentity { command: "example.org/app/cmd/run", module: "example.org/app", version: "v1.2.3", target }
+}
+
+priv fn go_fixture_records(target: marrow.core.Target) -> str {
+    let arch = if target.arch() == "arm64" { "arm64" } else { "amd64" }
+    "path\texample.org/app/cmd/run\nmod\texample.org/app\tv1.2.3\t\nbuild\t-buildmode=exe\nbuild\tGOOS=${target.os()}\nbuild\tGOARCH=$arch\n"
+}
+
+priv fn go_fixture_info(records: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(255u8)
+    b.push_str(" Go buildinf:")
+    b.push_byte(8u8)
+    b.push_byte(2u8)
+    b.resize(32u64, 0u8)
+    b.push_byte(8u8)
+    b.push_str("go1.27.4")
+    let size = records.len() + 32u64
+    assert size >= 128u64 && size < 16384u64
+    b.push_byte((128u64 + size % 128u64).to_u8())
+    b.push_byte((size / 128u64).to_u8())
+    b.push_u64_be(0x3077af0c92740802u64)
+    b.push_u64_be(0x41e1c107e6d618e6u64)
+    b.push_str(records)
+    b.push_u64_be(0xf932433186182072u64)
+    b.push_u64_be(0x008242104116d8f2u64)
+    while b.len() % 16u64 != 0u64 { b.push_byte(0u8) }
+    b
+}
+
+// Both formats map the build section at file offset 512, VM address 4608.
+// Leave a spare section header and a second copy outside the mapping so
+// mutations can redirect reads to a convincing decoy.
+priv fn go_fixture_binary(target: marrow.core.Target, pie: bool) -> std.bytes.Bytes {
+    let arm = target.arch() == "arm64"
+    let records = go_fixture_records(target)
+    let info = go_fixture_info(if pie { records.replace("=exe", "=pie") } else { records.clone() })
+    let b = std.bytes.Bytes.zeroed(512u64)
+    if target.os() == "linux" {
+        b.copy_from_slice(0, "\x7fELF", 0, 4)
+        b.set(4, 2)
+        b.set(5, 1)
+        b.set(6, 1)
+        b.set(16, if pie { 3u8 } else { 2u8 })
+        b.set(18, if arm { 183u8 } else { 62u8 })
+        b.set(20, 1)
+        b.put_u64_le(24, 4352)
+        b.put_u64_le(32, 64)
+        b.put_u64_le(40, 176)
+        b.set(52, 64)
+        b.set(54, 56)
+        b.set(56, 2)
+        b.set(58, 64)
+        b.set(60, 4)
+        b.set(62, 1)
+        // Executable and writable PT_LOAD.
+        b.set(64, 1)
+        b.set(68, 5)
+        b.put_u64_le(80, 4096)
+        b.put_u64_le(96, 512)
+        b.put_u64_le(104, 512)
+        b.set(120, 1)
+        b.set(124, 6)
+        b.put_u64_le(128, 512)
+        b.put_u64_le(136, 4608)
+        b.put_u64_le(152, info.len())
+        b.put_u64_le(160, info.len())
+        b.put_u64_le(168, 4096)
+        // Section name table and .go.buildinfo.
+        b.set(244, 3)
+        b.put_u64_le(264, 432)
+        b.set(272, 15)
+        b.copy_from_slice(432, "\0.go.buildinfo\0", 0, 15)
+        b.set(304, 1)
+        b.set(308, 1)
+        b.set(312, 3)
+        b.put_u64_le(320, 4608)
+        b.put_u64_le(328, 512)
+        b.put_u64_le(336, info.len())
+        b.set(352, 16)
+    } else {
+        b.put_u32_le(0, 0xfeedfacfu32)
+        b.put_u32_le(4, if arm { 0x0100000cu32 } else { 0x01000007u32 })
+        b.set(12, 2)
+        b.set(16, 2)
+        b.put_u32_le(20, 256)
+        // LC_BUILD_VERSION and LC_SEGMENT_64.
+        b.set(32, 50)
+        b.set(36, 24)
+        b.set(40, 1)
+        b.set(56, 25)
+        b.set(60, 232)
+        b.copy_from_slice(64, "__DATA", 0, 6)
+        b.put_u64_le(80, 4608)
+        b.put_u64_le(88, info.len())
+        b.put_u64_le(96, 512)
+        b.put_u64_le(104, info.len())
+        b.set(112, 3)
+        b.set(116, 3)
+        b.set(120, 2)
+        b.copy_from_slice(128, "__go_buildinfo", 0, 14)
+        b.copy_from_slice(144, "__DATA", 0, 6)
+        b.put_u64_le(160, 4608)
+        b.put_u64_le(168, info.len())
+        b.put_u32_le(176, 512)
+        b.set(180, 4)
+    }
+    b.push_bytes(info.view_of())
+    b.resize(1024u64, 0u8)
+    b.push_bytes(info.view_of())
+    b
+}
+
+test "go_buildinfo_inspects_only_mapped_sections_and_private_regular_files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("go-info-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("command")?
+        let link = tmp.join("link")?
+        std.sys.Fs.symlink(path, link)?
+        for target in [marrow.core.Target.DarwinArm64, marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxArm64, marrow.core.Target.LinuxX86_64] {
+            let expected = go_fixture_identity(target)
+            for pie in [true, false] {
+                let b = go_fixture_binary(target, pie)
+                std.sys.Fs.write_atomic(path, b.view_of())?
+                let result = inspect_go_binary(path, expected)?
+                assert result.go_version == "go1.27.4" && result.bytes_read < b.len()
+            }
+            let symlink = try inspect_go_binary(link, expected)
+            let dir = try inspect_go_binary(tmp.path(), expected)
+            assert symlink.is_err() && dir.is_err()
+            let b = go_fixture_binary(target, false)
+            for end in [0u64, 63u64, 80u64, 201u64, 440u64, 512u64, b.len() - 513u64] {
+                std.sys.Fs.write_atomic(path, b.view_of()[0..end])?
+                let truncated = try inspect_go_binary(path, expected)
+                assert truncated.is_err()
+            }
+        }
+        let valid = go_fixture_binary(.LinuxX86_64, false)
+        std.sys.Fs.write_atomic(path, valid.view_of())?
+        std.os.link(path, tmp.join("hardlink")?)?
+        let linked = try inspect_go_binary(path, go_fixture_identity(.LinuxX86_64))
+        assert linked.is_err()
+        check_task_release()?
+    }
+}
+
+test "go_buildinfo_rejects_redirected_duplicate_and_malformed_sections" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("go-section-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("command")?
+        for target in [marrow.core.Target.DarwinArm64, marrow.core.Target.LinuxArm64] {
+            let expected = go_fixture_identity(target)
+            let original = go_fixture_binary(target, false)
+            let mutations: Vec<(u64, u8)> = if target.os() == "linux" {
+                [
+                    (0, 0), (4, 1), (5, 2), (7, 9), (16, 1), (18, 62), (25, 0), (39, 255),
+                    (47, 255), (54, 1), (56, 255), (60, 0), (61, 255), (62, 4), (68, 4),
+                    (120, 0), (124, 4), (129, 4), (143, 255), (152, 16), (168, 1),
+                    (244, 1), (271, 255), (279, 255), (304, 16), (308, 8), (312, 2),
+                    (321, 19), (329, 4), (335, 255), (343, 255), (433, 0), (512, 0),
+                ]
+            } else {
+                [
+                    (0, 0), (4, 7), (12, 6), (16, 1), (16, 3), (23, 255), (32, 0), (32, 37),
+                    (36, 0), (40, 2), (52, 1), (60, 240), (64, 0), (87, 255),
+                    (97, 4), (104, 16), (111, 255), (112, 0), (116, 1), (120, 3), (123, 255),
+                    (128, 0), (144, 0), (161, 19), (175, 255), (177, 4), (192, 1), (512, 0),
+                ]
+            }
+            for change in mutations {
+                let (offset, value) = change
+                let b = go_fixture_binary(target, false)
+                b.set(offset, value)
+                std.sys.Fs.write_atomic(path, b.view_of())?
+                let refused = try inspect_go_binary(path, expected)
+                if refused.is_ok() { std.sys.Stdio.eprintln("unexpected success ${target.as_str()} $offset $value") }
+                assert refused.is_err()
+            }
+            let duplicate = go_fixture_binary(target, false)
+            if target.os() == "linux" {
+                duplicate.copy_from_slice(368, original.view_of(), 304, 64)
+            } else {
+                duplicate.copy_from_slice(208, original.view_of(), 128, 80)
+            }
+            std.sys.Fs.write_atomic(path, duplicate.view_of())?
+            let refused = try inspect_go_binary(path, expected)
+            assert refused.is_err()
+        }
+    }
+}
+
+test "go_buildinfo_rejects_overflow_and_ambiguous_loads" {
+    let section = GoSection { offset: 512, addr: 4608, size: 128 }
+    let good = GoLoad { file: section, mem_size: 256, writable_data: true }
+    go_mapped_section(section, [good], 1024)?
+    let duplicate = try go_mapped_section(section, [good, good], 1024)
+    assert duplicate.is_err()
+    let wrap = GoLoad { file: section, mem_size: std.u64.MAX, writable_data: true }
+    let invalid = try go_mapped_section(section, [wrap], 1024)
+    assert invalid.is_err()
+    let high = std.u64.MAX - 15u64
+    for bad in [GoSection { offset: high, addr: 4608, size: 128 },
+        GoSection { offset: 512, addr: high, size: 128 }, GoSection { offset: 512, addr: 4608, size: high }] {
+        let overflow = try go_mapped_section(bad, [good], std.u64.MAX)
+        assert overflow.is_err()
+    }
+}
+
+test "go_buildinfo_strict_inline_framing" {
+    let target = marrow.core.Target.LinuxArm64
+    let expected = go_fixture_identity(target)
+    let text = go_fixture_records(target)
+    let good = go_fixture_info(text)
+    assert go_inline_info(good.view_of(), expected, false)? == "go1.27.4"
+    for end in 0u64..good.len() {
+        let short = try go_inline_info(good.view_of()[0..end], expected, false)
+        assert short.is_err()
+    }
+    for offset in [0u64, 13, 14, 15, 16, 31, 32, 33, 41, 42, 43, 58, 59, 58 + text.len(), 59 + text.len(), good.len() - 1u64] {
+        let b = go_fixture_info(text)
+        b.set(offset, 255u8 - b.byte(offset))
+        let bad = try go_inline_info(b.view_of(), expected, false)
+        assert bad.is_err()
+    }
+    for length in [0u8, 128u8, 255u8] {
+        let b = go_fixture_info(text)
+        b.set(41, length)
+        b.set(42, length)
+        b.set(43, length)
+        let bad = try go_inline_info(b.view_of(), expected, false)
+        assert bad.is_err()
+    }
+    // Encode the same compiler string length in two bytes.
+    let long = std.bytes.Bytes.new()
+    long.push_bytes(good.view_of()[0..32])
+    long.push_byte(136)
+    long.push_byte(0)
+    long.push_bytes(good.view_of()[33..good.len() - 1u64])
+    let overlong = try go_inline_info(long.view_of(), expected, false)
+    assert overlong.is_err()
+    let extra = go_fixture_info(text)
+    extra.resize(extra.len() + 16u64, 0u8)
+    let trailing = try go_inline_info(extra.view_of(), expected, false)
+    assert trailing.is_err()
+    assert go_release_compiler("go1.18") && go_release_compiler("go1.22.0")
+    for bad in ["go1.17.9", "devel go1.27", "go1.27.0-dirty", "go1.27rc1", "go1.018", "go1.27.", ""] {
+        assert !go_release_compiler(bad)
+    }
+}
+
+test "go_buildinfo_requires_exact_clean_command_module_target_and_mode" {
+    let target = marrow.core.Target.LinuxArm64
+    let expected = go_fixture_identity(target)
+    let text = go_fixture_records(target)
+    let mode = "build\t-buildmode=exe\n"
+    let dep = "dep\texample.org/lib\tv1.0.0\n=>\texample.org/fork\tv1.0.1\t\n\n"
+    go_identity_records(text.replace(mode, "$dep$mode"), expected, false)?
+    go_identity_records("${text}build\tvcs.modified=false\n", expected, false)?
+    for bad in [
+        text.replace("cmd/run", "cmd/runner"), text.replace("mod\texample.org/app", "mod\texample.org"),
+        text.replace("v1.2.3", "v1.2.30"), text.replace("v1.2.3", "(devel)"),
+        text.replace(mode, "=>\tother\tv1.2.3\t\n\n$mode"), text.replace("=exe", "=plugin"),
+        text.replace("=exe", "=pie"), text.replace(mode, ""), text.replace("linux", "darwin"),
+        text.replace("arm64", "amd64"), text.replace("GOARCH", "XGOARCH"), text.replace("GOOS", "ldflags=GOOS"),
+        "${text}build\tGOOS=linux\n", "${text}build\tGOARCH=amd64\n", "$text$mode",
+        "${text}build\t\"GOOS\"=linux\n", "${text}build\tvcs.modified=true\n", "${text}build\tvcs.modified=\"false\"\n",
+        "${text}path\texample.org/app/cmd/run\n", "${text}mod\texample.org/app\tv1.2.3\t\n",
+        "$text\0", "$text\n", text.replace("\n", "\r\n"), text.replace("GOOS=", "GOOS= "),
+    ] {
+        let result = try go_identity_records(bad, expected, false)
+        assert result.is_err()
+    }
+    let dirty = go_fixture_identity(target)
+    dirty.version = "v1.2.3+dirty"
+    let refused = try go_identity_records(text.replace("v1.2.3", dirty.version), dirty, false)
+    assert refused.is_err()
+}
