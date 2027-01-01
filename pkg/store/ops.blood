@@ -85,7 +85,6 @@ pub struct DoctorReport {
 priv enum ProjectUse {
     Environment,
     Activation,
-    ExplicitLock,
 }
 
 priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Manifest fails { StoreError } {
@@ -95,22 +94,11 @@ priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Mani
         e => fail StoreError.Core { detail: e.message() },
     }
     for tool in manifest.tools {
-        if tool.provider == .Python || tool.provider == .Npm { continue }
-        if usage is .ExplicitLock {
-            if tool.provider == .Go && tool.from_source {
-                fail StoreError.Core { detail: "[tools.go] '${tool.name}' cannot be locked: from_source = true is unsupported" }
-            }
-            continue
-        }
-        fail StoreError.Core {
-            detail: "[tools.${tool.provider.as_str()}] '${tool.name}' version '${tool.version}' cannot be installed: standalone tool execution is not supported in this build of Marrow",
+        if tool.provider == .Go && tool.from_source {
+            fail StoreError.Core { detail: "[tools.go] '${tool.name}': from_source = true is unsupported" }
         }
     }
     manifest
-}
-
-pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
-    read_project_files(project_root, .Environment)?
 }
 
 // Shell hooks read these files on directory changes. Bound the read on the
@@ -120,7 +108,7 @@ priv fn project_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoEr
     std.bytes.Bytes.into_str(move bytes)?
 }
 
-priv fn read_project_files(project_root: str, usage: ProjectUse) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
+pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
     let manifest_path: str = std.path.join(project_root, "marrow.toml")
     let manifest_text: str = try {
         project_text(manifest_path)?
@@ -128,7 +116,7 @@ priv fn read_project_files(project_root: str, usage: ProjectUse) -> (str, marrow
         std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
         std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
     }
-    let manifest = parse_project_manifest(manifest_text, usage)?
+    let manifest = parse_project_manifest(manifest_text, .Environment)?
 
     let lock_path: str = std.path.join(project_root, "marrow.lock")
     let lock_exists: bool = try {
@@ -321,7 +309,8 @@ pub fn lock_project_with(
     target: marrow.core.Target,
     attestations: AttestationPolicy,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
-    let (_, manifest, _, existing_lock) = read_project_files(project_root, .ExplicitLock)?
+    let (_, manifest, _, existing_lock) = load_project_files(project_root)?
+    check_env_references(manifest)?
     if !manifest.tools.is_empty() && (!is_unix_target() || target != marrow.core.Target.detect()) {
         fail StoreError.Core { detail: "locking standalone tools requires the native Linux or macOS target" }
     }
@@ -1153,8 +1142,14 @@ priv fn sync_project_with_mode(
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    check_env_references(manifest)?
     let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
     if !manifest.tools.is_empty() {
+        if from_source {
+            for spec in manifest.tools {
+                if spec.provider == .Go { fail StoreError.Core { detail: "[tools.go] does not support --from-source" } }
+            }
+        }
         let _ = checked_tool_runtimes(maybe_lock, target, matches, store_root)?
     }
     let resolved = resolve_project_rust_lock_and_dist(project_root, manifest, target)?
@@ -1349,18 +1344,22 @@ priv fn sync_project_with_mode(
     for pin in lock.npm_tools {
         npm_tools.push(prepare_npm_tool(store_root, pin, target, offline)?)
     }
+    let go_tools = Vec.new<GoReleaseCommand>()
+    for pin in lock.go_tools {
+        go_tools.push(prepare_go_release(store_root, pin, target, offline)?)
+    }
     if need_write_lock {
         write_lockfile_text(project_root, final_lock_text)?
     }
 
     let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
-    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools, npm_tools)?
+    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools, npm_tools, go_tools)?
 
     SyncReport {
         env_key: mat.env_key,
         env_dir: mat.env_dir,
         total_packages: lock.packages.len(),
-        total_tools: python_tools.len() + npm_tools.len(),
+        total_tools: python_tools.len() + npm_tools.len() + go_tools.len(),
         downloaded,
         cache_hits,
         source_built,
@@ -1579,10 +1578,11 @@ priv fn is_valid_snapshot_content(snap: SnapshotTarget, content: str) -> bool {
     if content.is_empty() {
         return false
     }
+    let dir: str = env_dir(snap.store_root, snap.env_key)
     match snap.shell {
         "sh" | "zsh" | "bash" => {
             let header_ok: bool = content.starts_with("# marrow env activation (posix)\n")
-            let key_line: str = "export MARROW_ACTIVE_ENV=${sh_single_quote(snap.env_key)}\nexport MARROW_PROJECT_ROOT=${sh_single_quote(snap.project_root)}\n"
+            let key_line: str = "export MARROW_ACTIVE_ENV=${sh_single_quote(snap.env_key)}\nexport MARROW_PROJECT_ROOT=${sh_single_quote(snap.project_root)}\nexport MARROW_ENV_DIR=${sh_single_quote(dir)}\n"
             let tail: str = if snap.shell == "zsh" {
                 "rehash 2>/dev/null || true\n"
             } else {
@@ -1592,16 +1592,16 @@ priv fn is_valid_snapshot_content(snap: SnapshotTarget, content: str) -> bool {
         },
         "fish" => {
             let header_ok: bool = content.starts_with("# marrow env activation (fish)\n")
-            let key_line: str = "set -gx MARROW_ACTIVE_ENV ${fish_single_quote(snap.env_key)}\nset -gx MARROW_PROJECT_ROOT ${fish_single_quote(snap.project_root)}\n"
+            let key_line: str = "set -gx MARROW_ACTIVE_ENV ${fish_single_quote(snap.env_key)}\nset -gx MARROW_PROJECT_ROOT ${fish_single_quote(snap.project_root)}\nset -gx MARROW_ENV_DIR ${fish_single_quote(dir)}\n"
             header_ok && content.contains(key_line) && content.ends_with("\n")
         },
         "nu" => {
             let header_ok: bool = content.starts_with("# marrow env activation (nushell)\n")
-            let key_line: str = "$$env.MARROW_ACTIVE_ENV = ${nu_double_quote(snap.env_key)}\n$$env.MARROW_PROJECT_ROOT = ${nu_double_quote(snap.project_root)}\n"
+            let key_line: str = "$$env.MARROW_ACTIVE_ENV = ${nu_double_quote(snap.env_key)}\n$$env.MARROW_PROJECT_ROOT = ${nu_double_quote(snap.project_root)}\n$$env.MARROW_ENV_DIR = ${nu_double_quote(dir)}\n"
             header_ok && content.contains(key_line) && content.ends_with("\n")
         },
         "json" => {
-            let prefix: str = "{\"active\":true,\"env_key\":${marrow.core.json_str(snap.env_key)},\"project_root\":${marrow.core.json_str(snap.project_root)},\"mode\":"
+            let prefix: str = "{\"active\":true,\"env_key\":${marrow.core.json_str(snap.env_key)},\"project_root\":${marrow.core.json_str(snap.project_root)},\"env_dir\":${marrow.core.json_str(dir)},\"mode\":"
             if !content.starts_with(prefix) || !content.ends_with("}}\n") {
                 return false
             }
@@ -1766,26 +1766,45 @@ priv fn activate_env_with_mode(
     }
 
     // Cold fallback for manual activation without an explicit toolchain.
-    render_project_activation(snap, manifest)?
+    let lock: Option<marrow.core.Lockfile> = parse_lock_text(lock_text)?
+    render_project_activation(snap, manifest, lock)?
 }
 
-priv fn render_project_activation(snap: SnapshotTarget, manifest: marrow.core.Manifest) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+priv fn render_project_activation(
+    snap: SnapshotTarget,
+    manifest: marrow.core.Manifest,
+    lock: Option<marrow.core.Lockfile>,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let unlocked: [marrow.core.LockPackage; 0] = []
+    let locked: [marrow.core.LockPackage] = match lock {
+        .Some(file) => file.packages.view_of(),
+        .None => unlocked,
+    }
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
     let bin_dirs: Vec<str> = compute_bin_dirs(snap.store_root, snap.env_key, snap.project_root, manifest, home_dir)
     render_activation_for_shell(
         snap,
         bin_dirs.view_of(),
         manifest,
+        locked,
     )?
 }
 
+/// Environment for `marrow exec`, `marrow run` and `marrow deps`. `lock`
+/// supplies the package roots that `[env]` references resolve to.
 pub fn build_child_env(
     project_root: str,
     env_key: str,
     manifest: marrow.core.Manifest,
     store_root: str,
+    lock: Option<marrow.core.Lockfile>,
 ) -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
-    let (env_vars, unsets) = build_activation_env_plan(store_root, project_root, manifest)?
+    let unlocked: [marrow.core.LockPackage; 0] = []
+    let locked: [marrow.core.LockPackage] = match lock {
+        .Some(file) => file.packages.view_of(),
+        .None => unlocked,
+    }
+    let (env_vars, unsets) = build_activation_env_plan(store_root, project_root, manifest, locked)?
     if manifest.rust_toolchain.is_some() {
         let rust_homes: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
         verify_rust_home_dirs(rust_homes, store_root)?
@@ -1804,6 +1823,7 @@ pub fn build_child_env(
     env_map = set_env_var(move env_map, "PATH", new_path)?
     env_map = set_env_var(move env_map, "MARROW_ACTIVE_ENV", env_key)?
     env_map = set_env_var(move env_map, "MARROW_PROJECT_ROOT", project_root)?
+    env_map = set_env_var(move env_map, "MARROW_ENV_DIR", env_dir(store_root, env_key))?
     env_map = set_env_var(move env_map, "MARROW_ISOLATION_MODE", manifest.isolation.mode.as_str())?
 
     for i in 0u64..unsets.len() {
@@ -1840,7 +1860,7 @@ pub fn exec_in_env(
     let store_root: str = resolve_store_root()
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
     require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
-    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
+    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root, maybe_lock)?
 
     // Resolve program in materialized bin dirs first so exec works even if PATH lookup differs
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
@@ -1865,7 +1885,7 @@ pub fn run_script(
     let store_root: str = resolve_store_root()
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
     require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
-    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
+    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root, maybe_lock)?
 
     let sh: str = if spec.shell.is_empty() { "sh" } else { spec.shell.clone() }
     let argv: Vec<str> = Vec.new<str>()
@@ -2230,7 +2250,7 @@ APP_ENV = "bench"
                 let ekey: str = marrow.core.env_key(sample_manifest, sample_lock, target.as_str(), cwd)
                 last_key = ekey.clone()
                 let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, cwd, m, "")
-                let _ = render_activate_script("sh", ekey, cwd, bin_dirs.view_of(), m.isolation, m.env.view_of())?
+                let _ = render_activate_script("sh", ekey, cwd, bin_dirs.view_of(), env_dir(store_root, ekey), m.isolation, m.env.view_of())?
             },
         }
         let t1: u64 = std.perf.now_ns()

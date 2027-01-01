@@ -1,0 +1,73 @@
+namespace marrow.registry
+
+priv fn assert_project_tool(name: str, targets: [marrow.core.Target]) needs { std.sys.Fs } fails { RegistryError, std.sys.IoError, std.Malformed } {
+    let r: Recipe = parse_recipe(std.sys.Fs.read_text("packages/$name.toml")?, name)?
+    let index: str = std.sys.Fs.read_text("packages/index.toml")?
+    assert r.name == name
+    assert index.contains("\"$name\" = { version = \"${r.version}\", manifest = \"$name.toml\" }")
+    assert r.source_kind == "github-release"
+    assert r.attestation == "checksum" || r.attestation == "github-provenance"
+    assert r.source_build.is_none()
+    assert r.assets.len() == targets.len
+    assert r.sha256.len() == targets.len
+
+    let mirrors: Vec<str> = Vec.new<str>()
+    for i in 0u64..targets.len {
+        let res: ResolvedArtifact = resolve_artifact(r, targets[i], r.version, mirrors.view_of(), false)?
+        assert res.kind == ArtifactKind.Prebuilt
+        assert res.urls.len() == 1u64
+        assert res.urls[0] == "https://github.com/${r.repo}/releases/download/${r.tag}/${res.asset_name}"
+        assert !res.asset_name.contains("{")
+        assert res.pinned_sha256.is_some()
+    }
+}
+
+test "project_tool_recipes_match_index_and_pin_every_target" {
+    provide { std.sys.Host } {
+        let all: [marrow.core.Target; 3] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let names: [str; 22] = [
+            "cargo-audit", "pina", "sbpf-linker", "swiftlint", "ninja", "fvm", "protobuf",
+            "geckodriver", "cargo-make", "trunk", "tailwindcss_4", "cargo-semver-checks",
+            "maturin", "osv-scanner", "sops", "lychee", "bazelisk", "doctl", "nats-server",
+            "leptoskit", "cvc5", "z3",
+        ]
+        for i in 0u64..22u64 {
+            assert_project_tool(names[i], all)?
+        }
+    }
+}
+
+test "project_tool_recipes_omit_targets_upstream_or_the_format_cannot_cover" {
+    provide { std.sys.Host } {
+        let no_linux_arm64: [marrow.core.Target; 2] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.LinuxX86_64,
+        ]
+        assert_project_tool("surfpool", no_linux_arm64)?
+        assert_project_tool("solana-verify", no_linux_arm64)?
+        assert_project_tool("wait-for-them", no_linux_arm64)?
+
+        let mac_only: [marrow.core.Target; 1] = [marrow.core.Target.DarwinArm64]
+        assert_project_tool("cmake", mac_only)?
+        assert_project_tool("swiftformat", mac_only)?
+    }
+}
+
+test "sbpf_linker_override_uses_the_release_checksum_list" {
+    provide { std.sys.Host } {
+        let dirs: [str; 1] = ["packages"]
+        let r: Recipe = load_recipe(dirs, "sbpf-linker")?
+        let mirrors: Vec<str> = Vec.new<str>()
+        let res: ResolvedArtifact = resolve_artifact(
+            r, marrow.core.Target.LinuxX86_64, "0.2.7", mirrors.view_of(), false,
+        )?
+        let base: str = "https://github.com/blueshift-gg/sbpf-linker/releases/download/v0.2.7"
+        assert res.urls[0] == "$base/sbpf-linker-x86_64-unknown-linux-musl.tar.gz"
+        assert res.checksum_url == .Some("$base/SHA256SUMS")
+        assert res.pinned_sha256 == .None
+    }
+}

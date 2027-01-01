@@ -1,0 +1,23 @@
+name = "nats-server"
+version = "2.15.4"
+tag = "v2.15.4"
+description = "High-performance server for the NATS messaging system"
+homepage = "https://nats.io"
+license = "Apache-2.0"
+repo = "nats-io/nats-server"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "SHA256SUMS"
+bins = ["nats-server"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "nats-server-v{version}-darwin-arm64.tar.gz"
+linux-x86_64 = "nats-server-v{version}-linux-amd64.tar.gz"
+linux-arm64 = "nats-server-v{version}-linux-arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "d66e8400b8451259f3908b7098e3df59942de32266503c71ae04132b381de783"
+linux-x86_64 = "f18e89a0646174fef4eae3ba9f6e8bec96f277657f089f1c2e6b51d3f37b9d85"
+linux-arm64 = "8ce448e40add804c5ed7be3fffe6d0e821d62afe4206c3241dad5c1266434d93"

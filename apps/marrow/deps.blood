@@ -324,7 +324,7 @@ priv fn prepare_deps(
     target: marrow.core.Target,
     explicit: Option<DepsManager>,
     offline: bool,
-) -> Result<(DepsPlan, marrow.core.Manifest, str), str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
+) -> Result<(DepsPlan, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
     let .Some(project_root) = marrow.store.find_project_root(cwd) else {
         return .Err("no marrow.toml found in '$cwd' or parent directories")
     }
@@ -387,7 +387,7 @@ priv fn prepare_deps(
         args,
         path_env,
     }
-    .Ok((move plan, move manifest, store_root))
+    .Ok((move plan, move manifest, store_root, move maybe_lock))
 }
 
 priv fn require_regular_project_file(project_root: str, file_name: str) -> Result<(), str> needs { std.sys.Fs } {
@@ -402,7 +402,7 @@ priv fn prepare_cargo_deps(
     cwd: str,
     target: marrow.core.Target,
     offline: bool,
-) -> Result<(DepsPlan, marrow.core.Manifest, str), str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
+) -> Result<(DepsPlan, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
     let .Some(project_root) = marrow.store.find_project_root(cwd) else {
         return .Err("no marrow.toml found in '$cwd' or parent directories")
     }
@@ -464,16 +464,17 @@ priv fn prepare_cargo_deps(
         args,
         path_env,
     }
-    .Ok((move plan, move manifest, store_root))
+    .Ok((move plan, move manifest, store_root, move maybe_lock))
 }
 
 priv fn exec_deps_plan(
     plan: DepsPlan,
     manifest: marrow.core.Manifest,
     store_root: str,
+    lock: Option<marrow.core.Lockfile>,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let env_map: std.sys.EnvMap = try {
-        marrow.store.build_child_env(plan.project_root, plan.env_key, manifest, store_root)?
+        marrow.store.build_child_env(plan.project_root, plan.env_key, manifest, store_root, lock)?
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
@@ -509,15 +510,15 @@ pub fn run_deps(
         write_stderr("usage: marrow $DEPS_USAGE")
         return 2u8
     }
-    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_deps(cwd, target, explicit, offline)
-    let (plan, manifest, store_root) = match prepared {
+    let prepared: Result<(DepsPlan, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), str> = prepare_deps(cwd, target, explicit, offline)
+    let (plan, manifest, store_root, lock) = match prepared {
         .Ok(tuple) => move tuple,
         .Err(msg) => {
             write_stderr("error: $msg")
             return 1u8
         },
     }
-    exec_deps_plan(plan, manifest, store_root)
+    exec_deps_plan(plan, manifest, store_root, lock)
 }
 
 pub fn run_cargo_deps(
@@ -525,13 +526,13 @@ pub fn run_cargo_deps(
     target: marrow.core.Target,
     offline: bool,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
-    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_cargo_deps(cwd, target, offline)
-    let (plan, manifest, store_root) = match prepared {
+    let prepared: Result<(DepsPlan, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), str> = prepare_cargo_deps(cwd, target, offline)
+    let (plan, manifest, store_root, lock) = match prepared {
         .Ok(tuple) => move tuple,
         .Err(msg) => {
             write_stderr("error: $msg")
             return 1u8
         },
     }
-    exec_deps_plan(plan, manifest, store_root)
+    exec_deps_plan(plan, manifest, store_root, lock)
 }
