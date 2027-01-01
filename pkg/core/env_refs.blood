@@ -1,0 +1,131 @@
+namespace marrow.core
+
+/// One piece of an `[env]` value. `{root}` and `{package:<name>}` stay
+/// unresolved in the manifest so the same file works on every machine.
+@derive(Eq, Show)
+pub enum EnvPart {
+    Literal(str),
+    Root,
+    Package(str),
+}
+
+/// A value without braces holds no references and no escapes.
+pub fn env_value_is_literal(value: str) -> bool {
+    for i in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b == '{' || b == '}' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn env_ref_error(key: str, detail: str) -> CoreError {
+    CoreError.InvalidManifest {
+        message: "[env] '$key': $detail (use {root} or {package:<name>}; write '{{' and '}}' for literal braces)",
+    }
+}
+
+priv fn push_env_literal(mut parts: Vec<EnvPart>, mut lit: std.bytes.Bytes) {
+    if lit.is_empty() {
+        return
+    }
+    // Only whole ASCII braces are removed, so the bytes stay valid UTF-8.
+    parts.push(EnvPart.Literal(lit.to_str() ?? ""))
+    lit.clear()
+}
+
+/// Split a value into literals and references. `{{` and `}}` are literal
+/// braces. Any other brace must open or close a known reference.
+pub fn parse_env_value(key: str, value: str) -> Vec<EnvPart> fails { CoreError } {
+    let parts: Vec<EnvPart> = Vec.new<EnvPart>()
+    let lit: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = value.byte(i)
+        if b != '{' && b != '}' {
+            lit.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < n && value.byte(i + 1u64) == b {
+            lit.push_byte(b)
+            i += 2u64
+            continue
+        }
+        if b == '}' {
+            fail env_ref_error(key, "unmatched '}'")
+        }
+        let end: u64 = i + 1u64
+        while end < n && value.byte(end) != '}' && value.byte(end) != '{' {
+            end += 1u64
+        }
+        if end >= n || value.byte(end) != '}' {
+            fail env_ref_error(key, "unclosed '{'")
+        }
+        let name: str = value[(i + 1u64)..end].clone()
+        push_env_literal(mut parts, mut lit)
+        if name == "root" {
+            parts.push(EnvPart.Root)
+        } else if name.starts_with("package:") && is_valid_path_component(name[8u64..name.len()].clone()) {
+            parts.push(EnvPart.Package(name[8u64..name.len()].clone()))
+        } else {
+            fail env_ref_error(key, "unknown reference '{$name}'")
+        }
+        i = end + 1u64
+    }
+    push_env_literal(mut parts, mut lit)
+    parts
+}
+
+/// Reject malformed references and packages the project does not declare.
+/// `marrow lock` and `marrow sync` call this. Directory entry never does.
+pub fn Manifest.check_env_references(m: Manifest) fails { CoreError } {
+    for i in 0u64..m.env.len() {
+        if env_value_is_literal(m.env[i].value) {
+            continue
+        }
+        let parts: Vec<EnvPart> = parse_env_value(m.env[i].key, m.env[i].value)?
+        for part in parts {
+            if part is .Package(name) && !m.declares_package(name) {
+                fail CoreError.InvalidManifest {
+                    message: "[env] '${m.env[i].key}': package '$name' is not declared in [packages]",
+                }
+            }
+        }
+    }
+}
+
+pub fn Manifest.declares_package(m: Manifest, name: str) -> bool {
+    for i in 0u64..m.packages.len() {
+        if m.packages[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse one `[env] PATH` array entry into a directory relative to the
+/// project root. Entries must stay inside the project so a manifest cannot
+/// put a host-specific directory on PATH.
+priv fn parse_path_entry(raw: str) -> str fails { CoreError } {
+    let parts: Vec<EnvPart> = parse_env_value("PATH", raw)?
+    let rel: str = ""
+    let ok: bool = parts.len() == 2u64 && parts[0] == EnvPart.Root
+    if ok && parts[1] is .Literal(rest) && rest.starts_with("/") {
+        rel = rest[1u64..rest.len()].clone()
+    }
+    let segments: Vec<str> = rel.split("/")
+    for segment in segments {
+        if !is_valid_path_component(segment) {
+            ok = false
+        }
+    }
+    if !ok {
+        fail CoreError.InvalidManifest {
+            message: "[env] PATH entry '$raw' must be '{root}/<directory inside the project>' without '.', '..', ':' or empty segments",
+        }
+    }
+    rel
+}

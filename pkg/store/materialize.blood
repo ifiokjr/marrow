@@ -644,6 +644,16 @@ pub fn compute_bin_dirs(
         }
     }
 
+    // [env] PATH entries come last so pinned tools keep winning.
+    if !project_root.is_empty() {
+        for rel in manifest.path_dirs {
+            let dir: str = std.path.join(project_root, rel)
+            if !dirs.contains(dir) {
+                dirs.push(dir)
+            }
+        }
+    }
+
     dirs
 }
 
@@ -993,6 +1003,7 @@ priv fn build_materialize_plan(
             snap,
             bin_dirs.view_of(),
             manifest,
+            lock.packages.view_of(),
         )?
         shell_files.push(PlannedFile {
             name: "env.$sh_name",

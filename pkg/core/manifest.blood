@@ -84,6 +84,8 @@ pub struct Manifest {
     /// Present only for an explicit, enabled [ecosystems.rust] toolchain.
     pub rust_toolchain: Option<str> = .None,
     pub env: Vec<EnvVar>,
+    /// Directories from the `[env] PATH` array, relative to the project root.
+    pub path_dirs: Vec<str> = Vec.new<str>(),
     pub scripts: Vec<ScriptSpec>,
     pub processes: Vec<ProcessSpec> = Vec.new<ProcessSpec>(),
     pub hooks: Vec<HookSpec>,
@@ -231,10 +233,19 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
     }
 
     let env_vars: Vec<EnvVar> = Vec.new<EnvVar>()
+    let path_dirs: Vec<str> = Vec.new<str>()
     if doc.get_section("env") is .Some(sec) {
         for i in 0u64..sec.entries.len() {
             let k: str = sec.entries[i].key.clone()
             match sec.entries[i].value {
+                .Array(items) if k == "PATH" => {
+                    for item in items {
+                        let .Str(raw) = item else {
+                            fail CoreError.InvalidManifest { message: "[env] PATH entries must be strings" }
+                        }
+                        path_dirs.push(parse_path_entry(raw)?)
+                    }
+                },
                 .Str(v) => env_vars.push(EnvVar { key: k, value: v.clone() }),
                 .Int(n) => env_vars.push(EnvVar { key: k, value: "$n" }),
                 .Bool(b) => env_vars.push(EnvVar { key: k, value: if b { "true" } else { "false" } }),
@@ -285,6 +296,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         ecosystems: move ecosystems,
         rust_toolchain,
         env: move env_vars,
+        path_dirs: move path_dirs,
         scripts: move scripts,
         processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
         hooks: move hooks,

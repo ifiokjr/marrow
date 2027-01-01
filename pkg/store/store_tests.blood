@@ -9,7 +9,7 @@ test "shell_activate_overlay_strict_and_deactivate" {
         mode: marrow.core.IsolationMode.Overlay,
         restore: true,
     }
-    let sh_ov: str = render_activate_script("zsh", "abc123", "/proj", bin_dirs, overlay_iso, env_vars)?
+    let sh_ov: str = render_activate_script("zsh", "abc123", "/proj", bin_dirs, "/cache/envs/abc123", overlay_iso, env_vars)?
     assert sh_ov.contains("MARROW_PREV_PATH")
     assert sh_ov.contains(r#"export PATH='/cache/envs/abc123/bin:/proj/node_modules/.bin':"$MARROW_PREV_PATH""#)
     assert sh_ov.contains("export MARROW_ACTIVE_ENV='abc123'")
@@ -21,20 +21,20 @@ test "shell_activate_overlay_strict_and_deactivate" {
         mode: marrow.core.IsolationMode.Strict,
         restore: true,
     }
-    let sh_st: str = render_activate_script("bash", "abc123", "/proj", bin_dirs, strict_iso, env_vars)?
+    let sh_st: str = render_activate_script("bash", "abc123", "/proj", bin_dirs, "/cache/envs/abc123", strict_iso, env_vars)?
     assert sh_st.contains("export PATH='/cache/envs/abc123/bin:/proj/node_modules/.bin:/usr/bin:/bin'")
     assert !sh_st.contains(r#":"$MARROW_PREV_PATH""#)
 
     // Fish & Nushell & JSON
-    let fish_ov: str = render_activate_script("fish", "abc123", "/proj", bin_dirs, overlay_iso, env_vars)?
+    let fish_ov: str = render_activate_script("fish", "abc123", "/proj", bin_dirs, "/cache/envs/abc123", overlay_iso, env_vars)?
     assert fish_ov.contains(r#"set -gx MARROW_PREV_PATH $PATH"#)
     assert fish_ov.contains(r#"set -gx PATH '/cache/envs/abc123/bin' '/proj/node_modules/.bin' $MARROW_PREV_PATH"#)
 
-    let nu_st: str = render_activate_script("nu", "abc123", "/proj", bin_dirs, strict_iso, env_vars)?
+    let nu_st: str = render_activate_script("nu", "abc123", "/proj", bin_dirs, "/cache/envs/abc123", strict_iso, env_vars)?
     assert nu_st.contains(r#"$env.MARROW_ACTIVE_ENV = "abc123""#)
     assert nu_st.contains("\"/usr/bin\", \"/bin\"")
 
-    let js: str = render_activate_script("json", "abc123", "/proj", bin_dirs, overlay_iso, env_vars)?
+    let js: str = render_activate_script("json", "abc123", "/proj", bin_dirs, "/cache/envs/abc123", overlay_iso, env_vars)?
     assert js.contains("\"active\":true")
     assert js.contains("\"env_key\":\"abc123\"")
     assert js.contains("/proj/node_modules/.bin")
