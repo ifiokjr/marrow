@@ -125,6 +125,12 @@ export class Sandbox implements Trial {
 		return { project: this.project, sh: (s) => this.sh(s), write: (p, c) => this.write(p, c), read: (p) => this.read(p), commands, answer };
 	}
 
+	/** Replaces the build on PATH. The checks need the fields of the current one, whatever the agent used. */
+	async installMarrow(marrow: string): Promise<void> {
+		const r = await exec(["/bin/cp", "-c", marrow, join(this.home, ".local/share/marrow/0.1.0/bin/marrow")], "/");
+		if (r.code !== 0) throw new Error(r.stderr);
+	}
+
 	/** Keeps this trial's downloads for later trials. */
 	async saveWarm(): Promise<void> {
 		await mkdir(WARM, { recursive: true });

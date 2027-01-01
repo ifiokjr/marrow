@@ -15,6 +15,7 @@ const USAGE = `bun evals/run.ts [options]
   --arms a,b         without, with (the skill); default: both
   --trials 3         attempts per case, model and arm
   --concurrency 6    trials at once
+  --marrow <path>    give the agents another build, such as main's; checks still use the current one
   --label name       added to the run id
   --resume <run-id>  run only what is missing or errored
   --self-test        prove the checks without a model: every case must fail untouched and pass with its solution
@@ -131,6 +132,7 @@ async function execute(config: Config, concurrency: number): Promise<void> {
 			Object.assign(r, { turns: agent.turns, costUsd: agent.costUsd, usedSkill: agent.usedSkill });
 			if (agent.leaked) console.log(`warning: ${key(job)} has this machine's account name in its transcript`);
 			if (agent.infra === undefined) {
+				await sb.installMarrow(MARROW);
 				r.failed = await grade(c, sb.finished(agent.commands, agent.answer));
 				r.pass = r.failed.length === 0;
 			} else {
@@ -191,6 +193,7 @@ async function main(): Promise<void> {
 			arms: { type: "string", default: "without,with" },
 			trials: { type: "string", default: "3" },
 			concurrency: { type: "string", default: "6" },
+			marrow: { type: "string", default: MARROW },
 			label: { type: "string" },
 			resume: { type: "string" },
 			"self-test": { type: "boolean", default: false },
@@ -230,7 +233,7 @@ async function main(): Promise<void> {
 	// The owner in the repository URL is a real name, and a working URL would let an agent read the docs there.
 	const skill = await Bun.file(join(REPO, "skills/marrow/SKILL.md")).text();
 	await Bun.write(join(dir, "SKILL.md"), skill.replaceAll(/(github(?:usercontent)?\.com)\/[^\/]+\/marrow/g, "$1/example/marrow"));
-	const copied = Bun.spawnSync(["/bin/cp", "-c", MARROW, join(dir, "marrow")]);
+	const copied = Bun.spawnSync(["/bin/cp", "-c", values.marrow, join(dir, "marrow")]);
 	if (!copied.success) throw new Error(copied.stderr.toString());
 	return execute(config, Number(values.concurrency));
 }
