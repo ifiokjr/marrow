@@ -393,13 +393,14 @@ Every run ends with a report of each construct found in the three files and what
 Each entry gives the file and line, the kind of construct, its name, the reason and what to do:
 
 ```text
-migration report: 11 construct(s) found: 2 translated, 7 translated with a change, 2 not translated; 0 exact package version(s) preserved
+migration report: 11 construct(s) found: 1 translated, 9 translated with a change, 1 not translated; 0 exact package version(s) preserved
   not translated:
-    devenv.nix:9: runtime-reference tool [$DEVENV_PROFILE]: DevEnv's profile directory does not exist under Marrow; the command is copied unchanged and fails where it uses this. To do: call the tool by name: the environment's bin directory is on PATH
     devenv.nix:10: git-hook format [pre-commit]: hooks are not translated. To do: add its command as a check under its stage in [hooks] (pre-commit when it declares none), then run `marrow hooks install`
   translated with a change:
     devenv.yaml:4: input tools [github:example/tools@1111111111111111111111111111111111111111 (devenv.yaml)]: 1 package(s) from this input now come from Marrow recipes at the catalog version; ...
-    devenv.nix:8: script serve: copied with its DEVENV_ROOT expansions rewritten to MARROW_PROJECT_ROOT
+    devenv.nix:8: script serve: copied with DevEnv references rewritten to Marrow ones
+    devenv.nix:9: runtime-reference tool [$DEVENV_PROFILE]: rewritten to $MARROW_ENV_DIR; `marrow run`, `marrow exec`, `marrow up` and activated shells provide it
+    ...
   translated:
     devenv.nix:7: env APP_ENV
 ```
@@ -431,9 +432,9 @@ migration report: 11 construct(s) found: 2 translated, 7 translated with a chang
   "target": "darwin-arm64",
   "summary": {
     "constructs": 11,
-    "translated": 2,
-    "translated_with_change": 7,
-    "not_translated": 2,
+    "translated": 1,
+    "translated_with_change": 9,
+    "not_translated": 1,
     "exact_versions_preserved": 0
   },
   "constructs": [
@@ -443,17 +444,16 @@ migration report: 11 construct(s) found: 2 translated, 7 translated with a chang
       "file": "devenv.nix",
       "line": 8,
       "status": "translated-with-change",
-      "reason": "rewritten to $MARROW_PROJECT_ROOT, which Marrow sets for `marrow run`, `marrow exec`, `marrow up` and activated shells",
+      "reason": "rewritten to $MARROW_PROJECT_ROOT; `marrow run`, `marrow exec`, `marrow up` and activated shells provide it",
       "action": "",
-      "detail": "$DEVENV_ROOT",
-      "waits_on": ""
+      "detail": "$DEVENV_ROOT"
     }
   ],
   "manifest": "# Migrated from devenv.nix by marrow\n..."
 }
 ```
 
-`detail` carries what the kind needs: the recipe and version of a package, the pin of an input, the stages of a hook, the reference itself. `waits_on` is `project-root`, `package-root` or `project-root+package-root` when the construct only needs a stable reference to the project directory or to a package's install directory. Marrow has these in [`[env]`](manifest-spec.md), but the importer does not write them yet.
+`detail` carries what the kind needs: the recipe and version of a package, the pin of an input, the stages of a hook, the reference itself.
 
 `--check` prints the report without a manifest, writes nothing, and exits `1` when any construct is `not-translated` and `0` otherwise. Without `--check` the exit code is unchanged: `1` when a package, `env`, `enterShell`, `languages` or profile item could not be resolved (the `# UNRESOLVED:` lines), `0` otherwise. A hook, task or service therefore fails `--check` but not a plain run. `--check` combines with `--json` and is a usage error with `--write`.
 
@@ -474,8 +474,10 @@ A script that is copied still runs in a Marrow environment. Each place it relies
 | In the script | What the importer does |
 | --- | --- |
 | `$DEVENV_ROOT`, `${DEVENV_ROOT}`, `${DEVENV_ROOT:-...}` | Rewritten to `MARROW_PROJECT_ROOT`, which Marrow sets for `marrow run`, `marrow exec`, `marrow up` and activated shells. |
+| `$DEVENV_PROFILE/bin`, `$DEVENV_ROOT/.devenv/profile/bin` | Rewritten to `$MARROW_ENV_DIR/bin`, the directory that holds the environment's tools and scripts. |
+| `.devenv/profile/bin/<tool>` as the command to run | Rewritten to `<tool>`, which is on `PATH`. |
+| Any other use of the profile, such as `$DEVENV_PROFILE/lib` or `ls .devenv/profile/bin` | Reported and copied unchanged. `MARROW_ENV_DIR` has no `lib`, `include` or `share`. |
 | An assignment such as `export DEVENV_ROOT=...` | Reported and copied unchanged. |
-| `$DEVENV_PROFILE`, `.devenv/profile/...` | Reported and copied unchanged. Call the tool by name: the environment's `bin` directory is on `PATH`. |
 | `$DEVENV_STATE`, `$DEVENV_DOTFILE`, `.devenv/state/...` and other `.devenv/` paths | Reported and copied unchanged. |
 | `devenv shell`, `devenv update`, `devenv up`, `devenv processes` and other subcommands | Reported and copied unchanged. |
 
@@ -513,11 +515,23 @@ A real selected `nodePackages.pnpm` (or `pkgs.nodePackages.pnpm`) entry in `pack
 
 ### Supported `env` Forms
 
-Top-level `env` bindings (dotted `env.FOO = "...";`, grouped `env = { ... };` / `env = rec { ... };`, `config.env`, and `config = { env ...; }`) import only safe static string literals, preserving empty strings (`env.EMPTY = "";`), ordinary quoted or indented literals, and decoded Nix escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\${...}`, `''${...}`, `'''`).
+Top-level `env` bindings (dotted `env.FOO = "...";`, grouped `env = { ... };` / `env = rec { ... };`, `config.env`, and `config = { env ...; }`) import safe static string literals, preserving empty strings (`env.EMPTY = "";`), ordinary quoted or indented literals, and decoded Nix escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\${...}`, `''${...}`, `'''`).
+
+A Nix interpolation is written as an [`[env]` reference](manifest-spec.md) when one stands for it, alone or beside literal text:
+
+| In `devenv.nix` | In `[env]` |
+| --- | --- |
+| `${config.env.DEVENV_ROOT}`, `${config.devenv.root}` | `{root}` |
+| `${pkgs.protobuf}`, `${custom.mdt}` | `{package:protobuf}`, `{package:mdt}`, when the package is in `[packages]` |
+| A literal `{` or `}` | `{{` or `}}` |
+
+Each such variable is `translated-with-change`. Check the rest of a `{package:<name>}` path: Marrow keeps the layout of the upstream archive, which can differ from the Nix package. A package that is not in `[packages]`, a local variable, a package output such as `${pkgs.openssl.dev}`, and `${config.env.DEVENV_PROFILE}` are `not-translated`.
+
+The importer does not read `PATH` changes out of `enterShell`. List project directories by hand as `PATH = ["{root}/<directory>"]` under `[env]`.
 
 Static target-specific `env` bindings are also supported using `lib.optionalAttrs` or `pkgs.lib.optionalAttrs` with `stdenv.isDarwin`, `pkgs.stdenv.isDarwin`, `stdenv.isLinux`, `pkgs.stdenv.isLinux`, `stdenv.hostPlatform.isDarwin`, `pkgs.stdenv.hostPlatform.isDarwin`, `stdenv.hostPlatform.isLinux`, or `pkgs.stdenv.hostPlatform.isLinux` (the same exact predicate helper is shared by `packages` and `enterShell`; `buildPlatform`, `targetPlatform`, lookalikes, and dynamic segments are rejected)—both standalone (`env = lib.optionalAttrs pkgs.stdenv.isLinux { ... };`) and as `//` overlays (`env = { ... } // lib.optionalAttrs stdenv.isDarwin { ... };`), including repeated `// optionalAttrs` chains, `config.env` / `config = { env = ...; }` equivalents, `rec { ... }`, nested `optionalAttrs`, and common parentheses/comments. Active branches are selected using `--target <triple>` (or the host target when omitted), exact active literal values are preserved, inactive literal entries are skipped without leaking keys or values, and the generated `marrow.toml` includes a header `# NOTE:` and an `[env]` `# Target-specific selection for <target>` review notice listing included/skipped predicates (including when all conditional branches were skipped). Malformed conditional groups (including missing closing `}` or `)`) and conditional groups followed by unsupported trailing expressions (such as `// { ... }` or `// expr`) publish no entries from those conditional groups while preserving valid unrelated base entries.
 
-Unsupported expressions (such as `toString pkgs.foo`, concatenation, numbers, booleans, `with`, `inherit`, `let ... in { ... }` inside `optionalAttrs`, conditional `env = if ...` / `lib.mkIf`, or unknown predicates), dynamic `${...}` interpolation, unsafe or reserved keys (non-`[A-Za-z_][A-Za-z0-9_]*`, nested paths, dynamic keys, `PATH`, `PWD`, `OLDPWD`, `MARROW_ACTIVE_ENV`, `MARROW_PROJECT_ROOT`, `MARROW_ISOLATION_MODE`, `MARROW_MANAGED_VARS`, `MARROW_PREV_PATH`, `MARROW_PREV_PATH_SET`, `MARROW_PREV_VARS`, `MARROW_PREV_SET_*`, `MARROW_PREV_VAR_*`), active duplicate or conflicting keys (including duplicate keys across active `// optionalAttrs` overlays or earlier dotted bindings), plain trailing `// { ... }` merges or other trailing expressions after grouped blocks, malformed/unclosed groups, and unrepresentable control characters are never emitted as literals or echoed in diagnostics. Each emits a static line-numbered `# UNRESOLVED:` entry (`unresolved item(s)` in the warning header and stderr) and exits `1` while preserving valid unrelated entries and subsequent bindings.
+Unsupported expressions (such as `toString pkgs.foo`, concatenation, numbers, booleans, `with`, `inherit`, `let ... in { ... }` inside `optionalAttrs`, conditional `env = if ...` / `lib.mkIf`, or unknown predicates), any other `${...}` interpolation, unsafe or reserved keys (non-`[A-Za-z_][A-Za-z0-9_]*`, nested paths, dynamic keys, `PATH`, `PWD`, `OLDPWD`, `MARROW_ACTIVE_ENV`, `MARROW_PROJECT_ROOT`, `MARROW_ENV_DIR`, `MARROW_ISOLATION_MODE`, `MARROW_MANAGED_VARS`, `MARROW_PREV_PATH`, `MARROW_PREV_PATH_SET`, `MARROW_PREV_VARS`, `MARROW_PREV_SET_*`, `MARROW_PREV_VAR_*`), active duplicate or conflicting keys (including duplicate keys across active `// optionalAttrs` overlays or earlier dotted bindings), plain trailing `// { ... }` merges or other trailing expressions after grouped blocks, malformed/unclosed groups, and unrepresentable control characters are never emitted as literals or echoed in diagnostics. Each emits a static line-numbered `# UNRESOLVED:` entry (`unresolved item(s)` in the warning header and stderr) and exits `1` while preserving valid unrelated entries and subsequent bindings.
 
 ### Supported `enterShell` Hints
 
@@ -527,7 +541,7 @@ Unsupported dynamic tails, unrecognized predicates, unescaped `${...}` Nix inter
 
 ### Project processes
 
-`marrow migrate devenv` converts a static binding such as `processes.web.exec = "pnpm dev";` to a `[processes.web]` table with `cmd = "pnpm dev"`. Dynamic expressions and grouped process definitions require manual translation and are reported as `not-translated`. A translated command gets the same `DEVENV_ROOT` rewrite as a script. Review the command for `/bin/sh` compatibility and add any `cwd`, `env` or `depends_on` options before running `marrow sync` and `marrow up web`.
+`marrow migrate devenv` converts a static binding such as `processes.web.exec = "pnpm dev";` to a `[processes.web]` table with `cmd = "pnpm dev"`. Dynamic expressions and grouped process definitions require manual translation and are reported as `not-translated`. A translated command gets the same rewrites as a script. Review the command for `/bin/sh` compatibility and add any `cwd`, `env` or `depends_on` options before running `marrow sync` and `marrow up web`.
 
 ### Supported `scripts` Forms
 
