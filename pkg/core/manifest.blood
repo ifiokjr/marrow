@@ -67,10 +67,23 @@ pub struct ScriptSpec {
     pub description: str = "",
 }
 
+/// One command a Git hook runs. Hook arguments, then any staged file names,
+/// are its positional parameters.
+@derive(Eq, Show)
+pub struct HookCheck {
+    /// A `[scripts]` key or an inline shell command.
+    pub run: str,
+    /// Git pathspecs selecting staged files. Empty: the check takes none and always runs.
+    pub files: Vec<str> = Vec.new<str>(),
+    /// Run with no file names when nothing staged matches `files`.
+    pub always: bool = false,
+}
+
+/// The ordered checks for one Git hook. The first failure stops the hook.
 @derive(Eq, Show)
 pub struct HookSpec {
     pub name: str,
-    pub target: str,
+    pub checks: Vec<HookCheck>,
 }
 
 @derive(Eq, Show)
@@ -280,10 +293,22 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
     if doc.get_section("hooks") is .Some(sec) {
         for i in 0u64..sec.entries.len() {
             let k: str = sec.entries[i].key.clone()
-            match sec.entries[i].value {
-                .Str(target) => hooks.push(HookSpec { name: k, target: target.clone() }),
-                _ => fail CoreError.InvalidManifest { message: "hook '$k' must be a string script or command" },
+            if !is_valid_path_component(k) {
+                fail CoreError.InvalidManifest { message: "invalid hook name '$k': must be a Git hook file name such as 'pre-commit'" }
             }
+            let checks: Vec<HookCheck> = Vec.new<HookCheck>()
+            match sec.entries[i].value {
+                .Array(items) => {
+                    for j in 0u64..items.len() {
+                        checks.push(parse_hook_check(k, items[j])?)
+                    }
+                },
+                _ => checks.push(parse_hook_check(k, sec.entries[i].value)?),
+            }
+            if checks.is_empty() {
+                fail CoreError.InvalidManifest { message: "hook '$k' has no checks" }
+            }
+            hooks.push(HookSpec { name: k, checks: move checks })
         }
     }
 
@@ -301,6 +326,66 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
         hooks: move hooks,
     }
+}
+
+/// One `[hooks]` check: a bare string, or `{ run = "...", files = ..., always = ... }`.
+priv fn parse_hook_check(hook: str, value: TomlValue) -> HookCheck fails { CoreError } {
+    let run: str = ""
+    let files: Vec<str> = Vec.new<str>()
+    let has_files: bool = false
+    let always: bool = false
+    match value {
+        .Str(s) => {
+            run = s.clone()
+        },
+        .Table(tbl) => {
+            for i in 0u64..tbl.len() {
+                let key: str = tbl[i].key.clone()
+                match tbl[i].value {
+                    .Str(s) if key == "run" => {
+                        run = s.clone()
+                    },
+                    .Str(s) if key == "files" => {
+                        has_files = true
+                        files.push(s.clone())
+                    },
+                    .Array(_) if key == "files" => {
+                        has_files = true
+                        files = entry_str_array(tbl.view_of(), "files") ?? Vec.new<str>()
+                    },
+                    .Bool(b) if key == "always" => {
+                        always = b
+                    },
+                    // A misspelled key would silently drop a filter, so reject it.
+                    _ => fail CoreError.InvalidManifest {
+                        message: "hook '$hook' has an invalid '$key' (expected run = string, files = pathspec or array of pathspecs, always = boolean)",
+                    },
+                }
+            }
+        },
+        _ => fail CoreError.InvalidManifest {
+            message: "hook '$hook' must be a script name, a command, an inline table, or an array of those",
+        },
+    }
+    if run.trim().is_empty() {
+        fail CoreError.InvalidManifest { message: "hook '$hook' has a check without a command ('run')" }
+    }
+    if has_files {
+        if hook != "pre-commit" {
+            fail CoreError.InvalidManifest { message: "hook '$hook' cannot use 'files': staged file names exist only for pre-commit" }
+        }
+        if files.is_empty() {
+            fail CoreError.InvalidManifest { message: "hook '$hook' key 'files' must be a pathspec or a non-empty array of pathspecs" }
+        }
+        for i in 0u64..files.len() {
+            if files[i].is_empty() {
+                fail CoreError.InvalidManifest { message: "hook '$hook' key 'files' contains an empty pathspec" }
+            }
+        }
+    } else if always {
+        fail CoreError.InvalidManifest { message: "hook '$hook' key 'always' needs 'files': a check without 'files' always runs" }
+    }
+    HookCheck { run, files: move files, always }
 }
 
 pub fn render_template(template_name: str, project_name: str) -> str fails { CoreError } {
