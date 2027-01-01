@@ -1,6 +1,5 @@
 ---
-marrow:
-  bump: minor
+marrow: minor
 ---
 
 # Pin Flutter and Dart SDKs in marrow.toml
