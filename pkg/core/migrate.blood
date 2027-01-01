@@ -970,7 +970,7 @@ priv fn migrate_devenv_with_pins_opt(
         if has_valid_env {
             for i in 0u64..envs.len() {
                 if envs[i].valid {
-                    push3(mut out, toml_format_key(envs[i].key), " = \"", toml_escape_str(envs[i].value))
+                    push3(mut out, toml_format_key(envs[i].key), " = \"", toml_escape_str(escape_env_braces(envs[i].value)))
                     buf_push_str(mut out, "\"\n")
                 }
             }
@@ -2050,6 +2050,7 @@ priv fn is_safe_env_key(k: str) -> bool {
         | "OLDPWD"
         | "MARROW_ACTIVE_ENV"
         | "MARROW_PROJECT_ROOT"
+        | "MARROW_ENV_DIR"
         | "MARROW_ISOLATION_MODE"
         | "MARROW_PREV_PATH"
         | "MARROW_PREV_PATH_SET"
@@ -2057,6 +2058,11 @@ priv fn is_safe_env_key(k: str) -> bool {
         | "MARROW_PREV_VARS" => false,
         _ => !k.starts_with("MARROW_PREV_SET_") && !k.starts_with("MARROW_PREV_VAR_"),
     }
+}
+
+/// Doubles braces so that a literal value is not read as an `[env]` reference.
+priv fn escape_env_braces(v: str) -> str {
+    if env_value_is_literal(v) { v.clone() } else { v.replace("{", "{{").replace("}", "}}") }
 }
 
 priv fn is_representable_env_value(v: str) -> bool {

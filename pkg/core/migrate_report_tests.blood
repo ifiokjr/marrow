@@ -602,6 +602,36 @@ test "migrate_report_text_and_json_carry_every_construct" {
     assert json.contains("\"files\":[\"devenv.nix\", \"devenv.yaml\"]")
 }
 
+test "migrate_escapes_literal_braces_in_env_values" {
+    let nix: str = r#"
+{ pkgs, ... }:
+{
+  env.CONFIG = "{\"strict\": true}";
+  env.SHELL_STYLE = "\${HOME}/x";
+  env.PLAIN = "one";
+  env.MARROW_ENV_DIR = "/elsewhere";
+}
+"#
+    let r: MigrationResult = report_of(nix, "", "")
+    let m: Manifest = parse_manifest(r.manifest)?
+    // `marrow lock` rejects an unescaped brace, so the manifest must pass its check.
+    m.check_env_references()?
+    assert m.env.len() == 3u64
+    let values: Vec<str> = Vec.new<str>()
+    for e in m.env {
+        for part in parse_env_value(e.key, e.value)? {
+            let .Literal(text) = part else { assert false; return }
+            values.push(text.clone())
+        }
+    }
+    assert values.contains("{\"strict\": true}")
+    assert values.contains("$${HOME}/x")
+    assert values.contains("one")
+    // The report gives the line of a rejected key without repeating it.
+    let .Some(reserved) = construct_of(r, "env", "") else { assert false; return }
+    assert reserved.status is .NotTranslated
+}
+
 test "migrate_report_flags_a_module_it_cannot_read" {
     let r: MigrationResult = report_of("import ./shared.nix\n", "", "")
     assert r.constructs.len() == 1u64
