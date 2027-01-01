@@ -1,0 +1,317 @@
+namespace marrow.store
+
+// Opt in with the public GitHub tag response. Only curl may run during
+// preparation. Never launch the downloaded command, even in this test.
+@timeout(ms: 90000)
+test "go_release_cache_live_task_across_two_projects" {
+    provide { std.sys.Host } {
+        let target = marrow.core.Target.DarwinArm64
+        let spec = marrow.core.ToolSpec { provider: .Go, name: "github.com/go-task/task/v3/cmd/task", version: "v3.55.0" }
+        let request = marrow.core.go_release_request(spec, target)?
+        assert request.matches_archive("task_darwin_arm64.tar.gz") && request.executable == "task"
+        let .Some(json) = std.sys.Env.var("MARROW_TEST_GO_CACHE_RELEASE") else { return }
+        assert target == marrow.core.Target.detect()
+        let .Some(asset) = select_go_release(std.sys.Fs.read_text(json)?, request) else { assert false; return }
+        assert asset.asset_name == "task_darwin_arm64.tar.gz"
+        let pin = marrow.core.GoReleasePin.from_archive(spec, target, asset.asset_name, asset.sha256)?
+        let tmp = std.r#test.TempDir.with_prefix("go-live-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/shared"
+        let lock = marrow.core.Lockfile { target: target.as_str(), go_tools: [pin.clone()] }
+        for project in ["first", "second"] {
+            std.sys.Fs.make_dir_all("$root/$project")?
+            std.sys.write_text("$root/$project/marrow.lock", marrow.core.serialize_lockfile(lock))?
+        }
+        let first = marrow.core.parse_lockfile(std.sys.Fs.read_text("$root/first/marrow.lock")?)?
+        let second = marrow.core.parse_lockfile(std.sys.Fs.read_text("$root/second/marrow.lock")?)?
+        let start = std.perf.now_ns()
+        let cold = provide { CommandRunner.Live } {
+            prepare_go_release(store, first.go_tools[0], target, false)?
+        }
+        let elapsed = std.perf.now_ns() - start
+        let blob = blob_path(store, asset.sha256)
+        let size = std.sys.Fs.lstat(blob)?.len
+        let st = std.sys.Fs.lstat(cold.path)?
+        assert cold.name == "task" && cold.path == "$store/go-releases/${go_release_key(pin)}/task"
+        let info = inspect_go_binary(cold.path, GoBinaryIdentity {
+            command: spec.name.clone(), module: "github.com/go-task/task/v3", version: spec.version.clone(), target,
+        })?
+        std.sys.Stdio.eprintln("${asset.asset_name} ${asset.sha256} cold=$elapsed ns archive=$size executable=${st.len} bytes")
+        std.sys.Stdio.eprintln("${spec.name}@${spec.version} ${target.as_str()} ${info.go_version} inspected=${info.bytes_read} bytes")
+        std.sys.Fs.remove(blob)?
+        let log = "$root/log"
+        provide { GoArchiveCurl(log, 0u64, .None) } {
+            let begin = std.perf.now_ns()
+            let hit = prepare_go_release(store, second.go_tools[0], target, true)?
+            let warm = std.perf.now_ns() - begin
+            assert hit == cold && std.sys.Fs.lstat(hit.path)? == st
+            assert !std.sys.Fs.exists(log)? && !std.sys.Fs.exists(blob)?
+            std.sys.Stdio.eprintln("second project offline=$warm ns downloaded=0 bytes same inode=${st.inode}")
+        }
+    }
+}
+
+priv fn go_cache_fixture(
+    target: marrow.core.Target, deflated: bool,
+) -> (marrow.core.GoReleasePin, std.bytes.Bytes) fails { marrow.core.CoreError } {
+    let binary = go_fixture_binary(target, false)
+    let records = go_fixture_records(target)
+    let offset = std.bytes.find(binary.view_of(), 0, binary.len(), records)
+    let changed = records.replace("example.org/app", "github.com/aa/b")
+    assert offset < binary.len() && changed.len() == records.len()
+    binary.copy_from_slice(offset, changed, 0, changed.len())
+    let zip = fixture_go_zip(binary.view_of(), deflated)
+    let spec = marrow.core.ToolSpec { provider: .Go, name: "github.com/aa/b/cmd/run", version: "v1.2.3" }
+    let name = "run_${target.os()}_${target.arch()}.zip"
+    (marrow.core.GoReleasePin.from_archive(spec, target, name, marrow.core.sha256_bytes(zip.view_of()))?, move zip)
+}
+
+test "go_release_cache_keys_full_pin_rejects_wrong_targets_and_cleans_failed_stages" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("go-key-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let other = if target == .LinuxArm64 { marrow.core.Target.DarwinArm64 } else { marrow.core.Target.LinuxArm64 }
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let (foreign, _) = go_cache_fixture(other, true)?
+        let spec = pin.request().spec
+        let asset = pin.asset_name().to_owned()
+        let digest = pin.sha256().to_owned()
+        let different = spec.clone()
+        different.name = "github.com/aa/b/other/run"
+        let newer = spec.clone()
+        newer.version = "v1.2.4"
+        let wrong = marrow.core.GoReleasePin.from_archive(different, target, asset, digest)?
+        for variant in [
+            wrong.clone(), foreign.clone(),
+            marrow.core.GoReleasePin.from_archive(newer, target, asset, digest)?,
+            marrow.core.GoReleasePin.from_archive(spec, target, asset.replace("run_", "run-"), digest)?,
+            marrow.core.GoReleasePin.from_archive(spec, target, asset, GO_TEST_SHA)?,
+        ] { assert go_release_key(variant) != go_release_key(pin) }
+        assert (try prepare_go_release(store, foreign, other, false)) is .Err(.Core { .. })
+        assert (try prepare_go_release(store, foreign, target, false)) is .Err(.Core { .. })
+        assert (try prepare_go_release(store, pin, other, false)) is .Err(.Core { .. })
+        assert !std.sys.Fs.exists(store)?
+        std.sys.Fs.symlink(root, "$root/link")?
+        for invalid in ["relative", "$root/link/store", "$root/./store"] {
+            assert (try prepare_go_release(invalid, pin, target, false)) is .Err(.Core { .. })
+        }
+        assert !std.sys.Fs.exists(store)?
+        assert (try prepare_go_release(store, pin, target, true)) is .Err(.Core { .. })
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        let blob = blob_path(store, digest)
+        std.sys.write_text(blob, "corrupt")?
+        assert (try prepare_go_release(store, pin, target, true)) is .Err(.ChecksumMismatch { .. })
+        std.sys.Fs.write_atomic(blob, zip.view_of())?
+        let failed = try prepare_go_release(store, wrong, target, true)
+        let .Err(.Core { detail }) = failed else { assert false; return }
+        assert detail.contains("unexpected Go command import path")
+        assert std.sys.Fs.list("$store/go-releases")?.is_empty()
+        let tool = prepare_go_release(store, pin, target, true)?
+        let before = std.sys.Fs.lstat(tool.path)?
+        assert tool.name == "run" && tool.path == "$store/go-releases/${go_release_key(pin)}/run"
+        assert (before.mode & 0x0fffu16) == 448u16 && before.nlink == 1u64
+        std.sys.Fs.remove(blob)?
+        for offline in [true, false] {
+            assert prepare_go_release(store, pin, target, offline)? == tool
+            assert std.sys.Fs.lstat(tool.path)? == before && !std.sys.Fs.exists(blob)?
+        }
+    }
+}
+
+test "go_release_cache_rejects_changed_linked_incomplete_and_substituted_entries_without_repair" {
+    provide { std.sys.Host, std.os.Libc, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("go-hit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let target = marrow.core.Target.detect()
+        let (pin, zip) = go_cache_fixture(target, true)?
+        for i in 0u64..16u64 {
+            let store = "$root/$i"
+            std.sys.Fs.make_dir_all(blobs_dir(store))?
+            std.sys.Fs.write_atomic(blob_path(store, pin.sha256().to_owned()), zip.view_of())?
+            let tool = prepare_go_release(store, pin, target, true)?
+            let path = tool.path
+            let dir = std.path.parent(path)?
+            let parent = "$store/go-releases"
+            let marker = "$dir/.marrow-complete"
+            let saved = "$store/saved"
+            match i {
+                0u64 => std.sys.Fs.remove(path)?,
+                1u64 => std.sys.Fs.remove(marker)?,
+                2u64 => std.sys.write_text(marker, "forged")?,
+                3u64 => std.sys.write_text("$dir/other", "extra")?,
+                4u64 => test_set_path_mode(path, 493u32)?,
+                5u64 => test_set_path_mode(dir, 493u32)?,
+                6u64 => test_set_path_mode(parent, 493u32)?,
+                7u64 => std.os.link(path, saved)?,
+                8u64 => std.os.link(marker, saved)?,
+                9u64 => {
+                    // Same length and valid Go identity, different payload.
+                    let bytes = std.sys.Fs.read(path)?
+                    bytes[1000] = 1u8
+                    std.sys.Fs.remove(path)?
+                    write_go_member(path, bytes.view_of())?
+                },
+                10u64 => {
+                    let alias = pin.asset_name().to_owned().replace("run_", "run-")
+                    let other = marrow.core.GoReleasePin.from_archive(pin.request().spec, target, alias, pin.sha256().to_owned())?
+                    std.sys.Fs.rename(dir, "$parent/${go_release_key(other)}")?
+                    assert (try prepare_go_release(store, other, target, false)) is .Err(.Core { .. })
+                    continue
+                },
+                11u64 => {
+                    // Even a matching local stamp cannot replace inspection.
+                    std.sys.Fs.remove(path)?
+                    write_go_member(path, go_fixture_binary(target, false).view_of())?
+                    let stamp = go_release_marker(path, go_release_key(pin))?
+                    std.sys.Fs.remove(marker)?
+                    write_wheel_input(marker, std.bytes.of_str(stamp).view_of())?
+                    let result = try prepare_go_release(store, pin, target, true)
+                    let .Err(.Core { detail }) = result else { assert false; return }
+                    assert detail.contains("unexpected Go command import path")
+                },
+                _ => {
+                    let entry = match i {
+                        12u64 => path.clone(),
+                        13u64 => marker.clone(),
+                        14u64 => dir.clone(),
+                        _ => parent.clone(),
+                    }
+                    std.sys.Fs.rename(entry, saved)?
+                    std.sys.Fs.symlink(saved, entry)?
+                },
+            }
+            for offline in [false, true] {
+                assert (try prepare_go_release(store, pin, target, offline)) is .Err(.Core { .. })
+            }
+            assert std.sys.Fs.list(if i == 15u64 { saved.clone() } else { parent.clone() })?.len() == 1u64
+        }
+    }
+}
+
+test "go_release_cache_lock_is_private_stable_and_unused_on_hits" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("go-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let locks = "$store/go-release-locks"
+        let dir = "$locks/${go_release_key(pin)}"
+        assert (try prepare_go_release(store, pin, target, true)) is .Err(.Core { .. })
+        let original = std.sys.Fs.lstat(dir)?
+        assert original.kind == .Dir && (original.mode & 0x0fffu16) == 448u16
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.Fs.write_atomic(blob_path(store, pin.sha256().to_owned()), zip.view_of())?
+        for entry in [locks.clone(), dir.clone()] {
+            std.sys.Fs.rename(entry, "$root/saved")?
+            std.sys.Fs.symlink("$root/saved", entry)?
+            assert (try prepare_go_release(store, pin, target, true)) is .Err(.Core { .. })
+            std.sys.Fs.remove(entry)?
+            std.sys.Fs.rename("$root/saved", entry)?
+            test_set_path_mode(entry, 493u32)?
+            assert (try prepare_go_release(store, pin, target, true)) is .Err(.Core { .. })
+            test_set_path_mode(entry, 448u32)?
+        }
+        let tool = prepare_go_release(store, pin, target, true)?
+        assert original.file_id().is_some() && std.sys.Fs.lstat(dir)?.file_id() == original.file_id()
+        std.sys.Fs.rename(locks, "$root/saved")?
+        assert prepare_go_release(store, pin, target, false)? == tool && !std.sys.Fs.exists(locks)?
+    }
+}
+
+priv fn paused_go_curl(root: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let curl = "$root/curl"
+    write_executable_file(curl, """
+#!/usr/bin/env bash
+set -euo pipefail
+while [[ $$1 != -o ]]; do shift; done
+echo started > "$root/started"
+read -r -t 10 _ < "$root/ready"
+cat "$root/archive" > "$$2"
+""")?
+    curl
+}
+
+test "go_release_cache_independent_pin_publishes_during_paused_download" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("go-overlap-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (slow, archive) = go_cache_fixture(target, true)?
+        let (other, seeded) = go_cache_fixture(target, false)?
+        assert slow.sha256() != other.sha256()
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.Fs.write_atomic(blob_path(store, other.sha256().to_owned()), seeded.view_of())?
+        std.sys.Fs.write_atomic("$root/archive", archive.view_of())?
+        let started = dl_test_open_fifo("$root/started")?
+        defer std.sys.Fs.close_quiet(move started)
+        let ready = dl_test_open_fifo("$root/ready")?
+        defer std.sys.Fs.close_quiet(move ready)
+        let curl = paused_go_curl(root)?
+        scope {
+            let first = fork {
+                provide { FakeCurlBatchRunner(curl) } { prepare_native_go_release(store, slow, false)? }
+            }
+            let paused = try dl_test_fifo_wait("$root/started", 10u64)
+            // The first download cannot finish until the second command is published.
+            let second = provide { CommandRunner.Noop } {
+                try prepare_go_release(store, other, target, true)
+            }
+            let published = try std.sys.Fs.exists("$store/go-releases/${go_release_key(other)}/run")
+            let premature = try std.sys.Fs.exists("$store/go-releases/${go_release_key(slow)}")
+            let resumed = try dl_test_fifo_send_path("$root/ready")
+            let result = std.tasks.Task.join(move first)
+            let _ = paused?
+            let _ = resumed?
+            assert published? && !premature?
+            assert second?.path != result?.path
+        }
+        assert std.sys.Fs.list("$store/go-releases")?.len() == 2u64
+    }
+}
+
+// Hold the first writer in its download while a peer starts with no
+// downloader and no blob. It must see either a miss or the complete tree.
+test "go_release_cache_concurrent_writers_publish_one_complete_entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("go-race-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let dest = "$store/go-releases/${go_release_key(pin)}"
+        std.sys.Fs.write_atomic("$root/archive", zip.view_of())?
+        let started = dl_test_open_fifo("$root/started")?
+        defer std.sys.Fs.close_quiet(move started)
+        let ready = dl_test_open_fifo("$root/ready")?
+        defer std.sys.Fs.close_quiet(move ready)
+        let curl = paused_go_curl(root)?
+        scope {
+            let first = fork {
+                provide { FakeCurlBatchRunner(curl) } { prepare_native_go_release(store, pin, false)? }
+            }
+            let started_result = try dl_test_fifo_wait("$root/started", 10u64)
+            let visible = try std.sys.Fs.exists(dest)
+            let peer = fork {
+                dl_test_fifo_send_path("$root/ready")?
+                provide { CommandRunner.Noop } { prepare_native_go_release(store, pin, true)? }
+            }
+            let a = std.tasks.Task.join(move first)
+            let b = std.tasks.Task.join(move peer)
+            let _ = started_result?
+            assert !visible?
+            assert a? == b?
+        }
+        assert std.sys.Fs.list("$store/go-releases")?.len() == 1u64
+        assert std.sys.Fs.list(dest)?.len() == 2u64 && std.sys.Fs.list(blobs_dir(store))?.len() == 1u64
+    }
+}
