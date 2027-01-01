@@ -1,0 +1,21 @@
+name = "fish"
+version = "4.10.0"
+tag = "4.10.0"
+description = "User-friendly command line shell (self-contained static Linux builds)"
+homepage = "https://fishshell.com"
+license = "GPL-2.0-only AND LGPL-2.0-or-later AND MIT AND PSF-2.0"
+repo = "fish-shell/fish-shell"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["fish"]
+strip_components = 0
+mirrors = []
+
+[assets]
+linux-x86_64 = "fish-{version}-linux-x86_64.tar.xz"
+linux-arm64 = "fish-{version}-linux-aarch64.tar.xz"
+
+[sha256]
+linux-x86_64 = "94536e26ee0edfc849ca6fa51dd43250365d3f26f17340a1d54af1749c8ffae6"
+linux-arm64 = "9565abfb3c873a542728ff9a2f9748971c9067d67362f4280fa86ae62502c5d6"

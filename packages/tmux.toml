@@ -1,0 +1,23 @@
+name = "tmux"
+version = "3.8a"
+tag = "v3.8a"
+description = "Terminal multiplexer (official static builds from tmux/tmux-builds)"
+homepage = "https://github.com/tmux/tmux"
+license = "ISC"
+repo = "tmux/tmux-builds"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["tmux"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "tmux-{version}-macos-arm64.tar.gz"
+linux-x86_64 = "tmux-{version}-linux-x86_64.tar.gz"
+linux-arm64 = "tmux-{version}-linux-arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "548ea629c0439c44d8fdae413af509aa26e1ede9fc579fd9bdd731ef7d918aa9"
+linux-x86_64 = "246a351ab97115f5ed73b76e34cf483e7fdfbee36ba0b1d2ccac6b3210b59c20"
+linux-arm64 = "8ded7724c932105d36caa6a3ba841f9dd4f31ae825c4c5e1edce8fd9a30ecca2"

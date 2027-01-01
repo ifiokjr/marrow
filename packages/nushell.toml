@@ -1,0 +1,23 @@
+name = "nushell"
+version = "0.118.0"
+tag = "0.118.0"
+description = "A new type of shell with structured data pipelines"
+homepage = "https://www.nushell.sh"
+license = "MIT"
+repo = "nushell/nushell"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = "SHA256SUMS"
+bins = ["nu"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "nu-{version}-aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "nu-{version}-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "nu-{version}-aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "c5068c9eb4f4d78504ac8acf5899655964db42ee6aa443256970bf02e89a046c"
+linux-x86_64 = "e092c5e6ce99401850b12cc7e8e7ff642c5f976db13130e2a2add7e4f2b87b56"
+linux-arm64 = "0d3c1a8db25e21b922c48a6b7837b9ed09e4e12fe1b215942f8145605de1e6ec"

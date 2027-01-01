@@ -1,0 +1,23 @@
+name = "kubectl"
+version = "1.38.0"
+tag = "v1.38.0"
+description = "Kubernetes command-line tool"
+homepage = "https://kubernetes.io/docs/reference/kubectl/"
+license = "Apache-2.0"
+repo = "kubernetes/kubernetes"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["kubectl"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "https://dl.k8s.io/release/v{version}/bin/darwin/arm64/kubectl"
+linux-x86_64 = "https://dl.k8s.io/release/v{version}/bin/linux/amd64/kubectl"
+linux-arm64 = "https://dl.k8s.io/release/v{version}/bin/linux/arm64/kubectl"
+
+[sha256]
+darwin-arm64 = "6a684d35df8804a63611144380b918cbcc0874a316f0c41917fbb1c167b2b978"
+linux-x86_64 = "1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd"
+linux-arm64 = "221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0"
