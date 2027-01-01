@@ -42,12 +42,12 @@ verify_asset() {
           any(.statement.subject[]; .name == $name and .digest.sha256 == $digest))
       or error("unexpected provenance identity or attested subject for " + $name)
     ' >/dev/null
-  echo "Verified $asset from $repo/.github/workflows/$workflow at $ref"
+  echo "Verified $asset from $repo/.github/workflows/$workflow at $ref${commit:+ ($commit)}"
 }
 
 verify_cargo_run_bin() {
-  local repo=ifiokjr/marrow version=1.7.5 commit=28cbed83d826ad9f85559253613e5d96304d9d25
-  local tag="cargo-run-bin-v$version" asset digest
+  local repo=ifiokjr/marrow version=1.7.5
+  local tag="cargo-run-bin-v$version" asset digest commit
 
   yq -p toml -o json '.' packages/index.toml |
     jq -e --arg version "$version" '
@@ -55,12 +55,16 @@ verify_cargo_run_bin() {
       or error("unexpected cargo-run-bin index entry")
     ' >/dev/null
 
-  # Pin both sides of the target-to-digest mapping independently of the catalog.
+  # Each build commit pins both the source and the signer for its own archives.
   yq -p toml -o json '.' packages/cargo-run-bin.toml |
     jq -er --arg repo "$repo" --arg version "$version" --arg tag "$tag" '
+      "28cbed83d826ad9f85559253613e5d96304d9d25" as $original |
+      "1a13e5c2c668876368e37ee96e25be6932ee5215" as $additional |
       {
-        "darwin-arm64": "ba8c0ea82034ac79efc513476ef6eb0cf783d7eb54577f0d25d7528ff806fe45",
-        "linux-x86_64": "11018234b92d9b96bd07425913da3c9b8356bc291bd7e29c4eaaeb2fc4543138"
+        "darwin-arm64":  {commit: $original,   sha256: "ba8c0ea82034ac79efc513476ef6eb0cf783d7eb54577f0d25d7528ff806fe45"},
+        "darwin-x86_64": {commit: $additional, sha256: "c85de3b59f1f8b677fd3e64aa92e214dc0af364aacddcb073163d2ba97736302"},
+        "linux-arm64":   {commit: $additional, sha256: "8617f3cd09f768f83caaa9587c2b6a4f8ffba3d80de728163dd9eed3cef1fb50"},
+        "linux-x86_64":  {commit: $original,   sha256: "11018234b92d9b96bd07425913da3c9b8356bc291bd7e29c4eaaeb2fc4543138"}
       } as $pins |
       if .name == "cargo-run-bin" and .repo == $repo and .version == $version and .tag == $tag
         and .source_kind == "github-release" and .attestation == "github-provenance"
@@ -68,15 +72,15 @@ verify_cargo_run_bin() {
         and .checksum_asset == "{asset}.sha256"
         and .source_build == {kind: "cargo", cmd: "cargo install --locked --version =\($version) cargo-run-bin"}
         and .assets == ($pins | with_entries(.value = "cargo-run-bin-{version}-\(.key).tar.gz"))
-        and .sha256 == $pins
+        and .sha256 == ($pins | map_values(.sha256))
       then
-        $pins | to_entries[] | ["cargo-run-bin-\($version)-\(.key).tar.gz", .value] | @tsv
+        $pins | to_entries[] | ["cargo-run-bin-\($version)-\(.key).tar.gz", .value.sha256, .value.commit] | @tsv
       else error("unexpected release policy or missing pins for cargo-run-bin")
       end
     ' >"$workdir/pins"
 
-  while IFS=$'\t' read -r asset digest; do
-    verify_asset "$repo" 1519113648 "$tag" prebuilt-cargo-run-bin.yml "$asset" "$digest" "$commit"
+  while IFS=$'\t' read -r asset digest commit; do
+    verify_asset "$repo" 1519113648 "$tag" prebuilt-cargo-run-bin.yml "$asset" "$digest" "${commit:?missing build commit}"
   done <"$workdir/pins"
 }
 
