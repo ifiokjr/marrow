@@ -71,3 +71,5 @@ schema_version = 1
 "act" = { version = "0.2.99", manifest = "act.toml" }
 "kdlfmt" = { version = "0.1.7", manifest = "kdlfmt.toml" }
 "sqld" = { version = "0.24.32", manifest = "sqld.toml" }
+"markdown-oxide" = { version = "0.25.12", manifest = "markdown-oxide.toml" }
+"ltex-ls-plus" = { version = "19.0.0", manifest = "ltex-ls-plus.toml" }
