@@ -161,3 +161,18 @@ test "bundled_schema_v2_recipes_parse_and_search_by_command_name" {
         assert miss.is_empty()
     }
 }
+
+test "recipe_keeps_explanatory_errors_for_name_version_and_sha256" {
+    let cases: [(str, str); 3] = [
+        ("name = \"a/b\"\nversion = \"1.0.0\"\n", "invalid package name 'a/b': must be a single path component"),
+        ("name = \"t\"\nversion = \"1/0\"\n", "invalid package version '1/0': must be a single path component"),
+        (
+            "name = \"t\"\nversion = \"1.0.0\"\n[assets]\nlinux-x86_64 = \"t.tar.gz\"\n[sha256]\nlinux-x86_64 = \"abc\"\n",
+            "invalid sha256 digest for target 'linux-x86_64': expected 64 hex characters",
+        ),
+    ]
+    for i in 0u64..cases.len {
+        let res: Result<Recipe, RegistryError> = try parse_recipe(cases[i].0, "t")
+        assert res is .Err(RegistryError.Parse { message, .. }) && message.contains(cases[i].1)
+    }
+}

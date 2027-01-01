@@ -179,6 +179,8 @@ pub fn Recipe.supported_targets(r: Recipe) -> Vec<str> {
     out
 }
 
+priv const COMPONENT_RULE: str = "must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters"
+
 @cold
 priv fn parse_err(name: str, message: str) -> RegistryError {
     RegistryError.Parse { name: name.clone(), message: message.clone() }
@@ -216,7 +218,7 @@ priv fn read_str_table(ents: [marrow.core.TomlEntry], mut out: Vec<TargetEntry>,
                 if mode == 2u8 {
                     let trimmed: str = v.trim()
                     if !trimmed.is_empty() && !marrow.core.is_valid_sha256_hex(trimmed) {
-                        return marrow.core.err_quote("invalid sha256 for", k)
+                        return "invalid sha256 digest for target '$k': expected 64 hex characters"
                     }
                 }
                 push_target(mut out, k, v)
@@ -445,10 +447,10 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         fail parse_err(hint_name, "recipe must define non-empty 'name' and 'version'")
     }
     if !marrow.core.is_valid_path_component(name) {
-        fail parse_err(hint_name, marrow.core.err_quote("invalid package name", name))
+        fail parse_err(hint_name, "invalid package name '$name': $COMPONENT_RULE")
     }
     if !marrow.core.is_valid_path_component(version) {
-        fail parse_err(name, marrow.core.err_quote("invalid package version", version))
+        fail parse_err(name, "invalid package version '$version': $COMPONENT_RULE")
     }
 
     let checksum_index: Vec<TargetChecksumIndex> = parse_checksum_index_section(doc, name)?
