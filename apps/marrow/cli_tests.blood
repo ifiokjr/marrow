@@ -720,3 +720,62 @@ unpinned = "1.0.0"
         assert !log_relock.contains("capture:sh:")
     }
 }
+
+test "cli_status_doctor_and_warnings_name_the_next_command" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-next")
+
+        assert dispatch(["status", "--json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"lock_state\":\"missing\",\"next\":\"marrow init\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["lock"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("run `marrow init` there")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let cwd: str = marrow.store.current_dir()
+        std.sys.write_text(
+            std.path.join(cwd, "marrow.toml"),
+            "[project]\nname = \"next\"\n\n[hooks]\n\"pre-commit\" = \"true\"\n\n[services.postgres]\nenabled = true\n",
+        )?
+
+        assert dispatch(["status"]) == 0u8
+        let status_text: str = std.sys.Stdio.Capture.stdout_text()?
+        assert status_text.contains("lockfile:   missing\n")
+        assert status_text.contains("next:       marrow lock && marrow sync\n")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let _ = dispatch(["doctor", "--json"])
+        let doctor_json: str = std.sys.Stdio.Capture.stdout_text()?
+        let _ = std.json.format_pretty(doctor_json)?
+        assert doctor_json.contains("{\"name\":\"marrow.lock\",\"ok\":true,\"detail\":\"not generated yet (run `marrow lock`)\",\"fix\":\"marrow lock && marrow sync\"}")
+        assert doctor_json.contains("{\"name\":\"git_hooks\",\"ok\":true,\"detail\":\"not installed: pre-commit\",\"fix\":\"marrow hooks install\"}")
+        assert doctor_json.contains("\"detail\":\"ignored by Marrow, so without effect: [services.postgres]\",\"fix\":\"marrow help manifest\"}")
+        assert doctor_json.contains("],\"next\":\"marrow lock && marrow sync\"}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let _ = dispatch(["doctor"])
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("  [todo] environment: not synced")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let _ = dispatch(["which", "sh"])
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning: this project is not synced")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert dispatch(["lock"]) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("ignored by Marrow, so without effect: [services.postgres]")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["status", "--json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"lock_state\":\"current\",\"next\":\"marrow sync\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert dispatch(["sync"]) == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["status", "--json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"env_ready\":true")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"lock_state\":\"current\",\"next\":\"\"")
+        let _ = dispatch(["which", "sh"])
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("warning:")
+    }
+}

@@ -95,11 +95,20 @@ test "github_release_override_locks_metadata_only_and_verifies_before_materializ
             let old_lock = std.sys.Fs.read_text(lock_path)?
             provide { ChecksumOnlyCurlRunner(RELEASE_API, 22u8, "", true, payload) } {
                 let missing: Result<SyncReport, StoreError> = try sync_project(root, false, target)
-                assert missing == .Err(StoreError.DownloadFailed { url: RELEASE_API, detail: "curl failed (exit 22)" })
+                let missing_detail: str = match missing {
+                    .Err(StoreError.Core { detail }) => detail,
+                    _ => "",
+                }
+                assert missing_detail.contains("download failed for '$RELEASE_API': curl failed (exit 22)")
+                assert missing_detail.contains("`marrow pkg info tool`")
             }
             provide { ChecksumOnlyCurlRunner(RELEASE_API, 0u8, "{}", true, payload) } {
                 let bad: Result<SyncReport, StoreError> = try sync_project(root, false, target)
-                assert bad == .Err(StoreError.Core { detail: "no unique valid GitHub release SHA-256 for 'tool' at tag 'tool-2.0'" })
+                let bad_detail: str = match bad {
+                    .Err(StoreError.Core { detail }) => detail,
+                    _ => "",
+                }
+                assert bad_detail.contains("no unique valid GitHub release SHA-256 for 'tool' at tag 'tool-2.0'")
             }
             assert std.sys.Fs.read_text(lock_path)? == old_lock
             assert !std.sys.Fs.exists(blobs_dir(store))?

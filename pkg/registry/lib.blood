@@ -13,7 +13,7 @@ pub fn RegistryError.message(e: RegistryError) -> str {
         .Parse { name, message } => "failed to parse recipe '$name': $message",
         .NotFound { name, searched } => {
             let dirs: str = std.text.join(searched, ", ")
-            "package '$name' not found in registries ($dirs)"
+            "package '$name' not found in registries ($dirs); run `marrow pkg search $name` or `marrow pkg list` to see what the catalog has"
         },
         .UnsupportedTarget { name, target, has_source_build } => {
             if has_source_build {

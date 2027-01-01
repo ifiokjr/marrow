@@ -301,11 +301,11 @@ enabled = false
         a_help.push("--help")
         assert dispatch(a_help) == 0u8
         let usage: str = "usage: marrow deps [npm [--offline]|pnpm|deno|cargo [--offline]|go [--offline]]"
-        assert std.sys.Stdio.Capture.stdout_text()? == "$usage\n"
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("$usage\n")
         std.sys.Stdio.Capture.clear_stdout()
 
         assert dispatch("deps npm --help".split(" ")) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()? == "usage: marrow deps npm [--offline]\n"
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("usage: marrow deps npm [--offline]\n")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_bad: Vec<str> = Vec.new<str>()
@@ -326,7 +326,7 @@ enabled = false
         ]
         for i in 0u64..7u64 {
             assert dispatch(invalid[i].split(" ")) == 2u8
-            assert std.sys.Stdio.Capture.stderr_text()? == "$usage\n"
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("$usage\n")
             std.sys.Stdio.Capture.clear_stderr()
         }
     }

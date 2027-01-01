@@ -1,0 +1,192 @@
+namespace marrow
+
+priv fn argv(words: str) -> Vec<str> {
+    words.split(" ")
+}
+
+/// Runs `marrow <words>` against an empty in-memory machine and returns the
+/// exit code with what it printed.
+priv fn run_words(words: str) -> (u8, str, str) {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        let code: u8 = dispatch(argv(words))
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        (code, out, err)
+    }
+}
+
+/// The quoted command names in the `match` arms of a dispatcher's source.
+priv fn dispatched_names(source: str, from: str) -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    let start: u64 = try {
+        source.find(from)?
+    } catch {
+        NotFound => return names,
+    }
+    let end: u64 = try {
+        source.find_from("\n}\n", start)?
+    } catch {
+        NotFound => source.len(),
+    }
+    let lines: Vec<str> = source[start..end].lines()
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].clone()
+        let arrow: u64 = try {
+            line.find("=>")?
+        } catch {
+            NotFound => continue,
+        }
+        let head: str = line[0u64..arrow].clone()
+        let parts: Vec<str> = head.split("\"")
+        for j in 0u64..parts.len() {
+            if j % 2u64 == 1u64 && !parts[j].starts_with("-") {
+                names.push(parts[j].clone())
+            }
+        }
+    }
+    names
+}
+
+test "help_table_has_a_row_for_every_dispatched_command" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = dispatched_names(std.sys.Fs.read_text("apps/marrow/cli.blood")?, "pub fn dispatch(")
+        // `main` may route a command before `dispatch` sees it.
+        let early: Vec<str> = std.sys.Fs.read_text("apps/marrow/main.blood")?.split("args[0] == \"")
+        for i in 1u64..early.len() {
+            names.push(early[i].split("\"")[0].clone())
+        }
+
+        assert names.len() >= 19u64
+        for i in 0u64..names.len() {
+            if find_command(names[i]).is_none() {
+                std.r#test.fail_msg("marrow dispatches '${names[i]}' but COMMANDS in apps/marrow/help.blood has no row for it")
+            }
+        }
+    }
+}
+
+test "help_table_rows_point_at_real_commands" {
+    for i in 0u64..COMMANDS.len {
+        let name: str = COMMANDS[i].name
+        assert !COMMANDS[i].summary.is_empty()
+        for j in 0u64..i {
+            assert COMMANDS[j].name != name
+        }
+        if !is_top_level(name) {
+            assert find_command(first_word(name)).is_some()
+        }
+    }
+    for i in 0u64..FLAGS.len {
+        assert find_command(FLAGS[i].cmd).is_some()
+        assert FLAGS[i].name.starts_with("--")
+        assert FLAGS[i].kind == "bool" || FLAGS[i].kind == "string" || FLAGS[i].kind == "integer" || FLAGS[i].kind == "enum"
+        assert (FLAGS[i].kind == "bool") == FLAGS[i].values.is_empty()
+    }
+    for i in 0u64..EXAMPLES.len {
+        assert find_command(EXAMPLES[i].cmd).is_some()
+        assert EXAMPLES[i].run.contains("marrow ")
+    }
+    for i in 0u64..EXITS.len {
+        assert EXITS[i].cmd.is_empty() || find_command(EXITS[i].cmd).is_some()
+    }
+}
+
+priv fn first_word(name: str) -> str {
+    name.split(" ")[0].clone()
+}
+
+test "help_for_every_row_matches_its_own_help_flag" {
+    for i in 0u64..COMMANDS.len {
+        let name: str = COMMANDS[i].name
+        let (code, out, err) = run_words("help $name")
+        assert code == 0u8
+        assert err == ""
+        assert out.starts_with("usage: marrow $name")
+        assert out.contains(COMMANDS[i].summary)
+
+        // `version` prints the version whatever follows it.
+        if name != "version" {
+            let (flag_code, flag_out, _) = run_words("$name --help")
+            assert flag_code == 0u8
+            assert flag_out == out
+        }
+    }
+}
+
+test "help_top_level_lists_every_top_level_command" {
+    let (code, out, _) = run_words("help")
+    assert code == 0u8
+    for i in 0u64..COMMANDS.len {
+        if is_top_level(COMMANDS[i].name) {
+            assert out.contains("\n  ${COMMANDS[i].name}")
+        }
+    }
+    assert out.contains("marrow help --json")
+    let (bare_code, bare_out, _) = run_words("--help")
+    assert bare_code == 0u8
+    assert bare_out == out
+}
+
+test "help_json_is_the_same_table_as_data" {
+    let (code, out, _) = run_words("help --json")
+    assert code == 0u8
+    // Fails on anything that is not well-formed JSON.
+    let _ = std.json.format_pretty(out)?
+    for i in 0u64..COMMANDS.len {
+        assert out.contains("\"name\":\"${COMMANDS[i].name}\",\"usage\":\"marrow ${COMMANDS[i].name}")
+    }
+    for i in 0u64..FLAGS.len {
+        assert out.contains("{\"name\":\"${FLAGS[i].name}\"")
+    }
+    for i in 0u64..SECTIONS.len {
+        assert out.contains("{\"table\":\"${SECTIONS[i].name}\"")
+    }
+    assert out.contains("\"type\":\"enum\",\"values\":[\"rust\", \"deno\", \"pnpm\", \"minimal\"],\"default\":\"minimal\"")
+    assert out.contains("\"name\":\"--iterations\",\"short\":\"-n\",\"type\":\"integer\",\"default\":50")
+    assert out.contains("\"name\":\"--offline\",\"short\":null,\"type\":\"bool\",\"default\":false")
+    assert out.contains("{\"code\":2,\"meaning\":")
+    assert out.contains("{\"code\":\"command\",\"meaning\":")
+
+    let (one_code, one, _) = run_words("help pkg --json")
+    assert one_code == 0u8
+    let _ = std.json.format_pretty(one)?
+    assert one.starts_with("{\"name\":\"pkg\"")
+    assert one.contains("\"subcommands\":[{\"name\":\"pkg list\"")
+}
+
+test "help_manifest_lists_the_tables_and_names_the_ignored_ones" {
+    let (code, out, _) = run_words("help manifest")
+    assert code == 0u8
+    assert out.contains("[packages]  jq = \"1.8.2\"")
+    assert out.contains("[tools.npm]")
+
+    let tables: Vec<str> = Vec.new<str>()
+    tables.push("project")
+    tables.push("tools.python")
+    tables.push("ecosystems.pnpm")
+    tables.push("services.postgres")
+    tables.push("processes")
+    let ignored: Vec<str> = unknown_manifest_tables(tables.view_of())
+    assert ignored.len() == 2u64
+    assert ignored[0] == "services.postgres"
+    assert ignored[1] == "processes"
+}
+
+test "help_usage_errors_exit_two_and_point_at_help" {
+    let (unknown_code, _, unknown_err) = run_words("frobnicate")
+    assert unknown_code == 2u8
+    assert unknown_err.contains("unknown command 'frobnicate' (run `marrow help`")
+
+    let (topic_code, _, topic_err) = run_words("help frobnicate")
+    assert topic_code == 2u8
+    assert topic_err.contains("unknown command 'frobnicate'")
+
+    let (hook_code, _, hook_err) = run_words("hook")
+    assert hook_code == 2u8
+    assert hook_err.contains("usage: marrow hook <zsh|bash|fish|nu>")
+    assert hook_err.contains("marrow help hook")
+
+    let (flag_code, _, flag_err) = run_words("lock --wat")
+    assert flag_code == 2u8
+    assert flag_err.contains("unexpected argument '--wat' for `marrow lock` (run `marrow help lock`)")
+}

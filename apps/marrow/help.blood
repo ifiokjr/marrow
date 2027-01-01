@@ -1,0 +1,614 @@
+namespace marrow
+
+// The tables below are the only description of the command line. `marrow help`,
+// `marrow help <command>`, `marrow help --json`, every `<command> --help` and
+// every usage error render from them, so the text and the data cannot drift.
+// They are constants: a command that never asks for help runs none of this file.
+// `help_tests.blood` fails when `dispatch` gains a command with no row here.
+
+/// One command or subcommand. `name` is the words after `marrow`, so a
+/// subcommand is "parent child"; `args` completes the usage line.
+priv struct CommandDoc {
+    name: str,
+    args: str,
+    summary: str,
+}
+
+/// One flag of the command named by `cmd`. `kind` is bool, string, integer or
+/// enum; `values` holds the choices of an enum joined by `|`, otherwise the
+/// placeholder shown in usage. An empty `default` means there is none.
+priv struct FlagDoc {
+    cmd: str,
+    name: str,
+    short: str,
+    kind: str,
+    values: str,
+    default: str,
+    summary: str,
+}
+
+priv struct ExampleDoc {
+    cmd: str,
+    run: str,
+}
+
+/// An exit code worth knowing beyond the general three. `code` is a number, or
+/// a word when the code comes from a child process.
+priv struct ExitDoc {
+    cmd: str,
+    code: str,
+    meaning: str,
+}
+
+/// One `marrow.toml` table. `name` ends in `.*` when the table takes a suffix.
+priv struct SectionDoc {
+    name: str,
+    example: str,
+    summary: str,
+}
+
+priv const SUMMARY: str = "isolated, deterministic project development environments"
+
+priv const COMMANDS: [CommandDoc; 37] = [
+    CommandDoc { name: "help", args: "[command|manifest] [--json]", summary: "Show help for marrow, one command, or marrow.toml" },
+    CommandDoc { name: "version", args: "", summary: "Print the marrow version" },
+    CommandDoc { name: "init", args: "[--template rust|deno|pnpm|minimal] [--force]", summary: "Create a starter marrow.toml in the current directory" },
+    CommandDoc { name: "lock", args: "[--offline] [--target <triple>]", summary: "Resolve marrow.toml and write marrow.lock" },
+    CommandDoc { name: "sync", args: "[--offline] [--from-source] [--target <triple>]", summary: "Install what marrow.lock pins and build the environment" },
+    CommandDoc { name: "deps", args: "[npm [--offline]|pnpm|deno|cargo [--offline]|go [--offline]]", summary: "Install frozen deps or fetch locked Cargo or Go deps" },
+    CommandDoc { name: "deps npm", args: "[--offline]", summary: "Run npm ci with the pinned node and npm" },
+    CommandDoc { name: "deps pnpm", args: "", summary: "Run pnpm install --frozen-lockfile with the pinned pnpm" },
+    CommandDoc { name: "deps deno", args: "", summary: "Run deno install --frozen with the pinned deno" },
+    CommandDoc { name: "deps cargo", args: "[--offline]", summary: "Fetch the crates in Cargo.lock with the locked toolchain" },
+    CommandDoc { name: "deps go", args: "[--offline]", summary: "Download and verify go.sum modules with the pinned Go" },
+    CommandDoc { name: "env", args: "[--shell <shell>] [--synced-only]", summary: "Print the script that activates or leaves the environment" },
+    CommandDoc { name: "hook", args: "<zsh|bash|fish|nu>", summary: "Print the shell hook that activates projects on cd" },
+    CommandDoc { name: "exec", args: "-- <cmd...>", summary: "Run a command inside the project environment" },
+    CommandDoc { name: "run", args: "<script> [args...]", summary: "Run a [scripts] entry inside the project environment" },
+    CommandDoc { name: "which", args: "<tool>", summary: "Print the path a tool resolves to in the environment" },
+    CommandDoc { name: "status", args: "[--json]", summary: "Show project, lock and environment state and what to run next" },
+    CommandDoc { name: "pkg", args: "<list|info|search> [...] [--json]", summary: "Inspect the package catalog" },
+    CommandDoc { name: "pkg list", args: "[--json]", summary: "List every catalog package and the version it pins" },
+    CommandDoc { name: "pkg info", args: "<name> [--json]", summary: "Show one package: version, binaries and targets" },
+    CommandDoc { name: "pkg search", args: "<query> [--json]", summary: "Find packages by name or description" },
+    CommandDoc { name: "cache", args: "<status|path|verify|gc> [--json]", summary: "Inspect, verify or clean the content-addressed store" },
+    CommandDoc { name: "cache status", args: "[--json]", summary: "Count cached blobs, packages and environments" },
+    CommandDoc { name: "cache path", args: "[--json]", summary: "Print the store directory" },
+    CommandDoc { name: "cache verify", args: "[--json]", summary: "Rehash every cached blob" },
+    CommandDoc { name: "cache gc", args: "[--json]", summary: "Remove temporary files, incomplete environments and corrupt blobs" },
+    CommandDoc { name: "profile", args: "<plan|sync|switch|rollback> [path]", summary: "Manage user-wide packages from marrow.profile.toml" },
+    CommandDoc { name: "profile plan", args: "[path] [--target <triple>]", summary: "Show what the profile would install, without changing anything" },
+    CommandDoc { name: "profile sync", args: "[path] [--offline]", summary: "Download the profile's pinned packages into the store" },
+    CommandDoc { name: "profile switch", args: "[path]", summary: "Activate a new generation of the profile's binaries" },
+    CommandDoc { name: "profile rollback", args: "", summary: "Return to the previous profile generation" },
+    CommandDoc { name: "hooks", args: "install", summary: "Install the git hooks declared in [hooks]" },
+    CommandDoc { name: "hooks install", args: "", summary: "Write an executable .git/hooks file for each [hooks] entry" },
+    CommandDoc { name: "migrate", args: "devenv [path] [--write] [--target <triple>]", summary: "Convert another tool's configuration into marrow.toml" },
+    CommandDoc { name: "migrate devenv", args: "[path] [--write] [--target <triple>]", summary: "Convert devenv.nix; what cannot be translated goes to stderr" },
+    CommandDoc { name: "bench", args: "[--iterations N] [--json]", summary: "Benchmark manifest and lock parsing plus activation" },
+    CommandDoc { name: "doctor", args: "[--json]", summary: "Check host tools, project state and cache; failed checks name a fix" },
+]
+
+priv const TARGET_VALUES: str = "<triple>"
+priv const TARGET_SUMMARY: str = "Target such as darwin-arm64 or linux-x86_64 instead of this host"
+
+priv const FLAGS: [FlagDoc; 30] = [
+    FlagDoc { cmd: "help", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print the command tree, or one command, as JSON" },
+    FlagDoc { cmd: "init", name: "--template", short: "-t", kind: "enum", values: "rust|deno|pnpm|minimal", default: "minimal", summary: "Starter manifest to write" },
+    FlagDoc { cmd: "init", name: "--force", short: "-f", kind: "bool", values: "", default: "", summary: "Overwrite an existing marrow.toml" },
+    FlagDoc { cmd: "lock", name: "--offline", short: "", kind: "bool", values: "", default: "", summary: "Reuse pins from the catalog or the existing lock; no network" },
+    FlagDoc { cmd: "lock", name: "--target", short: "", kind: "string", values: TARGET_VALUES, default: "", summary: TARGET_SUMMARY },
+    FlagDoc { cmd: "sync", name: "--offline", short: "", kind: "bool", values: "", default: "", summary: "Use only the local store; fail instead of downloading" },
+    FlagDoc { cmd: "sync", name: "--from-source", short: "", kind: "bool", values: "", default: "", summary: "Build packages with their recipe's source_build command" },
+    FlagDoc { cmd: "sync", name: "--target", short: "", kind: "string", values: TARGET_VALUES, default: "", summary: TARGET_SUMMARY },
+    FlagDoc { cmd: "deps npm", name: "--offline", short: "", kind: "bool", values: "", default: "", summary: "Install from npm's local cache only" },
+    FlagDoc { cmd: "deps cargo", name: "--offline", short: "", kind: "bool", values: "", default: "", summary: "Use only crates that are already downloaded" },
+    FlagDoc { cmd: "deps go", name: "--offline", short: "", kind: "bool", values: "", default: "", summary: "Verify the module cache without the proxy or checksum database" },
+    FlagDoc { cmd: "env", name: "--shell", short: "-s", kind: "enum", values: "sh|zsh|bash|fish|nu|json", default: "", summary: "Syntax to print; defaults to the shell named by SHELL" },
+    FlagDoc { cmd: "env", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Same as --shell json" },
+    FlagDoc { cmd: "env", name: "--synced-only", short: "", kind: "bool", values: "", default: "", summary: "Print nothing unless this exact project state was synced" },
+    FlagDoc { cmd: "status", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object" },
+    FlagDoc { cmd: "pkg list", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print a JSON array" },
+    FlagDoc { cmd: "pkg info", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object" },
+    FlagDoc { cmd: "pkg search", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print a JSON array" },
+    FlagDoc { cmd: "cache status", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object" },
+    FlagDoc { cmd: "cache path", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object" },
+    FlagDoc { cmd: "cache verify", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object" },
+    FlagDoc { cmd: "cache gc", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object" },
+    FlagDoc { cmd: "profile plan", name: "--target", short: "", kind: "string", values: TARGET_VALUES, default: "", summary: TARGET_SUMMARY },
+    FlagDoc { cmd: "profile sync", name: "--offline", short: "", kind: "bool", values: "", default: "", summary: "Restore from cached blobs only" },
+    FlagDoc { cmd: "migrate devenv", name: "--write", short: "-w", kind: "bool", values: "", default: "", summary: "Write ./marrow.toml instead of printing the manifest" },
+    FlagDoc { cmd: "migrate devenv", name: "--target", short: "", kind: "string", values: TARGET_VALUES, default: "", summary: TARGET_SUMMARY },
+    FlagDoc { cmd: "bench", name: "--iterations", short: "-n", kind: "integer", values: "N", default: "50", summary: "Number of timed activations" },
+    FlagDoc { cmd: "bench", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object" },
+    FlagDoc { cmd: "doctor", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object; each check has name, ok, detail and fix" },
+    FlagDoc { cmd: "version", name: "--version", short: "-V", kind: "bool", values: "", default: "", summary: "Same as the version command" },
+]
+
+priv const EXAMPLES: [ExampleDoc; 25] = [
+    ExampleDoc { cmd: "help", run: "marrow help sync" },
+    ExampleDoc { cmd: "help", run: "marrow help --json" },
+    ExampleDoc { cmd: "init", run: "marrow init --template minimal" },
+    ExampleDoc { cmd: "lock", run: "marrow lock" },
+    ExampleDoc { cmd: "sync", run: "marrow sync" },
+    ExampleDoc { cmd: "sync", run: "marrow sync --offline" },
+    ExampleDoc { cmd: "deps npm", run: "marrow deps npm" },
+    ExampleDoc { cmd: "env", run: "eval \"$$(marrow env --shell bash)\"" },
+    ExampleDoc { cmd: "hook", run: "eval \"$$(marrow hook zsh)\"" },
+    ExampleDoc { cmd: "exec", run: "marrow exec -- jq --version" },
+    ExampleDoc { cmd: "run", run: "marrow run test" },
+    ExampleDoc { cmd: "which", run: "marrow which jq" },
+    ExampleDoc { cmd: "status", run: "marrow status --json" },
+    ExampleDoc { cmd: "pkg list", run: "marrow pkg list" },
+    ExampleDoc { cmd: "pkg info", run: "marrow pkg info jq --json" },
+    ExampleDoc { cmd: "pkg search", run: "marrow pkg search format" },
+    ExampleDoc { cmd: "cache status", run: "marrow cache status --json" },
+    ExampleDoc { cmd: "cache gc", run: "marrow cache gc" },
+    ExampleDoc { cmd: "profile plan", run: "marrow profile plan" },
+    ExampleDoc { cmd: "profile switch", run: "marrow profile sync && marrow profile switch" },
+    ExampleDoc { cmd: "hooks install", run: "marrow hooks install" },
+    ExampleDoc { cmd: "migrate devenv", run: "marrow migrate devenv devenv.nix --write" },
+    ExampleDoc { cmd: "bench", run: "marrow bench --iterations 100 --json" },
+    ExampleDoc { cmd: "doctor", run: "marrow doctor --json" },
+    ExampleDoc { cmd: "version", run: "marrow --version" },
+]
+
+/// Exit codes every command shares. `ExitDoc` rows with an empty `cmd`.
+priv const EXITS: [ExitDoc; 11] = [
+    ExitDoc { cmd: "", code: "0", meaning: "Success" },
+    ExitDoc { cmd: "", code: "1", meaning: "Failed; stderr starts with error: and names the command to run next" },
+    ExitDoc { cmd: "", code: "2", meaning: "Usage error; stderr shows the usage line" },
+    ExitDoc { cmd: "exec", code: "command", meaning: "The command's own exit code" },
+    ExitDoc { cmd: "run", code: "script", meaning: "The script's own exit code" },
+    ExitDoc { cmd: "which", code: "1", meaning: "The tool is neither in the environment nor on PATH" },
+    ExitDoc { cmd: "status", code: "0", meaning: "Also when the environment is not ready; read env_ready and next" },
+    ExitDoc { cmd: "env", code: "0", meaning: "Also when nothing is synced; --synced-only then prints nothing" },
+    ExitDoc { cmd: "doctor", code: "1", meaning: "A check failed; its fix is the command to run" },
+    ExitDoc { cmd: "migrate devenv", code: "1", meaning: "Incomplete; the manifest is still produced and stderr lists what was left out" },
+    ExitDoc { cmd: "cache verify", code: "1", meaning: "A cached blob is corrupt; run marrow cache gc" },
+]
+
+priv const SECTIONS: [SectionDoc; 11] = [
+    SectionDoc { name: "project", example: "name = \"my-app\"", summary: "Project name and description" },
+    SectionDoc { name: "isolation", example: "mode = \"overlay\"", summary: "overlay puts tools ahead of PATH; strict replaces PATH" },
+    SectionDoc { name: "registries", example: "default = \"packages\"", summary: "Catalog directory and download mirrors" },
+    SectionDoc { name: "packages", example: "jq = \"1.8.2\"", summary: "Catalog packages at exact versions; see marrow pkg list" },
+    SectionDoc { name: "tools.npm", example: "cowsay = \"1.6.0\"", summary: "Standalone npm commands at exact versions" },
+    SectionDoc { name: "tools.python", example: "httpie = \"3.2.4\"", summary: "Standalone PyPI commands at exact versions" },
+    SectionDoc { name: "tools.go", example: "\"github.com/google/yamlfmt/cmd/yamlfmt\" = \"v0.21.0\"", summary: "Go release tools; lock only, a project with one cannot sync yet" },
+    SectionDoc { name: "ecosystems.*", example: "enabled = true", summary: "pnpm, npm, deno, go or rust: expose project bins and enable marrow deps" },
+    SectionDoc { name: "env", example: "APP_ENV = \"development\"", summary: "Variables exported while the environment is active" },
+    SectionDoc { name: "scripts", example: "test = \"cargo test\"", summary: "Commands on PATH by name inside the project; also marrow run" },
+    SectionDoc { name: "hooks", example: "\"pre-commit\" = \"test\"", summary: "Git hooks that run a script or command; marrow hooks install" },
+]
+
+priv const USAGE_COLUMN: u64 = 44u64
+
+priv fn put(mut b: std.bytes.Bytes, s: str) {
+    marrow.core.buf_push_str(mut b, s)
+}
+
+priv fn find_command(name: str) -> Option<u64> {
+    for i in 0u64..COMMANDS.len {
+        if COMMANDS[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// True when `name` is a subcommand row of `parent`.
+priv fn is_subcommand(parent: str, name: str) -> bool {
+    let n: u64 = parent.len()
+    name.len() > n + 1u64 && name.starts_with(parent) && name.byte(n) == ' '
+}
+
+priv fn is_top_level(name: str) -> bool {
+    !name.contains(" ")
+}
+
+/// True when the row belongs to `name` itself or, for a parent, to a subcommand.
+priv fn belongs_to(owner: str, name: str) -> bool {
+    owner == name || is_subcommand(name, owner)
+}
+
+priv fn usage_of(c: CommandDoc) -> str {
+    spaced(cat2("marrow ", c.name), c.args)
+}
+
+/// `a`, then a space and `b` when `b` is not empty. The helpers here join with
+/// `cat2` and `cat3` because each interpolated string costs its own code.
+priv fn spaced(a: str, b: str) -> str {
+    if b.is_empty() {
+        a.clone()
+    } else {
+        cat3(a, " ", b)
+    }
+}
+
+/// Writes `left`, then `right` in a column, moving `right` to its own line when
+/// `left` is too wide.
+priv fn put_row(mut b: std.bytes.Bytes, left: str, right: str) {
+    put(mut b, "  ")
+    put(mut b, left)
+    let used: u64 = left.len()
+    if used + 2u64 > USAGE_COLUMN {
+        put(mut b, "\n  ")
+        used = 0u64
+    }
+    for _ in used..USAGE_COLUMN {
+        marrow.core.buf_push_byte(mut b, ' ')
+    }
+    put(mut b, right)
+    marrow.core.buf_push_byte(mut b, '\n')
+}
+
+priv fn flag_usage(f: FlagDoc) -> str {
+    let left: str = if f.short.is_empty() { f.name.clone() } else { cat3(f.short, ", ", f.name) }
+    if f.kind == "bool" {
+        return left
+    }
+    if f.kind == "enum" {
+        return cat3(left, " <", cat2(f.values, ">"))
+    }
+    cat3(left, " ", f.values)
+}
+
+pub fn help_text() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    put(mut b, "marrow ")
+    put(mut b, marrow.core.VERSION)
+    put(mut b, " - ")
+    put(mut b, SUMMARY)
+    put(mut b, "\n\nUSAGE:\n  marrow <command> [options]\n\nCOMMANDS:\n")
+    for i in 0u64..COMMANDS.len {
+        let c: CommandDoc = COMMANDS[i]
+        if is_top_level(c.name) {
+            put_row(mut b, spaced(c.name, c.args), c.summary)
+        }
+    }
+    put(mut b, "\nOPTIONS:\n")
+    put_row(mut b, "-h, --help", "Show this help message")
+    put_row(mut b, "-V, --version", "Print version information")
+    put(mut b, "\nEXIT CODES:\n")
+    for i in 0u64..EXITS.len {
+        if EXITS[i].cmd.is_empty() {
+            put_row(mut b, EXITS[i].code, EXITS[i].meaning)
+        }
+    }
+    put(mut b, "\nMORE:\n")
+    put_row(mut b, "marrow help <command>", "Flags, examples and exit codes of one command")
+    put_row(mut b, "marrow help manifest", "The tables marrow.toml accepts")
+    put_row(mut b, "marrow help --json", "All of this as data")
+    put_row(mut b, "marrow doctor --json", "What is wrong here and the command that fixes it")
+    b.to_str() ?? ""
+}
+
+/// The `marrow.toml` tables, one line each.
+priv fn manifest_help_text() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    put(mut b, "marrow.toml tables (all optional; any other table is ignored):\n\n")
+    for i in 0u64..SECTIONS.len {
+        let s: SectionDoc = SECTIONS[i]
+        put_row(mut b, cat2(cat3("[", s.name, "]  "), s.example), s.summary)
+    }
+    put(mut b, "\nAfter editing marrow.toml run `marrow lock`, then `marrow sync`.\n")
+    b.to_str() ?? ""
+}
+
+/// Help for the command row at `idx`: usage, summary, then only the parts it has.
+priv fn command_help_text(idx: u64) -> str {
+    let c: CommandDoc = COMMANDS[idx]
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    put(mut b, "usage: ")
+    put(mut b, usage_of(c))
+    put(mut b, "\n\n")
+    put(mut b, c.summary)
+    put(mut b, "\n")
+
+    let heading: bool = false
+    for i in 0u64..COMMANDS.len {
+        if is_subcommand(c.name, COMMANDS[i].name) {
+            if !heading {
+                put(mut b, "\nsubcommands:\n")
+                heading = true
+            }
+            let sub: CommandDoc = COMMANDS[i]
+            put_row(mut b, spaced(sub.name, sub.args), sub.summary)
+        }
+    }
+
+    heading = false
+    for i in 0u64..FLAGS.len {
+        let f: FlagDoc = FLAGS[i]
+        if f.cmd == c.name {
+            if !heading {
+                put(mut b, "\nflags:\n")
+                heading = true
+            }
+            put_row(mut b, flag_usage(f), if f.default.is_empty() { f.summary.clone() } else { cat3(f.summary, " (default: ", cat2(f.default, ")")) })
+        }
+    }
+
+    heading = false
+    for i in 0u64..EXAMPLES.len {
+        if belongs_to(EXAMPLES[i].cmd, c.name) {
+            if !heading {
+                put(mut b, "\nexamples:\n")
+                heading = true
+            }
+            put(mut b, "  ")
+            put(mut b, EXAMPLES[i].run)
+            put(mut b, "\n")
+        }
+    }
+
+    heading = false
+    for i in 0u64..EXITS.len {
+        if belongs_to(EXITS[i].cmd, c.name) {
+            if !heading {
+                put(mut b, "\nexit codes (besides 0 success, 1 failure, 2 usage error):\n")
+                heading = true
+            }
+            let e: ExitDoc = EXITS[i]
+            put_row(mut b, if e.cmd == c.name { e.code.clone() } else { cat3(e.code, " (", cat2(e.cmd, ")")) }, e.meaning)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn put_json_field(mut b: std.bytes.Bytes, key: str, value: str) {
+    put(mut b, "\"")
+    put(mut b, key)
+    put(mut b, "\":")
+    put(mut b, marrow.core.json_str(value))
+}
+
+priv fn is_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes `"exit_codes":[...]` for the rows owned by `cmd`.
+priv fn put_json_exits(mut b: std.bytes.Bytes, cmd: str) {
+    put(mut b, "\"exit_codes\":[")
+    let first: bool = true
+    for i in 0u64..EXITS.len {
+        let e: ExitDoc = EXITS[i]
+        if e.cmd == cmd {
+            if !first {
+                marrow.core.buf_push_byte(mut b, ',')
+            }
+            first = false
+            put(mut b, "{\"code\":")
+            put(mut b, if is_digits(e.code) { e.code.clone() } else { marrow.core.json_str(e.code) })
+            marrow.core.buf_push_byte(mut b, ',')
+            put_json_field(mut b, "meaning", e.meaning)
+            marrow.core.buf_push_byte(mut b, '}')
+        }
+    }
+    marrow.core.buf_push_byte(mut b, ']')
+}
+
+priv fn put_json_command(mut b: std.bytes.Bytes, idx: u64) {
+    let c: CommandDoc = COMMANDS[idx]
+    marrow.core.buf_push_byte(mut b, '{')
+    put_json_field(mut b, "name", c.name)
+    marrow.core.buf_push_byte(mut b, ',')
+    put_json_field(mut b, "usage", usage_of(c))
+    marrow.core.buf_push_byte(mut b, ',')
+    put_json_field(mut b, "summary", c.summary)
+
+    put(mut b, ",\"flags\":[")
+    let first: bool = true
+    for i in 0u64..FLAGS.len {
+        let f: FlagDoc = FLAGS[i]
+        if f.cmd == c.name {
+            if !first {
+                marrow.core.buf_push_byte(mut b, ',')
+            }
+            first = false
+            marrow.core.buf_push_byte(mut b, '{')
+            put_json_field(mut b, "name", f.name)
+            put(mut b, ",\"short\":")
+            put(mut b, if f.short.is_empty() { "null" } else { marrow.core.json_str(f.short) })
+            marrow.core.buf_push_byte(mut b, ',')
+            put_json_field(mut b, "type", f.kind)
+            if f.kind == "enum" {
+                put(mut b, ",\"values\":")
+                put(mut b, marrow.core.json_str_array(f.values.split("|").view_of()))
+            }
+            put(mut b, ",\"default\":")
+            put(mut b, if f.kind == "bool" {
+                "false"
+            } else if f.default.is_empty() {
+                "null"
+            } else if f.kind == "integer" {
+                f.default.clone()
+            } else {
+                marrow.core.json_str(f.default)
+            })
+            marrow.core.buf_push_byte(mut b, ',')
+            put_json_field(mut b, "summary", f.summary)
+            marrow.core.buf_push_byte(mut b, '}')
+        }
+    }
+
+    put(mut b, "],\"examples\":[")
+    first = true
+    for i in 0u64..EXAMPLES.len {
+        if EXAMPLES[i].cmd == c.name {
+            if !first {
+                marrow.core.buf_push_byte(mut b, ',')
+            }
+            first = false
+            put(mut b, marrow.core.json_str(EXAMPLES[i].run))
+        }
+    }
+    put(mut b, "],")
+    put_json_exits(mut b, c.name)
+
+    put(mut b, ",\"subcommands\":[")
+    first = true
+    for i in 0u64..COMMANDS.len {
+        if is_subcommand(c.name, COMMANDS[i].name) {
+            if !first {
+                marrow.core.buf_push_byte(mut b, ',')
+            }
+            first = false
+            put_json_command(mut b, i)
+        }
+    }
+    put(mut b, "]}")
+}
+
+/// The whole command tree, the shared exit codes and the manifest tables.
+pub fn help_json() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    put(mut b, "{\"name\":\"marrow\",")
+    put_json_field(mut b, "version", marrow.core.VERSION)
+    marrow.core.buf_push_byte(mut b, ',')
+    put_json_field(mut b, "summary", SUMMARY)
+    marrow.core.buf_push_byte(mut b, ',')
+    put_json_exits(mut b, "")
+    put(mut b, ",\"commands\":[")
+    let first: bool = true
+    for i in 0u64..COMMANDS.len {
+        if is_top_level(COMMANDS[i].name) {
+            if !first {
+                marrow.core.buf_push_byte(mut b, ',')
+            }
+            first = false
+            put_json_command(mut b, i)
+        }
+    }
+    put(mut b, "],\"manifest\":[")
+    for i in 0u64..SECTIONS.len {
+        if i > 0u64 {
+            marrow.core.buf_push_byte(mut b, ',')
+        }
+        let s: SectionDoc = SECTIONS[i]
+        marrow.core.buf_push_byte(mut b, '{')
+        put_json_field(mut b, "table", s.name)
+        marrow.core.buf_push_byte(mut b, ',')
+        put_json_field(mut b, "example", s.example)
+        marrow.core.buf_push_byte(mut b, ',')
+        put_json_field(mut b, "summary", s.summary)
+        marrow.core.buf_push_byte(mut b, '}')
+    }
+    put(mut b, "]}\n")
+    b.to_str() ?? "{}\n"
+}
+
+/// Names the `marrow.toml` tables that Marrow does not read, so a caller can
+/// say so instead of ignoring them in silence.
+pub fn unknown_manifest_tables(table_names: [str]) -> Vec<str> {
+    let unknown: Vec<str> = Vec.new<str>()
+    for i in 0u64..table_names.len {
+        let name: str = table_names[i]
+        let top: str = first_key(name)
+        let known: bool = false
+        for j in 0u64..SECTIONS.len {
+            known = known || first_key(SECTIONS[j].name) == top
+        }
+        if !known {
+            unknown.push(name.clone())
+        }
+    }
+    unknown
+}
+
+/// The first key of a dotted table name: `tools` for `tools.npm`.
+priv fn first_key(table: str) -> str {
+    let end: u64 = try {
+        table.find(".")?
+    } catch {
+        NotFound => table.len(),
+    }
+    table[0u64..end].clone()
+}
+
+/// Prints help for a command row and returns the exit code for `--help`.
+priv fn print_help(name: str) -> u8 needs { std.sys.Stdio } {
+    match find_command(name) {
+        .Some(idx) => {
+            write_stdout(command_help_text(idx))
+            0u8
+        },
+        .None => unknown_command(name),
+    }
+}
+
+/// Reports a usage error for a command row: the usage line on stderr, exit 2.
+priv fn usage_error(name: str) -> u8 needs { std.sys.Stdio } {
+    match find_command(name) {
+        .Some(idx) => write_stderr(cat3("usage: ", usage_of(COMMANDS[idx]), cat3("\n(run `marrow help ", name, "` for flags and examples)"))),
+        .None => write_stderr("usage: marrow <command> [options] (run `marrow help`)"),
+    }
+    2u8
+}
+
+/// Rejects an argument a command does not take, exit 2.
+priv fn bad_argument(name: str, arg: str) -> u8 needs { std.sys.Stdio } {
+    write_stderr(cat3(cat3("error: unexpected argument '", arg, "' for `marrow "), name, cat3("` (run `marrow help ", name, "`)")))
+    2u8
+}
+
+priv fn unknown_command(name: str) -> u8 needs { std.sys.Stdio } {
+    write_stderr(cat3("error: unknown command '", name, "' (run `marrow help` for the list)"))
+    2u8
+}
+
+priv fn is_help_flag(arg: str) -> bool {
+    arg == "-h" || arg == "--help"
+}
+
+/// `marrow help [command...] [--json]`.
+priv fn cmd_help(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let as_json: bool = false
+    let name: str = ""
+    for i in 0u64..args.len {
+        let a: str = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if is_help_flag(a) {
+            return print_help("help")
+        } else if a.starts_with("-") {
+            return bad_argument("help", a)
+        } else {
+            if !name.is_empty() {
+                name.push(" ")
+            }
+            name.push(a)
+        }
+    }
+
+    if name.is_empty() {
+        write_stdout(if as_json { help_json() } else { help_text() })
+        return 0u8
+    }
+    if name == "manifest" && !as_json {
+        write_stdout(manifest_help_text())
+        return 0u8
+    }
+    let .Some(idx) = find_command(name) else {
+        return unknown_command(name)
+    }
+    if as_json {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        put_json_command(mut b, idx)
+        marrow.core.buf_push_byte(mut b, '\n')
+        write_stdout(b.to_str() ?? "")
+    } else {
+        write_stdout(command_help_text(idx))
+    }
+    0u8
+}

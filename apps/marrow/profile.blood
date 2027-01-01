@@ -96,24 +96,19 @@ priv linear struct ProfileWriteLock {
     fd: std.os.Fd,
 }
 
-const PROFILE_USAGE: str = "usage: marrow profile <plan|sync|switch|rollback> [path] [--offline] [--target <triple>]"
-
 pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
-        write_stderr(PROFILE_USAGE)
-        return 2u8
+        return usage_error("profile")
     }
     let sub: str = args[0]
-    if sub == "-h" || sub == "--help" {
-        write_stdout(cat2(PROFILE_USAGE, "\n"))
-        return 0u8
+    if is_help_flag(sub) {
+        return print_help("profile")
     }
     if sub == "rollback" {
         for i in 1u64..args.len {
             let a: str = args[i]
-            if a == "-h" || a == "--help" {
-                write_stdout("usage: marrow profile rollback\n")
-                return 0u8
+            if is_help_flag(a) {
+                return print_help("profile rollback")
             }
             return fail_profile(cat3("unexpected argument '", a, "' for `marrow profile rollback`"), 2u8)
         }
@@ -144,15 +139,8 @@ pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         } else if is_sync && a == "--offline" {
             offline = true
             i += 1u64
-        } else if a == "-h" || a == "--help" {
-            write_stdout(if is_switch {
-                "usage: marrow profile switch [path]\n"
-            } else if is_sync {
-                "usage: marrow profile sync [path] [--offline]\n"
-            } else {
-                "usage: marrow profile plan [path] [--target <triple>]\n"
-            })
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help(cat2("profile ", sub))
         } else if a.starts_with("-") {
             return fail_profile(cat3("unexpected flag '", a, cat3("' for `marrow profile ", sub, "`")), 2u8)
         } else if explicit_path.is_none() {
