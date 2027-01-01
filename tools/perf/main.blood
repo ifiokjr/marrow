@@ -90,6 +90,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
                 false,
                 Vec.new<ScenarioResult>(),
                 Vec.new<SizeMetricResult>(),
+                Vec.new<TransferMetricResult>(),
                 move reasons,
             )
             if !cfg.json_out.trim().is_empty() {

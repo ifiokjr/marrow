@@ -148,16 +148,23 @@ test "cargo_run_bin_defaults_to_reviewed_prebuilts_and_requires_opt_in_for_sourc
         assert r.strip_components == 0u64
         assert r.bins.len() == 1u64
         assert r.bins[0] == "cargo-bin"
-        assert r.assets.len() == 2u64
-        assert r.sha256.len() == 2u64
+        assert r.assets.len() == 4u64
+        assert r.sha256.len() == 4u64
 
         let mirrors: Vec<str> = Vec.new<str>()
-        let targets: [marrow.core.Target; 2] = [marrow.core.Target.DarwinArm64, marrow.core.Target.LinuxX86_64]
-        let digests: [str; 2] = [
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxArm64,
+            marrow.core.Target.LinuxX86_64,
+        ]
+        let digests: [str; 4] = [
             "ba8c0ea82034ac79efc513476ef6eb0cf783d7eb54577f0d25d7528ff806fe45",
+            "c85de3b59f1f8b677fd3e64aa92e214dc0af364aacddcb073163d2ba97736302",
+            "8617f3cd09f768f83caaa9587c2b6a4f8ffba3d80de728163dd9eed3cef1fb50",
             "11018234b92d9b96bd07425913da3c9b8356bc291bd7e29c4eaaeb2fc4543138",
         ]
-        for i in 0u64..2u64 {
+        for i in 0u64..4u64 {
             let res = resolve_artifact(r, targets[i], "latest", mirrors.view_of(), false)?
             let asset: str = "cargo-run-bin-1.7.5-${targets[i].as_str()}.tar.gz"
             let url: str = "https://github.com/ifiokjr/marrow/releases/download/cargo-run-bin-v1.7.5/$asset"
@@ -168,23 +175,17 @@ test "cargo_run_bin_defaults_to_reviewed_prebuilts_and_requires_opt_in_for_sourc
             assert res.urls[0] == url
             assert res.checksum_url == .Some("$url.sha256")
             assert res.pinned_sha256 == .Some(digests[i].clone())
+
+            let source = resolve_artifact(r, targets[i], "1.7.5", mirrors.view_of(), true)?
+            assert source.kind == ArtifactKind.SourceBuild
+            assert source.source_build_kind == "cargo"
+            assert source.source_build_cmd == "cargo install --locked --version =1.7.5 cargo-run-bin"
         }
 
-        let unsupported: [marrow.core.Target; 3] = [
-            marrow.core.Target.DarwinX86_64,
-            marrow.core.Target.LinuxArm64,
-            marrow.core.Target.WindowsX86_64,
-        ]
-        for i in 0u64..3u64 {
-            let missing: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
-                r, unsupported[i], "1.7.5", mirrors.view_of(), false,
-            )
-            assert missing.is_err()
-        }
-        let source = resolve_artifact(r, targets[0], "1.7.5", mirrors.view_of(), true)?
-        assert source.kind == ArtifactKind.SourceBuild
-        assert source.source_build_kind == "cargo"
-        assert source.source_build_cmd == "cargo install --locked --version =1.7.5 cargo-run-bin"
+        let missing: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r, marrow.core.Target.WindowsX86_64, "1.7.5", mirrors.view_of(), false,
+        )
+        assert missing is .Err(RegistryError.UnsupportedTarget { has_source_build: true, .. })
 
         let override_source: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
             r, targets[0], "1.7.6", mirrors.view_of(), true,

@@ -85,6 +85,10 @@ Every pull request runs the blocking **`Performance`** workflow job (`.github/wo
 - **Offline deterministic fixtures**:
   - **Warm/activation fixture**: `marrow-perf` materializes an isolated project outside the repository checkout with 8 pinned local recipes, pre-seeded SHA-256 blobs, 5 `[env]` entries, 5 zero-prefix `[scripts]`, `[ecosystems.pnpm]`, and `[hooks]`. Child processes run with a clean environment (`PATH`, `HOME`, `MARROW_HOME`, `SHELL`, `LC_ALL`) so ambient shell state cannot leak in.
   - **Independent cold-sync fixture**: `marrow-perf` materializes a separate 8-pinned-tools local registry (`cold-tool-01` through `cold-tool-08`) with RFC 2606 `.invalid` HTTPS asset URLs, local SHA-256 payloads, and a child-only controlled `PATH` exposing only a fail-closed local fake `curl` (self-dispatched by `marrow-perf` using a deterministic 10 ms OS event/timer wait via `std.sys.Poll`, zero network/credentials/server) and `chmod`. Every warmup and measured sample starts from a verified empty `MARROW_HOME` (no ready marker, no blobs, no store) and removes its temporary store after validation outside the timed window.
+  - **Controlled offline transfer budget** (outside timed samples): Reusing the same 8-package cold fixture and fail-closed fake `curl` with per-request exclusive transfer records (`MARROW_PERF_FAKE_CURL_TRANSFER_DIR`), `marrow-perf` measures real requested payload bytes and request counts for both baseline and candidate on:
+    - `cold_sync` — fresh empty store `marrow sync` must download **exact** 1 payload per expected package (8 requests and exact sum of the 8 fixture payload byte lengths).
+    - `warm_sync_online_repeat` — online repeat `marrow sync` (without `--offline`) against that same populated store must make **0 requests** and transfer **0 bytes**.
+    Duplicate, missing, unexpected transfers (including blocked/unallowlisted attempts) and malformed counts fail closed. Base-vs-head totals are recorded additively under `transfer_metrics` in `compare.json` and rendered in `compare.md` without changing the 8 timed scenarios, 2 binary size fields, thresholds, or latency/size regression gate semantics.
   - **Warm Rust fixture** uses a fresh strict project with an explicit `rust-toolchain.toml` pin to Rust `1.98.0` and profile `default`. Both CLIs must produce identical `lock --offline` output files. Each gets its own tiny v1 sysroot with seven executable stubs, a host standard library placeholder, a docs index and a completion marker. The lock supplies the host triple and manifest digest on Linux and macOS. Only `sync --offline` creates the environment and snapshots. No Rust tools run or download. Before timing, removing the `rustc` link must yield inactive JSON even with the ready marker intact. Restoring it must reactivate the environment.
 - **Verification before and during timing**: Both binaries must pass `marrow --version`, offline `marrow lock`/`sync`, `marrow status --json`, `marrow which` (verifying direct OS symlinks into the store), `marrow env --shell json`, a full POSIX `sh` activation → zero-prefix tool/script/ecosystem execution → deactivation lifecycle, and cold-sync end-to-end tool/script execution on a fresh store. Every warmup and measured iteration also verifies exit code `0` and expected stdout/store/symlink/content invariants outside timing.
 - **Measured CLI scenarios** (8 total, 21 measured + 3 warmup runs per side in interleaved alternating pairs):
@@ -100,6 +104,14 @@ Every pull request runs the blocking **`Performance`** workflow job (`.github/wo
   - **Latency**: fails closed when **both** `median` and `min` exceed **both** `> +15%` relative **and** `> +1.5 ms` absolute delta.
   - **Binary footprint** (`binary_bytes` and `binary_gzip_bytes`): fails closed when **both** `> +5%` relative **and** `> +16384 B` (16 KiB) absolute delta are exceeded.
   - **Fail-closed invariants**: missing/invalid refs, Blood version mismatch, build failure, activation/output mismatch, missing samples, or missing/invalid `compare.json` all fail the `Performance` check.
+
+### Pull request reports
+
+After **Performance** finishes, a separate `workflow_run` publisher runs only default-branch code. It verifies the current PR and run attempt against GitHub, reads bounded `compare.json` data from that attempt, and updates one bot comment. The **Performance report** commit status succeeds on the PR head only after a passing comparison and successful publication. Require both **Performance** and **Performance report** before merging. Merge groups validate their own comparison and receive the status on the queue commit without a PR comment.
+
+When present, `transfer_metrics` must show exactly eight cold requests for the expected fixture payload and zero requests or bytes on warm repeat. These offline measurements run outside timed samples. Legacy reports show transfers as unavailable.
+
+Run the offline publisher tests with `node --test .github/scripts/performance-comment.test.mjs` (Node.js, `zip` and `unzip`).
 
 ### Reproducing Locally
 
