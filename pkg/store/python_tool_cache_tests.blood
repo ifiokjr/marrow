@@ -150,3 +150,137 @@ test "python_tool_cache_publishes_only_valid_stages_and_rechecks_hits_without_uv
         }
     }
 }
+
+priv fn legacy_stamp_python_tree(
+    dir: str, depth: u64, mut stamp: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    listing.entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in listing.entries {
+        let name = entry.name
+        if depth == 0u64 && name == ".marrow-complete" { continue }
+        let path = "$dir/$name"
+        let st = std.sys.Fs.lstat(path)?
+        stamp.push_str("$depth:${name.len()}:$name:${st.mode}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+        if st.kind == .Dir { legacy_stamp_python_tree(path, depth + 1u64, mut stamp)? }
+    }
+}
+
+test "python_tool_cache_stamp_and_marker_bytes_match_legacy_format" {
+    let min_i64: i64 = -9223372036854775807i64 - 1i64
+    let max_i64: i64 = 9223372036854775807i64
+    let samples: Vec<(u64, str, std.sys.Stat)> = [
+        (0u64, "plain.py", std.sys.Stat {
+            kind: .File, len: 0u64, modified: std.time.Timestamp { ns: 0i64 },
+            inode: 0u64, mode: 0u16, changed: std.time.Timestamp { ns: -1i64 }, nlink: 1u64,
+        }),
+        (1u64, "café-日本語-🦀.py", std.sys.Stat {
+            kind: .File, len: 42u64, modified: std.time.Timestamp { ns: -1234567890123456789i64 },
+            inode: 99u64, mode: 33261u16, changed: std.time.Timestamp { ns: min_i64 }, nlink: 1u64,
+        }),
+        (64u64, "a:b c.pth", std.sys.Stat {
+            kind: .Dir, len: 18446744073709551615u64, modified: std.time.Timestamp { ns: max_i64 },
+            inode: 18446744073709551615u64, mode: 65535u16, changed: std.time.Timestamp { ns: -99i64 }, nlink: 1u64,
+        }),
+    ]
+    let actual_stamp = std.bytes.Bytes.new()
+    let legacy_stamp = std.bytes.Bytes.new()
+    for sample in samples {
+        let (depth, name, st) = sample
+        push_python_stat_stamp(mut actual_stamp, st)
+        legacy_stamp.push_str("${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+        push_python_tree_stamp(mut actual_stamp, depth, name, st)
+        legacy_stamp.push_str("$depth:${name.len()}:$name:${st.mode}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+    }
+    assert actual_stamp.view_of() == legacy_stamp.view_of()
+    let actual_text = actual_stamp.to_str()?
+    assert actual_text.contains("1:23:café-日本語-🦀.py:33261:99:42:-1234567890123456789:-9223372036854775808\n")
+    assert actual_text.ends_with("\n")
+    let key = "v1-${marrow.core.sha256_str("key")}"
+    assert python_marker(key, actual_stamp) == "$key\n${marrow.core.sha256_bytes(legacy_stamp.view_of())}\n"
+
+    // End-to-end marker bytes on a real staged venv with UTF-8 filenames and unchanged diagnostics.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-py-stamp-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let target = marrow.core.Target.detect()
+        let graph = cache_graph()
+        let store = "$root/café store"
+        let packages = provide { RuntimeRunner(exe) } { tool_runtime_packages(graph.root, target)? }
+        let pin = marrow.core.PythonToolLock.from_graph(graph, target, packages.view_of())?
+        let uv = pkg_store_dir(store, packages[0])
+        let base = pkg_store_dir(store, packages[1])
+        std.sys.Fs.make_dir_all(uv)?
+        std.sys.Fs.make_dir_all("$base/bin")?
+        write_executable_file("$uv/uv", "uv")?
+        write_executable_file("$base/bin/python3.13", "cpython")?
+        std.sys.Fs.symlink("python3.13", "$base/bin/python3")?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.write_text(blob_path(store, graph.packages[0].wheels[0].sha256), "wheel")?
+        let tool = provide { CacheInstallRunner(exe, false) } { prepare_python_tool(store, pin, target, true)? }
+        let python = python_runtime_executable(base, packages[1].version)?
+        let tool_key = python_tool_key(pin, target)
+        std.sys.write_text("${tool.venv}/café-note.txt", "utf8-entry\n")?
+
+        let (cmds, marker) = inspect_python_tool(tool.venv, tool_key, python, graph)?
+        let expected_stamp = std.bytes.Bytes.new()
+        let py_st = std.sys.Fs.lstat(python)?
+        expected_stamp.push_str("${py_st.inode}:${py_st.len}:${py_st.modified.ns}:${py_st.changed.ns}\n")
+        legacy_stamp_python_tree(tool.venv, 0u64, mut expected_stamp)?
+        for cmd in cmds {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("${tool.venv}/${cmd.launcher}", 16u64 * 1024u64 * 1024u64)?
+            expected_stamp.push_str("${cmd.name}:${marrow.core.sha256_bytes(bytes.view_of())}\n")
+        }
+        let expected_marker = "$tool_key\n${marrow.core.sha256_bytes(expected_stamp.view_of())}\n"
+        assert marker == expected_marker
+
+        // Exact diagnostic strings remain unchanged.
+        let bad_parent = "$root/open-dir"
+        std.sys.Fs.create_dir_mode(bad_parent, 448u32)?
+        test_set_path_mode(bad_parent, 493u32)?
+        assert (try python_tool_parent(bad_parent, false))
+            == .Err(StoreError.Core { detail: "expected a private Python tool directory at '$bad_parent' (0700)" })
+        let bad_tree = std.bytes.Bytes.new()
+        let depth_err = try { stamp_python_tree(tool.venv, 65u64, mut bad_tree)?; "ok" } catch {
+            StoreError.Core { detail } => detail,
+            _ => ?,
+        }
+        assert depth_err == "invalid Python installation tree at '${tool.venv}'"
+        std.sys.Fs.symlink("target", "${tool.venv}/bad-link")?
+        let link_stamp = std.bytes.Bytes.new()
+        let link_err = try { stamp_python_tree(tool.venv, 0u64, mut link_stamp)?; "ok" } catch {
+            StoreError.Core { detail } => detail,
+            _ => ?,
+        }
+        assert link_err == "unexpected Python installation link '${tool.venv}/bad-link'"
+        std.sys.Fs.remove("${tool.venv}/bad-link")?
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str("${tool.venv}/café-note.txt"),
+            std.path.OsPath.from_str("${tool.venv}/hard-link"),
+        )?
+        let hard_stamp = std.bytes.Bytes.new()
+        let hard_err = try { stamp_python_tree(tool.venv, 0u64, mut hard_stamp)?; "ok" } catch {
+            StoreError.Core { detail } => detail,
+            _ => ?,
+        }
+        assert hard_err == "unsafe Python installation entry '${tool.venv}/café-note.txt'"
+        std.sys.Fs.remove("${tool.venv}/hard-link")?
+        let missing_graph = marrow.core.PythonToolGraph {
+            root: marrow.core.ToolSpec { provider: .Python, name: "missing-root", version: "1" },
+            packages: graph.packages.clone(),
+        }
+        assert (try python_root_version(missing_graph))
+            == .Err(StoreError.Core { detail: "missing root distribution 'missing-root'" })
+        assert (try published_python_tool(tool.venv, tool_key, python, graph))
+            == .Err(StoreError.Core { detail: "invalid Python tool marker at '${tool.venv}/.marrow-complete'" })
+        let stale_pkgs = packages.clone()
+        stale_pkgs[0].sha256 = marrow.core.sha256_str("stale-uv")
+        let stale_pin = marrow.core.PythonToolLock.from_graph(graph, target, stale_pkgs.view_of())?
+        provide { RuntimeRunner(exe) } {
+            assert (try prepare_python_tool(store, stale_pin, target, true))
+                == .Err(StoreError.Core { detail: "locked Python tool does not match the runtime catalog for ${target.as_str()}" })
+        }
+    }
+}

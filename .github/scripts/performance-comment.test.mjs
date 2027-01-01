@@ -14,6 +14,8 @@ const names = [
   'warm_env_zsh', 'warm_env_json', 'cached_tool_exec', 'cached_script_run',
   'shell_activate_and_exec', 'warm_sync_noop', 'cold_sync', 'warm_rust_env_json',
 ];
+const mixedToolScenario = 'warm_mixed_tools_env_json';
+const namesV2 = [...names, mixedToolScenario];
 
 function samples(us) {
   return {
@@ -30,27 +32,39 @@ function metric(name, requests, bytes) {
   };
 }
 
-function comparisonV1() {
+function scenarioRow(name) {
   return {
-    schema_version: 1, iterations: 21, warmup: 3, status: 'ok', verification_ok: true,
+    name, description: hostile, status: 'neutral', delta_us: 200, min_delta_us: 200,
+    base: samples(1000), head: samples(1200),
+  };
+}
+
+function comparison(schemaVersion, scenarioNames) {
+  return {
+    schema_version: schemaVersion, iterations: 21, warmup: 3, status: 'ok', verification_ok: true,
     base_label: 'base:bbbbbbbbbbbb', head_label: 'head:aaaaaaaaaaaa', failure_reasons: [],
     thresholds: {
       latency_relative_pct_x100: 1500, latency_absolute_us: 1500,
       size_relative_pct_x100: 500, size_absolute_bytes: 16384,
     },
     summary: {
-      scenario_count: 8, size_metric_count: 2, total_regressions: 0, invalid_count: 0,
+      scenario_count: scenarioNames.length, size_metric_count: 2, total_regressions: 0, invalid_count: 0,
       latency_regressions: 0, size_regressions: 0,
     },
-    scenarios: names.map(name => ({
-      name, description: hostile, status: 'neutral', delta_us: 200, min_delta_us: 200,
-      base: samples(1000), head: samples(1200),
-    })),
+    scenarios: scenarioNames.map(scenarioRow),
     size_metrics: ['binary_bytes', 'binary_gzip_bytes'].map(name => ({
       name, status: 'neutral', base_bytes: 100000, head_bytes: 99000, delta_bytes: -1000,
     })),
     transfer_metrics: [metric('cold_sync', 8, 5712), metric('warm_sync_online_repeat', 0, 0)],
   };
+}
+
+function comparisonV1() {
+  return comparison(1, names);
+}
+
+function comparisonV2() {
+  return comparison(2, namesV2);
 }
 
 function archive(report) {
@@ -147,15 +161,18 @@ test('fork without associations publishes one safe comment before success and up
 test('the workflow and publisher require both exact transfer budgets', () => {
   const workflow = readFileSync(new URL('../workflows/benchmark.yml', import.meta.url), 'utf8');
   const [, filter] = workflow.match(/jq -e '([^']+)' benchmark-results\/compare\.json/);
-  const report = comparisonV1();
-  const [cold, warm] = report.transfer_metrics;
+  const reportV2 = comparisonV2();
+  const reportV1 = comparisonV1();
+  const [cold, warm] = reportV2.transfer_metrics;
   function verify(rows, passed) {
-    report.transfer_metrics = rows;
-    const input = JSON.stringify(report);
+    reportV2.transfer_metrics = rows;
+    reportV1.transfer_metrics = rows;
+    const input = JSON.stringify(reportV2);
     const result = spawnSync('jq', ['-e', filter], { input, encoding: 'utf8', timeout: 5000 });
     const message = JSON.stringify(rows) ?? 'missing transfer_metrics';
     assert.equal(result.status, passed ? 0 : 1, result.stderr || message);
-    assert.equal(render(report, base, head).passed, passed, message);
+    assert.equal(render(reportV2, base, head).passed, passed, message);
+    assert.equal(render(reportV1, base, head).passed, passed, message);
   }
   verify([cold, warm], true);
   verify([warm, metric('cold_sync', 8, 1234)], true);
@@ -279,4 +296,166 @@ test('merge queue receives the same status on its SHA without a PR comment', asy
   f.artifacts = [];
   await assert.rejects(f.publish(), /Performance report failed/);
   assert.equal(f.writes.at(-1).state, 'failure');
+});
+
+test('schema 2 reports validate and publish all nine scenarios including warm_mixed_tools_env_json', async () => {
+  const f = fixture();
+  f.report = comparisonV2();
+  await f.publish();
+  const body = f.comments[0].body;
+  for (const name of namesV2) {
+    assert.ok(body.includes(`\`${name}\` | 1.000 | 1.200 | +0.200 | 1.100 | 1.300 | +0.200`));
+  }
+  assert.match(body, /PASS/);
+  assert.match(body, /cold_sync.*5712 → 5712.*8 → 8/);
+  assert.match(body, /warm_sync_online_repeat.*0 → 0.*0 → 0/);
+  assert.ok(!body.includes(hostile));
+  assert.deepEqual(f.writes.map(w => w.state ?? w.method), ['pending', 'POST', 'success']);
+
+  const improved = comparisonV2();
+  Object.assign(improved.scenarios[8], {
+    base: samples(5000), head: samples(3000), status: 'improvement', delta_us: -2000, min_delta_us: -2000,
+  });
+  const rendered = render(improved, base, head);
+  assert.equal(rendered.passed, true);
+  assert.match(rendered.table, /`warm_mixed_tools_env_json` \| 5\.000 \| 3\.000 \| -2\.000 \| 5\.100 \| 3\.100 \| -2\.000 \| improvement/);
+
+  const reg = fixture();
+  reg.run.conclusion = 'failure';
+  reg.report = comparisonV2();
+  reg.report.status = 'regression';
+  reg.report.failure_reasons = [hostile];
+  Object.assign(reg.report.summary, { total_regressions: 1, latency_regressions: 1 });
+  Object.assign(reg.report.scenarios[8], {
+    head: samples(3000), status: 'regression', delta_us: 2000, min_delta_us: 2000,
+  });
+  await assert.rejects(reg.publish(), /Performance report failed/);
+  assert.match(reg.comments[0].body, /`warm_mixed_tools_env_json`.*regression/);
+  assert.ok(!reg.comments[0].body.includes(hostile));
+  assert.equal(reg.writes.at(-1).state, 'failure');
+
+  const mq = fixture();
+  mq.report = comparisonV2();
+  Object.assign(mq.run, { event: 'merge_group', head_repository: mq.run.repository, head_branch: 'gh-readonly-queue/main/pr-5' });
+  await mq.publish();
+  assert.deepEqual(mq.writes.map(w => w.state), ['pending', 'success']);
+  assert.equal(mq.comments.length, 0);
+
+  const badTransfer = fixture();
+  badTransfer.report = comparisonV2();
+  badTransfer.report.transfer_metrics[1].head_requests = 1;
+  await assert.rejects(badTransfer.publish(), /Performance report failed/);
+  assert.match(badTransfer.comments[0].body, /`warm_mixed_tools_env_json`/);
+  assert.match(badTransfer.comments[0].body, /Fixture transfers failed/);
+  assert.equal(badTransfer.writes.at(-1).state, 'failure');
+});
+
+test('schema 1 and schema 2 fail closed on mismatched counts, dropped metrics, unknown names and unsupported versions', async () => {
+  for (const mutate of [
+    r => { r.scenarios.push(scenarioRow(mixedToolScenario)); r.summary.scenario_count = 9; },
+    r => { r.scenarios[7].name = mixedToolScenario; },
+    r => { r.scenarios.pop(); r.summary.scenario_count = 7; },
+    r => { r.schema_version = 2; },
+  ]) {
+    const report = comparisonV1();
+    mutate(report);
+    assert.throws(() => render(report, base, head), /Invalid performance report/);
+  }
+
+  for (const mutate of [
+    r => { r.schema_version = 1; },
+    r => { r.schema_version = 3; },
+    r => { r.schema_version = 0; },
+    r => { r.schema_version = '2'; },
+    r => { r.schema_version = 1.5; },
+    r => { r.schema_version = '__proto__'; },
+    r => { r.schema_version = 'constructor'; },
+    r => { r.scenarios.pop(); r.summary.scenario_count = 8; },
+    r => { r.scenarios.pop(); },
+    r => { r.summary.scenario_count = 8; },
+    r => { r.scenarios.push(scenarioRow('extra_scenario')); r.summary.scenario_count = 10; },
+    r => { r.scenarios[8].name = hostile; },
+    r => { r.scenarios[8].name = 'warm_unknown_env_json'; },
+    r => { r.scenarios[8].name = 'warm_rust_env_json'; },
+    r => { r.scenarios[0].name = mixedToolScenario; },
+    r => { r.scenarios[8] = null; },
+    r => { r.scenarios[8].base = null; },
+    r => { r.scenarios[8].head = null; },
+    r => { r.scenarios[8].head.samples_us.pop(); },
+    r => { r.scenarios[8].delta_us = 0; },
+    r => { r.scenarios[8].min_delta_us = 0; },
+    r => { Object.assign(r.scenarios[8], { head: samples(3000), status: 'regression', delta_us: 2000, min_delta_us: 2000 }); },
+  ]) {
+    const report = comparisonV2();
+    mutate(report);
+    assert.throws(() => render(report, base, head), /Invalid performance report/);
+  }
+
+  for (const malformed of [null, undefined, {}, { schema_version: 2, thresholds: null, summary: {} }]) {
+    assert.throws(() => render(malformed, base, head), /Invalid performance report/);
+  }
+
+  for (const makeBadReport of [
+    () => {
+      const r = comparisonV2();
+      r.scenarios.pop();
+      r.summary.scenario_count = 8;
+      return r;
+    },
+    () => {
+      const r = comparisonV2();
+      r.scenarios[8].name = hostile;
+      return r;
+    },
+    () => {
+      const r = comparisonV1();
+      r.scenarios.push(scenarioRow(mixedToolScenario));
+      r.summary.scenario_count = 9;
+      return r;
+    },
+    () => {
+      const r = comparisonV2();
+      r.schema_version = 3;
+      return r;
+    },
+  ]) {
+    const f = fixture();
+    f.report = makeBadReport();
+    await assert.rejects(f.publish(), /Performance report failed/);
+    assert.match(f.comments[0].body, /Report missing or invalid/);
+    assert.ok(!f.comments[0].body.includes(hostile));
+    assert.equal(f.writes.at(-1).state, 'failure');
+  }
+});
+
+test('the workflow validator requires schema 2 with all nine scenarios including warm_mixed_tools_env_json', () => {
+  const workflow = readFileSync(new URL('../workflows/benchmark.yml', import.meta.url), 'utf8');
+  const [, filter] = workflow.match(/jq -e '([^']+)' benchmark-results\/compare\.json/);
+  const checkWorkflow = (report, expectedOk, label) => {
+    const result = spawnSync('jq', ['-e', filter], {
+      input: JSON.stringify(report), encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(result.status, expectedOk ? 0 : 1, `${label}: ${result.stderr}`);
+  };
+
+  checkWorkflow(comparisonV2(), true, 'valid schema 2 report');
+  checkWorkflow(comparisonV1(), false, 'schema 1 report rejected by v2 workflow validator');
+
+  for (const [label, mutate] of [
+    ['wrong schema_version 1', r => { r.schema_version = 1; }],
+    ['wrong schema_version 3', r => { r.schema_version = 3; }],
+    ['missing ninth scenario', r => { r.scenarios.pop(); r.summary.scenario_count = 8; }],
+    ['mismatched scenario_count 8', r => { r.summary.scenario_count = 8; }],
+    ['extra tenth scenario', r => { r.scenarios.push(scenarioRow('extra')); r.summary.scenario_count = 10; }],
+    ['unknown ninth scenario name', r => { r.scenarios[8].name = 'warm_unknown_env_json'; }],
+    ['duplicate scenario name', r => { r.scenarios[8].name = 'warm_rust_env_json'; }],
+    ['empty base samples in ninth scenario', r => { r.scenarios[8].base.samples_us = []; }],
+    ['empty head samples in ninth scenario', r => { r.scenarios[8].head.samples_us = []; }],
+    ['verification_ok false', r => { r.verification_ok = false; }],
+    ['regression status', r => { r.status = 'regression'; r.summary.total_regressions = 1; }],
+  ]) {
+    const report = comparisonV2();
+    mutate(report);
+    checkWorkflow(report, false, label);
+  }
 });

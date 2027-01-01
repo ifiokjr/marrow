@@ -1,0 +1,1087 @@
+namespace marrow.perf
+
+pub const WARM_MIXED_TOOLS_SCENARIO_NAME: str = "warm_mixed_tools_env_json"
+
+priv const MIXED_TOOLS_MANIFEST: str = """
+[isolation]
+mode = "strict"
+
+[tools.npm]
+"@scope/bench-npm" = "1.0.0"
+
+[tools.python]
+bench-py = "1.0"
+"""
+
+priv const MIXED_NPM_NAME: str = "@scope/bench-npm"
+priv const MIXED_NPM_VERSION: str = "1.0.0"
+priv const MIXED_NPM_CMDS: [str; 2] = ["bench-npm", "bench-npm-alias"]
+priv const MIXED_PY_NAME: str = "bench-py"
+priv const MIXED_PY_VERSION: str = "1.0"
+priv const MIXED_PY_CMD: str = "bench-py"
+priv const MIXED_PY_DEP_NAME: str = "bench-py-dep"
+priv const MIXED_PY_DEP_VERSION: str = "1.0"
+priv const MIXED_PY_WHEEL_DATA: str = "bench-py-wheel-fixture-v1\n"
+priv const MIXED_PY_DEP_WHEEL_DATA: str = "bench-py-dep-wheel-fixture-v1\n"
+priv const MIXED_NPM_INTEGRITY: str = "sha512-8C4H1jdrgNusTQr3Yu4SCm+ZKsAlDFbpa0KS0Z3im8ueag+9pGOf3CrioruvmeaW/A5oqg9L0ar6qeftAh03jw=="
+priv const MIXED_EXPECTED_WRAPPER_COUNT: u64 = 3u64
+
+priv const PINNED_UV_RECIPE_SHA256: str = "0a17de90152564d9c70d6353d4629f111781e49c48fac5bdd0a0980f3d654f08"
+priv const PINNED_PYTHON3_RECIPE_SHA256: str = "cde17f049ebc8e9e01530fb8e7709e5c6c8c1ec3ea167a4a27f397c9912ca7f9"
+priv const PINNED_NODE_RECIPE_SHA256: str = "c7d53453caf720b012c501da96147d6f5e72953c7ad5799c73538b8ca8849972"
+
+priv const EMBEDDED_UV_RECIPE: str = r#"name = "uv"
+version = "0.14.0"
+tag = "0.14.0"
+description = "Extremely fast Python package and project manager written in Rust"
+homepage = "https://docs.astral.sh/uv"
+license = "Apache-2.0 OR MIT"
+repo = "astral-sh/uv"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = "sha256.sum"
+bins = ["uv", "uvx"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "uv-aarch64-apple-darwin.tar.gz"
+darwin-x86_64 = "uv-x86_64-apple-darwin.tar.gz"
+linux-x86_64 = "uv-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "uv-aarch64-unknown-linux-musl.tar.gz"
+windows-x86_64 = "uv-x86_64-pc-windows-msvc.zip"
+
+[sha256]
+darwin-arm64 = "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1"
+darwin-x86_64 = "07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45"
+linux-x86_64 = "faea6f7a44be208b108a0356a889cad02491e558920276c8622cf8c9d2caca08"
+linux-arm64 = "b2e6fd5c9810c7a510850c23d53b673c46c38cbdf88c20c20a4e2f2fcc6c699c"
+windows-x86_64 = "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f"
+
+[source_build]
+kind = "cargo"
+cmd = "cargo install --locked --git https://github.com/astral-sh/uv --tag {tag} uv"
+"#
+
+priv const EMBEDDED_PYTHON3_RECIPE: str = r#"name = "python3"
+version = "3.13.18"
+tag = "20261215"
+description = "CPython interpreter from Astral's python-build-standalone"
+homepage = "https://www.python.org/"
+license = "PSF-2.0"
+repo = "astral-sh/python-build-standalone"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/SHA256SUMS"
+bins = ["python3", "python"]
+strip_components = 1
+mirrors = []
+
+# Astral tags releases by date. Keep overrides within the same checksummed release.
+[assets]
+darwin-arm64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-{version}+20261215-aarch64-apple-darwin-install_only.tar.gz"
+darwin-x86_64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-{version}+20261215-x86_64-apple-darwin-install_only.tar.gz"
+linux-x86_64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-{version}+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz"
+linux-arm64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-{version}+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz"
+
+[sha256]
+darwin-arm64 = "181427362c2020b901e316118aecf7f1c8960a5cba34981c597e2dde35b01793"
+darwin-x86_64 = "7acd7e68e2acfc14a3ef90b9b542083a098cd2a34372827cc3169482b7516391"
+linux-x86_64 = "f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740"
+linux-arm64 = "afa942232391bfac4d2be350fc27cb5d9cff324ec3f1e6c512d7d3d9d59d8737"
+"#
+
+priv const EMBEDDED_NODE_RECIPE: str = r#"name = "node"
+version = "26.15.1"
+tag = "v26.15.1"
+description = "JavaScript runtime with matching npm and npx (Active LTS Lithium)"
+homepage = "https://nodejs.org"
+license = "MIT"
+repo = "nodejs/node"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "https://nodejs.org/dist/v{version}/SHASUMS256.txt"
+bins = ["node", "npm", "npx"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "https://nodejs.org/dist/v{version}/node-v{version}-darwin-arm64.tar.gz"
+darwin-x86_64 = "https://nodejs.org/dist/v{version}/node-v{version}-darwin-x64.tar.gz"
+linux-x86_64 = "https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.gz"
+linux-arm64 = "https://nodejs.org/dist/v{version}/node-v{version}-linux-arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515"
+darwin-x86_64 = "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32"
+linux-x86_64 = "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd"
+linux-arm64 = "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5"
+"#
+
+priv const UV_STUB_SCRIPT: str = r#"#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin"
+offline=0
+sub=""
+py=""
+find_links=""
+require_hashes=0
+last=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --offline) offline=1; shift ;;
+    --require-hashes) require_hashes=1; shift ;;
+    --python) py="$2"; shift 2 ;;
+    --find-links) find_links="$2"; shift 2 ;;
+    --color|--link-mode) shift 2 ;;
+    -*) shift ;;
+    *)
+      if [ -z "$sub" ]; then
+        sub="$1"
+      elif [ "$sub" = "pip" ] && [ "$1" = "sync" ]; then
+        sub="pip-sync"
+      else
+        last="$1"
+      fi
+      shift
+      ;;
+  esac
+done
+[ "$offline" -eq 1 ]
+if [ "$sub" = "venv" ]; then
+  [ -n "$py" ] && [ -n "$last" ]
+  mkdir -p "$last/bin"
+  ln -s "$py" "$last/bin/python"
+  printf 'relocatable = true\n' > "$last/pyvenv.cfg"
+  exit 0
+fi
+if [ "$sub" = "pip-sync" ]; then
+  [ "$require_hashes" -eq 1 ]
+  [ -n "$py" ] && [ -n "$find_links" ] && [ -f "$last" ]
+  [ -f "$find_links/bench_py-1.0-py3-none-any.whl" ]
+  [ -f "$find_links/bench_py_dep-1.0-py3-none-any.whl" ]
+  stage="$(dirname "$(dirname "$py")")"
+  site="$stage/lib/python3.13/site-packages"
+  root_dist="$site/bench_py-1.0.dist-info"
+  dep_dist="$site/bench_py_dep-1.0.dist-info"
+  mkdir -p "$root_dist" "$dep_dist" "$stage/bin"
+  printf 'Name: bench-py\nVersion: 1.0\n' > "$root_dist/METADATA"
+  printf '[console_scripts]\nbench-py = bench_py.cli:main\n[gui_scripts]\nhidden-gui = bench_py.gui:main\n' > "$root_dist/entry_points.txt"
+  printf '"../../../bin/bench-py",,\n' > "$root_dist/RECORD"
+  printf '#!/bin/sh\nexit 1\n' > "$stage/bin/bench-py"
+  chmod 0755 "$stage/bin/bench-py"
+  printf 'Name: bench-py-dep\nVersion: 1.0\n' > "$dep_dist/METADATA"
+  printf '[console_scripts]\ntransitive-py = bench_py_dep.cli:main\n' > "$dep_dist/entry_points.txt"
+  printf '../../../bin/transitive-py,,\n' > "$dep_dist/RECORD"
+  printf '#!/bin/sh\nexit 1\n' > "$stage/bin/transitive-py"
+  chmod 0755 "$stage/bin/transitive-py"
+  exit 0
+fi
+echo "unexpected uv invocation: sub=$sub" >&2
+exit 2
+"#
+
+priv const PYTHON_STUB_SCRIPT: str = r#"#!/bin/sh
+set -eu
+printf 'python-ok argv=%s\n' "$*"
+"#
+
+priv const NODE_STUB_SCRIPT: str = r#"#!/bin/sh
+set -eu
+script="${1:-}"
+shift
+case "$script" in
+  */npm-cli.js) exec /bin/sh "$script" "$@" ;;
+  *) printf 'npm-ok launcher=%s args=%s\n' "$script" "$*" ;;
+esac
+"#
+
+priv const NPM_CLI_STUB_SCRIPT: str = r#"#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin"
+[ "${1:-}" = "ci" ]
+offline=0
+no_bin_links=0
+ignore_scripts=0
+for arg in "$@"; do
+  case "$arg" in
+    --offline) offline=1 ;;
+    --no-bin-links) no_bin_links=1 ;;
+    --ignore-scripts) ignore_scripts=1 ;;
+  esac
+done
+[ "$offline" -eq 1 ] && [ "$no_bin_links" -eq 1 ] && [ "$ignore_scripts" -eq 1 ]
+[ -f package.json ] && [ -f package-lock.json ]
+pkg="node_modules/@scope/bench-npm"
+dep="node_modules/bench-npm-dep"
+mkdir -p "$pkg/lib" "$dep/bin"
+printf '{"name":"@scope/bench-npm","version":"1.0.0","bin":{"bench-npm":"lib/cli.js","bench-npm-alias":"lib/cli.js"}}\n' > "$pkg/package.json"
+printf '#!/usr/bin/env node\nconsole.log("bench-npm");\n' > "$pkg/lib/cli.js"
+printf '{"name":"bench-npm-dep","version":"1.0.0","bin":{"transitive-npm":"bin/dep.js"}}\n' > "$dep/package.json"
+printf '#!/usr/bin/env node\nconsole.log("transitive-npm");\n' > "$dep/bin/dep.js"
+"#
+
+@derive(Eq, Show)
+priv struct RuntimeCatalogEntry {
+    name: str,
+    version: str,
+    sha256: str,
+    store_key: str,
+}
+
+@derive(Eq, Show)
+priv struct MixedToolPins {
+    uv: RuntimeCatalogEntry,
+    python3: RuntimeCatalogEntry,
+    node: RuntimeCatalogEntry,
+    npm_key: str,
+    py_key: str,
+    lock_text: str,
+    py_wheel_sha: str,
+    py_dep_wheel_sha: str,
+}
+
+@derive(Eq, Show)
+priv struct WarmMixedToolsState {
+    install_dir: str,
+    node_exe: str,
+    python_exe: str,
+    npm_dir: str,
+    py_venv: str,
+}
+
+priv fn perf_sh_single_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte('\'')
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\'' {
+            out.push_str(r"'\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+priv fn parse_embedded_runtime(
+    name: str,
+    recipe_text: str,
+    expected_recipe_sha: str,
+    target: marrow.core.Target,
+) -> RuntimeCatalogEntry fails { PerfError } {
+    if marrow.core.sha256_str(recipe_text) != expected_recipe_sha {
+        fail PerfError.VerificationFailed { detail: "embedded runtime recipe '$name' does not match pinned catalog digest" }
+    }
+    let doc: marrow.core.TomlDoc = try {
+        marrow.core.parse_toml(recipe_text)?
+    } catch {
+        e => fail PerfError.InvalidData { detail: "failed to parse embedded recipe '$name': ${e.message()}" },
+    }
+    let version: str = marrow.core.entry_str(doc.root.view_of(), "version") ?? ""
+    if version.is_empty() {
+        fail PerfError.InvalidData { detail: "embedded recipe '$name' missing version" }
+    }
+    let .Some(sha_sec) = doc.get_section("sha256") else {
+        fail PerfError.InvalidData { detail: "embedded recipe '$name' missing [sha256]" }
+    }
+    let sha256: str = marrow.core.entry_str(sha_sec.entries.view_of(), target.as_str()) ?? ""
+    if !marrow.core.is_valid_sha256_hex(sha256) {
+        fail PerfError.InvalidData { detail: "embedded recipe '$name' missing sha256 for ${target.as_str()}" }
+    }
+    let lower_sha: str = std.text.ascii_lower_str(sha256)
+    let skey: str = marrow.core.store_key(name, version, target.as_str(), lower_sha)
+    RuntimeCatalogEntry {
+        name: name.clone(),
+        version,
+        sha256: lower_sha,
+        store_key: skey,
+    }
+}
+
+priv fn runtime_lock_pkg(entry: RuntimeCatalogEntry, target: marrow.core.Target) -> marrow.core.LockPackage {
+    marrow.core.LockPackage {
+        name: entry.name.clone(),
+        version: entry.version.clone(),
+        target: target.as_str(),
+        url: "",
+        sha256: entry.sha256.clone(),
+        source_kind: "github-release",
+        attestation: "checksum",
+        bins: Vec.new<str>(),
+        strip_components: 1u64,
+        store_key: entry.store_key.clone(),
+    }
+}
+
+priv fn wheel_for_fixture(filename: str, data: str) -> marrow.core.PythonWheel {
+    let sha: str = marrow.core.sha256_str(data)
+    let p0: str = sha[0..2].clone()
+    let p1: str = sha[2..4].clone()
+    let p2: str = sha[4..64].clone()
+    marrow.core.PythonWheel {
+        filename: filename.clone(),
+        url: "https://files.pythonhosted.org/packages/$p0/$p1/$p2/$filename",
+        sha256: sha,
+    }
+}
+
+priv fn build_mixed_tools_pins(target: marrow.core.Target) -> MixedToolPins fails { PerfError } {
+    let uv = parse_embedded_runtime("uv", EMBEDDED_UV_RECIPE, PINNED_UV_RECIPE_SHA256, target)?
+    let python3 = parse_embedded_runtime("python3", EMBEDDED_PYTHON3_RECIPE, PINNED_PYTHON3_RECIPE_SHA256, target)?
+    let node = parse_embedded_runtime("node", EMBEDDED_NODE_RECIPE, PINNED_NODE_RECIPE_SHA256, target)?
+
+    let npm_spec = marrow.core.ToolSpec { provider: .Npm, name: MIXED_NPM_NAME, version: MIXED_NPM_VERSION }
+    let tstr: str = target.as_str()
+    let pkg_lock: str = """
+{"name":"marrow-npm-tool-$tstr","lockfileVersion":3,"requires":true,"packages":{
+  "":{"name":"marrow-npm-tool-$tstr","dependencies":{"$MIXED_NPM_NAME":"$MIXED_NPM_VERSION"}},
+  "node_modules/$MIXED_NPM_NAME":{"version":"$MIXED_NPM_VERSION","resolved":"https://registry.npmjs.org/$MIXED_NPM_NAME/-/bench-npm-$MIXED_NPM_VERSION.tgz","integrity":"$MIXED_NPM_INTEGRITY","bin":{"bench-npm":"lib/cli.js","bench-npm-alias":"lib/cli.js"},"dependencies":{"bench-npm-dep":"1.0.0"}},
+  "node_modules/bench-npm-dep":{"version":"1.0.0","resolved":"https://registry.npmjs.org/bench-npm-dep/-/bench-npm-dep-1.0.0.tgz","integrity":"$MIXED_NPM_INTEGRITY","bin":{"transitive-npm":"bin/dep.js"}}
+}}
+"""
+    let npm_graph: marrow.core.NpmToolLock = try {
+        marrow.core.NpmToolLock.parse(npm_spec, target, pkg_lock)?
+    } catch {
+        e => fail PerfError.InvalidData { detail: "invalid mixed npm fixture lock: ${e.message()}" },
+    }
+    let node_pkg = runtime_lock_pkg(node, target)
+    let npm_pin: marrow.core.NpmToolPin = try {
+        marrow.core.NpmToolPin.from_lock(npm_graph, [node_pkg])?
+    } catch {
+        e => fail PerfError.InvalidData { detail: "invalid mixed npm fixture pin: ${e.message()}" },
+    }
+    let npm_key_lock = marrow.core.Lockfile { target: tstr.clone(), npm_tools: [npm_pin.clone()] }
+    let npm_key: str = "v1-${marrow.core.sha256_str(marrow.core.serialize_lockfile(npm_key_lock))}"
+
+    let py_wheel = wheel_for_fixture("bench_py-1.0-py3-none-any.whl", MIXED_PY_WHEEL_DATA)
+    let dep_wheel = wheel_for_fixture("bench_py_dep-1.0-py3-none-any.whl", MIXED_PY_DEP_WHEEL_DATA)
+    let py_wheel_sha: str = py_wheel.sha256.clone()
+    let py_dep_wheel_sha: str = dep_wheel.sha256.clone()
+    let py_graph = marrow.core.PythonToolGraph {
+        root: marrow.core.ToolSpec { provider: .Python, name: MIXED_PY_NAME, version: MIXED_PY_VERSION },
+        packages: [
+            marrow.core.PythonPackage { name: MIXED_PY_NAME, version: MIXED_PY_VERSION, wheels: [py_wheel] },
+            marrow.core.PythonPackage { name: MIXED_PY_DEP_NAME, version: MIXED_PY_DEP_VERSION, wheels: [dep_wheel] },
+        ],
+    }
+    let py_runtimes: Vec<marrow.core.LockPackage> = [runtime_lock_pkg(uv, target), runtime_lock_pkg(python3, target)]
+    let py_pin: marrow.core.PythonToolLock = try {
+        marrow.core.PythonToolLock.from_graph(py_graph, target, py_runtimes.view_of())?
+    } catch {
+        e => fail PerfError.InvalidData { detail: "invalid mixed Python fixture pin: ${e.message()}" },
+    }
+    let py_key_lock = marrow.core.Lockfile { target: tstr.clone(), python_tools: [py_pin.clone()] }
+    let py_key: str = "v1-${marrow.core.sha256_str(marrow.core.serialize_lockfile(py_key_lock))}"
+
+    let full_lock = marrow.core.Lockfile {
+        target: tstr,
+        python_tools: [move py_pin],
+        npm_tools: [move npm_pin],
+    }
+    let lock_text: str = marrow.core.serialize_lockfile(full_lock)
+
+    MixedToolPins {
+        uv,
+        python3,
+        node,
+        npm_key,
+        py_key,
+        lock_text,
+        py_wheel_sha,
+        py_dep_wheel_sha,
+    }
+}
+
+priv fn copy_exec_file_exclusive(src: str, dest: str) needs { std.sys.Fs } fails { PerfError } {
+    let data: Vec<u8> = read_bytes_file(src)?
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(dest)
+    // 0o755 == 493; CreateNew allocates a fresh inode (required for macOS code signing) and never follows symlinks.
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.CreateNew, 493u32)?
+    } catch {
+        e => fail PerfError.Io { path: dest.clone(), detail: e.kind.message() },
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data.view_of())?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail PerfError.Io { path: dest.clone(), detail: e.kind.message() }
+    }
+    if close_res is .Err(e) {
+        fail PerfError.Io { path: dest.clone(), detail: e.kind.message() }
+    }
+}
+
+priv fn stage_release_cli_with_catalog(install_dir: str, bin_src: str) -> str needs { std.sys.Fs } fails { PerfError } {
+    create_dir_exclusive(install_dir)?
+    let bin_dir: str = "$install_dir/bin"
+    let pkgs_dir: str = "$install_dir/packages"
+    create_dir_exclusive(bin_dir)?
+    create_dir_exclusive(pkgs_dir)?
+    let staged_bin: str = "$bin_dir/marrow"
+    copy_exec_file_exclusive(bin_src, staged_bin)?
+    write_new_text_exclusive("$pkgs_dir/uv.toml", EMBEDDED_UV_RECIPE)?
+    write_new_text_exclusive("$pkgs_dir/python3.toml", EMBEDDED_PYTHON3_RECIPE)?
+    write_new_text_exclusive("$pkgs_dir/node.toml", EMBEDDED_NODE_RECIPE)?
+    staged_bin
+}
+
+priv fn runtime_store_dir(marrow_home: str, entry: RuntimeCatalogEntry, target: marrow.core.Target) -> str {
+    "$marrow_home/store/${entry.name}-${entry.version}-${target.as_str()}-${entry.store_key}"
+}
+
+priv fn seed_mixed_offline_store(
+    marrow_home: str,
+    pins: MixedToolPins,
+    target: marrow.core.Target,
+) -> (str, str) needs { std.sys.Fs } fails { PerfError } {
+    let uv_dir: str = runtime_store_dir(marrow_home, pins.uv, target)
+    let py_dir: str = runtime_store_dir(marrow_home, pins.python3, target)
+    let node_dir: str = runtime_store_dir(marrow_home, pins.node, target)
+    let blobs_dir: str = "$marrow_home/blobs/sha256"
+
+    ensure_dir(uv_dir)?
+    ensure_dir("$py_dir/bin")?
+    ensure_dir("$node_dir/bin")?
+    ensure_dir("$node_dir/lib/node_modules/npm/bin")?
+    ensure_dir(blobs_dir)?
+
+    write_exec_text("$uv_dir/uv", UV_STUB_SCRIPT)?
+
+    let python_exe: str = "$py_dir/bin/python3.13"
+    write_exec_text(python_exe, PYTHON_STUB_SCRIPT)?
+    create_symlink_exclusive("python3.13", "$py_dir/bin/python3")?
+
+    let node_exe: str = "$node_dir/bin/node"
+    let npm_cli: str = "$node_dir/lib/node_modules/npm/bin/npm-cli.js"
+    write_exec_text(node_exe, NODE_STUB_SCRIPT)?
+    write_exec_text(npm_cli, NPM_CLI_STUB_SCRIPT)?
+    create_symlink_exclusive("../lib/node_modules/npm/bin/npm-cli.js", "$node_dir/bin/npm")?
+
+    write_new_text_exclusive("$blobs_dir/${pins.py_wheel_sha}", MIXED_PY_WHEEL_DATA)?
+    write_new_text_exclusive("$blobs_dir/${pins.py_dep_wheel_sha}", MIXED_PY_DEP_WHEEL_DATA)?
+
+    (node_exe, python_exe)
+}
+
+priv fn mixed_offline_sync_env(marrow_home: str, fake_home: str) -> Vec<str> {
+    let env: Vec<str> = clean_child_env(marrow_home, fake_home)
+    env.push("HTTPS_PROXY=http://proxy.marrow.invalid:1")
+    env.push("HTTP_PROXY=http://proxy.marrow.invalid:1")
+    env.push("ALL_PROXY=http://proxy.marrow.invalid:1")
+    env.push("https_proxy=http://proxy.marrow.invalid:1")
+    env.push("http_proxy=http://proxy.marrow.invalid:1")
+    env.push("all_proxy=http://proxy.marrow.invalid:1")
+    env
+}
+
+priv fn run_warm_mixed_tools(
+    cfg: BenchConfig,
+    rt: ComparisonRuntime,
+    base: VerifiedSide,
+    head: VerifiedSide,
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    // A fresh directory even for repeated comparisons with an explicit --workdir.
+    let tmp = try {
+        std.r#test.TempDir.new_in(rt.work_root, "warm-mixed-tools-")?
+    } catch {
+        e => fail PerfError.Io { path: rt.work_root.clone(), detail: e.kind.message() },
+    }
+    let result: Result<ScenarioResult, PerfError> = try {
+        compare_warm_mixed_tools(resolve_existing_path(tmp.path())?, cfg, rt.timeout_ns, base, head)?
+    }
+    if cfg.keep_workdir {
+        let _ = std.r#test.TempDir.keep(move tmp)
+    } else {
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+    match result {
+        .Ok(sc) => sc,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn compare_warm_mixed_tools(
+    root: str,
+    cfg: BenchConfig,
+    timeout_ns: u64,
+    base: VerifiedSide,
+    head: VerifiedSide,
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    let pins: MixedToolPins = build_mixed_tools_pins(target)?
+
+    let project: str = "$root/project"
+    let fixture = FixturePaths {
+        root: root.clone(),
+        project_dir: project.clone(),
+        outside_dir: root.clone(),
+        home_base: "$root/base",
+        home_head: "$root/head",
+        expected_pkg_count: 0u64,
+        expected_script_count: 0u64,
+    }
+    create_dir_exclusive(project)?
+    write_new_text_exclusive("$project/marrow.toml", MIXED_TOOLS_MANIFEST)?
+    write_new_text_exclusive("$project/marrow.lock", pins.lock_text)?
+    assert_no_native_manifests(project, "setup")?
+
+    let base_install: str = "$root/install-base"
+    let head_install: str = "$root/install-head"
+    let base_bin: str = stage_release_cli_with_catalog(base_install, base.bin_path)?
+    let head_bin: str = stage_release_cli_with_catalog(head_install, head.bin_path)?
+
+    let base_side = base.clone()
+    let head_side = head.clone()
+    base_side.bin_path = base_bin
+    head_side.bin_path = head_bin
+    base_side.marrow_home = fixture.home_base.clone()
+    head_side.marrow_home = fixture.home_head.clone()
+    base_side.env_key = marrow.core.env_key(MIXED_TOOLS_MANIFEST, pins.lock_text, target.as_str(), project)
+    head_side.env_key = base_side.env_key.clone()
+
+    let spec = ScenarioSpec {
+        name: WARM_MIXED_TOOLS_SCENARIO_NAME,
+        description: "strict `marrow env --synced-only --shell json` with verified mixed npm and Python standalone commands",
+        kind: .WarmMixedToolsEnvJson,
+    }
+
+    let sides = [move base_side, move head_side]
+    let installs = [base_install, head_install]
+    for idx in 0u64..2u64 {
+        let side = sides[idx].clone()
+        let install_dir = installs[idx].clone()
+        let (node_exe, python_exe) = seed_mixed_offline_store(side.marrow_home, pins, target)?
+        let state = WarmMixedToolsState {
+            install_dir,
+            node_exe,
+            python_exe,
+            npm_dir: "${side.marrow_home}/npm-tools/${pins.npm_key}",
+            py_venv: "${side.marrow_home}/python-tools/${pins.py_key}",
+        }
+        side.mixed_tools = .Some(move state)
+
+        // Confirm offline lock preserves the exact canonical lockfile with zero network access.
+        let lock_out: std.sys.Output = run_checked(ChildSpec {
+            program: side.bin_path.clone(),
+            args: vec2("lock", "--offline"),
+            cwd: project.clone(),
+            env: mixed_offline_sync_env(side.marrow_home, root),
+            timeout_ns,
+        })?
+        if !lock_out.stdout.contains("locked 2 standalone tool(s)")
+            || read_text_checked("$project/marrow.lock")? != pins.lock_text
+        {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] mixed tools offline lock drifted: ${lock_out.stdout.trim()}" }
+        }
+
+        // Only real `marrow sync --offline` creates the isolated tool caches, wrappers, and activation snapshots.
+        let sync: std.sys.Output = run_checked(ChildSpec {
+            program: side.bin_path.clone(),
+            args: vec2("sync", "--offline"),
+            cwd: project.clone(),
+            env: mixed_offline_sync_env(side.marrow_home, root),
+            timeout_ns,
+        })?
+        if !sync.stdout.contains("synced 2 standalone tool(s)")
+            || !sync.stdout.contains("env ready: ${side.env_key} (0 bins, $MIXED_EXPECTED_WRAPPER_COUNT wrappers)")
+        {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] unexpected mixed tools sync: ${sync.stdout.trim()}" }
+        }
+        assert_no_native_manifests(project, side.label)?
+
+        let cmd = build_scenario_command(spec.kind, fixture, side, timeout_ns)
+        let active_out: str = run_checked(cmd)?.stdout
+        verify_warm_mixed_tools(side, project, active_out)?
+        verify_mixed_snapshots_no_leaks(side)?
+        verify_mixed_wrappers_and_which(side, project, root, timeout_ns)?
+        verify_pre_timing_mixed_tampering_denied(side, project, cmd)?
+        // Confirm reactivation succeeds cleanly after tamper probes are restored.
+        verify_warm_mixed_tools(side, project, run_checked(cmd)?.stdout)?
+
+        sides[idx] = move side
+    }
+
+    let result: ScenarioResult = run_interleaved_scenario(spec, fixture, sides[0], sides[1], cfg, timeout_ns)?
+
+    // Post-timing destructive tamper checks independently verify catalog recipes,
+    // underlying npm entrypoints, and underlying Python launchers are denied on tampering
+    // even when ready and env.json stay intact.
+    for idx in 0u64..2u64 {
+        let cmd = build_scenario_command(spec.kind, fixture, sides[idx], timeout_ns)
+        verify_post_timing_mixed_tampering_denied(sides[idx], project, root, cmd, timeout_ns)?
+    }
+
+    result
+}
+
+priv fn assert_no_native_manifests(project: str, label: str) needs { std.sys.Fs } fails { PerfError } {
+    let entries: Vec<std.sys.DirEntry> = list_dir_checked(project)?
+    if entries.len() != 2u64 {
+        fail PerfError.VerificationFailed { detail: "[$label] disposable mixed project must contain only marrow.toml and marrow.lock, found ${entries.len()} entries" }
+    }
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name.clone()
+        if name != "marrow.toml" && name != "marrow.lock" {
+            fail PerfError.VerificationFailed { detail: "[$label] unexpected native manifest or entry '$name' in disposable project" }
+        }
+    }
+}
+
+priv fn assert_no_leaked_runtime_tokens(text: str, label: str, context: str) fails { PerfError } {
+    for forbidden in [
+        "npm-tools",
+        "python-tools",
+        "npm-cache",
+        "/store/",
+        "node_modules",
+        "site-packages",
+        "transitive-npm",
+        "transitive-py",
+        "hidden-gui",
+    ] {
+        if text.contains(forbidden) {
+            fail PerfError.VerificationFailed { detail: "[$label] $context leaked hidden runtime path or transitive tool token '$forbidden'" }
+        }
+    }
+}
+
+priv fn verify_mixed_snapshots_no_leaks(side: VerifiedSide) needs { std.sys.Fs } fails { PerfError } {
+    let env_dir: str = "${side.marrow_home}/envs/${side.env_key}"
+    for shell in ["sh", "bash", "zsh", "fish", "nu", "json"] {
+        let text: str = read_text_checked("$env_dir/env.$shell")?
+        assert_no_leaked_runtime_tokens(text, side.label, "env.$shell snapshot")?
+        if !text.contains("$env_dir/bin") {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] env.$shell snapshot missing project bin directory" }
+        }
+    }
+}
+
+priv fn verify_mixed_wrappers_and_which(
+    side: VerifiedSide,
+    project: str,
+    root: str,
+    timeout_ns: u64,
+) needs { std.sys.Process } fails { PerfError } {
+    let .Some(state) = side.mixed_tools else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing expected mixed-tools fixture state" }
+    }
+    let env_dir: str = "${side.marrow_home}/envs/${side.env_key}"
+    let env_bin: str = "$env_dir/bin"
+    let clean_env: Vec<str> = clean_child_env(side.marrow_home, root)
+
+    // Verify `status --json` reports strict ready mixed-tools project identity with 0 packages and 0 scripts.
+    let status_out: std.sys.Output = run_checked(ChildSpec {
+        program: side.bin_path.clone(),
+        args: vec2("status", "--json"),
+        cwd: project.clone(),
+        env: clean_env.clone(),
+        timeout_ns,
+    })?
+    let status_doc: std.json.Value = try {
+        std.json.Value.parse(status_out.stdout)?
+    } catch {
+        e => fail PerfError.VerificationFailed { detail: "[${side.label}] mixed `status --json` invalid JSON at byte ${e.at}" },
+    }
+    if json_field_bool(status_doc, "found") != .Some(true)
+        || json_field_bool(status_doc, "env_ready") != .Some(true)
+        || json_field_bool(status_doc, "has_lockfile") != .Some(true)
+        || json_field_str(status_doc, "isolation_mode") != .Some("strict")
+        || json_field_str(status_doc, "project_root") != .Some(project.clone())
+        || json_field_str(status_doc, "env_key") != .Some(side.env_key.clone())
+        || json_field_u64(status_doc, "package_count") != .Some(0u64)
+        || json_field_u64(status_doc, "script_count") != .Some(0u64)
+    {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] mixed `status --json` mismatch: ${status_out.stdout.trim()}" }
+    }
+
+    // Exposed direct commands resolve via `marrow which` into `<env_dir>/bin`.
+    for name in ["bench-npm", "bench-npm-alias", "bench-py"] {
+        let out: std.sys.Output = run_checked(ChildSpec {
+            program: side.bin_path.clone(),
+            args: vec2("which", name),
+            cwd: project.clone(),
+            env: clean_env.clone(),
+            timeout_ns,
+        })?
+        if out.stdout.trim() != "$env_bin/$name" {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] `which $name` returned '${out.stdout.trim()}', expected '$env_bin/$name'" }
+        }
+    }
+
+    // Transitive tools and GUI scripts must never resolve.
+    for hidden in ["transitive-npm", "transitive-py", "hidden-gui"] {
+        let cmd = std.sys.Command {
+            program: side.bin_path.clone(),
+            args: vec2("which", hidden),
+            cwd: project.clone(),
+            env: .Some(clean_env.clone()),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns,
+        }
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail PerfError.CommandFailed { detail: "[${side.label}] `which $hidden` failed to spawn: ${e.kind.message()}" },
+        }
+        if out.status is .Code { code: 0u8 } {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] transitive or hidden command '$hidden' leaked via `which`: '${out.stdout.trim()}'" }
+        }
+    }
+
+    // Private runtime tools must never resolve inside MARROW_HOME.
+    for runtime_cmd in ["node", "npm", "npx", "python", "python3", "uv", "uvx"] {
+        let cmd = std.sys.Command {
+            program: side.bin_path.clone(),
+            args: vec2("which", runtime_cmd),
+            cwd: project.clone(),
+            env: .Some(clean_env.clone()),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns,
+        }
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail PerfError.CommandFailed { detail: "[${side.label}] `which $runtime_cmd` failed to spawn: ${e.kind.message()}" },
+        }
+        if out.status is .Code { code: 0u8 } && out.stdout.contains(side.marrow_home) {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] private runtime '$runtime_cmd' leaked from MARROW_HOME: '${out.stdout.trim()}'" }
+        }
+    }
+
+    // Execute every materialized private wrapper with an empty PATH to prove private runtimes,
+    // alias argv[1] preservation for npm, and `-I -B` isolation for Python.
+    let empty_path_env: Vec<str> = ["PATH=", "HOME=$root"]
+    for name in MIXED_NPM_CMDS {
+        let out: std.sys.Output = run_checked(ChildSpec {
+            program: "$env_bin/$name",
+            args: vec1("probe-$name"),
+            cwd: project.clone(),
+            env: empty_path_env.clone(),
+            timeout_ns,
+        })?
+        let want: str = "npm-ok launcher=${state.npm_dir}/aliases/$name args=probe-$name\n"
+        if out.stdout != want {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] npm private wrapper '$name' mismatch: got '${out.stdout.trim()}', want '${want.trim()}'" }
+        }
+    }
+    let py_out: std.sys.Output = run_checked(ChildSpec {
+        program: "$env_bin/$MIXED_PY_CMD",
+        args: vec1("probe-py"),
+        cwd: project.clone(),
+        env: empty_path_env,
+        timeout_ns,
+    })?
+    let want_py: str = "python-ok argv=-I -B ${state.py_venv}/bin/$MIXED_PY_CMD probe-py\n"
+    if py_out.stdout != want_py {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] Python private wrapper mismatch: got '${py_out.stdout.trim()}', want '${want_py.trim()}'" }
+    }
+
+    // Confirm `marrow exec` invokes both npm and Python private wrappers end to end.
+    let exec_npm_args: Vec<str> = ["exec", "--", "bench-npm-alias", "exec-arg"]
+    let exec_npm_out: std.sys.Output = run_checked(ChildSpec {
+        program: side.bin_path.clone(),
+        args: move exec_npm_args,
+        cwd: project.clone(),
+        env: clean_env.clone(),
+        timeout_ns,
+    })?
+    let want_exec_npm: str = "npm-ok launcher=${state.npm_dir}/aliases/bench-npm-alias args=exec-arg\n"
+    if exec_npm_out.stdout != want_exec_npm {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] `marrow exec -- bench-npm-alias` mismatch: got '${exec_npm_out.stdout.trim()}'" }
+    }
+    let exec_py_args: Vec<str> = ["exec", "--", MIXED_PY_CMD, "exec-arg"]
+    let exec_py_out: std.sys.Output = run_checked(ChildSpec {
+        program: side.bin_path.clone(),
+        args: move exec_py_args,
+        cwd: project.clone(),
+        env: clean_env,
+        timeout_ns,
+    })?
+    let want_exec_py: str = "python-ok argv=-I -B ${state.py_venv}/bin/$MIXED_PY_CMD exec-arg\n"
+    if exec_py_out.stdout != want_exec_py {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] `marrow exec -- $MIXED_PY_CMD` mismatch: got '${exec_py_out.stdout.trim()}'" }
+    }
+}
+
+priv fn assert_inactive_and_rejected(side: VerifiedSide, project: str, cmd: ChildSpec, reason: str) needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let out: std.sys.Output = run_checked(cmd)?
+    if out.stdout.trim() != r#"{"active":false}"# {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] expected inactive JSON when $reason, got '${out.stdout.trim()}'" }
+    }
+    let rejected: Result<(), PerfError> = try verify_warm_mixed_tools(side, project, out.stdout)
+    if rejected.is_ok() {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] inactive JSON must be rejected by verifier ($reason)" }
+    }
+}
+
+priv fn verify_pre_timing_mixed_tampering_denied(
+    side: VerifiedSide,
+    project: str,
+    cmd: ChildSpec,
+) needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    // Leave ready and env.json intact for every tamper probe. Any fast path that trusts
+    // markers or snapshots without checking wrappers, records, and bin claims must fail closed.
+    let env_dir: str = "${side.marrow_home}/envs/${side.env_key}"
+    let saved: str = "${side.marrow_home}/saved-mixed-tamper"
+
+    // 1. Missing and tampered npm wrapper.
+    let npm_wrapper: str = "$env_dir/bin/bench-npm"
+    try {
+        std.sys.Fs.rename(npm_wrapper, saved)?
+        let res_missing: Result<(), PerfError> = try assert_inactive_and_rejected(side, project, cmd, "npm wrapper missing")
+        let res_tampered: Result<(), PerfError> = if res_missing.is_ok() {
+            let write_r: Result<(), PerfError> = try write_exec_text(npm_wrapper, "#!/bin/sh\nexit 99\n")
+            match move write_r {
+                .Ok(_) => {
+                    let r: Result<(), PerfError> = try assert_inactive_and_rejected(side, project, cmd, "npm wrapper content tampered")
+                    std.sys.Fs.remove(npm_wrapper)?
+                    r
+                },
+                .Err(e) => .Err(e),
+            }
+        } else {
+            .Ok(())
+        }
+        std.sys.Fs.rename(saved, npm_wrapper)?
+        match res_missing { .Ok(_) => {}, .Err(e) => fail e }
+        match res_tampered { .Ok(_) => {}, .Err(e) => fail e }
+    } catch {
+        std.sys.IoError { path, kind } => fail PerfError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+
+    // 2. Missing and tampered Python wrapper.
+    let py_wrapper: str = "$env_dir/bin/$MIXED_PY_CMD"
+    try {
+        std.sys.Fs.rename(py_wrapper, saved)?
+        let res_missing: Result<(), PerfError> = try assert_inactive_and_rejected(side, project, cmd, "Python wrapper missing")
+        let res_tampered: Result<(), PerfError> = if res_missing.is_ok() {
+            let write_r: Result<(), PerfError> = try write_exec_text(py_wrapper, "#!/bin/sh\nexit 99\n")
+            match move write_r {
+                .Ok(_) => {
+                    let r: Result<(), PerfError> = try assert_inactive_and_rejected(side, project, cmd, "Python wrapper content tampered")
+                    std.sys.Fs.remove(py_wrapper)?
+                    r
+                },
+                .Err(e) => .Err(e),
+            }
+        } else {
+            .Ok(())
+        }
+        std.sys.Fs.rename(saved, py_wrapper)?
+        match res_missing { .Ok(_) => {}, .Err(e) => fail e }
+        match res_tampered { .Ok(_) => {}, .Err(e) => fail e }
+    } catch {
+        std.sys.IoError { path, kind } => fail PerfError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+
+    // 3. Unexpected transitive tool planted in env/bin.
+    let extra_bin: str = "$env_dir/bin/transitive-npm"
+    write_exec_text(extra_bin, "#!/bin/sh\nexit 99\n")?
+    let res_extra: Result<(), PerfError> = try assert_inactive_and_rejected(side, project, cmd, "transitive tool planted in env/bin")
+    try {
+        std.sys.Fs.remove(extra_bin)?
+    } catch {
+        e => fail PerfError.Io { path: extra_bin, detail: e.kind.message() },
+    }
+    match res_extra { .Ok(_) => {}, .Err(e) => fail e }
+
+    // 4. Tampered npm and Python activation records.
+    for record_name in ["npm", "python"] {
+        let rec_path: str = "$env_dir/$record_name"
+        try {
+            std.sys.Fs.rename(rec_path, saved)?
+            let write_r: Result<(), PerfError> = try write_text_file(rec_path, "tampered\n")
+            let check_r: Result<(), PerfError> = match move write_r {
+                .Ok(_) => {
+                    let r: Result<(), PerfError> = try assert_inactive_and_rejected(side, project, cmd, "$record_name activation record tampered")
+                    std.sys.Fs.remove(rec_path)?
+                    r
+                },
+                .Err(e) => .Err(e),
+            }
+            std.sys.Fs.rename(saved, rec_path)?
+            match check_r { .Ok(_) => {}, .Err(e) => fail e }
+        } catch {
+            std.sys.IoError { path, kind } => fail PerfError.Io { path, detail: kind.message() },
+            _ => ?,
+        }
+    }
+}
+
+priv fn verify_post_timing_mixed_tampering_denied(
+    side: VerifiedSide,
+    project: str,
+    root: str,
+    cmd: ChildSpec,
+    timeout_ns: u64,
+) needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let .Some(state) = side.mixed_tools else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing expected mixed-tools fixture state" }
+    }
+
+    // 1. Tamper installed pinned catalog recipe (leaving entire MARROW_HOME untouched), then restore and confirm active.
+    let node_recipe: str = "${state.install_dir}/packages/node.toml"
+    let saved_recipe: str = "${state.install_dir}/saved-node.toml"
+    try {
+        std.sys.Fs.rename(node_recipe, saved_recipe)?
+        let write_r: Result<(), PerfError> = try write_text_file(node_recipe, "name = \"node\"\nversion = \"99.0.0\"\n")
+        let check_r: Result<(), PerfError> = match move write_r {
+            .Ok(_) => {
+                let r: Result<(), PerfError> = try assert_inactive_and_rejected(side, project, cmd, "catalog node.toml tampered")
+                std.sys.Fs.remove(node_recipe)?
+                r
+            },
+            .Err(e) => .Err(e),
+        }
+        std.sys.Fs.rename(saved_recipe, node_recipe)?
+        match check_r { .Ok(_) => {}, .Err(e) => fail e }
+    } catch {
+        std.sys.IoError { path, kind } => fail PerfError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+    verify_warm_mixed_tools(side, project, run_checked(cmd)?.stdout)?
+
+    // 2. Tamper underlying npm entrypoint (ready, env.json, npm record, and wrappers untouched).
+    let npm_entry: str = "${state.npm_dir}/node_modules/$MIXED_NPM_NAME/lib/cli.js"
+    write_text_file(npm_entry, "#!/usr/bin/env node\nconsole.log('tampered');\n")?
+    assert_inactive_and_rejected(side, project, cmd, "npm entrypoint tampered")?
+
+    // Rebuild clean npm cache via real offline sync so the Python launcher tamper probe runs against an active env.
+    try {
+        std.sys.Fs.remove_tree(state.npm_dir)?
+    } catch {
+        e => fail PerfError.Io { path: state.npm_dir.clone(), detail: e.kind.message() },
+    }
+    let _ = run_checked(ChildSpec {
+        program: side.bin_path.clone(),
+        args: vec2("sync", "--offline"),
+        cwd: project.clone(),
+        env: mixed_offline_sync_env(side.marrow_home, root),
+        timeout_ns,
+    })?
+    verify_warm_mixed_tools(side, project, run_checked(cmd)?.stdout)?
+
+    // 3. Tamper underlying Python launcher independently (ready, env.json, python record, and wrappers untouched).
+    let py_launcher: str = "${state.py_venv}/bin/$MIXED_PY_CMD"
+    write_exec_text(py_launcher, "#!/bin/sh\nexit 99\n")?
+    assert_inactive_and_rejected(side, project, cmd, "Python launcher tampered")?
+}
+
+priv fn expected_npm_wrapper(node_exe: str, npm_dir: str, cmd_name: str) -> str {
+    let qnode: str = perf_sh_single_quote(node_exe)
+    let qlauncher: str = perf_sh_single_quote("$npm_dir/aliases/$cmd_name")
+    "#!/bin/sh\nexec $qnode $qlauncher \"$@\"\n"
+}
+
+priv fn expected_python_wrapper(py_venv: str, cmd_name: str) -> str {
+    let qpy: str = perf_sh_single_quote("$py_venv/bin/python")
+    let qlauncher: str = perf_sh_single_quote("$py_venv/bin/$cmd_name")
+    "#!/bin/sh\nexec $qpy -I -B $qlauncher \"$@\"\n"
+}
+
+priv fn verify_warm_mixed_tools(side: VerifiedSide, project: str, stdout: str) needs { std.sys.Fs } fails { PerfError } {
+    let env_dir: str = "${side.marrow_home}/envs/${side.env_key}"
+    let doc: std.json.Value = try {
+        std.json.Value.parse(stdout)?
+    } catch {
+        e => fail PerfError.VerificationFailed { detail: "[${side.label}] invalid mixed-tools activation JSON at byte ${e.at}" },
+    }
+    if json_field_bool(doc, "active") != .Some(true)
+        || json_field_bool(doc, "restore") != .Some(true)
+        || json_field_str(doc, "mode") != .Some("strict")
+        || json_field_str(doc, "project_root") != .Some(project.clone())
+        || json_field_str(doc, "env_key") != .Some(side.env_key.clone())
+    {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] wrong strict mixed-tools activation or project identity" }
+    }
+    let .Some(.Object { keys: env_keys, .. }) = doc.get_view("env") else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing env object in mixed-tools activation JSON" }
+    }
+    if env_keys.len() != 0u64 || doc.get_view("unset").is_some() {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] unexpected env or unset entries in mixed-tools activation JSON" }
+    }
+    let .Some(.List { items }) = doc.get_view("path_entries") else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing path_entries in mixed-tools activation JSON" }
+    }
+    if items.len() != 1u64 || items[0].as_str() != .Some("$env_dir/bin") {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] wrong mixed-tools PATH entries" }
+    }
+    assert_no_leaked_runtime_tokens(stdout, side.label, "activation JSON")?
+
+    let .Some(state) = side.mixed_tools else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing expected mixed-tools fixture state" }
+    }
+    assert_no_native_manifests(project, side.label)?
+
+    if read_text_checked("$env_dir/env.json")? != stdout
+        || lstat_checked("$env_dir/ready")?.kind != std.sys.FileKind.File
+        || read_text_checked("$env_dir/ready")? != "env_key=${side.env_key}\nproject_root=$project\n"
+        || lstat_checked("$env_dir/npm")?.kind != std.sys.FileKind.File
+        || lstat_checked("$env_dir/python")?.kind != std.sys.FileKind.File
+    {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] inconsistent mixed-tools snapshot or markers" }
+    }
+
+    let bin_entries: Vec<std.sys.DirEntry> = list_dir_checked("$env_dir/bin")?
+    if bin_entries.len() != MIXED_EXPECTED_WRAPPER_COUNT {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] expected $MIXED_EXPECTED_WRAPPER_COUNT mixed-tools wrappers in '$env_dir/bin', found ${bin_entries.len()}" }
+    }
+
+    for name in MIXED_NPM_CMDS {
+        let wpath: str = "$env_dir/bin/$name"
+        let st: std.sys.Stat = lstat_checked(wpath)?
+        if st.kind != std.sys.FileKind.File || st.nlink != 1u64 || (st.mode & 0x0140u16) != 0x0140u16 {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] npm wrapper '$wpath' is not a regular private executable" }
+        }
+        if read_text_checked(wpath)? != expected_npm_wrapper(state.node_exe, state.npm_dir, name) {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] npm wrapper '$wpath' content mismatch" }
+        }
+    }
+
+    let py_wpath: str = "$env_dir/bin/$MIXED_PY_CMD"
+    let py_st: std.sys.Stat = lstat_checked(py_wpath)?
+    if py_st.kind != std.sys.FileKind.File || py_st.nlink != 1u64 || (py_st.mode & 0x0140u16) != 0x0140u16 {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] Python wrapper '$py_wpath' is not a regular private executable" }
+    }
+    if read_text_checked(py_wpath)? != expected_python_wrapper(state.py_venv, MIXED_PY_CMD) {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] Python wrapper '$py_wpath' content mismatch" }
+    }
+
+    // Verify private npm aliases dir exposes only the 2 direct commands and no transitive aliases.
+    let alias_entries: Vec<std.sys.DirEntry> = list_dir_checked("${state.npm_dir}/aliases")?
+    if alias_entries.len() != MIXED_NPM_CMDS.len {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] unexpected alias count in '${state.npm_dir}/aliases'" }
+    }
+    for name in MIXED_NPM_CMDS {
+        let alias_path: str = "${state.npm_dir}/aliases/$name"
+        let dest: str = try {
+            std.sys.Fs.read_link(alias_path)?
+        } catch {
+            e => fail PerfError.Io { path: alias_path, detail: e.kind.message() },
+        }
+        if dest != "../node_modules/$MIXED_NPM_NAME/lib/cli.js" {
+            fail PerfError.VerificationFailed { detail: "[${side.label}] unexpected npm alias target '$alias_path' -> '$dest'" }
+        }
+    }
+
+    // Verify private Python venv interpreter link points to the private runtime executable.
+    let venv_py: str = "${state.py_venv}/bin/python"
+    let venv_py_target: str = try {
+        std.sys.Fs.read_link(venv_py)?
+    } catch {
+        e => fail PerfError.Io { path: venv_py, detail: e.kind.message() },
+    }
+    if venv_py_target != state.python_exe {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] unexpected Python venv interpreter link '$venv_py' -> '$venv_py_target'" }
+    }
+}
