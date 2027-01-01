@@ -4,15 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const scenariosV1 = [
+const scenarios = [
   'warm_env_zsh', 'warm_env_json', 'cached_tool_exec', 'cached_script_run',
   'shell_activate_and_exec', 'warm_sync_noop', 'cold_sync', 'warm_rust_env_json',
+  'warm_mixed_tools_env_json',
 ];
-const scenariosV2 = [...scenariosV1, 'warm_mixed_tools_env_json'];
-const scenariosBySchema = new Map([
-  [1, scenariosV1],
-  [2, scenariosV2],
-]);
 const sizes = ['binary_bytes', 'binary_gzip_bytes'];
 const marker = '<!-- marrow-performance-v1 -->';
 const limits = 'Latency requires both median and minimum to rise by >15% and >1.5 ms. ' +
@@ -27,7 +23,7 @@ function check(condition, message = 'Invalid performance report') {
 function verifySamples(stats) {
   check(stats && typeof stats === 'object');
   const { samples_us: values, count, min_us, median_us, p95_us } = stats;
-  // Schemas 1 and 2 store sorted samples. For 21 samples the nearest-rank p95 is #20.
+  // For 21 sorted samples the nearest-rank p95 is #20.
   check(Array.isArray(values) && values.length === 21 && count === 21 &&
     values.every((v, i) => positive(v) && (!i || values[i - 1] <= v)) &&
     min_us === values[0] && median_us === values[10] && p95_us === values[19]);
@@ -73,8 +69,7 @@ export function render(report, base, head) {
     report.thresholds && typeof report.thresholds === 'object' &&
     report.summary && typeof report.summary === 'object');
   const { thresholds: t, summary: s } = report;
-  const scenarios = scenariosBySchema.get(report.schema_version);
-  check(scenarios && report.iterations === 21 && report.warmup === 3 &&
+  check(report.schema_version === 2 && report.iterations === 21 && report.warmup === 3 &&
     report.base_label === `base:${base.slice(0, 12)}` && report.head_label === `head:${head.slice(0, 12)}` &&
     t.latency_relative_pct_x100 === 1500 && t.latency_absolute_us === 1500 &&
     t.size_relative_pct_x100 === 500 && t.size_absolute_bytes === 16384 &&
