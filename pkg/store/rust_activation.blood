@@ -172,9 +172,11 @@ priv fn build_activation_env_plan(
     store_root: str,
     project_root: str,
     manifest: marrow.core.Manifest,
+    locked: [marrow.core.LockPackage],
 ) -> (Vec<marrow.core.EnvVar>, Vec<str>) needs { std.sys.Fs } fails { StoreError } {
+    let env_vars: Vec<marrow.core.EnvVar> = resolve_env_vars(store_root, project_root, manifest, locked)?
     if manifest.rust_toolchain.is_none() {
-        return (manifest.env.clone(), Vec.new<str>())
+        return (move env_vars, Vec.new<str>())
     }
     validate_rust_manifest_env(manifest.env.view_of())?
     for spec in manifest.packages {
@@ -183,7 +185,6 @@ priv fn build_activation_env_plan(
         }
     }
     let paths: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
-    let env_vars: Vec<marrow.core.EnvVar> = manifest.env.clone()
     env_vars.push(marrow.core.EnvVar { key: "CARGO_HOME", value: paths.cargo_home })
     env_vars.push(marrow.core.EnvVar { key: "RUSTUP_HOME", value: paths.rustup_home })
     let unsets: Vec<str> = Vec.new<str>()
@@ -197,13 +198,15 @@ priv fn render_activation_for_shell(
     snap: SnapshotTarget,
     bin_dirs: [str],
     manifest: marrow.core.Manifest,
+    locked: [marrow.core.LockPackage],
 ) -> str needs { std.sys.Fs } fails { StoreError } {
-    let (env_vars, unsets) = build_activation_env_plan(snap.store_root, snap.project_root, manifest)?
+    let (env_vars, unsets) = build_activation_env_plan(snap.store_root, snap.project_root, manifest, locked)?
     render_activate_with_unsets(
         snap.shell,
         snap.env_key,
         snap.project_root,
         bin_dirs,
+        env_dir(snap.store_root, snap.env_key),
         manifest.isolation,
         env_vars.view_of(),
         unsets.view_of(),

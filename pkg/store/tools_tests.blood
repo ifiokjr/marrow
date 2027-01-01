@@ -257,7 +257,7 @@ test "python_activation_checks_the_exact_synced_commands_without_reinstall_or_di
             std.sys.Fs.rename("$venv/lib", "$root/hidden")?
             assert which_tool(root, target, "Run")? == .Some(wrapper.clone())
             assert which_tool(root, target, "python")?.is_none()
-            let child = build_child_env(root, report.env_key, marrow.core.parse_manifest(manifest)?, store)?
+            let child = build_child_env(root, report.env_key, marrow.core.parse_manifest(manifest)?, store, .None)?
             assert child.get("PATH") == .Some("$bin:$root")
             for shell in ["bash", "zsh", "json"] {
                 let snapshot = std.sys.Fs.read_text("$env/env.$shell")?

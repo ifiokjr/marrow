@@ -111,3 +111,31 @@ test "go_activation_verifies_only_the_pinned_command_link_and_synced_file_identi
         }
     }
 }
+
+test "go_activation_resolves_env_references" {
+    provide { std.sys.Host, RuntimeRunner("/missing/marrow") } {
+        let tmp = std.r#test.TempDir.with_prefix("go-refs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let lock = marrow.core.Lockfile { target: target.as_str(), go_tools: [pin.clone()] }
+        std.sys.write_text("$root/marrow.toml", "${GO_PROJECT}[env]\nTOOL_DIR = '{root}/tool'\n")?
+        std.sys.write_text("$root/marrow.lock", marrow.core.serialize_lockfile(lock))?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.Fs.write_atomic(blob_path(store, pin.sha256().to_owned()), zip.view_of())?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let report = sync_project_offline(root, target)?
+            assert report.total_tools == 1u64
+            // Entry renders the snapshot again to verify it, so both must agree.
+            let zsh = activate_env_synced_only(root, "zsh", target)?
+            assert zsh == std.sys.Fs.read_text("${report.env_dir}/env.zsh")?
+            assert zsh.contains("export TOOL_DIR='$root/tool'\n")
+            assert zsh.contains("export MARROW_ENV_DIR='${report.env_dir}'\n")
+            let json = activate_env_synced_only(root, "json", target)?
+            assert json.contains("\"active\":true") && json.contains("\"TOOL_DIR\":\"$root/tool\"")
+        }
+    }
+}

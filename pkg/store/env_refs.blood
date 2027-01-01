@@ -1,0 +1,87 @@
+namespace marrow.store
+
+priv fn parse_lock_text(lock_text: str) -> Option<marrow.core.Lockfile> fails { StoreError } {
+    if lock_text.is_empty() {
+        return .None
+    }
+    try {
+        .Some(marrow.core.parse_lockfile(lock_text)?)
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+}
+
+// Package roots differ per target and per store, so references are expanded
+// on this machine when a snapshot is rendered, never written to marrow.lock.
+priv fn resolve_env_vars(
+    store_root: str,
+    project_root: str,
+    manifest: marrow.core.Manifest,
+    locked: [marrow.core.LockPackage],
+) -> Vec<marrow.core.EnvVar> fails { StoreError } {
+    let out: Vec<marrow.core.EnvVar> = Vec.with_capacity<marrow.core.EnvVar>(manifest.env.len())
+    for i in 0u64..manifest.env.len() {
+        let key: str = manifest.env[i].key
+        if marrow.core.env_value_is_literal(manifest.env[i].value) {
+            out.push(manifest.env[i].clone())
+            continue
+        }
+        let parts: Vec<marrow.core.EnvPart> = try {
+            marrow.core.parse_env_value(key, manifest.env[i].value)?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+        let value: std.bytes.Bytes = std.bytes.Bytes.new()
+        for part in parts {
+            match part {
+                .Literal(text) => value.push_str(text),
+                .Root => {
+                    if !is_absolute_path(project_root) {
+                        fail StoreError.Core { detail: "[env] '$key': {root} requires an absolute project path" }
+                    }
+                    value.push_str(project_root)
+                },
+                .Package(name) => value.push_str(package_root(store_root, manifest, locked, key, name)?),
+            }
+        }
+        out.push(marrow.core.EnvVar { key: key.clone(), value: value.to_str() ?? "" })
+    }
+    out
+}
+
+priv fn package_root(
+    store_root: str,
+    manifest: marrow.core.Manifest,
+    locked: [marrow.core.LockPackage],
+    key: str,
+    name: str,
+) -> str fails { StoreError } {
+    if !manifest.declares_package(name) {
+        fail StoreError.Core { detail: "invalid marrow.toml: [env] '$key': package '$name' is not declared in [packages]" }
+    }
+    if !is_absolute_path(store_root) {
+        fail StoreError.Core { detail: "[env] '$key': {package:$name} requires an absolute store path; set MARROW_HOME" }
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..locked.len {
+        if locked[i].name != name {
+            continue
+        }
+        if found.is_some() {
+            fail StoreError.Core { detail: "[env] '$key': package '$name' is locked more than once; run `marrow lock`" }
+        }
+        found = .Some(i)
+    }
+    let .Some(index) = found else {
+        fail StoreError.Core { detail: "[env] '$key': package '$name' is not locked; run `marrow lock`" }
+    }
+    pkg_store_dir(store_root, locked[index])
+}
+
+priv fn check_env_references(manifest: marrow.core.Manifest) fails { StoreError } {
+    try {
+        manifest.check_env_references()?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+}
