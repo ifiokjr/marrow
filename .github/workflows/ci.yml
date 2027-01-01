@@ -41,16 +41,33 @@ jobs:
           fi
           clang --version
 
-      - name: Install Blood
+      - name: Install and verify pinned Blood toolchain
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://blood-lang.org/install.sh | sh
+
+          if ! blood_version="$(awk -F'"' '
+            /^[[:space:]]*toolchain([^[:alnum:]_]|$)/ { pins++ }
+            /^[[:space:]]*toolchain[[:space:]]*:[[:space:]]*"[^"]+"[[:space:]]*$/ { version = $2 }
+            END {
+              if (pins != 1 || version !~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/) exit 1
+              print version
+            }
+          ' workspace.blood)"; then
+            echo '::error::Expected exactly one toolchain: "X.Y.Z" pin in workspace.blood'
+            exit 1
+          fi
+
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$blood_version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Verify Blood version
-        shell: bash
-        run: blood --version
+          version_line="$("$HOME/.blood/bin/blood" --version)"
+          read -r compiler actual_version _ <<< "$version_line"
+          if [[ "$compiler" != blood || "$actual_version" != "$blood_version" ]]; then
+            echo "::error::Expected blood $blood_version, got '$version_line'"
+            exit 1
+          fi
+          echo "$version_line"
 
       - name: Check
         shell: bash
