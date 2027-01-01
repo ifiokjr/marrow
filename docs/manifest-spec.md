@@ -1,14 +1,14 @@
 # Marrow Manifest Specification
 
-This document specifies the exact TOML schemas parsed by the Marrow CLI:
+This document covers the TOML formats Marrow reads and the proposed machine format.
 
 1. `marrow.toml` — Project environment manifest (Tier 1)
 2. `marrow.lock` — Deterministic project lockfile
 3. `packages/<name>.toml` — Package catalog manifest
-4. `marrow.profile.toml` — User profile manifest (Tier 2, planned)
+4. `marrow.profile.toml` — User profile manifest (Tier 2, packages only)
 5. `marrow.machine.toml` — Machine configuration manifest (Tier 3, planned)
 
-All files are strict UTF-8 TOML v1.0. Unknown keys in strict validation mode produce actionable diagnostics rather than being silently ignored.
+Marrow reads UTF-8 and supports a subset of TOML, including strings, integers, booleans, arrays and inline tables. Validation varies by section. Project manifests can ignore unknown keys, while profile manifests reject them.
 
 ---
 
@@ -32,6 +32,8 @@ default = "packages"
 mirrors = []
 
 [packages]
+deno = "2.9.10"
+dprint = "0.67.2"
 jq = "1.8.2"
 ripgrep = "16.0.0"
 
@@ -55,6 +57,7 @@ MY_VAR = "value"
 
 [scripts]
 "lint:format" = "dprint check"
+test = "deno test"
 dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
 
 [hooks]
@@ -67,8 +70,8 @@ dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
 #### `[project]`
 | Key | Type | Required | Description |
 | --- | --- | --- | --- |
-| `name` | `string` | Yes | Project identifier (lowercase alphanumeric, `-`, `_`). |
-| `description` | `string` | No | Human-readable summary shown in `marrow info`. |
+| `name` | `string` | No | Project name. Defaults to an empty string. |
+| `description` | `string` | No | Optional project summary. |
 
 #### `[isolation]`
 | Key | Type | Default | Description |
@@ -79,11 +82,11 @@ dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
 #### `[registries]`
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `default` | `string` | `"packages"` | Default package registry path (local directory or remote registry URL/ref) used to resolve `[packages]`. |
-| `mirrors` | `string[]` | `[]` | Ordered fallback mirror base URLs tried if upstream asset download fails. Downloaded blobs must still match the pinned SHA-256 in `marrow.lock`. |
+| `default` | `string` | `"packages"` | Local recipe directory, absolute or relative to the manifest directory. `MARROW_REGISTRY` takes precedence. |
+| `mirrors` | `string[]` | `[]` | Fallback URLs tried after the upstream URL and recipe mirrors. Downloaded blobs must still match the pinned SHA-256 in `marrow.lock`. |
 
 #### `[packages]`
-A flat table mapping `<package-name>` to a version string:
+Map package names to version strings or inline tables.
 
 ```toml
 [packages]
@@ -92,7 +95,7 @@ fd = "10.5.2"
 jq = "1.8.2"
 ```
 
-Each key corresponds to `<registry>/<package-name>.toml`. The version value must match the package manifest version (or resolved catalog version when locking).
+Marrow looks up `<package-name>.toml` in local registry directories. `latest` selects the recipe version. Other versions override it and may require an online lock. To request a source build for one package, use an inline table such as `ripgrep = { version = "16.0.0", from_source = true }`.
 
 #### Standalone npm and Python tools
 
@@ -128,25 +131,27 @@ Standalone tools need no `package.json`, `pyproject.toml` or native lockfile and
 "github.com/google/yamlfmt/cmd/yamlfmt" = "v0.21.0"
 ```
 
-`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the target. `from_source = true` is unsupported. A project containing a Go tool cannot sync or activate, even alongside npm or Python tools. Keep this declaration separate from the runnable example.
+`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the native Linux or macOS target. `from_source = true` is unsupported. A project containing a Go tool cannot sync or activate, even alongside npm or Python tools. Keep this declaration separate from the runnable example.
 
 #### `[ecosystems.<name>]`
 Controls language-ecosystem binary exposure and dependency management. Supported ecosystems: `pnpm`, `npm`, `deno`, `go`, `rust`.
 
 | Table | Keys | Description |
 | --- | --- | --- |
-| `[ecosystems.pnpm]` | `enabled: bool`, `expose_bins: bool` | When `enabled` and `expose_bins` are true, exposes `<project>/node_modules/.bin` and pnpm-managed bins inside the environment view. |
-| `[ecosystems.npm]` | `enabled: bool`, `expose_bins: bool` | Exposes `<project>/node_modules/.bin` for npm workspaces. |
-| `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
+| `[ecosystems.pnpm]` | `enabled: bool`, `expose_bins: bool` | When `enabled` and `expose_bins` are true, exposes `<project>/node_modules/.bin` on `PATH`. |
+| `[ecosystems.npm]` | `enabled: bool`, `expose_bins: bool` | Adds `<project>/node_modules/.bin` when both flags are true. |
+| `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Adds `<project>/.deno/bin` and `$HOME/.deno/bin` when both flags are true and `HOME` is set. The project path also works without `HOME`. |
 | `[ecosystems.go]` | `enabled: bool` | Enables explicit `marrow deps go [--offline]` with the locked Go SDK. |
 | `[ecosystems.rust]` | `enabled: bool`, `toolchain: string` | Set `enabled = true` and `toolchain = "rust-toolchain.toml"` to select the project's locked Rust toolchain. |
 
 > **Note on the `rustup` catalog package:** `packages/rustup.toml` installs only the standalone `rustup` manager binary (the versioned `static.rust-lang.org` `rustup-init` binary materialized under the name `rustup`, so it runs in manager mode rather than installer mode). It does **not** include `cargo`/`rustc`/`rustfmt`/`clippy` proxy symlinks, Rust toolchains, target SDKs, automatic toolchain installation, or shell config changes. Linux targets pin the official `-gnu` binaries so `rustup`'s compile-time default host triple matches glibc Linux hosts (Alpine/musl hosts are not covered by this recipe). Unpinned version resolution fetches `rustup-init.sha256`, matches its `*./rustup-init` entry by distribution basename without downloading the binary at lock time, and fails visibly instead of falling back to download-and-hash if the upstream checksum is unavailable, invalid, or unmatched.
 
-`marrow deps [npm [--offline]|pnpm|deno]` runs frozen dependency installation explicitly from the project root using only a locked, verified manager binary from the synced environment (no ambient fallback, no automatic install on `cd` or `sync`). When no manager argument is given, exactly one of `npm`, `pnpm`, or `deno` must be enabled. It requires:
+The `enabled` flag defaults to `false`. The `expose_bins` flag defaults to `true` for npm and pnpm and `false` for Deno.
+
+`marrow deps [npm [--offline]|pnpm|deno]` runs a frozen install from the project root. Directory changes and `sync` leave project dependencies alone. With no manager argument, exactly one of `npm`, `pnpm` or `deno` must be enabled. The command requires all of the following.
 
 - `marrow.lock` matching the host target, with a unique lock entry declared in `[packages]` (valid SHA-256 and matching `store_key`) providing the manager binary (and `node` for `npm`).
-- The resolved package binary present inside that package's immutable store directory, and `<env-key>/bin/<name>` pointing to it via symlink (same-name `[scripts]` wrappers and untracked files are rejected).
+- The resolved package binary present inside that package's store directory, and `<env-key>/bin/<name>` pointing to it via symlink (same-name `[scripts]` wrappers and untracked files are rejected).
 - A frozen project lockfile at the project root.
 
 For `npm`, `marrow deps` executes the pinned `node` interpreter directly with the pinned `npm` binary and sets child `PATH` to the pinned store bin directory plus `/usr/bin:/bin`, preventing `PATH` overrides from project `[env]`, `node_modules/.bin`, or ambient `PATH`. It applies the same restricted `PATH` for `pnpm` and `deno`. It executes:
@@ -210,6 +215,8 @@ targets = ["wasm32-unknown-unknown"]
 
 Run `marrow sync` to verify and install the locked archives. After any edit to the toolchain file, rerun `marrow lock` and `marrow sync`. Comments and list order change the input digest but reuse the same installation. Distinct selections have separate sysroots. Activation checks the lock, local tool links and selected files without downloading anything. A complete installation supports `marrow sync --offline` even after the source archives are removed.
 
+With an explicit synced toolchain, `marrow deps cargo [--offline]` runs `cargo fetch --locked` with the requested offline flag. It requires regular `Cargo.toml` and `Cargo.lock` files in the project root.
+
 #### Rust cache policy
 
 With an explicit Rust toolchain and a pinned `[packages]` entry such as `mbx = "2.7.1"`, Marrow routes `cargo` through the locked mbx binary. Cargo's registry and Git sources stay in each project's private `CARGO_HOME`. Compatible builds across projects can reuse compiled dependencies through mbx's local action cache, which defaults to the platform cache directory under `mbx/actions`.
@@ -221,7 +228,7 @@ Cross-machine reuse requires a separately configured [trusted remote](https://gi
 Activation never probes the remote. Marrow leaves inherited cache settings out of snapshots and passes them through to `exec`, `run` and `deps`. This check is not a sandbox. Project code can read inherited credentials and change its own environment. Only expose credentials to trusted code.
 
 #### `[env]`
-Flat map of `KEY = "value"` string pairs exported when the environment is active and restored/unset on exit when `isolation.restore = true`.
+Marrow exports strings, integers and booleans as text. With `isolation.restore = true`, the shell hook restores previous values or unsets variables that were absent on entry.
 
 #### `[scripts]`
 Declares zero-prefix project commands materialized as executables directly inside `<env-key>/bin/<script-name>`.
@@ -238,28 +245,110 @@ Two forms are supported:
    [scripts]
    dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
    check-all = { cmd = "cargo nextest run", shell = "bash", description = "Run workspace tests" }
-   inspect = { cmd = "ls | where type == file", shell = "nu", description = "Nushell inspection" }
-   codegen = { cmd = "scripts/gen.ts", shell = "deno", description = "Run TypeScript generator" }
+   inspect = { cmd = "nu -c 'ls | where type == file'", description = "Nushell inspection" }
+   codegen = { cmd = "deno run scripts/gen.ts", description = "Run TypeScript generator" }
    ```
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `cmd` | `string` | Required | Command body (or script path when `shell = "deno"`). Forwarded CLI arguments (`"$@"`) are appended automatically. |
-| `shell` | `"sh" \| "bash" \| "nu" \| "deno"` | `"sh"` | Interpreter used by the materialized wrapper executable. |
-| `description` | `string` | `""` | Shown in `marrow scripts` and help output. |
+| `cmd` | `string` | Required | Shell command. In a POSIX shell, include `"$@"` in the command to forward the script arguments. |
+| `shell` | `string` | `"sh"` | Executable invoked as `<shell> -c <cmd> <script-name> [args...]`. Use a shell that accepts this calling convention. |
+| `description` | `string` | `""` | Written as a comment in the executable wrapper. |
 
-> **Script naming**: Colons (e.g., `lint:format`, `test:unit`) and hyphens are valid executable names on POSIX filesystems. On Windows (Milestone 2), colons are mapped via shell aliases/functions while hyphenated forms remain directly executable.
+> **Script naming** — Colons (e.g., `lint:format`, `test:unit`) and hyphens are valid executable names on POSIX filesystems. Windows script support is planned. Use `marrow run test` if the shell’s `test` builtin takes precedence.
+
+#### `[processes.<name>]`
+
+Run `marrow sync` after editing the manifest. On macOS and Linux, `marrow up` runs all declared processes in the foreground. With the following manifest, `marrow up web` starts `api` first, then `web`. Each runs once, even if you request both by name.
+
+```toml
+[processes.web]
+cmd = "pnpm dev"
+cwd = "apps/web"
+env = { PORT = "3000" }
+depends_on = ["api"]
+
+[processes.api]
+cmd = "pnpm serve"
+```
+
+Only `cmd` is required. Marrow runs it with `/bin/sh -c`, the project's environment and standard input connected to `/dev/null`. The working directory defaults to the project root. Supply a relative `cwd` without `..` components. Symlinks must resolve inside the project. The inline `env` table overrides variables for that process only. Use string values and shell variable names. Marrow reserves `PATH`, working directory variables and its activation state.
+
+Names use ASCII letters, digits, underscores and hyphens, up to 255 characters, with no leading hyphen. Unknown fields, missing dependencies and cycles are errors. `depends_on` controls launch order only. A server may still be starting when its dependents run.
+
+Marrow prefixes each line of combined stdout and stderr with `[name]`. A successful exit leaves peers running. A failure stops the remaining groups and returns a nonzero status. Ctrl-C and SIGTERM reach each process group. Marrow allows up to one second for shutdown before forcing termination. Keep commands in the foreground so descendants stay in their group.
 
 #### `[hooks]`
-Maps Git hook names (`"pre-commit"`, `"commit-msg"`, `"pre-push"`, `"post-checkout"`, etc.) to either a `[scripts]` key or an inline shell command:
+Maps a Git hook name (`"pre-commit"`, `"commit-msg"`, `"pre-push"`, `"post-checkout"`, and so on) to the checks that hook runs. A check is a `[scripts]` key or an inline shell command. A hook takes one check or an ordered array of them:
 
 ```toml
 [hooks]
-"pre-commit" = "lint:format"
-"pre-push" = "test"
+"pre-commit" = [
+  { run = 'dprint fmt "$@"', files = ["*.md", "*.toml"] },
+  { run = "cargo fmt --check", files = "*.rs" },
+  "lint",
+]
+"commit-msg" = 'grep -qE "^(feat|fix|chore)" "$1"'
+"pre-push" = ["lint", "test"]
 ```
 
-When the hook value matches a key in `[scripts]`, Marrow invokes that materialized script directly inside `<env-key>/bin`.
+Checks run one at a time in the order written, from the project root. The first check that exits non-zero stops the hook, and Git aborts the commit or push.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `run` | `string` | Required | A `[scripts]` key, or a command for `sh -c`. A bare string is short for `{ run = "..." }`. |
+| `files` | `string \| [string]` | none | `pre-commit` only. [Git pathspecs](https://git-scm.com/docs/gitglossary#def_pathspec) that select staged files. The check runs only when at least one staged file matches. |
+| `always` | `bool` | `false` | With `files`: run the check with no file names when nothing staged matches. |
+
+**Arguments.** Whatever Git passes to the hook reaches every check as positional parameters: `commit-msg` gets the message file as `"$1"`, `pre-push` gets the remote name and URL as `"$1"` and `"$2"`. With `files`, the matching staged names follow them. Marrow does not append anything to the command: write `"$@"` where the names belong, and leave it out for a check that should only be triggered by those files. A `[scripts]` entry receives the same parameters.
+
+**Staged files.** The names come from `git diff --cached --name-only --diff-filter=ACMRT`, so they are relative to the project root, cover only what this commit stages, and leave out deleted files. A pathspec without a slash matches at any depth (`*.md` matches `docs/guide.md`); use `:(glob)*.md` for the top level only, or `:(exclude)vendor/` to leave a directory out. Names are passed as separate arguments, so spaces are safe. A very long list is split across several runs of the same check.
+
+**Standard input.** Git writes the refs being pushed to the standard input of `pre-push` (and the rewritten commits to `post-rewrite`). Marrow reads that input once and gives each check its own copy.
+
+**Environment.** Checks run with the project's `PATH` and `[env]`, whether or not the shell hook is active, so a commit from an editor or GUI client uses the same pinned tools. If the manifest has `[packages]` that are not synced, the hook fails and asks for `marrow sync` instead of running an unpinned tool from the ambient `PATH`.
+
+##### Installing
+
+```sh
+marrow hooks install            # one shim per [hooks] entry
+marrow hooks install --force    # also take over hooks Marrow did not write
+marrow hooks uninstall          # remove the shims, restore what was there
+```
+
+- Shims go where Git reads hooks: `git rev-parse --git-path hooks`. In a linked worktree that is the main repository's `hooks` directory, and with `core.hooksPath` set it is that directory. Run `install` from any worktree; once is enough for all of them.
+- A shim holds no checks. It runs `marrow hooks run <hook> "$@"`, which reads the `marrow.toml` of the checkout that is committing. Worktrees and branches with different `[hooks]` therefore share one shim, and a checkout that declares nothing for a hook passes straight away. Editing `[hooks]` needs no reinstall unless it adds a hook name.
+- With an empty `[hooks]`, `install` writes nothing, so Git has nothing to run.
+- `marrow.toml` must be at the top of the Git work tree, because that is where Git runs hooks.
+- Marrow replaces only files that carry its marker. If another hook has the name, `install` stops and changes nothing. `--force` moves that hook to `<name>.marrow-saved` beside it; `uninstall` moves it back with its contents and mode intact. Marrow never deletes a hook it did not write.
+- `install` never removes a shim, since another worktree may still declare that hook. `uninstall` removes all of them.
+
+##### Delegating to prek
+
+A project that already has a `.pre-commit-config.yaml` can keep it. Pin `prek` and make it the check:
+
+```toml
+[packages]
+prek = "0.6.2"
+
+[hooks]
+"pre-commit" = 'prek hook-impl --hook-type=pre-commit --config=.pre-commit-config.yaml -- "$@"'
+"pre-push" = 'prek hook-impl --hook-type=pre-push --config=.pre-commit-config.yaml -- "$@"'
+```
+
+`prek hook-impl` is the command `prek install` itself registers. Marrow supplies the pinned binary, the arguments and the standard input; `prek` keeps its own file filtering, `stages`, `pass_filenames`, `always_run` and `require_serial`. Do not also run `prek install`: with a recent Git (seen with Git 2.56 and prek 0.6.2) it registers its own hook in `.git/config` instead of writing a file, and Git runs that alongside the shim.
+
+For a project that moves its hooks into `[hooks]`, the `pre-commit` options map as follows:
+
+| pre-commit | `[hooks]` |
+| --- | --- |
+| `stages = ["pre-push"]` | The key the check is listed under. One entry per stage. |
+| `entry = "cmd"` | `run = "cmd"` |
+| `pass_filenames = true` (default) | `files = ...` and `"$@"` in `run` |
+| `pass_filenames = false` | No `"$@"` in `run` |
+| `files` (regex), `types`, `exclude` | `files` pathspecs, for example `*.rs` or `:(exclude)vendor/` |
+| `always_run = true` | No `files`, or `always = true` beside it |
+| `require_serial = true` | Always the case: one check at a time, one process per batch of names |
 
 ---
 
@@ -267,8 +356,8 @@ When the hook value matches a key in `[scripts]`, Marrow invokes that materializ
 
 Generated by `marrow lock` and committed to version control.
 Each lockfile covers a single target and records each package's resolved `url` (or source-build command), 64-hex `sha256`, `source_kind`, `store_key`, and recipe `attestation` metadata.
-It does not store separate `tag`, `asset`, or `manifest_sha256` fields.
-When `marrow.lock` matches `marrow.toml` and the target, `sync` may reuse its entries without consulting the registry; missing or stale locks resolve again.
+Package entries omit `tag`, `asset` and `manifest_sha256`. An explicit Rust toolchain records its own `manifest_sha256` under `[toolchain.rust]`.
+For package-only projects, `sync` can reuse a matching lock or resolve missing and stale entries. Standalone tools and explicit Rust toolchains need their own matching pins. Run `marrow lock` after changing those inputs.
 
 ```toml
 # This file is auto-generated by marrow. Do not edit manually.
@@ -297,7 +386,7 @@ store_key = "f9c855ad016a672f"
   4. For a named `github-release` asset at an explicit version different from the recipe version, an absent or unusable checksum triggers an HTTPS request to `api.github.com/repos/{owner}/{repo}/releases/tags/{tag}`. Marrow requires a non-draft release for that repository and tag, with exactly one asset of the requested name, state `uploaded`, the exact upstream download URL and a `sha256:` digest with 64 hexadecimal digits. Unsafe path segments, lookup failures or invalid metadata stop resolution. Marrow never downloads the binary to calculate this pin or falls back to a source build.
   5. For other prebuilt packages still unresolved online, Marrow downloads the artifact to a temporary file, computes its SHA-256 locally and stores it in `blobs/sha256/<digest>`.
 - **`marrow lock --offline`**: Makes no network requests. For prebuilt packages, it uses only steps 1–2 and fails if no digest exists. For `from_source = true` packages, it still writes a synthetic `source-build` lock entry without running commands.
-- **`marrow sync --offline`** makes no network requests and never runs a source build. The CLI rejects combining `--offline` with `--from-source`. A manifest package with `from_source = true` requires a matching local recipe and a valid published installation. Missing or stale locks resolve locally as for `marrow lock --offline`.
+- **`marrow sync --offline`** makes no network requests and never runs a source build. The CLI rejects combining `--offline` with `--from-source`. A manifest package with `from_source = true` requires a matching local recipe and a valid published installation. For package-only projects, missing or stale entries resolve locally.
 - **Prebuilt packages** reuse existing real store directories without reading or rehashing cached blobs. Before extracting a downloaded or cached regular-file blob, `sync` checks `sha256(bytes) == lockfile.sha256` (case-insensitive 64-hex) and aborts on mismatch.
 - **Metadata vs. enforcement**: `attestation` is metadata only. Marrow does **not** verify GitHub Artifact Attestations, Sigstore signatures, or SLSA provenance at runtime, and does **not** cross-check pinned `[sha256]` or lock digests against `checksum_asset`.
 - **Source builds** require `--from-source` or `from_source = true`. The lock records `source_kind = "source-build"`, `attestation = "none"`, and the SHA-256 of `source-build:<name>:<version>:<cmd>`. Before building or reusing an installation, `sync` checks the locked command and declared binaries against the resolved recipe. The digest covers the build inputs listed above, excluding the output bytes.
@@ -305,7 +394,7 @@ store_key = "f9c855ad016a672f"
   - After a successful exit, Marrow creates the reserved `.marrow-complete` file containing the store key. A builder-supplied entry at that path fails the build. Marrow validates the marker and all declared binaries before renaming the directory atomically into the store and again on every cache hit. Each binary must be a nonempty, executable regular file inside the installation with no symlink redirection or hard links.
   - Older installations without a marker require one online sync to rebuild them.
 - **Trusted inputs**: Review `marrow.toml` (`[registries]`, `from_source = true`), package recipes, committed `marrow.lock`, and upstream HTTPS endpoints (especially for unpinned overrides or download-and-hash fallback).
-- **Env keying**: `env-key = hash(marrow.toml || marrow.lock || host_target)`. Any lockfile update produces a fresh, immutable `<env-key>` directory.
+- **Environment key** — Marrow hashes the target, absolute project root, manifest bytes and lockfile bytes. The first 16 hexadecimal digits identify the view under `envs/`.
 
 ---
 
@@ -315,11 +404,13 @@ Defines how to fetch, verify, extract, link, and (optionally) build a single pac
 
 ### Schema
 
+This example uses digest placeholders. The [ripgrep recipe](../packages/ripgrep.toml) contains the actual SHA-256 values.
+
 ```toml
 name = "ripgrep"
 version = "16.0.0"
 tag = "16.0.0"
-description = "Fast line-oriented search tool"
+description = "Line-oriented regex search tool"
 homepage = "https://github.com/BurntSushi/ripgrep"
 license = "MIT OR Unlicense"
 repo = "BurntSushi/ripgrep"
@@ -332,12 +423,14 @@ mirrors = []
 
 [assets]
 darwin-arm64 = "ripgrep-{version}-aarch64-apple-darwin.tar.gz"
+darwin-x86_64 = "ripgrep-{version}-x86_64-apple-darwin.tar.gz"
 linux-x86_64 = "ripgrep-{version}-x86_64-unknown-linux-musl.tar.gz"
 linux-arm64 = "ripgrep-{version}-aarch64-unknown-linux-musl.tar.gz"
 windows-x86_64 = "ripgrep-{version}-x86_64-pc-windows-msvc.zip"
 
 [sha256]
 darwin-arm64 = "<lowercase 64-hex sha256>"
+darwin-x86_64 = "<lowercase 64-hex sha256>"
 linux-x86_64 = "<lowercase 64-hex sha256>"
 linux-arm64 = "<lowercase 64-hex sha256>"
 windows-x86_64 = "<lowercase 64-hex sha256>"
@@ -351,13 +444,12 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 
 - **Template placeholders** in `[assets]`, `checksum_asset`, and `[source_build].cmd` use `{version}` for the requested version and `{tag}` for the corresponding release tag. A source build can override the recipe version only if its command includes `{version}` or `{tag}`. In source commands, substituted versions (including overrides used to derive tags) and names must start with an ASCII letter or digit and may then include ASCII letters, digits, `.`, `_`, `+`, and `-`. Tags also allow `@` anywhere and `/` after the first character, as in `@biomejs/biome@2.6.12`.
 - **Supported archive/binary formats**:
-  - `.tar.gz` / `.tgz` — extracted with `strip_components` path segments stripped.
-  - `.zip` — extracted with `strip_components` path segments stripped.
-  - `.gz` (single-file gzip, e.g., `taplo-darwin-aarch64.gz`) — decompressed directly to `<store>/<bins[0]>` and marked executable (`0755`).
-  - Raw executable (no archive extension, or `.exe` on Windows, e.g., `jq-macos-arm64`, `shfmt_v3.15.0_darwin_arm64`, `biome-darwin-arm64`) — copied/hardlinked to `<store>/<bins[0]>` (or `<bins[0]>.exe`) and marked executable (`0755`).
-- **Binary resolution in store**: For each entry `b` in `bins`, Marrow looks for `<store>/<b>` first, then `<store>/bin/<b>` (supporting standard Unix archive layouts such as GitHub CLI `gh`), and creates `<env-key>/bin/<b> -> <resolved-store-path>`.
+  - Marrow extracts `.tar.gz` / `.tgz`, `.tar.xz` / `.txz` and `.tar.bz2` / `.tbz2` with tar. It passes `strip_components` when set and retries without stripping if that command fails.
+  - ZIP extraction preserves the archive layout and ignores `strip_components`.
+  - Marrow decompresses single-file `.gz` downloads or writes raw binaries to a new executable file named for the first declared binary, falling back to the package name.
+- **Binary resolution in store** — For each binary, Marrow checks the package root, then `bin/`, then the same two locations one directory deeper. It links the result into `envs/<env-key>/bin/`.
 - **Target omission**: If upstream does not publish a binary for a given target (e.g., `linux-arm64`), omit that key from `[assets]` and `[sha256]` rather than guessing a filename.
-- **Registry index (`packages/index.toml`)**: Lists registry metadata and every available package entry with its version and relative manifest path for fast discovery without scanning the directory.
+- **Registry index** — [`packages/index.toml`](../packages/index.toml) lists versions and recipe paths. The CLI looks up recipes by filename. `marrow pkg list` scans registry directories and skips `index.toml`.
 
 ---
 
@@ -457,7 +549,7 @@ Managing `[files]` in profile generations remains planned.
 
 ## 5. `marrow.machine.toml` (Tier 3 — Machine Configuration, Planned)
 
-Lives at `/etc/marrow/marrow.machine.toml` (or tracked in a host dotfiles repo and applied with `marrow machine switch`). Replaces nix-darwin and NixOS for declarative workstation/server state.
+The proposed machine manifest would live at `/etc/marrow/marrow.machine.toml` or in a host configuration repository. The CLI has no `machine` command today.
 
 ```toml
 [machine]
@@ -481,4 +573,4 @@ tilesize = 40
 "fs.inotify.max_user_watches" = 524288
 ```
 
-Like Tier 2, machine switches build a complete generation manifest and service unit set before activating, keeping previous generations available for deterministic rollback (`marrow machine rollback`).
+The plan is to stage a generation with its service units before switching and retain earlier generations for rollback.

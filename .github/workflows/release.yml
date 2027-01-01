@@ -1,0 +1,160 @@
+name: Release Marrow
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+env:
+  BLOOD_JOBS: "1"
+
+jobs:
+  plan:
+    if: github.repository == 'ifiokjr/marrow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      pending: ${{ steps.plan.outputs.pending }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - &monochange
+        uses: ./.github/actions/release-tool # zizmor: ignore[self-repository] -- actionlint 1.7.12 rejects $/ syntax. Checkout is the trusted main push.
+        with:
+          tool: monochange
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/release-tool:$PATH"
+          monochange check
+          record=$(git diff-tree -r --no-commit-id --name-only --diff-filter=A HEAD^1 HEAD -- '.monochange/releases/*/release.json')
+          if [[ -n "$record" ]]; then
+            tag=$(monochange step tag-release --from HEAD --dry-run --format json --jq '.tags.marrow')
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          elif compgen -G '.changeset/*.md' >/dev/null; then
+            echo 'pending=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  release-pr:
+    concurrency: marrow-release-pr
+    needs: plan
+    if: needs.plan.outputs.pending == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - *checkout
+      - *monochange
+      - name: Prepare or refresh the release pull request
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898283+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898283+github-actions[bot]@users.noreply.github.com
+        run: |
+          export PATH="$RUNNER_TEMP/release-tool:$PATH"
+          gh auth setup-git
+          monochange run release-pr
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-15
+            target: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-tool # zizmor: ignore[self-repository] -- actionlint 1.7.12 rejects $/ syntax. Checkout is the trusted main push.
+        with:
+          tool: blood
+          target: ${{ matrix.target }}
+      - name: Build and bundle the catalog
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          export PATH="$RUNNER_TEMP/release-tool:$PATH"
+          clang --version
+          scripts/package-release.sh "$TAG" "$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: marrow-${{ matrix.target }}
+          path: target/release/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - *checkout
+      - *monochange
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: marrow-*
+          merge-multiple: true
+          path: dist
+      - name: Verify all three archive checksums
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(*)
+          [[ ${#files[@]} == 6 ]]
+          for target in linux-x86_64 linux-arm64 darwin-arm64; do
+            archive="marrow-$TAG-$target.tar.gz"
+            sha256sum "$archive" | cmp - "$archive.sha256"
+          done
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          create-storage-record: false
+          subject-path: dist/*.tar.gz
+      - name: Tag the merged record and publish the complete draft
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/release-tool:$PATH"
+          gh auth setup-git
+          releases=$(gh release list --limit 100 --json tagName,isDraft)
+          if jq -e --arg tag "$TAG" 'any(.[]; .tagName == $tag and .isDraft == false)' <<< "$releases" >/dev/null; then
+            echo "Release $TAG is already public."
+            exit 0
+          fi
+          monochange step tag-release --from HEAD
+          monochange step publish-release --from-ref HEAD --draft
+          gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+          gh release edit "$TAG" --draft=false --latest
