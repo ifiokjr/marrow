@@ -877,4 +877,3 @@ test "init_templates_match_recipes_and_declare_script_tools" {
         }
     }
 }
-

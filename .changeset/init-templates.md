@@ -1,6 +1,5 @@
 ---
-marrow:
-  bump: patch
+marrow: patch
 ---
 
 # Align init templates with bundled recipes
