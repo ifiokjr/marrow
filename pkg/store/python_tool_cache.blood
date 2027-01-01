@@ -126,10 +126,7 @@ pub fn prepare_python_tool(
     let dest = "$parent/$key"
     if python_tool_parent(parent, false)? && check_store_pkg_dir_hit(dest, graph.root.name)? {
         // A missing runtime is a broken hit. Never fetch or restore it here.
-        let version = try { std.text.rsplit_once(packages[1].version, ".")?.before } catch {
-            NotFound => fail StoreError.Core { detail: "invalid CPython version" },
-        }
-        let python = runtime_executable(base, "bin/python3", "python$version")?
+        let python = python_runtime_executable(base, packages[1].version)?
         return published_python_tool(dest, key, python, graph)?
     }
 

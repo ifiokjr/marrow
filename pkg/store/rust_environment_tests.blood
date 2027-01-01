@@ -10,7 +10,7 @@ probe = 'cargo --version'
 PATH = '/ambient'
 """
 
-priv fn assert_rust_activation_refused(root: str, expected: str) needs { std.sys.Fs, std.sys.Env } fails { StoreError, std.sys.IoError } {
+priv fn assert_rust_activation_refused(root: str, expected: str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError, std.sys.IoError } {
     let target = marrow.core.Target.DarwinArm64
     let manual: Result<str, StoreError> = try activate_env(root, "sh", target)
     let .Err(err) = manual else { assert false; return }
