@@ -81,35 +81,18 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
-@derive(Copy)
-priv enum ProjectUse {
-    Environment,
-    ExplicitLock,
-}
-
-priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Manifest fails { StoreError } {
+priv fn parse_project_manifest(text: str) -> marrow.core.Manifest fails { StoreError } {
     let manifest = try {
         marrow.core.parse_manifest(text)?
     } catch {
         e => fail StoreError.Core { detail: e.message() },
     }
     for tool in manifest.tools {
-        if tool.provider == .Python || tool.provider == .Npm { continue }
-        if usage is .ExplicitLock {
-            if tool.provider == .Go && tool.from_source {
-                fail StoreError.Core { detail: "[tools.go] '${tool.name}' cannot be locked: from_source = true is unsupported" }
-            }
-            continue
-        }
-        fail StoreError.Core {
-            detail: "[tools.${tool.provider.as_str()}] '${tool.name}' version '${tool.version}' cannot be installed: standalone tool execution is not supported in this build of Marrow",
+        if tool.provider == .Go && tool.from_source {
+            fail StoreError.Core { detail: "[tools.go] '${tool.name}': from_source = true is unsupported" }
         }
     }
     manifest
-}
-
-pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
-    read_project_files(project_root, .Environment)?
 }
 
 // Shell hooks read these files on directory changes. Bound the read on the
@@ -119,7 +102,7 @@ priv fn project_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoEr
     std.bytes.Bytes.into_str(move bytes)?
 }
 
-priv fn read_project_files(project_root: str, usage: ProjectUse) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
+pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
     let manifest_path: str = std.path.join(project_root, "marrow.toml")
     let manifest_text: str = try {
         project_text(manifest_path)?
@@ -127,7 +110,7 @@ priv fn read_project_files(project_root: str, usage: ProjectUse) -> (str, marrow
         std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
         std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
     }
-    let manifest = parse_project_manifest(manifest_text, usage)?
+    let manifest = parse_project_manifest(manifest_text)?
 
     let lock_path: str = std.path.join(project_root, "marrow.lock")
     let lock_exists: bool = try {
@@ -308,7 +291,7 @@ pub fn lock_project(
     offline: bool,
     target: marrow.core.Target,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
-    let (_, manifest, _, existing_lock) = read_project_files(project_root, .ExplicitLock)?
+    let (_, manifest, _, existing_lock) = load_project_files(project_root)?
     if !manifest.tools.is_empty() && (!is_unix_target() || target != marrow.core.Target.detect()) {
         fail StoreError.Core { detail: "locking standalone tools requires the native Linux or macOS target" }
     }
@@ -1056,6 +1039,11 @@ priv fn sync_project_with_mode(
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
     let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
     if !manifest.tools.is_empty() {
+        if from_source {
+            for spec in manifest.tools {
+                if spec.provider == .Go { fail StoreError.Core { detail: "[tools.go] does not support --from-source" } }
+            }
+        }
         let _ = checked_tool_runtimes(maybe_lock, target, matches, store_root)?
     }
     let resolved = resolve_project_rust_lock_and_dist(project_root, manifest, target)?
@@ -1249,18 +1237,22 @@ priv fn sync_project_with_mode(
     for pin in lock.npm_tools {
         npm_tools.push(prepare_npm_tool(store_root, pin, target, offline)?)
     }
+    let go_tools = Vec.new<GoReleaseCommand>()
+    for pin in lock.go_tools {
+        go_tools.push(prepare_go_release(store_root, pin, target, offline)?)
+    }
     if need_write_lock {
         write_lockfile_text(project_root, final_lock_text)?
     }
 
     let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
-    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools, npm_tools)?
+    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools, npm_tools, go_tools)?
 
     SyncReport {
         env_key: mat.env_key,
         env_dir: mat.env_dir,
         total_packages: lock.packages.len(),
-        total_tools: python_tools.len() + npm_tools.len(),
+        total_tools: python_tools.len() + npm_tools.len() + go_tools.len(),
         downloaded,
         cache_hits,
         source_built,
@@ -1628,7 +1620,7 @@ priv fn activate_env_with_mode(
     }
 
     let manifest: marrow.core.Manifest = try {
-        parse_project_manifest(manifest_text, .Environment)?
+        parse_project_manifest(manifest_text)?
     } catch {
         e => {
             if synced_only {

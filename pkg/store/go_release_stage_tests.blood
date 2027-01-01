@@ -83,14 +83,15 @@ priv fn fixture_tar_file(mut tar: std.bytes.Bytes, name: str, kind: u8, data: [u
     tar.resize(((tar.len() + 511u64) / 512u64) * 512u64, 0u8)
 }
 
-priv fn fixture_go_zip(data: [u8], deflated: bool) -> std.bytes.Bytes {
+priv fn fixture_go_zip(data: [u8], deflated: bool, name: str = "run") -> std.bytes.Bytes {
+    assert name.len() == 3u64
     let b = std.bytes.Bytes.zeroed(30)
     b.put_u32_le(0, 0x04034b50u32)
     b.set(4, 20)
     b.put_u32_le(14, std.hash.crc32(data))
     b.put_u32_le(22, data.len.to_u32())
     b.set(26, 3)
-    b.push_str("run")
+    b.push_str(name)
     if deflated {
         b.set(8, 8)
         b.push_bytes(std.compress.deflate.deflate(data).view_of())
@@ -106,7 +107,7 @@ priv fn fixture_go_zip(data: [u8], deflated: bool) -> std.bytes.Bytes {
     central.copy_from_slice(6, b.view_of(), 4, 26)
     central.put_u16_le(40, 0x81edu16)
     b.push_bytes(central.view_of())
-    b.push_str("run")
+    b.push_str(name)
     b.push_str("PK\x05\x06\0\0\0\0\x01\0\x01\0")
     b.push_u32_le(49)
     b.push_u32_le(dir.to_u32())
