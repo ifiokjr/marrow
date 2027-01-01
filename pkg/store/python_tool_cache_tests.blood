@@ -1,0 +1,152 @@
+namespace marrow.store
+
+// Use the same published layout as the command discovery fixtures. The
+// declaration's "1" must resolve to the METADATA spelling "1.0".
+priv fn cache_graph() -> marrow.core.PythonToolGraph {
+    marrow.core.PythonToolGraph {
+        root: marrow.core.ToolSpec { provider: .Python, name: "my-tool", version: "1" },
+        packages: [marrow.core.PythonPackage {
+            name: "my-tool", version: "1.0", wheels: [fixture_wheel("my_tool-1.0-py3-none-any.whl", "wheel")],
+        }],
+    }
+}
+
+priv layer CacheInstallRunner(exe: str, bad_record: bool): CommandRunner needs { std.sys.Fs } {
+    fn self_path() -> str { exe.clone() }
+    fn pid() -> u32 { 1u32 }
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
+        if program != "/usr/bin/env" { fail StoreError.Core { detail: "unexpected command" } }
+        try {
+            let saved = "$cwd/stage"
+            if !std.sys.Fs.exists(saved)? {
+                let dir = args[args.len() - 1u64]
+                std.sys.write_text(saved, dir)?
+                std.sys.Fs.make_dir_all("$dir/bin")?
+                std.sys.Fs.symlink(args[args.len() - 2u64], "$dir/bin/python")?
+                std.sys.write_text("$dir/pyvenv.cfg", "relocatable = true\n")?
+            } else {
+                let dist = python_fixture(std.sys.Fs.read_text(saved)?)?
+                if bad_record { std.sys.write_text("$dist/RECORD", "unrelated,,\n")? }
+            }
+        } catch {
+            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+            std.Malformed { .. } => fail StoreError.Core { detail: "invalid fixture stage" },
+            _ => ?,
+        }
+        RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+    }
+    fn run_capture_stdin(_program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected resolution" }
+    }
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected subprocess" }
+    }
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _token: Option<str>, _limit: u64) -> bool fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected download" }
+    }
+}
+
+test "python_tool_cache_keys_the_whole_pin_and_rejects_catalog_drift_before_writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-pin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let target = marrow.core.Target.detect()
+        let graph = cache_graph()
+        provide { RuntimeRunner(exe) } {
+            let packages = tool_runtime_packages(graph.root, target)?
+            let pin = marrow.core.PythonToolLock.from_graph(graph, target, packages.view_of())?
+            let key = python_tool_key(pin, target)
+            let lock = marrow.core.Lockfile { target: target.as_str(), python_tools: [pin.clone()] }
+            let parsed = marrow.core.parse_lockfile(marrow.core.serialize_lockfile(lock))?
+            assert python_tool_key(parsed.python_tools[0], target) == key && key.starts_with("v1-")
+            let other = if target == .DarwinArm64 { marrow.core.Target.LinuxArm64 } else { marrow.core.Target.DarwinArm64 }
+            assert python_tool_key(pin, other) != key
+            assert (try prepare_python_tool("$root/store", pin, other, false)) is .Err(.Core { detail: "Python tools require the native target" })
+            for i in 0u64..2u64 {
+                let changed = packages.clone()
+                changed[i].sha256 = marrow.core.sha256_str("changed")
+                let stale = marrow.core.PythonToolLock.from_graph(graph, target, changed.view_of())?
+                assert python_tool_key(stale, target) != key
+                let result = try prepare_python_tool("$root/store", stale, target, false)
+                assert result is .Err(.Core { detail }) && detail.contains("catalog")
+            }
+            graph.packages.push(marrow.core.PythonPackage {
+                name: "dep", version: "2", wheels: [fixture_wheel("dep-2-py3-none-any.whl", "dependency")],
+            })
+            let with_dep = marrow.core.PythonToolLock.from_graph(graph, target, packages.view_of())?
+            assert python_tool_key(with_dep, target) != key
+            graph.packages[1].wheels[0].sha256 = marrow.core.sha256_str("other wheel")
+            let changed = marrow.core.PythonToolLock.from_graph(graph, target, packages.view_of())?
+            assert python_tool_key(changed, target) != python_tool_key(with_dep, target)
+            assert !std.sys.Fs.exists("$root/store")?
+        }
+    }
+}
+
+test "python_tool_cache_publishes_only_valid_stages_and_rechecks_hits_without_uv_or_blobs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-python-cache-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let target = marrow.core.Target.detect()
+        let graph = cache_graph()
+        let store = "$root/shared store"
+        let parent = "$store/python-tools"
+        let packages = provide { RuntimeRunner(exe) } { tool_runtime_packages(graph.root, target)? }
+        let pin = marrow.core.PythonToolLock.from_graph(graph, target, packages.view_of())?
+        let uv = pkg_store_dir(store, packages[0])
+        let base = pkg_store_dir(store, packages[1])
+        std.sys.Fs.make_dir_all(uv)?
+        std.sys.Fs.make_dir_all("$base/bin")?
+        write_executable_file("$uv/uv", "uv")?
+        write_executable_file("$base/bin/python3.13", "cpython")?
+        std.sys.Fs.symlink("python3.13", "$base/bin/python3")?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.write_text(blob_path(store, graph.packages[0].wheels[0].sha256), "wheel")?
+        provide { CacheInstallRunner(exe, true) } {
+            let bad = try prepare_python_tool(store, pin, target, true)
+            assert bad is .Err(.Core { detail }) && detail.contains("ownership")
+            assert std.sys.Fs.list(parent)?.is_empty()
+        }
+        let tool = provide { CacheInstallRunner(exe, false) } { prepare_python_tool(store, pin, target, true)? }
+        let dir = tool.venv
+        assert dir == "$parent/${python_tool_key(pin, target)}" && std.sys.Fs.list(parent)?.len() == 1u64
+        assert tool.commands.len() == 1u64 && tool.commands[0] == PythonCommand { name: "Run", launcher: "bin/Run" }
+        std.sys.Fs.remove_tree(uv)?
+        std.sys.Fs.remove_tree("$store/blobs")?
+        provide { RuntimeRunner(exe) } {
+            assert prepare_python_tool(store, pin, target, true)? == tool
+            assert prepare_python_tool(store, pin, target, false)? == tool
+            for path in [parent.clone(), dir.clone()] {
+                test_set_path_mode(path, 493u32)?
+                assert (try prepare_python_tool(store, pin, target, true)).is_err()
+                test_set_path_mode(path, 448u32)?
+            }
+            std.sys.Fs.rename("$dir/.marrow-complete", "$root/marker")?
+            assert (try prepare_python_tool(store, pin, target, false)) is .Err(.Io { .. })
+            std.sys.Fs.rename("$root/marker", "$dir/.marrow-complete")?
+            assert prepare_python_tool(store, pin, target, false)? == tool
+            std.sys.write_text("$dir/unexpected.pth", "import bad\n")?
+            assert (try prepare_python_tool(store, pin, target, true)) is .Err(.Core { detail }) && detail.contains("marker")
+            std.sys.Fs.remove("$dir/unexpected.pth")?
+            assert prepare_python_tool(store, pin, target, true)? == tool
+            for path in [parent.clone(), dir.clone(), "$dir/.marrow-complete", "$base/bin", "$dir/bin/Run"] {
+                std.sys.Fs.rename(path, "$root/other")?
+                std.sys.Fs.symlink("$root/other", path)?
+                assert (try prepare_python_tool(store, pin, target, false)).is_err()
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.rename("$root/other", path)?
+            }
+            write_executable_file("$dir/bin/Run", "#!/bin/sh\nexit 43\n")?
+            let altered = try prepare_python_tool(store, pin, target, false)
+            assert altered is .Err(.Core { detail }) && detail.contains("marker")
+            std.sys.Fs.remove("$dir/bin/python")?
+            std.sys.Fs.symlink("/other", "$dir/bin/python")?
+            assert (try prepare_python_tool(store, pin, target, false)) is .Err(.Core { detail: "invalid staged Python environment" })
+            assert !std.sys.Fs.exists(uv)? && !std.sys.Fs.exists("$store/blobs")?
+        }
+    }
+}
