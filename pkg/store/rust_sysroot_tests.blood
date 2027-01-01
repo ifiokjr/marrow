@@ -719,7 +719,7 @@ case "$$comp" in
       [[ -e "$$STATE/started/$$c" ]] && w1=$$((w1 + 1))
     done
     if [[ "$$w1" -ge 4 ]] && mkdir "$$STATE/wave1-released" 2>/dev/null; then
-      ls -1 "$$STATE/started" | sort > "$$STATE/wave1-started.txt"
+      ls -1 "$$STATE/started" | LC_ALL=C sort > "$$STATE/wave1-started.txt"
       c2=$$(ls -1 "$$STATE/active" | wc -l | tr -d ' ')
       printf '%s\n' "$$c2" > "$$STATE/peaks/wave1-peak"
       printf 'go\ngo\ngo\ngo\n' >&7
@@ -842,7 +842,8 @@ case "$$comp" in
     exec 7<>"$$STATE/hold.fifo"
     exec 8<>"$$STATE/ready.fifo"
     printf 'noisy-sibling-stderr-%s\n' "$$comp" >&2
-    printf '%s\n' "$$$$" > "$$STATE/pids/$$comp"
+    printf '%s\n' "$$$$" > "$$STATE/pid-$$comp.tmp"
+    mv "$$STATE/pid-$$comp.tmp" "$$STATE/pids/$$comp"
     if [[ -e "$$STATE/pids/rustc" && -e "$$STATE/pids/rust-docs" && -e "$$STATE/pids/rust-std" ]] && mkdir "$$STATE/ready-sent" 2>/dev/null; then
       printf 'ready\n' >&8
     fi
@@ -911,7 +912,8 @@ case "$$comp" in
   rust-std-*) comp="rust-std" ;;
 esac
 exec 7<>"$$STATE/hold.fifo"
-printf '%s\n' "$$$$" > "$$STATE/pids/$$comp"
+printf '%s\n' "$$$$" > "$$STATE/pid-$$comp.tmp"
+mv "$$STATE/pid-$$comp.tmp" "$$STATE/pids/$$comp"
 : > "$$STATE/active/$$comp"
 read -t 15 _ <&7 || true
 """

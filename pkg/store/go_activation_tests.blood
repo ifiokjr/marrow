@@ -1,0 +1,141 @@
+namespace marrow.store
+
+priv const GO_PROJECT: str = "[tools.go]\n'github.com/aa/b/cmd/run' = 'v1.2.3'\n"
+
+test "go_sync_requires_exact_native_pins_before_preparation_and_claims_before_publication" {
+    provide { std.sys.Host, RuntimeRunner("/missing/marrow") } {
+        let tmp = std.r#test.TempDir.with_prefix("go-sync-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let other: marrow.core.Target = if target == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let (foreign, _) = go_cache_fixture(other, true)?
+        let file = marrow.core.Lockfile { target: target.as_str(), go_tools: [pin.clone()] }
+        let text = marrow.core.serialize_lockfile(file)
+        let wrong = marrow.core.serialize_lockfile(marrow.core.Lockfile { target: other.as_str(), go_tools: [move foreign] })
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.write_text("$root/marrow.toml", GO_PROJECT)?
+            assert (try sync_project(root, false, target)).is_err()
+            assert !std.sys.Fs.exists("$root/marrow.lock")?
+            for stale in [wrong, text.replace("v1.2.3", "v1.2.4")] {
+                std.sys.write_text("$root/marrow.lock", stale)?
+                for failed in [try sync_project(root, false, target), try sync_project_offline(root, target)] {
+                    assert failed is .Err(.Core { detail }) && detail.contains("marrow lock")
+                }
+                assert std.sys.Fs.read_text("$root/marrow.lock")? == stale
+            }
+            std.sys.write_text("$root/marrow.lock", text)?
+            assert (try sync_project_offline(root, other)).is_err()
+            assert (try sync_project(root, true, target)) is .Err(.Core { detail }) && detail.contains("--from-source")
+            assert !std.sys.Fs.exists(store)?
+            let missing = try sync_project_offline(root, target)
+            assert missing is .Err(.Core { detail }) && detail.contains("missing offline Go archive")
+            std.sys.Fs.make_dir_all(blobs_dir(store))?
+            std.sys.Fs.write_atomic(blob_path(store, pin.sha256().to_owned()), zip.view_of())?
+            for name in ["run", "RUN"] {
+                std.sys.write_text("$root/marrow.toml", "${GO_PROJECT}[scripts]\n$name = 'true'\n")?
+                let collision = try sync_project_offline(root, target)
+                assert collision is .Err(.Core { detail }) && detail.contains("conflicts") && detail.contains("Go tool")
+                assert !std.sys.Fs.exists(envs_dir(store))?
+            }
+            std.sys.write_text("$root/marrow.toml", GO_PROJECT)?
+            let report = sync_project(root, false, target)?
+            assert report.total_tools == 1u64 && report.linked_bins == 1u64 && report.script_wrappers == 0u64
+            assert std.sys.Fs.list("${report.env_dir}/bin")?.len() == 1u64
+            assert project_status(root, target)?.env_ready
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+        }
+    }
+}
+
+test "go_activation_verifies_only_the_pinned_command_link_and_synced_file_identities" {
+    provide { std.sys.Host, RuntimeRunner("/missing/marrow") } {
+        let tmp = std.r#test.TempDir.with_prefix("go-entry-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let lock = marrow.core.Lockfile { target: target.as_str(), go_tools: [pin.clone()] }
+        let text = marrow.core.serialize_lockfile(lock)
+        let manifest = "${GO_PROJECT}[scripts]\nprobe = 'run'\n"
+        std.sys.write_text("$root/marrow.toml", manifest)?
+        std.sys.write_text("$root/marrow.lock", text)?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        let blob = blob_path(store, pin.sha256().to_owned())
+        std.sys.Fs.write_atomic(blob, zip.view_of())?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let report = sync_project_offline(root, target)?
+            let env = report.env_dir
+            let link = "$env/bin/run"
+            let dir = "$store/go-releases/${go_release_key(pin)}"
+            let path = "$dir/run"
+            assert std.sys.Fs.read_link(link)? == path
+            let before = test_file_id(link)?
+            std.sys.Fs.remove(blob)?
+            assert sync_project_offline(root, target)? == report && test_file_id(link)? == before
+            assert which_tool(root, target, "run")? == .Some(link.clone())
+            let shell = activate_env_synced_only(root, "zsh", target)?
+            assert shell.contains("$env/bin") && !shell.contains("go-releases")
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", report.env_key)
+            std.sys.write_text("$root/marrow.toml", manifest.replace("v1.2.3", "v1.2.4"))?
+            assert_tool_activation_refused(root, target, "run")?
+            std.sys.write_text("$root/marrow.toml", manifest)?
+            std.sys.Fs.remove(link)?
+            std.sys.Fs.symlink("/bin/sh", link)?
+            assert_tool_activation_refused(root, target, "run")?
+            assert sync_project_offline(root, target)? == report
+            for file in ["$env/go", dir.clone(), "$store/go-releases"] {
+                std.sys.Fs.rename(file, "$root/saved")?
+                std.sys.Fs.symlink("$root/saved", file)?
+                assert_tool_activation_refused(root, target, "run")?
+                std.sys.Fs.remove(file)?
+                std.sys.Fs.rename("$root/saved", file)?
+            }
+            assert project_status(root, target)?.env_ready
+            let marker = "$dir/.marrow-complete"
+            std.sys.write_text(marker, std.sys.Fs.read_text(marker)?)?
+            assert_tool_activation_refused(root, target, "run")?
+            assert sync_project_offline(root, target)? == report
+            assert project_status(root, target)?.env_ready
+            let bytes = std.sys.Fs.read(path)?
+            std.sys.Fs.remove(path)?
+            write_go_member(path, bytes.view_of())?
+            assert_tool_activation_refused(root, target, "run")?
+            assert (try sync_project_offline(root, target)).is_err()
+            assert !std.sys.Fs.exists(blob)?
+        }
+    }
+}
+
+test "go_activation_resolves_env_references" {
+    provide { std.sys.Host, RuntimeRunner("/missing/marrow") } {
+        let tmp = std.r#test.TempDir.with_prefix("go-refs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let lock = marrow.core.Lockfile { target: target.as_str(), go_tools: [pin.clone()] }
+        std.sys.write_text("$root/marrow.toml", "${GO_PROJECT}[env]\nTOOL_DIR = '{root}/tool'\n")?
+        std.sys.write_text("$root/marrow.lock", marrow.core.serialize_lockfile(lock))?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.Fs.write_atomic(blob_path(store, pin.sha256().to_owned()), zip.view_of())?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let report = sync_project_offline(root, target)?
+            assert report.total_tools == 1u64
+            // Entry renders the snapshot again to verify it, so both must agree.
+            let zsh = activate_env_synced_only(root, "zsh", target)?
+            assert zsh == std.sys.Fs.read_text("${report.env_dir}/env.zsh")?
+            assert zsh.contains("export TOOL_DIR='$root/tool'\n")
+            assert zsh.contains("export MARROW_ENV_DIR='${report.env_dir}'\n")
+            let json = activate_env_synced_only(root, "json", target)?
+            assert json.contains("\"active\":true") && json.contains("\"TOOL_DIR\":\"$root/tool\"")
+        }
+    }
+}

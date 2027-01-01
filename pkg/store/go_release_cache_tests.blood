@@ -53,17 +53,17 @@ test "go_release_cache_live_task_across_two_projects" {
 }
 
 priv fn go_cache_fixture(
-    target: marrow.core.Target, deflated: bool,
+    target: marrow.core.Target, deflated: bool, command: str = "run",
 ) -> (marrow.core.GoReleasePin, std.bytes.Bytes) fails { marrow.core.CoreError } {
     let binary = go_fixture_binary(target, false)
     let records = go_fixture_records(target)
     let offset = std.bytes.find(binary.view_of(), 0, binary.len(), records)
-    let changed = records.replace("example.org/app", "github.com/aa/b")
+    let changed = records.replace("example.org/app", "github.com/aa/b").replace("/run", "/$command")
     assert offset < binary.len() && changed.len() == records.len()
     binary.copy_from_slice(offset, changed, 0, changed.len())
-    let zip = fixture_go_zip(binary.view_of(), deflated)
-    let spec = marrow.core.ToolSpec { provider: .Go, name: "github.com/aa/b/cmd/run", version: "v1.2.3" }
-    let name = "run_${target.os()}_${target.arch()}.zip"
+    let zip = fixture_go_zip(binary.view_of(), deflated, command)
+    let spec = marrow.core.ToolSpec { provider: .Go, name: "github.com/aa/b/cmd/$command", version: "v1.2.3" }
+    let name = "${command}_${target.os()}_${target.arch()}.zip"
     (marrow.core.GoReleasePin.from_archive(spec, target, name, marrow.core.sha256_bytes(zip.view_of()))?, move zip)
 }
 

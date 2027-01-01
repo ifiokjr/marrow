@@ -63,7 +63,7 @@ priv fn checked_tool_runtimes(
     let .Some(file) = lock else {
         fail StoreError.Core { detail: "missing marrow.lock for standalone tools; run `marrow lock`" }
     }
-    if !matches || !file.go_tools.is_empty() {
+    if !matches {
         fail StoreError.Core { detail: "missing or stale marrow.lock pins for standalone tools; run `marrow lock`" }
     }
     check_wheel_path(store)?
@@ -99,6 +99,15 @@ priv fn require_tool_environment(
     if verify_regular_file_exact("$env/ready", ready, .EnvPrivate).is_none() {
         fail StoreError.Core { detail: invalid }
     }
+    if !file.go_tools.is_empty() {
+        let (commands, record) = go_activation_record(store, key, file.go_tools.view_of())?
+        if verify_regular_file_exact("$env/go", record, .EnvPrivate).is_none() {
+            fail StoreError.Core { detail: invalid }
+        }
+        for cmd in commands {
+            if !link_matches("$bin/${cmd.name}", cmd.path) { fail StoreError.Core { detail: invalid } }
+        }
+    }
     let python = match runtime {
         .Some(pkg) => require_python_environment(store, key, file, target, pkg)?,
         .None => Vec.new<PythonToolInstallation>(),
@@ -109,6 +118,11 @@ priv fn require_tool_environment(
         if verify_regular_file_exact("$env/npm", record, .EnvPrivate).is_none() {
             fail StoreError.Core { detail: invalid }
         }
+        tools
+    } else {
+        Vec.new<NpmToolInstallation>()
+    }
+    if node.is_some() || !file.go_tools.is_empty() {
         for pkg in file.packages {
             let dir = pkg_store_dir(store, pkg)
             check_wheel_path(dir)?
@@ -117,9 +131,6 @@ priv fn require_tool_environment(
                 if !link_matches("$bin/$name", path) { fail StoreError.Core { detail: invalid } }
             }
         }
-        tools
-    } else {
-        Vec.new<NpmToolInstallation>()
     }
     for spec in manifest.scripts {
         validate_script_name(spec.name)?

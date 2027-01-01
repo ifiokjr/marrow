@@ -19,7 +19,7 @@ test "standalone_tools_refuse_execution_before_reusing_or_writing_environment" {
                 if !request.starts_with("[tools.go]") {
                     assert e.message().contains("marrow lock")
                 } else {
-                    assert e.message().contains("standalone tool execution is not supported")
+                    assert e.message().contains("from_source = true is unsupported")
                     assert e.message().contains("check")
                 }
                 assert !std.sys.Fs.exists(lock)?
@@ -83,7 +83,7 @@ test "python_sync_checks_all_declarations_and_runtime_pins_before_installing" {
     }
 }
 
-test "python_sync_and_python_activation_share_commands_with_packages_and_rust" {
+test "python_sync_and_python_activation_share_commands_with_packages_rust_and_go_activation" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-sync-python-")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -170,6 +170,27 @@ test "python_sync_and_python_activation_share_commands_with_packages_and_rust" {
                 for name in ["Run", "helper", "probe", "rustc", "tool"] {
                     assert which_tool(root, target, name)? == .Some("$shared/$name")
                 }
+                let base_manifest = std.sys.Fs.read_text("$root/marrow.toml")?
+                for command in ["run", "job"] {
+                    let (go, zip) = go_cache_fixture(target, true, command)?
+                    std.sys.Fs.write_atomic(blob_path(store, go.sha256().to_owned()), zip.view_of())?
+                    let file = mixed.clone()
+                    file.go_tools.push(go.clone())
+                    std.sys.write_text("$root/marrow.toml", "${base_manifest}[tools.go]\n'${go.request().spec.name}' = 'v1.2.3'\n")?
+                    std.sys.write_text("$root/marrow.lock", marrow.core.serialize_lockfile(file))?
+                    if command == "run" {
+                        let collision = try sync_project_offline(root, target)
+                        assert collision is .Err(.Core { detail }) && detail.contains("case-colliding") && detail.contains("Python")
+                        continue
+                    }
+                    let with_go = sync_project_offline(root, target)?
+                    assert with_go.total_tools == 3u64 && with_go.linked_bins == 9u64
+                    for name in ["Run", "helper", "probe", "rustc", "tool", "job"] {
+                        assert which_tool(root, target, name)? == .Some("${with_go.env_dir}/bin/$name")
+                    }
+                }
+                std.sys.write_text("$root/marrow.toml", base_manifest)?
+                std.sys.write_text("$root/marrow.lock", marrow.core.serialize_lockfile(mixed))?
                 std.sys.Fs.remove("$shared/helper")?
                 std.sys.Fs.symlink("$shared/tool", "$shared/helper")?
                 assert (try which_tool(root, target, "tool")).is_err()
@@ -236,7 +257,7 @@ test "python_activation_checks_the_exact_synced_commands_without_reinstall_or_di
             std.sys.Fs.rename("$venv/lib", "$root/hidden")?
             assert which_tool(root, target, "Run")? == .Some(wrapper.clone())
             assert which_tool(root, target, "python")?.is_none()
-            let child = build_child_env(root, report.env_key, marrow.core.parse_manifest(manifest)?, store)?
+            let child = build_child_env(root, report.env_key, marrow.core.parse_manifest(manifest)?, store, .None)?
             assert child.get("PATH") == .Some("$bin:$root")
             for shell in ["bash", "zsh", "json"] {
                 let snapshot = std.sys.Fs.read_text("$env/env.$shell")?

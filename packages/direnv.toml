@@ -1,0 +1,23 @@
+name = "direnv"
+version = "2.38.2"
+tag = "v2.38.2"
+description = "Per-directory environment variables loaded by your shell"
+homepage = "https://direnv.net"
+license = "MIT"
+repo = "direnv/direnv"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["direnv"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "direnv.darwin-arm64"
+linux-x86_64 = "direnv.linux-amd64"
+linux-arm64 = "direnv.linux-arm64"
+
+[sha256]
+darwin-arm64 = "30443c413e74614a53deb90234e9c97661b1041a0f4aca601ceb482a578ae8b6"
+linux-x86_64 = "148820a187930d36ca6a204504e5cdb30d8396cd1a97e64c3b3f10d793c11247"
+linux-arm64 = "ec2a32dbe2f19dd085bd9315a1b4ea88b55ec288aa7eabe8723490baf466cb23"

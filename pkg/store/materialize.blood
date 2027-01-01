@@ -644,6 +644,16 @@ pub fn compute_bin_dirs(
         }
     }
 
+    // [env] PATH entries come last so pinned tools keep winning.
+    if !project_root.is_empty() {
+        for rel in manifest.path_dirs {
+            let dir: str = std.path.join(project_root, rel)
+            if !dirs.contains(dir) {
+                dirs.push(dir)
+            }
+        }
+    }
+
     dirs
 }
 
@@ -691,8 +701,7 @@ pub fn materialize_env(
     materialize_prepared_env(store_root, env_key, project_root, manifest, lock, home_dir, .None)?
 }
 
-// Pass verified prepare_python_tool results and one prepare_npm_tool result
-// per npm pin, in lock order. Never discover commands from dependencies.
+// Pass verified tools in lock order. Never discover commands from dependencies.
 priv fn materialize_prepared_env(
     store_root: str,
     env_key: str,
@@ -703,6 +712,7 @@ priv fn materialize_prepared_env(
     prepared: Option<PreparedRust>,
     python_tools: Vec<PythonToolInstallation> = [],
     npm_tools: Vec<NpmToolInstallation> = [],
+    go_tools: Vec<GoReleaseCommand> = [],
 ) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     // 1. Validate all planned tools, script names, collisions, and render artifacts once before touching disk
     let plan: MaterializePlan = build_materialize_plan(
@@ -715,6 +725,7 @@ priv fn materialize_prepared_env(
         prepared,
         python_tools,
         npm_tools,
+        go_tools,
     )?
 
     if prepared.is_some() {
@@ -788,9 +799,21 @@ priv fn claim_env_bins(
             claim_bin_name(mut claimed, cmd.name, owner)?
         }
     }
-    if manifest.tools.is_empty() && lock.npm_tools.is_empty() && npm_tools.is_empty() { return claimed }
+    if manifest.tools.is_empty() && lock.go_tools.is_empty() && lock.npm_tools.is_empty() && npm_tools.is_empty() { return claimed }
+    let go = Set.new<str>()
     let requested = Set.new<str>()
     for spec in manifest.tools {
+        if spec.provider == .Go {
+            let .Some(pin) = lock.find_go_tool(spec.name) else {
+                fail StoreError.Core { detail: "missing Go pin for '${spec.name}'" }
+            }
+            let request = pin.request()
+            if !go.insert(spec.name.clone()) || request.spec != spec || request.target.as_str() != lock.target {
+                fail StoreError.Core { detail: "mismatched Go pin for '${spec.name}'" }
+            }
+            claim_bin_name(mut claimed, request.executable, "Go tool '${spec.name}'")?
+            continue
+        }
         if spec.provider != .Npm { continue }
         let .Some(pin) = lock.find_npm_tool(spec.name) else {
             fail StoreError.Core { detail: "missing npm pin for '${spec.name}'" }
@@ -799,6 +822,7 @@ priv fn claim_env_bins(
             fail StoreError.Core { detail: "mismatched npm pin for '${spec.name}'" }
         }
     }
+    if go.len() != lock.go_tools.len() { fail StoreError.Core { detail: "unexpected Go pins" } }
     if requested.len() != lock.npm_tools.len() || npm_tools.len() != lock.npm_tools.len() {
         fail StoreError.Core { detail: "expected one prepared npm tool per requested pin" }
     }
@@ -905,6 +929,7 @@ priv fn build_materialize_plan(
     prepared: Option<PreparedRust>,
     python_tools: Vec<PythonToolInstallation>,
     npm_tools: Vec<NpmToolInstallation>,
+    go_tools: Vec<GoReleaseCommand>,
 ) -> MaterializePlan needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let empty = Vec.new<str>()
     let tools = match prepared {
@@ -993,6 +1018,7 @@ priv fn build_materialize_plan(
             snap,
             bin_dirs.view_of(),
             manifest,
+            lock.packages.view_of(),
         )?
         shell_files.push(PlannedFile {
             name: "env.$sh_name",
@@ -1000,6 +1026,14 @@ priv fn build_materialize_plan(
         })
     }
 
+    if !lock.go_tools.is_empty() || !go_tools.is_empty() {
+        let (expected, record) = go_activation_record(store_root, env_key, lock.go_tools.view_of())?
+        if expected != go_tools { fail StoreError.Core { detail: "unexpected prepared Go commands" } }
+        for cmd in go_tools {
+            planned_links.push(PlannedLink { name: cmd.name.clone(), target_path: cmd.path.clone(), owner: "Go tool" })
+        }
+        shell_files.push(PlannedFile { name: "go", content: record })
+    }
     let pins = lock.npm_tools.view_of()
     if pins.len > 0u64 && checked_node_base(store_root, pins, pins[0].graph().target)? is .Some(base) {
         let (expected, record) = plan_npm_wrappers(store_root, env_key, base, pins, mut planned_scripts)?

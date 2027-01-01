@@ -1,0 +1,24 @@
+name = "ltex-ls-plus"
+version = "19.0.0"
+tag = "19.0.0"
+description = "Grammar and spell checking language server for LaTeX, Markdown and others, with a bundled Java runtime"
+homepage = "https://ltex-plus.github.io/ltex-plus/"
+license = "MPL-2.0"
+repo = "ltex-plus/ltex-ls-plus"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["ltex-ls-plus", "ltex-cli-plus"]
+# Entries start with "./", so one level stays nested and Marrow finds bin/ inside it.
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "ltex-ls-plus-{version}-mac-aarch64.tar.gz"
+linux-x86_64 = "ltex-ls-plus-{version}-linux-x64.tar.gz"
+linux-arm64 = "ltex-ls-plus-{version}-linux-aarch64.tar.gz"
+
+[sha256]
+darwin-arm64 = "9ad02da1bbbd784751ae18be7814013af9fb74539bdeebe5211acec4d2d85057"
+linux-x86_64 = "17a8e662883c9e55bae1549c491cd09b8dafbabe7d2778f4461470f577a0d80b"
+linux-arm64 = "bd3510582ef8ce5c12fdf3ebfe486e53da77d35cbd8b06650649cd82f570262a"
