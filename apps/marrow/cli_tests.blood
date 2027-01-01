@@ -16,6 +16,7 @@ test "cli_version_help_and_usage_exit_codes" {
         assert rc_help == 0u8
         let out_help: str = std.sys.Stdio.Capture.stdout_text()?
         assert out_help.contains("USAGE:")
+        assert out_help.contains("deps [npm [--offline]|pnpm|deno|cargo [--offline]]")
         assert out_help.contains("bench [--iterations N] [--json]")
         std.sys.Stdio.Capture.clear_stdout()
 
