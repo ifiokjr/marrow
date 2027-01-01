@@ -88,7 +88,6 @@ priv enum ProjectUse {
     ExplicitSync,
 }
 
-// A synced tool is not yet trusted for activation or execution.
 priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Manifest fails { StoreError } {
     let manifest = try {
         marrow.core.parse_manifest(text)?
@@ -96,8 +95,10 @@ priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Mani
         e => fail StoreError.Core { detail: e.message() },
     }
     for tool in manifest.tools {
-        if !(usage is .Environment) && (tool.provider == .Python || tool.provider == .Npm) { continue }
+        if tool.provider == .Python { continue }
+        if usage is .ExplicitSync && tool.provider == .Npm { continue }
         if usage is .ExplicitLock {
+            if tool.provider == .Npm { continue }
             fail StoreError.Core { detail: "[tools.${tool.provider.as_str()}] '${tool.name}' cannot be locked: unsupported tool provider" }
         }
         fail StoreError.Core {
@@ -111,10 +112,17 @@ pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str,
     read_project_files(project_root, .Environment)?
 }
 
+// Shell hooks read these files on directory changes. Bound the read on the
+// open regular file while preserving projects that symlink their inputs.
+priv fn project_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 16u64 * 1024u64 * 1024u64)?
+    std.bytes.Bytes.into_str(move bytes)?
+}
+
 priv fn read_project_files(project_root: str, usage: ProjectUse) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
     let manifest_path: str = std.path.join(project_root, "marrow.toml")
     let manifest_text: str = try {
-        std.sys.Fs.read_text(manifest_path)?
+        project_text(manifest_path)?
     } catch {
         std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
         std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
@@ -132,7 +140,7 @@ priv fn read_project_files(project_root: str, usage: ProjectUse) -> (str, marrow
     }
 
     let lock_text: str = try {
-        std.sys.Fs.read_text(lock_path)?
+        project_text(lock_path)?
     } catch {
         std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
         std.Malformed { at } => fail StoreError.Core { detail: "marrow.lock is not valid UTF-8 at byte $at" },
@@ -1042,33 +1050,7 @@ priv fn sync_project_with_mode(
     let (manifest_text, manifest, lock_text, maybe_lock) = read_project_files(project_root, .ExplicitSync)?
     let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
     if !manifest.tools.is_empty() {
-        if !is_unix_target() || target != marrow.core.Target.detect() {
-            fail StoreError.Core { detail: "syncing standalone tools requires the native Linux or macOS target" }
-        }
-        // Check every tool before preparing even the first runtime or sysroot.
-        let .Some(existing) = maybe_lock else {
-            fail StoreError.Core { detail: "missing marrow.lock for standalone tools; run `marrow lock`" }
-        }
-        if !matches {
-            fail StoreError.Core { detail: "missing or stale marrow.lock pins for standalone tools; run `marrow lock`" }
-        }
-        if !existing.python_tools.is_empty() {
-            let catalog = tool_runtime_packages(existing.python_tools[0].graph().root, target)?
-            for pin in existing.python_tools {
-                if !pin.matches_runtime(target, catalog.view_of()) {
-                    fail StoreError.Core { detail: "stale runtime catalog pin for [tools.python] '${pin.graph().root.name}'; run `marrow lock`" }
-                }
-            }
-        }
-        if !existing.npm_tools.is_empty() {
-            let catalog = tool_runtime_packages(existing.npm_tools[0].graph().spec, target)?
-            for pin in existing.npm_tools {
-                if !pin.matches_runtime(target, catalog.view_of()) {
-                    fail StoreError.Core { detail: "stale runtime catalog pin for [tools.npm] '${pin.graph().spec.name}'; run `marrow lock`" }
-                }
-            }
-        }
-        check_wheel_path(store_root)?
+        let _ = checked_tool_runtimes(maybe_lock, target, matches, store_root)?
     }
     let resolved = resolve_project_rust_lock_and_dist(project_root, manifest, target)?
     if resolved is .Some((pin, _)) {
@@ -1561,7 +1543,7 @@ pub fn activate_env(
     cwd: str,
     shell: str,
     target: marrow.core.Target,
-) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     activate_env_with_mode(cwd, shell, target, false)?
 }
 
@@ -1569,7 +1551,7 @@ pub fn activate_env_synced_only(
     cwd: str,
     shell: str,
     target: marrow.core.Target,
-) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     activate_env_with_mode(cwd, shell, target, true)?
 }
 
@@ -1578,7 +1560,7 @@ priv fn activate_env_with_mode(
     shell: str,
     target: marrow.core.Target,
     synced_only: bool,
-) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     if !is_supported_shell(shell) {
         fail StoreError.UnsupportedShell { shell: shell.clone() }
     }
@@ -1596,7 +1578,7 @@ priv fn activate_env_with_mode(
     let store_root: str = resolve_store_root()
     let manifest_path: str = std.path.join(project_root, "marrow.toml")
     let manifest_res: Result<str, StoreError> = try {
-        .Ok(std.sys.Fs.read_text(manifest_path)?)
+        .Ok(project_text(manifest_path)?)
     } catch {
         std.sys.IoError { path, kind } => .Err(StoreError.Io { path, detail: kind.message() }),
         std.Malformed { at } => .Err(StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" }),
@@ -1613,7 +1595,7 @@ priv fn activate_env_with_mode(
 
     let lock_path: str = std.path.join(project_root, "marrow.lock")
     let lock_res: Result<str, bool> = try {
-        .Ok(std.sys.Fs.read_text(lock_path)?)
+        .Ok(project_text(lock_path)?)
     } catch {
         std.sys.IoError { .. } => {
             let exists: bool = try {
@@ -1657,9 +1639,9 @@ priv fn activate_env_with_mode(
         shell: shell.clone(),
     }
     // The key includes the locked digest. Editing the input alone leaves it unchanged.
-    if manifest.rust_toolchain.is_some() {
+    if manifest.rust_toolchain.is_some() || !manifest.tools.is_empty() {
         return try {
-            load_rust_snapshot(snap, manifest, lock_text, target)?
+            load_project_snapshot(snap, manifest, lock_text, target)?
         } catch {
             e => {
                 if synced_only {
@@ -1723,7 +1705,7 @@ pub fn build_child_env(
     }
     for i in 0u64..env_vars.len() {
         // As in shell activation, keep the reviewed toolchain first for scripts.
-        if manifest.rust_toolchain.is_some() && env_vars[i].key == "PATH" {
+        if (manifest.rust_toolchain.is_some() || !manifest.tools.is_empty()) && env_vars[i].key == "PATH" {
             continue
         }
         env_map = set_env_var(move env_map, env_vars[i].key, env_vars[i].value)?
@@ -1751,7 +1733,7 @@ pub fn exec_in_env(
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
     let store_root: str = resolve_store_root()
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
-    require_rust_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
+    require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
     let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
 
     // Resolve program in materialized bin dirs first so exec works even if PATH lookup differs
@@ -1776,7 +1758,7 @@ pub fn run_script(
     }
     let store_root: str = resolve_store_root()
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
-    require_rust_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
+    require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
     let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
 
     let sh: str = if spec.shell.is_empty() { "sh" } else { spec.shell.clone() }
@@ -1794,14 +1776,14 @@ pub fn which_tool(
     cwd: str,
     target: marrow.core.Target,
     tool_name: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let store_root: str = resolve_store_root()
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
 
     if find_project_root(cwd) is .Some(project_root) {
         let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
         let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
-        require_rust_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
+        require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
         let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, project_root, manifest, home_dir)
         if resolve_prog_in_dirs(tool_name, bin_dirs.view_of()) is .Some(p) {
             return .Some(p)
@@ -1833,7 +1815,7 @@ priv fn resolve_prog_in_dirs(prog: str, dirs: [str]) -> Option<str> needs { std.
     .None
 }
 
-pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let store_root: str = resolve_store_root()
     let .Some(project_root) = find_project_root(cwd) else {
         return ProjectStatus {
@@ -1854,8 +1836,8 @@ pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus nee
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
-    let ready: bool = if manifest.rust_toolchain.is_some() {
-        let checked: Result<(), StoreError> = try require_rust_environment(project_root, manifest, maybe_lock, target, store_root, ekey)
+    let ready: bool = if manifest.rust_toolchain.is_some() || !manifest.tools.is_empty() {
+        let checked: Result<(), StoreError> = try require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)
         checked.is_ok()
     } else {
         try {

@@ -1,6 +1,6 @@
 namespace marrow
 
-priv fn pinned_go(root: str, target: marrow.core.Target) -> str needs { std.sys.Fs, std.sys.Env } fails { marrow.store.StoreError } {
+priv fn pinned_go(root: str, target: marrow.core.Target) -> str needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } fails { marrow.store.StoreError } {
     let (text, manifest, lock_text, maybe_lock) = marrow.store.load_project_files(root)?
     if !(manifest.ecosystem("go") is .Some(eco) && eco.enabled) {
         fail marrow.store.StoreError.Core { detail: "`marrow deps go` requires enabled = true in [ecosystems.go]" }
@@ -19,7 +19,7 @@ priv fn pinned_go(root: str, target: marrow.core.Target) -> str needs { std.sys.
         fail marrow.store.StoreError.Core { detail: "Go requires absolute store and project paths without ':'" }
     }
     let key = marrow.core.env_key(text, lock_text, target.as_str(), root)
-    marrow.store.require_rust_environment(root, manifest, maybe_lock, target, store, key)?
+    marrow.store.require_project_environment(root, manifest, maybe_lock, target, store, key)?
     let ready = marrow.store.env_ready_path(store, key)
     let bin = marrow.store.env_bin_dir(store, key)
     let dir = marrow.store.pkg_store_dir(store, pkg)

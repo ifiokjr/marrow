@@ -1,0 +1,155 @@
+namespace marrow.store
+
+priv fn python_wrapper(venv: str, cmd: PythonCommand) -> str {
+    let python = sh_single_quote("$venv/bin/python")
+    let launcher = sh_single_quote("$venv/${cmd.launcher}")
+    "#!/bin/sh\nexec $python -I -B $launcher \"$@\"\n"
+}
+
+priv const PYTHON_RECORD_LIMIT: u64 = 1024u64 * 1024u64
+
+// Sync alone inspects RECORD ownership and the full dependency tree. Bind its
+// command list to the verified cache marker and files used to launch the tool.
+// One line per lock entry, in lock order. Never take a path from this file.
+priv fn python_activation_record(
+    env_key: str, tools: Vec<PythonToolInstallation>,
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let out = std.bytes.Bytes.new()
+    let stamp = std.bytes.Bytes.new()
+    stamp.push_str("$env_key\n")
+    try {
+        for tool in tools {
+            let dir = tool.venv
+            let python = std.sys.Fs.read_link("$dir/bin/python")?
+            let paths: Vec<str> = [python, "$dir/pyvenv.cfg", "$dir/.marrow-complete"]
+            let names = Vec.new<str>()
+            for cmd in tool.commands {
+                names.push(cmd.name.clone())
+                paths.push("$dir/${cmd.launcher}")
+            }
+            let line = std.text.join(names, " ")
+            out.push_str("$line\n")
+            stamp.push_str("$dir\n$line\n")
+            for path in paths {
+                let st = std.sys.Fs.lstat(path)?
+                if st.kind != .File || st.nlink != 1u64 {
+                    fail StoreError.Core { detail: "invalid Python tool file '$path'" }
+                }
+                stamp.push_str("${st.mode}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+    out.push_str("${marrow.core.sha256_bytes(stamp.view_of())}\n")
+    if out.len() > PYTHON_RECORD_LIMIT { fail StoreError.Core { detail: "Python command list too large" } }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail StoreError.Core { detail: "invalid Python command record" },
+    }
+}
+
+// Both sync and activation require a complete native lock with the exact
+// reviewed runtime pins, even if every tool is already in the store.
+priv fn checked_tool_runtimes(
+    lock: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target, matches: bool, store: str,
+) -> Option<marrow.core.LockPackage> needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    if !is_unix_target() || target != marrow.core.Target.detect() {
+        fail StoreError.Core { detail: "standalone tools require the native Linux or macOS target" }
+    }
+    let .Some(file) = lock else {
+        fail StoreError.Core { detail: "missing marrow.lock for standalone tools; run `marrow lock`" }
+    }
+    if !matches {
+        fail StoreError.Core { detail: "missing or stale marrow.lock pins for standalone tools; run `marrow lock`" }
+    }
+    if !file.npm_tools.is_empty() {
+        let catalog = tool_runtime_packages(file.npm_tools[0].graph().spec, target)?
+        for pin in file.npm_tools {
+            if !pin.matches_runtime(target, catalog.view_of()) {
+                fail StoreError.Core { detail: "stale runtime catalog pin for [tools.npm] '${pin.graph().spec.name}'; run `marrow lock`" }
+            }
+        }
+    }
+    check_wheel_path(store)?
+    if !file.python_tools.is_empty() {
+        let catalog = tool_runtime_packages(file.python_tools[0].graph().root, target)?
+        for pin in file.python_tools {
+            if !pin.matches_runtime(target, catalog.view_of()) {
+                fail StoreError.Core { detail: "stale runtime catalog pin for [tools.python] '${pin.graph().root.name}'; run `marrow lock`" }
+            }
+        }
+        if store.contains(":") { fail StoreError.Core { detail: "Python tools require a store path without ':'" } }
+        return .Some(catalog[1].clone())
+    }
+    .None
+}
+
+priv fn require_python_environment(
+    root: str, manifest: marrow.core.Manifest, lock: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target, store: str, key: str,
+) -> Vec<PythonToolInstallation> needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let .Some(file) = lock else { fail StoreError.Core { detail: "missing marrow.lock for [tools.python]; run `marrow lock`" } }
+    if !file.npm_tools.is_empty() { fail StoreError.Core { detail: "npm tool activation is not supported" } }
+    let matches = marrow.core.lockfile_matches_manifest(file, manifest, target, false)
+    let .Some(runtime) = checked_tool_runtimes(lock, target, matches, store)? else {
+        fail StoreError.Core { detail: "missing Python runtime pin; run `marrow lock`" }
+    }
+    let env = env_dir(store, key)
+    let bin = "$env/bin"
+    let invalid = "missing or stale Python environment '$env'; run `marrow sync`"
+    for dir in [envs_dir(store), env.clone(), bin.clone()] {
+        let st = try { std.sys.Fs.lstat(dir)? } catch { _ => fail StoreError.Core { detail: invalid }, }
+        if st.kind != .Dir || !is_valid_env_dir_mode(st.mode) { fail StoreError.Core { detail: invalid } }
+    }
+    let ready = "env_key=$key\nproject_root=$root\n"
+    if verify_regular_file_exact("$env/ready", ready, .EnvPrivate).is_none() || !python_tool_parent("$store/python-tools", false)? {
+        fail StoreError.Core { detail: invalid }
+    }
+    let record = try {
+        let st = std.sys.Fs.lstat("$env/python")?
+        if st.kind != .File || st.nlink != 1u64 || !is_valid_env_file_mode(st.mode) {
+            fail StoreError.Core { detail: invalid }
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$env/python", PYTHON_RECORD_LIMIT)?
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail StoreError.Core { detail: invalid },
+        _ => ?,
+    }
+    let lines = std.text.lines_views(record)
+    if lines.len() != file.python_tools.len() + 1u64 {
+        fail StoreError.Core { detail: invalid }
+    }
+    let base = pkg_store_dir(store, runtime)
+    check_wheel_path("$base/bin")?
+    let python = python_runtime_executable(base, runtime.version)?
+    let tools = Vec.new<PythonToolInstallation>()
+    for i in 0u64..file.python_tools.len() {
+        let pin = file.python_tools[i]
+        let venv = "$store/python-tools/${python_tool_key(pin, target)}"
+        check_python_stage(venv, python)?
+        let commands = Vec.new<PythonCommand>()
+        for name in lines[i].to_owned().split(" ") {
+            validate_python_command_name(pin.graph().root.name, name)?
+            let cmd = PythonCommand { name: name.clone(), launcher: "bin/$name" }
+            if verify_regular_file_exact("$bin/$name", python_wrapper(venv, cmd), .ScriptWrapper).is_none() {
+                fail StoreError.Core { detail: "missing or invalid Python wrapper '$bin/$name'; run `marrow sync`" }
+            }
+            commands.push(move cmd)
+        }
+        tools.push(PythonToolInstallation { venv, commands: move commands })
+    }
+    let expected = python_activation_record(key, tools)?
+    if record != expected {
+        fail StoreError.Core { detail: invalid }
+    }
+    for spec in manifest.scripts {
+        validate_script_name(spec.name)?
+        if verify_regular_file_exact("$bin/${spec.name}", render_script_wrapper(spec), .ScriptWrapper).is_none() {
+            fail StoreError.Core { detail: invalid }
+        }
+    }
+    tools
+}
