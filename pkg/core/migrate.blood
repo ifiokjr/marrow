@@ -592,11 +592,12 @@ priv fn migrate_devenv_with_pins_opt(
     let env_conds: CondSummary = CondSummary.empty()
     let pkg_tokens: Vec<ExtractedPkgToken> = Vec.new<ExtractedPkgToken>()
     let scripts: Vec<MigratedScript> = Vec.new<MigratedScript>()
+    let processes = Vec.new<EnvSlot>()
     let diagnostics: Vec<str> = Vec.new<str>()
     let envs: Vec<EnvSlot> = Vec.new<EnvSlot>()
     let enter_shell: EnterShellState = EnterShellState.new()
     let eco: EcosystemState = EcosystemState.new()
-    scan_nix_module(nix_text, target, mut conds, mut env_conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell, mut eco)
+    scan_nix_module(nix_text, target, mut conds, mut env_conds, mut pkg_tokens, mut scripts, mut processes, mut diagnostics, mut envs, mut enter_shell, mut eco)
     let resolved: Vec<PackagePin> = Vec.new<PackagePin>()
     let resolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
     let unresolved: Vec<MigrationIssue> = Vec.new<MigrationIssue>()
@@ -742,6 +743,14 @@ priv fn migrate_devenv_with_pins_opt(
         buf_push_str(mut out, "\n")
     }
 
+    for process in processes {
+        if process.valid {
+            push3(mut out, "[processes.", process.key, "]\ncmd = \"")
+            buf_push_str(mut out, toml_escape_str(process.value))
+            buf_push_str(mut out, "\"\n\n")
+        }
+    }
+
     let runnable: Vec<MigratedScript> = Vec.new<MigratedScript>()
     for i in 0u64..scripts.len() {
         let s: MigratedScript = scripts[i].clone()
@@ -866,6 +875,7 @@ priv fn scan_nix_module(
     mut env_conds: CondSummary,
     mut out: Vec<ExtractedPkgToken>,
     mut scripts: Vec<MigratedScript>,
+    mut processes: Vec<EnvSlot>,
     mut diagnostics: Vec<str>,
     mut envs: Vec<EnvSlot>,
     mut enter_shell: EnterShellState,
@@ -955,9 +965,9 @@ priv fn scan_nix_module(
                 pos = after_ident
             }
 
-            if ident == "scripts" && can_be_binding && is_profile_top_level {
+            if (ident == "scripts" || ident == "processes") && can_be_binding && is_profile_top_level {
                 let after_ident: u64 = pos
-                if consume_nix_assign(nix_text, mut pos) {
+                if ident == "scripts" && consume_nix_assign(nix_text, mut pos) {
                     parse_nix_attrset_value(nix_text, mut pos, false, "", mut scripts, mut diagnostics)
                     prev_sig = ';'
                     config_prefix = false
@@ -968,7 +978,21 @@ priv fn scan_nix_module(
                     pos += 1u64
                     let (segs, dyn_hint) = parse_nix_attr_path(nix_text, mut pos)
                     if (!segs.is_empty() || dyn_hint is .Some(_)) && consume_nix_assign(nix_text, mut pos) {
-                        dispatch_scripts_binding(nix_text, mut pos, segs, dyn_hint, true, mut scripts, mut diagnostics)
+                        if ident == "scripts" {
+                            dispatch_scripts_binding(nix_text, mut pos, segs, dyn_hint, true, mut scripts, mut diagnostics)
+                        } else {
+                            let rhs = parse_nix_string_stmt(nix_text, mut pos)
+                            let imported = false
+                            if dyn_hint.is_none() && segs.len() == 2u64 && segs[1] == "exec" && valid_process_name(segs[0]) {
+                                if rhs is .Literal(cmd) && !cmd.trim().is_empty() && is_representable_env_value(cmd)
+                                    && pos > 0u64 && nix_text.byte(pos - 1u64) == ';' {
+                                    imported = insert_env_slot(mut processes, segs[0], cmd)
+                                } else {
+                                    poison_env_slot(mut processes, segs[0])
+                                }
+                            }
+                            if !imported { diagnostics.push("Skipped unsupported or duplicate process binding") }
+                        }
                         prev_sig = ';'
                         config_prefix = false
                         continue

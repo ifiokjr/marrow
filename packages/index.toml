@@ -48,5 +48,6 @@ schema_version = 1
 "binaryen" = { version = "134.a", manifest = "binaryen.toml" }
 "cargo-udeps" = { version = "0.1.61", manifest = "cargo-udeps.toml" }
 "yamlfmt" = { version = "0.21.0", manifest = "yamlfmt.toml" }
+"prek" = { version = "0.6.2", manifest = "prek.toml" }
 "flutter" = { version = "3.50.4", manifest = "flutter.toml" }
 "dart" = { version = "3.14.5", manifest = "dart.toml" }

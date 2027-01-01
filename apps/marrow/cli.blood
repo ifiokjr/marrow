@@ -35,12 +35,13 @@ COMMANDS:
   hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
   exec -- <cmd...>                           Run a command inside the isolated env
   run <script> [args...]                     Run a named [scripts] entry in the env
+  up [name...]                               Start project processes and their dependencies
   which <tool>                               Resolve a binary inside the isolated env
   status [--json]                            Show current project and env status
   pkg <list|info|search> [...] [--json]      Inspect package recipes in configured registries
   cache <status|path|verify|gc> [--json]     Inspect, verify, or clean the content-addressed store
   profile <plan|sync|switch|rollback> [path] Plan, sync, switch, or roll back user profile packages
-  hooks install                              Install executable .git/hooks from [hooks]
+  hooks <install [--force]|uninstall>        Install or remove Git hook shims for [hooks]
   migrate devenv [path] [--target <triple>]  Convert a devenv.nix file into starter marrow.toml
   bench [--iterations N] [--json]            Benchmark manifest/lock parse + env activation
   doctor [--json]                            Check host target, tools, project, and cache health
@@ -448,7 +449,7 @@ priv fn detect_default_shell() -> str needs { std.sys.Env } {
     }
 }
 
-priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio } {
+priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env } {
     if args.len != 1u64 {
         write_stderr("usage: marrow hook <zsh|bash|fish|nu>")
         return 2u8
@@ -466,6 +467,9 @@ priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio } {
             return 2u8
         },
     }
+    // The profile snapshot loads once, before the per-directory hook, so
+    // project activation still layers over (and restores to) profile values.
+    write_stdout(marrow.render_profile_hook_source(sh))
     write_stdout(body)
     0u8
 }
@@ -968,30 +972,60 @@ priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
 }
 
-priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if args.len != 1u64 || args[0] != "install" {
-        if args.len > 0u64 && (args[0] == "-h" || args[0] == "--help") {
-            write_stdout("usage: marrow hooks install\n")
-            return 0u8
-        }
-        write_stderr("usage: marrow hooks install")
-        return 2u8
-    }
+priv const HOOKS_USAGE: str = "usage: marrow hooks <install [--force] | uninstall | run <hook> [args...]>"
+
+priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let sub: str = if args.len > 0u64 { args[0].clone() } else { "" }
+    let force: bool = args.len == 2u64 && args[1] == "--force"
     let cwd: str = marrow.store.current_dir()
-    let installed: Vec<str> = try {
-        marrow.store.install_git_hooks(cwd)?
-    } catch {
-        e => {
+    let done: Result<u8, marrow.store.StoreError> = try {
+        if sub == "run" && args.len >= 2u64 {
+            let hook: str = args[1].clone()
+            let ran: marrow.store.HookRunReport = marrow.store.run_git_hook(cwd, marrow.core.Target.detect(), hook, slice_args(args, 2u64))?
+            if ran.code != 0u8 {
+                write_stderr("marrow: $hook check '${ran.failed}' failed (exit ${ran.code})")
+            }
+            ran.code
+        } else if sub == "install" && (args.len == 1u64 || force) {
+            let report: marrow.store.HookInstallReport = marrow.store.install_git_hooks(cwd, force)?
+            if report.installed.is_empty() {
+                write_stdout("no hooks configured in marrow.toml [hooks]\n")
+            } else {
+                write_stdout("installed ${report.installed.len()} git hook(s) in ${report.hooks_dir}: ${std.text.join(report.installed, ", ")}\n")
+            }
+            for name in report.saved {
+                write_stdout("saved existing $name as $name.marrow-saved\n")
+            }
+            0u8
+        } else if sub == "uninstall" && args.len == 1u64 {
+            let report: marrow.store.HookUninstallReport = marrow.store.uninstall_git_hooks(cwd)?
+            write_stdout("removed ${report.removed.len()} marrow hook(s) from ${report.hooks_dir}")
+            if !report.removed.is_empty() {
+                write_stdout(": ${std.text.join(report.removed, ", ")}")
+            }
+            write_stdout("\n")
+            for name in report.restored {
+                write_stdout("restored $name\n")
+            }
+            for name in report.kept {
+                write_stdout("kept $name: another hook now has its name\n")
+            }
+            0u8
+        } else if sub == "-h" || sub == "--help" {
+            write_stdout("$HOOKS_USAGE\n")
+            0u8
+        } else {
+            write_stderr(HOOKS_USAGE)
+            2u8
+        }
+    }
+    match done {
+        .Ok(code) => code,
+        .Err(e) => {
             write_stderr("error: ${e.message()}")
-            return 1u8
+            1u8
         },
     }
-    if installed.is_empty() {
-        write_stdout("no hooks configured in marrow.toml [hooks]\n")
-    } else {
-        write_stdout("installed ${installed.len()} git hook(s): ${std.text.join(installed, ", ")}\n")
-    }
-    0u8
 }
 
 priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
