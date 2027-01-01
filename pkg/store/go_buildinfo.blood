@@ -1,0 +1,180 @@
+namespace marrow.store
+
+priv fn bad_go_binary(reason: str) -> StoreError {
+    StoreError.Core { detail: "invalid Go executable: $reason" }
+}
+
+/// Exact release coordinates supplied by the caller, including the v prefix.
+@derive(Eq, Show)
+pub struct GoBinaryIdentity {
+    pub command: str,
+    pub module: str,
+    pub version: str,
+    pub target: marrow.core.Target,
+}
+
+@derive(Eq, Show)
+pub struct GoBinaryInspection {
+    pub go_version: str,
+    pub bytes_read: u64,
+}
+
+/// Check consistency only. Go metadata is forgeable. The caller must already
+/// have verified the archive digest and exclusively own the staging directory.
+/// This reads a single regular file without executing it or consulting an SDK.
+pub fn inspect_go_binary(
+    path: str, expected: GoBinaryIdentity,
+) -> GoBinaryInspection needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let before = std.sys.Fs.lstat(path)?
+        if before.kind != .File || before.nlink != 1u64 || path.contains("\0") {
+            fail bad_go_binary("expected a private regular file")
+        }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != before { fail bad_go_binary("file changed before inspection") }
+        let target = expected.target
+        let arm = target.arch() == "arm64"
+        let total = 0u64
+        let header_size = if target.os() == "darwin" { 32u64 } else { 64u64 }
+        let header = go_read(fd, before.len, 0u64, header_size, 64u64, mut total)?
+        let h = header.view_of()
+        let section = match target {
+            .DarwinArm64 | .DarwinX86_64 => go_mach_section(fd, before.len, h, arm, mut total)?,
+            .LinuxArm64 | .LinuxX86_64 => go_elf_section(fd, before.len, h, arm, mut total)?,
+            .WindowsX86_64 => fail bad_go_binary("unsupported target"),
+        }
+        let info = go_read(fd, before.len, section.offset, section.size, GO_INFO_LIMIT, mut total)?
+        if std.sys.Fs.stat_fd(fd)? != before || std.sys.Fs.lstat(path)? != before {
+            fail bad_go_binary("file changed during inspection")
+        }
+        let pie = target.os() == "linux" && std.bytes.load_u16_le(h, 16) == 3u16
+        let version = go_inline_info(info.view_of(), expected, pie)?
+        GoBinaryInspection { go_version: version, bytes_read: total }
+    } catch {
+        std.sys.IoError { kind, .. } => fail StoreError.Io { path: path.clone(), detail: kind.message() },
+        _ => ?,
+    }
+}
+
+// cmd/link/internal/ld.buildinfo uses two canonical uvarint-prefixed
+// strings. Each length is smaller than the 256 KiB section cap.
+priv fn go_string_end(data: [u8], mut pos: u64) -> u64 fails { StoreError } {
+    let length = 0u64
+    for shift in [0u64, 7u64, 14u64] {
+        if pos >= data.len { break }
+        let b = data[pos]
+        pos += 1u64
+        length |= (b & 127u8).to_u64() << shift
+        if b < 128u8 {
+            if b == 0u8 || length > data.len - pos { break }
+            return pos + length
+        }
+    }
+    fail bad_go_binary("invalid inline string length")
+}
+
+priv fn go_release_compiler(version: str) -> bool {
+    if !version.starts_with("go1.") || version.len() > 32u64 { return false }
+    let suffix = version[4..version.len()].clone()
+    let parts = std.text.split_views(suffix, ".")
+    if parts.len() > 2u64 { return false }
+    for part in parts {
+        if part.is_empty() || (part.len() > 1u64 && part.byte(0) == '0') { return false }
+        for i in 0u64..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return false }
+        }
+    }
+    (std.num.parse_u64(parts[0]) ?? 0u64) >= 18u64
+}
+
+priv fn go_inline_info(data: [u8], expected: GoBinaryIdentity, pie: bool) -> str fails { StoreError } {
+    if data.len < 64u64 || data.len % 16u64 != 0u64 || data[0] != 255u8
+        || !bytes_eq_str(data[1..14], " Go buildinf:") || data[14] != 8u8 || data[15] != 2u8
+        || std.bytes.load_u64_le(data, 16) != 0u64 || std.bytes.load_u64_le(data, 24) != 0u64 {
+        fail bad_go_binary("expected inline Go 1.18+ build information at section start")
+    }
+    let pos = 32u64
+    let end = go_string_end(data, mut pos)?
+    if end - pos > 32u64 { fail bad_go_binary("oversized Go toolchain version") }
+    let version = std.text.from_utf8_slice(data[pos..end]) ?? ""
+    if !go_release_compiler(version) { fail bad_go_binary("unsupported Go toolchain version") }
+    pos = end
+    let stop = go_string_end(data, mut pos)?
+    // cmd/go/internal/modload.infoStart and infoEnd, in wire order.
+    if stop - pos < 33u64 || data.len - stop >= 16u64 || data[stop - 17u64] != '\n'
+        || std.bytes.load_u64_be(data, pos) != 0x3077af0c92740802u64
+        || std.bytes.load_u64_be(data, pos + 8u64) != 0x41e1c107e6d618e6u64
+        || std.bytes.load_u64_be(data, stop - 16u64) != 0xf932433186182072u64
+        || std.bytes.load_u64_be(data, stop - 8u64) != 0x008242104116d8f2u64 {
+        fail bad_go_binary("invalid Go module framing")
+    }
+    for i in stop..data.len {
+        if data[i] != 0u8 { fail bad_go_binary("nonzero build information padding") }
+    }
+    let records = try { std.text.from_utf8_slice(data[pos + 16u64..stop - 16u64])? } catch {
+        std.Malformed { .. } => fail bad_go_binary("invalid UTF-8 module information"),
+    }
+    go_identity_records(records, expected, pie)?
+    version
+}
+
+// Strict subset of runtime/debug.BuildInfo.String. Never search arbitrary
+// flag values for records. A replacement may only follow a dependency.
+priv fn go_identity_records(text: str, expected: GoBinaryIdentity, pie: bool) fails { StoreError } {
+    if text.contains("\0") || text.contains("\r") || !text.ends_with("\n") || std.bytes.count_byte(text, '\n') > 8192u64 {
+        fail bad_go_binary("invalid module record delimiter")
+    }
+    let lines = text.lines()
+    if lines.len() < 5u64 || expected.command.is_empty() || expected.command.contains("\t")
+        || lines[0] != "path\t${expected.command}" {
+        fail bad_go_binary("missing or unexpected Go command import path")
+    }
+    let owner = std.text.split_views(lines[1], "\t")
+    if (owner.len() != 3u64 && owner.len() != 4u64) || owner[0] != "mod" || owner[1].is_empty()
+        || owner[1] != expected.module || owner[2] != expected.version || !owner[2].starts_with("v")
+        || owner[2].len() < 2u64 || !std.text.is_ascii_digit(owner[2].byte(1)) || owner[2].ends_with("+dirty")
+        || (expected.command != expected.module && !expected.command.starts_with("${expected.module}/")) {
+        fail bad_go_binary("unexpected Go module or release version")
+    }
+    let target = expected.target
+    let arch = if target.arch() == "arm64" { "arm64" } else { "amd64" }
+    let settings = Set.new<str>()
+    let i = 2u64
+    while i < lines.len() {
+        let fields = std.text.split_views(lines[i], "\t")
+        i += 1u64
+        if fields[0] == "dep" && settings.len() == 0u64 && (fields.len() == 3u64 || fields.len() == 4u64)
+            && !fields[1].is_empty() && fields[1] != expected.module {
+            if i < lines.len() && lines[i].starts_with("=>\t") {
+                let replacement = std.text.split_views(lines[i], "\t")
+                if replacement.len() != 4u64 || replacement[1].is_empty() || i + 1u64 >= lines.len() || !lines[i + 1u64].is_empty() {
+                    fail bad_go_binary("invalid dependency replacement")
+                }
+                i += 2u64
+            }
+            continue
+        }
+        if fields.len() != 2u64 || fields[0] != "build" {
+            fail bad_go_binary("unexpected Go record or main module replacement")
+        }
+        let pair = try { std.text.split_once(fields[1], "=")? } catch {
+            NotFound => fail bad_go_binary("malformed Go build setting"),
+        }
+        let key = pair.before
+        let value = pair.after
+        if key.is_empty() || key.contains("\"") || key.contains("`") || key.contains(" ") || !settings.insert(key.clone()) {
+            fail bad_go_binary("invalid or duplicate Go build setting")
+        }
+        if (key == "GOOS" && value != target.os()) || (key == "GOARCH" && value != arch) {
+            fail bad_go_binary("Go build target mismatch")
+        }
+        if key == "vcs.modified" && value != "false" { fail bad_go_binary("dirty Go build") }
+        if key == "-buildmode" && !((value == "exe" && !pie) || (value == "pie" && (pie || target.os() == "darwin"))) {
+            fail bad_go_binary("unexpected Go executable build mode")
+        }
+    }
+    if !settings.contains("GOOS") || !settings.contains("GOARCH") || !settings.contains("-buildmode") {
+        fail bad_go_binary("missing Go target or executable build mode")
+    }
+}
