@@ -710,51 +710,74 @@ priv fn claim_env_bins(
     claimed
 }
 
-// Preparation verified the complete installation. Bind its public result
-// to this store and pin, checking only the paths the wrappers will use.
-priv fn plan_npm_wrappers(
-    store_root: str,
-    pins: [marrow.core.NpmToolPin],
-    tools: [NpmToolInstallation],
-    mut scripts: Vec<PlannedScript>,
-) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
-    if pins.len == 0u64 { return }
-    let target = pins[0].graph().target
+priv fn checked_node_base(
+    store: str, pins: [marrow.core.NpmToolPin], target: marrow.core.Target,
+) -> Option<str> needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    if pins.len == 0u64 { return .None }
     let packages = tool_runtime_packages(pins[0].graph().spec, target)?
-    let base = pkg_store_dir(store_root, packages[0])
+    for pin in pins {
+        if !pin.matches_runtime(target, packages.view_of()) {
+            fail StoreError.Core { detail: "stale runtime catalog pin for [tools.npm] '${pin.graph().spec.name}'; run `marrow lock`" }
+        }
+    }
+    .Some(pkg_store_dir(store, packages[0]))
+}
+
+// Sync verifies the entire tree. On entry, reconstruct only the locked aliases
+// and wrappers and compare the identity of their inputs with the sync record.
+priv fn plan_npm_wrappers(
+    store: str, key: str, base: str, pins: [marrow.core.NpmToolPin], mut scripts: Vec<PlannedScript>,
+) -> (Vec<NpmToolInstallation>, str) needs { std.sys.Fs } fails { StoreError } {
+    check_wheel_path("$base/bin")?
     let node = runtime_executable(base, "bin/node", "")?
     if node != "$base/bin/node" {
         fail StoreError.Core { detail: "expected a private Node runtime at '$base/bin/node'" }
     }
     let quoted_node = sh_single_quote(node)
-    for i in 0u64..pins.len {
-        let pin = pins[i]
-        let graph = pin.graph()
-        let tool = tools[i]
-        if !pin.matches_runtime(target, packages.view_of()) || tool.node != node {
-            fail StoreError.Core { detail: "mismatched Node runtime for '${graph.spec.name}'" }
-        }
-        let dir = "$store_root/npm-tools/${npm_tool_key(pin, target)}"
-        try {
+    let parent = "$store/npm-tools"
+    let tools = Vec.new<NpmToolInstallation>()
+    let stamp = std.bytes.Bytes.new()
+    stamp.push_str("$key\n$node\n")
+    try {
+        stamp_tool_file(node, mut stamp)?
+        npm_path(parent, .Dir)?
+        for pin in pins {
+            let graph = pin.graph()
+            let dir = "$parent/${npm_tool_key(pin, graph.target)}"
+            npm_path(dir, .Dir)?
             npm_path("$dir/aliases", .Dir)?
+            let listing = std.sys.Fs.list_lossless("$dir/aliases")?
+            if !listing.invalid.is_empty() || listing.entries.len() != graph.bins.len() {
+                fail StoreError.Core { detail: "unexpected npm aliases in '$dir/aliases'" }
+            }
+            stamp.push_str("$dir\n")
+            let pkg = "node_modules/${graph.spec.name}"
+            for file in [".marrow-complete", "package-lock.json", "package.json", "$pkg/package.json"] {
+                npm_path("$dir/$file", .File)?
+                stamp_tool_file("$dir/$file", mut stamp)?
+            }
+            let tool = npm_commands(dir, node, graph)
             for j in 0u64..tool.commands.len() {
                 let cmd = tool.commands[j]
-                let entry = "node_modules/${graph.spec.name}/${graph.bins[j].path}"
-                if cmd.launcher != "$dir/aliases/${cmd.name}" || !link_matches(cmd.launcher, "../$entry") {
+                let entry = "$pkg/${graph.bins[j].path}"
+                if !dir_listing_has_exact_name(listing.entries.view_of(), cmd.name) || !link_matches(cmd.launcher, "../$entry") {
                     fail StoreError.Core { detail: "invalid npm launcher for '${cmd.name}'" }
                 }
                 npm_path("$dir/$entry", .File)?
+                stamp_tool_file("$dir/$entry", mut stamp)?
                 let launcher = sh_single_quote(cmd.launcher)
                 scripts.push(PlannedScript {
                     name: cmd.name.clone(),
                     wrapper: "#!/bin/sh\nexec $quoted_node $launcher \"$@\"\n",
                 })
             }
-        } catch {
-            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
-            _ => ?,
+            tools.push(move tool)
         }
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
     }
+    (move tools, "${marrow.core.sha256_bytes(stamp.view_of())}\n")
 }
 
 priv fn build_materialize_plan(
@@ -840,7 +863,6 @@ priv fn build_materialize_plan(
         }
     }
 
-    plan_npm_wrappers(store_root, lock.npm_tools.view_of(), npm_tools.view_of(), mut planned_scripts)?
     let bin_dirs: Vec<str> = compute_bin_dirs(store_root, env_key, project_root, manifest, home_dir)
     let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
     let shell_files: Vec<PlannedFile> = Vec.with_capacity<PlannedFile>(6u64)
@@ -863,6 +885,12 @@ priv fn build_materialize_plan(
         })
     }
 
+    let pins = lock.npm_tools.view_of()
+    if pins.len > 0u64 && checked_node_base(store_root, pins, pins[0].graph().target)? is .Some(base) {
+        let (expected, record) = plan_npm_wrappers(store_root, env_key, base, pins, mut planned_scripts)?
+        if expected != npm_tools { fail StoreError.Core { detail: "unexpected prepared npm commands" } }
+        shell_files.push(PlannedFile { name: "npm", content: record })
+    }
     if !lock.python_tools.is_empty() {
         shell_files.push(PlannedFile { name: "python", content: python_activation_record(env_key, python_tools)? })
     }

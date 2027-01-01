@@ -80,14 +80,14 @@ pub fn require_project_environment(
     store_root: str,
     env_key: str,
 ) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
-    let python = if manifest.tools.is_empty() {
-        Vec.new<PythonToolInstallation>()
+    let (python, npm) = if manifest.tools.is_empty() {
+        (Vec.new<PythonToolInstallation>(), Vec.new<NpmToolInstallation>())
     } else {
-        require_python_environment(project_root, manifest, lock, target, store_root, env_key)?
+        require_tool_environment(project_root, manifest, lock, target, store_root, env_key)?
     }
     let .Some((pin, dist)) = resolve_project_rust_lock_and_dist(project_root, manifest, target)? else {
-        if !python.is_empty() && lock is .Some(file) {
-            require_bin_claims(env_bin_dir(store_root, env_key), [], manifest, file, python)?
+        if !manifest.tools.is_empty() && lock is .Some(file) {
+            require_bin_claims(env_bin_dir(store_root, env_key), [], manifest, file, python, npm)?
         }
         return
     }
@@ -139,18 +139,19 @@ pub fn require_project_environment(
         }
     }
     if lock is .Some(file) {
-        require_bin_claims(bin, tools.view_of(), manifest, file, python)?
+        require_bin_claims(bin, tools.view_of(), manifest, file, python, npm)?
     }
     let rust_homes: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
     verify_rust_home_dirs(rust_homes, store_root)?
 }
 
 priv fn require_bin_claims(
-    bin: str, tools: [str], manifest: marrow.core.Manifest, file: marrow.core.Lockfile, python: Vec<PythonToolInstallation>,
+    bin: str, tools: [str], manifest: marrow.core.Manifest, file: marrow.core.Lockfile,
+    python: Vec<PythonToolInstallation>, npm: Vec<NpmToolInstallation>,
 ) needs { std.sys.Fs } fails { StoreError } {
-    let claimed = claim_env_bins(tools, manifest, file, python)?
+    let claimed = claim_env_bins(tools, manifest, file, python, npm)?
     let listing = try { std.sys.Fs.list_lossless(bin)? } catch { e => fail io_err(e), }
-    let kind = if python.is_empty() { "Rust" } else { "Python" }
+    let kind = if !npm.is_empty() { "npm" } else if python.is_empty() { "Rust" } else { "Python" }
     if !listing.invalid.is_empty() || listing.entries.len() != claimed.len() {
         fail StoreError.Core { detail: "unexpected entries in $kind environment '$bin'; run `marrow sync` first" }
     }
@@ -180,7 +181,7 @@ priv fn load_project_snapshot(
     let path = env_script_path(snap.store_root, snap.env_key, snap.shell)
     let expected = render_project_activation(snap, manifest)?
     if verify_regular_file_exact(path, expected, .EnvPrivate).is_none() {
-        let kind = if manifest.tools.is_empty() { "Rust" } else { "Python" }
+        let kind = if manifest.tools.is_empty() { "Rust" } else { "tool" }
         fail StoreError.Core { detail: "missing or invalid $kind environment snapshot '$path'; run `marrow sync` first" }
     }
     expected
