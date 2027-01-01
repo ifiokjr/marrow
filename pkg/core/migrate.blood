@@ -635,6 +635,8 @@ priv struct ExtractedPkgToken {
     /// Source offset, set for marks.
     offset: u64 = 0u64,
     mark: MarkKind = .None,
+    /// `WAITS_*` bits for the Nix interpolation that blocked this entry.
+    waits: u8 = 0u8,
 }
 
 pub fn migrate_devenv(nix_text: str) -> str {
@@ -815,6 +817,7 @@ priv fn migrate_devenv_with_pins_opt(
         if !skip_reason.is_empty() {
             diagnostics.push(ScriptDiag { text: cat3("Skipped script '", s.name, cat3("': ", skip_reason, "")) })
             let c: Construct = nix_construct("script", s.name, script_line, .NotTranslated, skip_reason, "translate the script by hand")
+            c.waits_on = waits_label(classify_interps(nix_text, s.exec_start, s.exec_end))
             report.push(move c)
             // References in a script that was not copied still have to be
             // replaced when it is translated by hand.
@@ -1121,6 +1124,7 @@ priv fn issue_construct(tok: ExtractedPkgToken) -> Option<Construct> {
         c.reason = "profiles are not translated: Marrow has one environment per project"
         c.action = "merge what the profile adds into the manifest, or keep a second marrow.toml for it"
     }
+    c.waits_on = waits_label(tok.waits)
     .Some(move c)
 }
 
@@ -1216,6 +1220,7 @@ priv fn report_marks(
                         c.detail = envs[j].missing.clone()
                         c.reason = "it interpolates something that is not a package in [packages]"
                         c.action = "add the package and write the value with {package:<name>}, or write the value by hand"
+                        c.waits_on = waits_label(tok.waits)
                     }
                     break
                 }
@@ -1250,10 +1255,12 @@ priv fn report_marks(
             .Hook => {
                 let c: Construct = nix_construct("git-hook", tok.raw, line, .NotTranslated, "hooks are not translated", "add its command as a check under its stage in [hooks] (pre-commit when it declares none), then run `marrow hooks install`")
                 c.detail = tok.mapped.clone()
+                c.waits_on = waits_label(tok.waits)
                 report.push(move c)
             },
             .Task => {
                 let c: Construct = nix_construct("task", tok.raw, line, .NotTranslated, "DevEnv tasks have no Marrow equivalent", "run the command from a [scripts] entry")
+                c.waits_on = waits_label(tok.waits)
                 report.push(move c)
             },
             .Service => {
@@ -1271,6 +1278,7 @@ priv fn report_marks(
                     report.push(nix_construct("process", tok.raw, line, .Translated, "", ""))
                 } else {
                     let c: Construct = nix_construct("process", tok.raw, line, .NotTranslated, "only a process written as `processes.<name>.exec = \"<command>\";` with no Nix interpolation is translated", "add `[processes.<name>]` with `cmd` by hand")
+                    c.waits_on = waits_label(tok.waits)
                     report.push(move c)
                 }
             },
@@ -1647,14 +1655,21 @@ priv fn scan_option(s: str, mut pos: u64, path: Vec<str>, offset: u64, depth: u6
     if path.len() == want && scan_option_attrset(s, mut pos, path, depth, mut out) {
         return
     }
+    let value_start: u64 = pos
     let field: str = if path.len() == want + 1u64 { path[want].clone() } else { "" }
     let stages: str = if field == "stages" { peek_string_list(s, pos) } else { "" }
     skip_nix_binding_rhs(s, mut pos)
+    let waits: u8 = if field == "entry" || field == "exec" || path.len() == want {
+        classify_interps(s, value_start, pos)
+    } else {
+        0u8
+    }
     for tok in mut out {
         if tok.kind is .Mark && tok.mark == mark && tok.raw == name {
             if !stages.is_empty() {
                 tok.mapped = stages.clone()
             }
+            tok.waits = tok.waits | waits
         }
     }
 }
@@ -2404,10 +2419,10 @@ priv fn parse_env_attrset_body(
 }
 
 @inline(never)
-priv fn push_env_key_issue(mut out: Vec<ExtractedPkgToken>, kind: EnvIssueKind, line: u64, key: str) {
+priv fn push_env_key_issue(mut out: Vec<ExtractedPkgToken>, kind: EnvIssueKind, line: u64, key: str, waits: u8) {
     let pfx: str = kind.raw_prefix()
     // `mapped` carries the key to the completeness report only; legacy messages never read it.
-    out.push(ExtractedPkgToken { raw: "${pfx}${line}", mapped: key.clone(), kind: .UnsupportedBinding, cond: .Always })
+    out.push(ExtractedPkgToken { raw: "${pfx}${line}", mapped: key.clone(), kind: .UnsupportedBinding, cond: .Always, waits: waits })
 }
 
 priv fn apply_env_binding(
@@ -2445,7 +2460,7 @@ priv fn apply_env_binding(
                 poison_env_slot(mut envs, key)
             }
         }
-        push_env_key_issue(mut out, .Value, entry_line, shown)
+        push_env_key_issue(mut out, .Value, entry_line, shown, 0u8)
         skip_nix_binding_rhs(s, mut pos)
         return
     }
@@ -2456,6 +2471,7 @@ priv fn apply_env_binding(
         rhs = parse_nix_string(marked, mut at, false)
         has_refs = true
     }
+    let interp_waits: u8 = classify_interps(s, value_start, pos)
     match rhs {
         .Literal(val) => {
             if !has_refs && !is_representable_env_value(val) {
@@ -2466,18 +2482,26 @@ priv fn apply_env_binding(
                         poison_env_slot(mut envs, key)
                     }
                 }
-                push_env_key_issue(mut out, .Value, entry_line, shown)
+                push_env_key_issue(mut out, .Value, entry_line, shown, 0u8)
                 return
             }
             if !active {
                 push_mark(mut out, .EnvSkipped, "", "", value_start, .Always)
                 return
             }
-            push_mark(mut out, .EnvSet, key, "", value_start, .Always)
+            out.push(ExtractedPkgToken {
+                raw: key.clone(),
+                mapped: "",
+                kind: .Mark,
+                cond: .Always,
+                offset: value_start,
+                mark: .EnvSet,
+                waits: if has_refs { interp_waits } else { 0u8 },
+            })
             if in_cond {
                 staged.push(StagedEnvOp { key, value: val, line: entry_line, is_poison: false })
             } else if !insert_env_slot(mut envs, key, val) {
-                push_env_key_issue(mut out, .Duplicate, entry_line, shown)
+                push_env_key_issue(mut out, .Duplicate, entry_line, shown, 0u8)
             }
         },
         .Interpolated(_) => {
@@ -2488,7 +2512,7 @@ priv fn apply_env_binding(
                     poison_env_slot(mut envs, key)
                 }
             }
-            push_env_key_issue(mut out, .Interpolation, entry_line, shown)
+            push_env_key_issue(mut out, .Interpolation, entry_line, shown, interp_waits)
         },
         .Expr(_) => {
             if active {
@@ -2498,7 +2522,7 @@ priv fn apply_env_binding(
                     poison_env_slot(mut envs, key)
                 }
             }
-            push_env_key_issue(mut out, .Value, entry_line, shown)
+            push_env_key_issue(mut out, .Value, entry_line, shown, 0u8)
         },
     }
 }

@@ -446,14 +446,15 @@ migration report: 11 construct(s) found: 1 translated, 9 translated with a chang
       "status": "translated-with-change",
       "reason": "rewritten to $MARROW_PROJECT_ROOT; `marrow run`, `marrow exec`, `marrow up` and activated shells provide it",
       "action": "",
-      "detail": "$DEVENV_ROOT"
+      "detail": "$DEVENV_ROOT",
+      "waits_on": ""
     }
   ],
   "manifest": "# Migrated from devenv.nix by marrow\n..."
 }
 ```
 
-`detail` carries what the kind needs: the recipe and version of a package, the pin of an input, the stages of a hook, the reference itself.
+`detail` carries what the kind needs: the recipe and version of a package, the pin of an input, the stages of a hook, the reference itself. `waits_on` keeps its compatibility values for constructs that remain `not-translated`: `project-root`, `package-root` or `project-root+package-root` when the construct only needs a stable reference to the project directory or to a package's install directory. It is empty for translated constructs, including resolved `[env]` references, and for other untranslated constructs.
 
 `--check` prints the report without a manifest, writes nothing, and exits `1` when any construct is `not-translated` and `0` otherwise. Without `--check` the exit code is unchanged: `1` when a package, `env`, `enterShell`, `languages` or profile item could not be resolved (the `# UNRESOLVED:` lines), `0` otherwise. A hook, task or service therefore fails `--check` but not a plain run. `--check` combines with `--json` and is a usage error with `--write`.
 
@@ -475,7 +476,9 @@ A script that is copied still runs in a Marrow environment. Each place it relies
 | --- | --- |
 | `$DEVENV_ROOT`, `${DEVENV_ROOT}`, `${DEVENV_ROOT:-...}` | Rewritten to `MARROW_PROJECT_ROOT`, which Marrow sets for `marrow run`, `marrow exec`, `marrow up` and activated shells. |
 | `$DEVENV_PROFILE/bin`, `$DEVENV_ROOT/.devenv/profile/bin` | Rewritten to `$MARROW_ENV_DIR/bin`, the directory that holds the environment's tools and scripts. |
-| `.devenv/profile/bin/<tool>` as the command to run | Rewritten to `<tool>`, which is on `PATH`. |
+| `.devenv/profile/bin/<tool>` as the command to run, with a direct simple tool name | Rewritten to `<tool>`, which is on `PATH`. Shell separators after the name are kept. |
+| A missing slash or name, a nested path such as `.devenv/profile/bin/sub/tool`, or `.devenv/profile/bin` as an argument | Reported and copied unchanged. Only direct tools on `PATH` can drop the profile prefix. |
+| Single-quoted or escaped `$DEVENV_PROFILE/bin` text | Reported and copied unchanged. It is literal shell text, not an expansion. |
 | Any other use of the profile, such as `$DEVENV_PROFILE/lib` or `ls .devenv/profile/bin` | Reported and copied unchanged. `MARROW_ENV_DIR` has no `lib`, `include` or `share`. |
 | An assignment such as `export DEVENV_ROOT=...` | Reported and copied unchanged. |
 | `$DEVENV_STATE`, `$DEVENV_DOTFILE`, `.devenv/state/...` and other `.devenv/` paths | Reported and copied unchanged. |

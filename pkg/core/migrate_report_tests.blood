@@ -328,9 +328,11 @@ in
     let .Some(env_tool) = construct_of(r, "env", "TOOL") else { assert false; return }
     assert env_tool.status is .NotTranslated
     assert env_tool.detail == "pkgs.protobuf"
+    assert env_tool.waits_on == "package-root"
     let .Some(env_root) = construct_of(r, "env", "ROOT") else { assert false; return }
     assert env_root.status is .Changed
     assert env_root.detail == "{root}"
+    assert env_root.waits_on == ""
 
     let .Some(runner) = construct_of(r, "option", "git-hooks.package") else { assert false; return }
     assert runner.status is .Changed
@@ -338,14 +340,17 @@ in
     assert hook.status is .NotTranslated
     assert hook.line == 25u64
     assert hook.detail == "pre-commit pre-push"
+    assert hook.waits_on == "package-root"
     let .Some(plain) = construct_of(r, "git-hook", "plain") else { assert false; return }
     assert plain.detail == ""
+    assert plain.waits_on == ""
     let .Some(dotted) = construct_of(r, "git-hook", "dotted") else { assert false; return }
     assert dotted.status is .NotTranslated
     assert count_kind(r, "git-hook") == 3u64
 
     let .Some(task) = construct_of(r, "task", "app:setup") else { assert false; return }
     assert task.status is .NotTranslated
+    assert task.waits_on == "package-root"
     let .Some(service) = construct_of(r, "service", "postgres") else { assert false; return }
     assert service.status is .NotTranslated
     assert count_kind(r, "service") == 1u64
@@ -410,6 +415,7 @@ test "migrate_report_reads_hooks_tasks_and_services_in_wrapped_and_grouped_forms
     let .Some(format) = construct_of(r, "git-hook", "format") else { assert false; return }
     assert format.detail == "commit-msg"
     assert format.line == 6u64
+    assert format.waits_on == "package-root"
     let .Some(legacy) = construct_of(r, "git-hook", "legacy") else { assert false; return }
     assert legacy.status is .NotTranslated
     assert count_kind(r, "task") == 2u64
@@ -488,11 +494,14 @@ test "migrate_report_lists_each_runtime_reference_and_rewrites_project_root" {
     let .Some(profile_var) = reference_of(r, "profile:tool", "$$DEVENV_PROFILE") else { assert false; return }
     assert profile_var.status is .Changed
     assert profile_var.line == 14u64
+    assert profile_var.waits_on == ""
     let .Some(profile_dir) = reference_of(r, "profile:tool", ".devenv/profile/bin") else { assert false; return }
     assert profile_dir.status is .NotTranslated
     assert profile_dir.line == 15u64
+    assert profile_dir.waits_on == "package-root"
     let .Some(state_dir) = reference_of(r, "profile:tool", ".devenv/state/pg") else { assert false; return }
     assert state_dir.status is .NotTranslated
+    assert state_dir.waits_on == ""
     let .Some(profile_script) = construct_of(r, "script", "profile:tool") else { assert false; return }
     assert profile_script.status is .Changed
     assert r.manifest.contains("# Note: script 'profile:tool' still refers to DevEnv at run time (.devenv/profile/bin, .devenv/state/pg); see the migration report")
@@ -516,16 +525,19 @@ test "migrate_report_lists_each_runtime_reference_and_rewrites_project_root" {
     assert m.find_script("with:nix") is .None
     let .Some(with_nix) = construct_of(r, "script", "with:nix") else { assert false; return }
     assert with_nix.status is .NotTranslated
+    assert with_nix.waits_on == "package-root"
     let .Some(inner_root) = reference_of(r, "with:nix", "$$DEVENV_ROOT") else { assert false; return }
     assert inner_root.status is .NotTranslated
     assert inner_root.line == 25u64
     assert inner_root.action == "use $$MARROW_PROJECT_ROOT when you translate the script"
     let .Some(inner_profile) = reference_of(r, "with:nix", ".devenv/profile/bin") else { assert false; return }
     assert inner_profile.line == 26u64
+    assert inner_profile.waits_on == "package-root"
 
     // An interpolated script is not translated.
     let .Some(with_let) = construct_of(r, "script", "with:let") else { assert false; return }
     assert with_let.status is .NotTranslated
+    assert with_let.waits_on == ""
 
     // Words that only contain "devenv" are not references.
     let .Some(lookalike) = construct_of(r, "script", "my-devenv-tool") else { assert false; return }
@@ -590,6 +602,7 @@ test "migrate_report_text_and_json_carry_every_construct" {
     let .Some(manifest) = doc.get_view("manifest") else { assert false; return }
     assert manifest.as_str() == .Some(r.manifest)
     assert json.contains("{\"kind\":\"service\",\"name\":\"redis\",\"file\":\"devenv.nix\",\"line\":7,\"status\":\"not-translated\",")
+    assert json.contains("\"detail\":\"\",\"waits_on\":\"\"}")
     assert json.contains("\"files\":[\"devenv.nix\", \"devenv.yaml\"]")
 }
 
@@ -655,22 +668,28 @@ in
     assert state.status is .Changed
     assert state.detail == "{root}"
     assert state.action == ""
+    assert state.waits_on == ""
     let .Some(package) = construct_of(r, "env", "JQ") else { assert false; return }
     assert package.status is .Changed
     assert package.detail == "{package:jq} {root}"
     assert package.action.contains("layout of the upstream archive")
+    assert package.waits_on == ""
 
     let .Some(absent) = construct_of(r, "env", "ABSENT") else { assert false; return }
     assert absent.status is .NotTranslated
     assert absent.detail == "pkgs.protobuf"
+    assert absent.waits_on == "package-root"
     // A bare name is a local variable even when a package has the same name.
     let .Some(local) = construct_of(r, "env", "LOCAL") else { assert false; return }
     assert local.status is .NotTranslated
     assert local.detail == "jq"
+    assert local.waits_on == ""
     let .Some(dollars) = construct_of(r, "env", "DOLLARS") else { assert false; return }
     assert dollars.status is .NotTranslated
+    assert dollars.waits_on == "package-root"
     let .Some(profile) = construct_of(r, "env", "PROFILE") else { assert false; return }
     assert profile.status is .NotTranslated
+    assert profile.waits_on == "package-root"
 }
 
 test "migrate_rewrites_only_the_bin_directory_of_the_profile" {
@@ -699,6 +718,94 @@ PATH=$MARROW_ENV_DIR/bin:$PATH"#
     assert refs.len() == 9u64
     assert kept.len() == 4u64
     assert kept[0] == 3u64 && kept[2] == 3u64 && kept[3] == 5u64
+}
+
+test "migrate_preserves_nonmatches_nested_paths_and_literal_profile_expansions" {
+    let refs: Vec<ScriptRef> = Vec.new<ScriptRef>()
+    let body: str = r#".devenv/profile/bin/tool --flag
+.devenv/profile/bin/tool;echo after
+.devenv/profile/bin echo
+.devenv/profile/bin;echo
+.devenv/profile/bin/sub/tool
+.devenv/profile/bin/tool/sub
+'.devenv/profile/bin/tool'
+echo '$DEVENV_PROFILE/bin/tool'
+echo \$DEVENV_PROFILE/bin/tool
+echo "$DEVENV_PROFILE/bin/tool"
+.devenv/profile/bin/tool/../other"#
+    let out: str = rewrite_devenv_refs(body, mut refs)
+    assert out == r#"tool --flag
+tool;echo after
+.devenv/profile/bin echo
+.devenv/profile/bin;echo
+.devenv/profile/bin/sub/tool
+.devenv/profile/bin/tool/sub
+'.devenv/profile/bin/tool'
+echo '$DEVENV_PROFILE/bin/tool'
+echo \$DEVENV_PROFILE/bin/tool
+echo "$MARROW_ENV_DIR/bin/tool"
+.devenv/profile/bin/tool/../other"#
+    let rewritten: u64 = 0u64
+    let kept: u64 = 0u64
+    for r in refs {
+        if r.becomes.is_empty() {
+            kept += 1u64
+        } else {
+            rewritten += 1u64
+        }
+    }
+    assert rewritten == 3u64
+    assert kept == 8u64
+}
+
+test "migrate_report_preserves_and_reports_literal_profile_text" {
+    let nix: str = r#"
+{ pkgs, ... }:
+{
+  scripts.literal.exec = ''
+    echo '$DEVENV_PROFILE/bin/tool'
+    echo \$DEVENV_PROFILE/bin/tool
+    .devenv/profile/bin echo
+    .devenv/profile/bin;echo
+    .devenv/profile/bin/sub/tool
+    .devenv/profile/bin/tool --flag
+  '';
+}
+"#
+    let r: MigrationResult = report_of(nix, "", "")
+    let m: Manifest = parse_manifest(r.manifest)?
+    let .Some(script) = m.find_script("literal") else { assert false; return }
+    assert script.cmd == r#"echo '$DEVENV_PROFILE/bin/tool'
+echo \$DEVENV_PROFILE/bin/tool
+.devenv/profile/bin echo
+.devenv/profile/bin;echo
+.devenv/profile/bin/sub/tool
+tool --flag"#
+    let .Some(script_construct) = construct_of(r, "script", "literal") else { assert false; return }
+    assert script_construct.status is .Changed
+    assert script_construct.waits_on == ""
+    let .Some(literal) = reference_of(r, "literal", "$$DEVENV_PROFILE") else { assert false; return }
+    assert literal.status is .NotTranslated
+    assert literal.waits_on == "package-root"
+    let rewritten: u64 = 0u64
+    let path_kept: u64 = 0u64
+    for c in r.constructs {
+        if c.kind == "runtime-reference" && c.name == "literal" && c.detail == ".devenv/profile/bin" {
+            if c.status is .Changed {
+                rewritten += 1u64
+            } else {
+                path_kept += 1u64
+                assert c.status is .NotTranslated
+                assert c.waits_on == "package-root"
+            }
+        }
+    }
+    assert rewritten == 1u64
+    assert path_kept == 3u64
+    let files: Vec<str> = Vec.new<str>()
+    let json: str = r.report_json(files.view_of(), "darwin-arm64")
+    assert json.contains("\"waits_on\":\"package-root\"")
+    assert json.contains("\"waits_on\":\"\"")
 }
 
 test "migrate_report_flags_a_module_it_cannot_read" {

@@ -19,7 +19,9 @@ pub fn ConstructStatus.as_str(s: ConstructStatus) -> str {
 /// One DevEnv construct from `devenv.nix` or `devenv.yaml` and its outcome.
 ///
 /// `detail` holds the kind-specific value (a resolved pin, hook stages or the
-/// runtime reference).
+/// runtime reference). `waits_on` names the Marrow reference that would let
+/// the migrator translate a construct that is still not translated:
+/// `project-root`, `package-root`, both joined by `+`, or empty.
 @derive(Eq, Show)
 pub struct Construct {
     pub kind: str,
@@ -30,10 +32,26 @@ pub struct Construct {
     pub reason: str,
     pub action: str,
     pub detail: str = "",
+    pub waits_on: str = "",
 }
 
 priv const NIX_FILE: str = "devenv.nix"
 priv const YAML_FILE: str = "devenv.yaml"
+
+/// Interpolation classes found in a Nix string, as bits for `waits_on`.
+priv const WAITS_PROJECT_ROOT: u8 = 1u8
+priv const WAITS_PACKAGE_ROOT: u8 = 2u8
+priv const WAITS_OTHER: u8 = 4u8
+
+@inline(never)
+priv fn waits_label(bits: u8) -> str {
+    match bits {
+        1u8 => "project-root",
+        2u8 => "package-root",
+        3u8 => "project-root+package-root",
+        _ => "",
+    }
+}
 
 @inline(never)
 priv fn nix_construct(kind: str, name: str, line: u64, status: ConstructStatus, reason: str, action: str) -> Construct {
@@ -481,6 +499,55 @@ priv fn record_input_alias(s: str, start: u64, name: str, mut aliases: Vec<Input
     }
 }
 
+/// Classifies every `${...}` in the raw Nix text `s[start..end]`.
+priv fn classify_interps(s: str, start: u64, end: u64) -> u8 {
+    let bits: u8 = 0u8
+    let pos: u64 = start
+    let stop: u64 = if end < s.len() { end } else { s.len() }
+    while pos + 1u64 < stop {
+        let b: u8 = s.byte(pos)
+        if b == '\\' {
+            pos += 2u64
+        } else if b == '\'' && pos + 2u64 < stop && s.byte(pos + 1u64) == '\'' && s.byte(pos + 2u64) == '$' {
+            pos += 3u64
+        } else if b == '$' && s.byte(pos + 1u64) == '{' {
+            let expr_start: u64 = pos + 2u64
+            pos = expr_start
+            let _ = skip_nix_span(s, mut pos, true)
+            let expr_end: u64 = if pos > expr_start { pos - 1u64 } else { expr_start }
+            bits = bits | classify_interp_expr(sanitize_single_line_text(s[expr_start..expr_end]))
+        } else {
+            pos += 1u64
+        }
+    }
+    bits
+}
+
+priv fn classify_interp_expr(expr: str) -> u8 {
+    match expr {
+        "config.env.DEVENV_ROOT" | "config.devenv.root" => return WAITS_PROJECT_ROOT,
+        "config.env.DEVENV_PROFILE" | "config.devenv.profile" => return WAITS_PACKAGE_ROOT,
+        _ => {},
+    }
+    let rest: str = expr.clone()
+    for prefix in ["lib.getExe' ", "lib.getExe ", "pkgs.lib.getExe' ", "pkgs.lib.getExe "] {
+        if rest.starts_with(prefix) {
+            rest = rest[prefix.len()..rest.len()].clone()
+            break
+        }
+    }
+    if !rest.starts_with("pkgs.") || rest.len() == 5u64 {
+        return WAITS_OTHER
+    }
+    for i in 5u64..rest.len() {
+        let b: u8 = rest.byte(i)
+        if !(is_ascii_ident_char(b) || b == '.' || b == '-' || b == ' ' || b == '"') {
+            return WAITS_OTHER
+        }
+    }
+    WAITS_PACKAGE_ROOT
+}
+
 /// Control bytes that stand around a reference while an `env` value is carried
 /// from the scan to the point where the packages are known. They cannot occur
 /// in the value itself: the scan rejects control bytes.
@@ -638,10 +705,46 @@ priv fn starts_command(cmd: str, pos: u64) -> bool {
     }
 }
 
+/// Whether the `$` at `dollar` is escaped by an odd run of backslashes.
+priv fn dollar_escaped(cmd: str, dollar: u64) -> bool {
+    let escaped: bool = false
+    let at: u64 = dollar
+    while at > 0u64 && cmd.byte(at - 1u64) == '\\' {
+        escaped = !escaped
+        at -= 1u64
+    }
+    escaped
+}
+
+priv fn is_simple_tool_char(b: u8) -> bool {
+    is_ascii_ident_char(b) || b == '-' || b == '.' || b == '+'
+}
+
+/// End of a direct tool name after `slash`, or 0 when this is not `/name`.
+/// Nested paths are not tools on PATH, so they stay as written.
+priv fn profile_tool_end(cmd: str, slash: u64) -> u64 {
+    let n: u64 = cmd.len()
+    if slash >= n || cmd.byte(slash) != '/' {
+        return 0u64
+    }
+    let name: u64 = slash + 1u64
+    if name >= n || !is_ascii_ident_char(cmd.byte(name)) {
+        return 0u64
+    }
+    let end: u64 = name + 1u64
+    while end < n && is_simple_tool_char(cmd.byte(end)) {
+        end += 1u64
+    }
+    if end < n && cmd.byte(end) == '/' {
+        return 0u64
+    }
+    end
+}
+
 /// Finds DevEnv runtime references in a shell script body and rewrites those
 /// with an exact Marrow equivalent: expansions of `DEVENV_ROOT`, the `bin`
 /// directory of the profile, and a tool called by its relative profile path.
-/// Shell comment lines are copied unchanged.
+/// Shell comment lines and single-quoted or escaped text are copied unchanged.
 priv fn rewrite_devenv_refs(cmd: str, mut refs: Vec<ScriptRef>) -> str {
     if !cmd.contains("DEVENV_") && !cmd.contains("devenv") {
         return cmd.clone()
@@ -652,11 +755,34 @@ priv fn rewrite_devenv_refs(cmd: str, mut refs: Vec<ScriptRef>) -> str {
     let line: u64 = 0u64
     let copied: u64 = 0u64
     let line_start: bool = true
+    let in_single: bool = false
+    let in_double: bool = false
     while pos < n {
         let b: u8 = cmd.byte(pos)
         if b == '\n' {
             line += 1u64
             line_start = true
+            pos += 1u64
+            continue
+        }
+        if b == '\\' && !in_single && pos + 1u64 < n {
+            line_start = false
+            if cmd.byte(pos + 1u64) == '\n' {
+                line += 1u64
+                line_start = true
+            }
+            pos += 2u64
+            continue
+        }
+        if b == '\'' && !in_double {
+            in_single = !in_single
+            line_start = false
+            pos += 1u64
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+            line_start = false
             pos += 1u64
             continue
         }
@@ -666,7 +792,7 @@ priv fn rewrite_devenv_refs(cmd: str, mut refs: Vec<ScriptRef>) -> str {
                 continue
             }
             line_start = false
-            if b == '#' {
+            if b == '#' && !in_single && !in_double {
                 while pos < n && cmd.byte(pos) != '\n' {
                     pos += 1u64
                 }
@@ -681,8 +807,10 @@ priv fn rewrite_devenv_refs(cmd: str, mut refs: Vec<ScriptRef>) -> str {
             }
             let name: str = cmd[pos..end].clone()
             let braced: bool = pos > 1u64 && cmd.byte(pos - 1u64) == '{' && cmd.byte(pos - 2u64) == '$'
-            let expands: bool = braced || (pos > 0u64 && cmd.byte(pos - 1u64) == '$')
-            let token: str = if expands { "$$$name" } else { name.clone() }
+            let has_dollar: bool = braced || (pos > 0u64 && cmd.byte(pos - 1u64) == '$')
+            let dollar: u64 = if braced { pos - 2u64 } else if pos > 0u64 { pos - 1u64 } else { 0u64 }
+            let expands: bool = has_dollar && !in_single && !dollar_escaped(cmd, dollar)
+            let token: str = if has_dollar { "$$$name" } else { name.clone() }
             let after: u64 = if braced && end < n && cmd.byte(end) == '}' { end + 1u64 } else { end }
             let becomes: str = ""
             if expands && name == "DEVENV_ROOT" {
@@ -724,15 +852,20 @@ priv fn rewrite_devenv_refs(cmd: str, mut refs: Vec<ScriptRef>) -> str {
             }
             let token: str = cmd[pos..end].clone()
             let becomes: str = ""
-            if token == ".devenv/profile/bin" && end + 1u64 < n && is_ascii_ident_char(cmd.byte(end + 1u64)) && starts_command(cmd, pos) {
-                // The path ends in `/`, so the tool's own name follows.
+            let rewritten_end: u64 = if token == ".devenv/profile/bin" && !in_single && !in_double && starts_command(cmd, pos) {
+                profile_tool_end(cmd, end)
+            } else {
+                0u64
+            }
+            if rewritten_end > 0u64 {
                 becomes = "the tool's name"
                 buf_push_str(mut out, cmd[copied..pos])
-                end += 1u64
-                copied = end
+                copied = end + 1u64
+                pos = rewritten_end
+            } else {
+                pos = end
             }
             refs.push(ScriptRef { line, token, becomes })
-            pos = end
         } else if boundary && b == 'd' && bytes_eq_at(cmd, pos, "devenv ") && !(pos > 0u64 && is_path_or_sigil_byte(cmd.byte(pos - 1u64))) {
             let word_start: u64 = pos + 7u64
             while word_start < n && cmd.byte(word_start) == ' ' {
@@ -777,6 +910,7 @@ priv fn ref_construct(script: str, line: u64, r: ScriptRef, copied: bool) -> Con
     if r.token.contains("DEVENV_PROFILE") || r.token.starts_with(".devenv/profile") {
         c.reason = cat3("DevEnv's profile directory does not exist under Marrow", fate, "")
         c.action = "use $$MARROW_ENV_DIR/bin for its commands; Marrow has no directory that matches the rest of the profile"
+        c.waits_on = waits_label(WAITS_PACKAGE_ROOT)
     } else {
         c.reason = cat3("only DevEnv provides this", fate, "")
         c.action = if r.token.starts_with("devenv ") {
@@ -950,7 +1084,8 @@ pub fn MigrationResult.report_json(r: MigrationResult, files: [str], target: str
         push_json_field(mut out, "status", c.status.as_str(), false)
         push_json_field(mut out, "reason", c.reason, false)
         push_json_field(mut out, "action", c.action, false)
-        push_json_field(mut out, "detail", c.detail, true)
+        push_json_field(mut out, "detail", c.detail, false)
+        push_json_field(mut out, "waits_on", c.waits_on, true)
         buf_push_str(mut out, "}")
     }
     buf_push_str(mut out, "\n],")
