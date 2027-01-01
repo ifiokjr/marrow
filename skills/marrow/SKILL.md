@@ -9,7 +9,7 @@ Marrow reads `marrow.toml`, pins every tool in `marrow.lock`, installs them in a
 
 Use it for command line tools at exact versions, project scripts, environment variables, Git hooks and development processes, on macOS and Linux. It has no ready-made services such as `services.postgres`, no containers and no Nix modules.
 
-The CLI describes itself. Ask it instead of guessing. Release 0.1.0 does not have `marrow help --json` yet: use `marrow --help`, or build from source.
+The CLI describes itself. Ask it instead of guessing. Releases up to 0.1.1 do not have `marrow help --json`: use `marrow --help` there, or build from source.
 
 - `marrow help --json`: every command, flag, exit code and `marrow.toml` table. `marrow help manifest` is the short list of tables.
 - `marrow doctor --json`: what is unfinished or broken here. Each check has a `fix`, the command to run. `next` is the first one to run.
