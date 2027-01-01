@@ -1,0 +1,23 @@
+name = "fzf"
+version = "0.77.0"
+tag = "v0.77.0"
+description = "General-purpose command-line fuzzy finder"
+homepage = "https://junegunn.github.io/fzf/"
+license = "MIT"
+repo = "junegunn/fzf"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "fzf_{version}_checksums.txt"
+bins = ["fzf"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "fzf-{version}-darwin_arm64.tar.gz"
+linux-x86_64 = "fzf-{version}-linux_amd64.tar.gz"
+linux-arm64 = "fzf-{version}-linux_arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "f43e590fdba241a84b4414fce7d81dba0dce74fd03a4e58ce27f9598940d9483"
+linux-x86_64 = "20d43040c0e5f188a0c7b24590dd77b7a8ad511dadd37407312ecbdeb7a28831"
+linux-arm64 = "9411e9793b2f01e355b01ff20e9ebf31eed485b8ff85c9fd9ce0e8ef22f52c3e"

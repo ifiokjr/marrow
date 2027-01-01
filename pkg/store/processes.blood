@@ -59,7 +59,7 @@ pub fn up(cwd: str, target: marrow.core.Target, names: [str]) -> u8
         && verify_regular_file_exact(env_ready_path(store, key), "env_key=$key\nproject_root=$root\n", .EnvPrivate).is_none() {
         fail StoreError.Core { detail: "project environment is not synced; run `marrow sync` first" }
     }
-    let env = build_child_env(root, key, manifest, store)?
+    let env = build_child_env(root, key, manifest, store, lock)?
     supervise(plan.view_of(), env, "/bin/sh")?
 }
 

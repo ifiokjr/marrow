@@ -1,0 +1,23 @@
+name = "bottom"
+version = "0.16.1"
+tag = "0.16.1"
+description = "Cross-platform graphical process and system monitor for the terminal"
+homepage = "https://bottom.pages.dev"
+license = "MIT"
+repo = "ClementTsang/bottom"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = ""
+bins = ["btm"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "bottom_aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "bottom_x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "bottom_aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "9bd941113c315444957d1b672214841ec5b28f7ce1929f7d515e33f051ae3580"
+linux-x86_64 = "fcb1170a90dd45e267eba4f6c886153439280dba60dbc6f5fdff289d887f2cb1"
+linux-arm64 = "acd6f7ffcc717c5b1d701c64cfd07069998def4fc424b7213e242869c7ce1c56"

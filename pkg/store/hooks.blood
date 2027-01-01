@@ -314,7 +314,7 @@ pub fn run_git_hook(
     if !synced {
         fail StoreError.Core { detail: "the project environment is not synced for this marrow.toml; run `marrow sync`, then retry" }
     }
-    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root)?
+    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root, maybe_lock)?
     let stdin: Option<std.bytes.Bytes> = if git_hook_reads_stdin(hook) {
         try {
             .Some(std.sys.Stdio.read_all_bytes(HOOK_STDIN_MAX)?)

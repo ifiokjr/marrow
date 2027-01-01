@@ -1,0 +1,23 @@
+name = "cvc5"
+version = "1.5.0"
+tag = "cvc5-1.5.0"
+description = "Automatic theorem prover for Satisfiability Modulo Theories (SMT) problems"
+homepage = "https://cvc5.github.io"
+license = "BSD-3-Clause"
+repo = "cvc5/cvc5"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["cvc5"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "cvc5-macOS-arm64-static.zip"
+linux-x86_64 = "cvc5-Linux-x86_64-static.zip"
+linux-arm64 = "cvc5-Linux-arm64-static.zip"
+
+[sha256]
+darwin-arm64 = "6958a0816f2dffda05ba1fa576e4614fceeaf58651132c5e5100860f304694de"
+linux-x86_64 = "1627d6a1debbb64d1f7ae3659233d8e14e1ac53db22c1f4e5663da8972ddd6a6"
+linux-arm64 = "c45433d352b5ca1af8ccbccd222cc2e2fa4e7b0d83a7a86372e02e2d49883f7e"
