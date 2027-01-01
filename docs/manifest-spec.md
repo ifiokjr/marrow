@@ -124,14 +124,14 @@ For an older npm snapshot without the command record, run `marrow sync --offline
 
 Standalone tools need no `package.json`, `pyproject.toml` or native lockfile and leave project dependencies alone. Use `[ecosystems.npm]` and `marrow deps npm` separately for a project's own locked npm dependencies.
 
-#### Standalone Go tools (lock only)
+#### Standalone Go tools
 
 ```toml
 [tools.go]
 "github.com/google/yamlfmt/cmd/yamlfmt" = "v0.21.0"
 ```
 
-`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the native Linux or macOS target. `from_source = true` is unsupported. A project containing a Go tool cannot sync or activate, even alongside npm or Python tools. Keep this declaration separate from the runnable example.
+`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the native Linux or macOS target. `marrow sync` verifies the archive and embedded Go build info, caches the executable in the store, and links the command onto the project `PATH`; activation checks the link and metadata offline alongside npm and Python tools. `from_source = true` and `--from-source` are unsupported.
 
 #### `[ecosystems.<name>]`
 Controls language-ecosystem binary exposure and dependency management. Supported ecosystems: `pnpm`, `npm`, `deno`, `go`, `rust`.
@@ -495,6 +495,7 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 ### Field Rules
 
 - **Template placeholders** in `[assets]`, `checksum_asset`, and `[source_build].cmd` use `{version}` for the requested version and `{tag}` for the corresponding release tag. A source build can override the recipe version only if its command includes `{version}` or `{tag}`. In source commands, substituted versions (including overrides used to derive tags) and names must start with an ASCII letter or digit and may then include ASCII letters, digits, `.`, `_`, `+`, and `-`. Tags also allow `@` anywhere and `/` after the first character, as in `@biomejs/biome@2.6.12`.
+- **Version-specific binaries** — An optional `[bins_by_version]` table replaces `bins` for an exact prebuilt version, for example `"2.0.0" = ["tool", "tool-fmt"]`. Other versions and source builds use the top-level `bins`. Marrow records the selected list in the lockfile.
 - **Supported archive/binary formats**:
   - Marrow extracts `.tar.gz` / `.tgz`, `.tar.xz` / `.txz` and `.tar.bz2` / `.tbz2` with tar. It passes `strip_components` when set and retries without stripping if that command fails.
   - ZIP extraction preserves the archive layout and ignores `strip_components`.
