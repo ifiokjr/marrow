@@ -1,0 +1,108 @@
+namespace marrow.core
+
+/// The private runtime verifies the archive before handing its binary to the resolver.
+@derive(Eq, Show)
+pub struct GoSdk {
+    pub version: str,
+    pub archive_sha256: str,
+}
+
+@derive(Eq, Show)
+pub struct GoModule {
+    pub path: str,
+    pub version: str,
+    pub sum: str,
+}
+
+/// Inputs for one native, pure-Go command. Dependencies exclude the owner and
+/// standard library. Keep both files verbatim, including sums outside this graph.
+@derive(Eq, Show)
+pub struct GoToolInputs {
+    pub spec: ToolSpec,
+    pub sdk: GoSdk,
+    pub target: Target,
+    pub executable: str,
+    pub go_version: str,
+    pub owner: GoModule,
+    pub dependencies: Vec<GoModule>,
+    pub go_mod: str,
+    pub go_sum: str,
+}
+
+pub const GO_TOOL_POLICY: str = "go-v1 -mod=readonly -trimpath -buildvcs=false CGO_ENABLED=0 GOTOOLCHAIN=local"
+
+@derive(Eq, Show)
+pub struct GoToolPin {
+    priv inputs: GoToolInputs,
+    priv mod_sha256: str,
+    priv sum_sha256: str,
+    priv identity: str,
+}
+
+pub fn GoToolPin.inputs(pin: GoToolPin) -> view GoToolInputs { pin.inputs }
+pub fn GoToolPin.go_mod_sha256(pin: GoToolPin) -> view str { pin.mod_sha256 }
+pub fn GoToolPin.go_sum_sha256(pin: GoToolPin) -> view str { pin.sum_sha256 }
+pub fn GoToolPin.identity(pin: GoToolPin) -> view str { pin.identity }
+
+/// Compare all saved inputs with a fresh resolution, including unlinked sums.
+pub fn GoToolPin.verify(saved: GoToolPin, resolved: GoToolPin) fails { CoreError } {
+    if saved != resolved {
+        fail CoreError.InvalidLockfile { message: "stale Go source pin for '${resolved.inputs.spec.name}'" }
+    }
+}
+
+priv fn go_version_pin(version: str) -> bool {
+    version.starts_with("v") && exact_semver(version[1..version.len()], true)
+}
+
+/// ToolSpec is also directly constructible. Check before starting even 'go version'.
+pub fn valid_go_source_request(spec: ToolSpec, sdk: GoSdk) -> bool {
+    spec.provider == .Go && spec.from_source && tool_name(.Go, spec.name).is_some()
+        && go_version_pin(spec.version) && exact_semver(sdk.version, false)
+        && is_valid_sha256_hex(sdk.archive_sha256)
+}
+
+priv fn valid_go_sum(sum: str) -> bool {
+    if sum.len() != 47u64 || !sum.starts_with("h1:") { return false }
+    let encoded: [u8] = sum[3u64..sum.len()]
+    let decoded = std.enc.base64_decode_vec(encoded, .Standard) ?? return false
+    decoded.len() == 32u64
+}
+
+priv fn check_go_module(m: GoModule, sums: Set<str>) fails { CoreError } {
+    if tool_name(.Go, m.path).is_none() || !go_version_pin(m.version)
+        || !valid_go_sum(m.sum) || !sums.contains("${m.path} ${m.version} ${m.sum}") {
+        fail CoreError.InvalidLockfile { message: "invalid Go module or missing checksum for '${m.path}@${m.version}'" }
+    }
+}
+
+/// Seal a fresh resolution in stable module order. A saved pin is evidence only,
+/// and must compare equal to the resolution before reuse.
+pub fn GoToolPin.from_inputs(move data: GoToolInputs) -> GoToolPin fails { CoreError } {
+    if !valid_go_source_request(data.spec, data.sdk) || data.owner.version != data.spec.version
+        || !is_valid_path_component(data.executable) || !is_valid_path_component(data.go_version)
+        || !data.go_mod.contains("\ngo ${data.go_version}\n")
+        || (data.spec.name != data.owner.path && !data.spec.name.starts_with("${data.owner.path}/")) {
+        fail CoreError.InvalidLockfile { message: "Go command does not match requested module and exact version" }
+    }
+    let sums = Set.new<str>()
+    for line in move data.go_sum.lines() { let _ = sums.insert(move line) }
+    check_go_module(data.owner, sums)?
+    data.dependencies.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let mod_sha256 = sha256_str(data.go_mod)
+    let sum_sha256 = sha256_str(data.go_sum)
+    let key = std.bytes.Bytes.new()
+    key.push_str("$GO_TOOL_POLICY\n${data.target.as_str()}\n${data.sdk.version}\n${data.sdk.archive_sha256}\n")
+    key.push_str("${data.spec.name}\n${data.executable}\n${data.go_version}\n$mod_sha256\n$sum_sha256\n")
+    key.push_str("${data.owner.path} ${data.owner.version} ${data.owner.sum}\n")
+    for i in 0u64..data.dependencies.len() {
+        let dep = data.dependencies[i]
+        if dep.path == data.owner.path || (i > 0u64 && dep.path == data.dependencies[i - 1u64].path) {
+            fail CoreError.InvalidLockfile { message: "conflicting Go module '${dep.path}'" }
+        }
+        check_go_module(dep, sums)?
+        key.push_str("${dep.path} ${dep.version} ${dep.sum}\n")
+    }
+    let identity = sha256_bytes(key.view_of())
+    GoToolPin { inputs: move data, mod_sha256, sum_sha256, identity }
+}
