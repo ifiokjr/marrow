@@ -227,6 +227,150 @@ priv fn write_new_executable_bytes_io(path: str, bytes: [u8]) needs { std.sys.Fs
     }
 }
 
+@derive(Copy)
+priv struct StagedRawBinary {
+    file_id: Option<std.sys.FileId>,
+    is_native_posix: bool,
+    mode: u16,
+    is_regular: bool,
+}
+
+priv fn has_required_raw_binary_mode(mode: u16) -> bool {
+    is_valid_script_wrapper_mode(mode)
+}
+
+priv fn write_new_raw_binary_checked_io(path: str, bytes: [u8]) -> StagedRawBinary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    // 0o755 == 493; CreateNew uses O_CREAT | O_EXCL so it never follows or truncates a symlink
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.CreateNew, 493u32)?
+    let write_res: Result<StagedRawBinary, std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        let is_native_posix: bool = is_unix_target() && std.sys.Fs.native_fd(fd).is_some()
+        StagedRawBinary {
+            file_id: st.file_id(),
+            is_native_posix,
+            mode: st.mode,
+            is_regular: st.kind == std.sys.FileKind.File,
+        }
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    match write_res {
+        .Err(e) => {
+            remove_file_if_exists(path)
+            fail e
+        },
+        .Ok(staged) => {
+            if close_res is .Err(e) {
+                remove_file_if_exists(path)
+                fail e
+            }
+            staged
+        },
+    }
+}
+
+priv fn ensure_staged_raw_binary_executable(
+    blob_file: str,
+    staged: StagedRawBinary,
+    dest_bin: str,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    if staged.file_id.is_none() {
+        fail StoreError.ExtractFailed {
+            archive: blob_file.clone(),
+            detail: "staged raw binary '$dest_bin' lacks verifiable file identity",
+        }
+    }
+    let before_st: std.sys.Stat = try {
+        std.sys.Fs.lstat(dest_bin)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if before_st.kind != std.sys.FileKind.File || before_st.file_id() != staged.file_id {
+        fail StoreError.ExtractFailed {
+            archive: blob_file.clone(),
+            detail: "staged raw binary '$dest_bin' changed before chmod",
+        }
+    }
+
+    let args: Vec<str> = Vec.new<str>()
+    args.push("--")
+    args.push("+x")
+    args.push(dest_bin.clone())
+    let out: RunnerOutput = CommandRunner.run_capture("chmod", args, "")?
+    if out.exit_code != 0u8 {
+        let detail: str = out.stderr.trim()
+        let msg: str = if detail.is_empty() {
+            "chmod +x failed for '$dest_bin' (exit ${out.exit_code})"
+        } else {
+            "chmod +x failed for '$dest_bin' (exit ${out.exit_code}): $detail"
+        }
+        fail StoreError.ExtractFailed {
+            archive: blob_file.clone(),
+            detail: msg,
+        }
+    }
+
+    let after_st: std.sys.Stat = try {
+        std.sys.Fs.lstat(dest_bin)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if after_st.kind != std.sys.FileKind.File || after_st.file_id() != staged.file_id {
+        fail StoreError.ExtractFailed {
+            archive: blob_file.clone(),
+            detail: "staged raw binary '$dest_bin' changed during chmod",
+        }
+    }
+    if !has_required_raw_binary_mode(after_st.mode) {
+        fail StoreError.ExtractFailed {
+            archive: blob_file.clone(),
+            detail: "staged raw binary '$dest_bin' is not executable after chmod +x",
+        }
+    }
+}
+
+priv fn stage_raw_binary_executable(
+    blob_file: str,
+    pkg: marrow.core.LockPackage,
+    stage_dir: str,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let raw_bytes: Vec<u8> = try {
+        std.sys.Fs.read(blob_file)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let bin_name: str = resolve_single_bin_name(pkg)?
+    let dest_bin: str = std.path.join(stage_dir, bin_name)
+    let staged: StagedRawBinary = try {
+        write_new_raw_binary_checked_io(dest_bin, raw_bytes.view_of())?
+    } catch {
+        e => fail io_err(e),
+    }
+
+    if !staged.is_regular {
+        remove_file_if_exists(dest_bin)
+        fail StoreError.ExtractFailed {
+            archive: blob_file.clone(),
+            detail: "staged raw binary '$dest_bin' is not a regular file",
+        }
+    }
+
+    if !staged.is_native_posix || has_required_raw_binary_mode(staged.mode) {
+        return
+    }
+
+    let fallback_res: Result<(), StoreError> = try {
+        ensure_staged_raw_binary_executable(blob_file, staged, dest_bin)?
+    }
+    if fallback_res is .Err(e) {
+        remove_file_if_exists(dest_bin)
+        fail e
+    }
+}
+
 pub fn extract_blob_to_store(
     blob_file: str,
     pkg: marrow.core.LockPackage,
@@ -254,20 +398,7 @@ pub fn extract_blob_to_store(
 
     let extract_res: Result<(), StoreError> = try {
         match kind {
-            .RawBinary => {
-                let raw_bytes: Vec<u8> = try {
-                    std.sys.Fs.read(blob_file)?
-                } catch {
-                    e => fail io_err(e),
-                }
-                let bin_name: str = resolve_single_bin_name(pkg)?
-                let dest_bin: str = std.path.join(stage_dir, bin_name)
-                try {
-                    write_new_executable_bytes_io(dest_bin, raw_bytes.view_of())?
-                } catch {
-                    e => fail io_err(e),
-                }
-            },
+            .RawBinary => stage_raw_binary_executable(blob_file, pkg, stage_dir)?,
             .TarGz => run_tar_extract(blob_file, stage_dir, "-xzf", pkg.strip_components)?,
             .TarXz => run_tar_extract(blob_file, stage_dir, "-xJf", pkg.strip_components)?,
             .TarBz2 => run_tar_extract(blob_file, stage_dir, "-xjf", pkg.strip_components)?,
@@ -284,29 +415,32 @@ pub fn extract_blob_to_store(
         fail e
     }
 
-    // Ensure target bins inside extracted dir are executable
-    for i in 0u64..pkg.bins.len() {
-        let bin_name: str = pkg.bins[i].clone()
-        if find_binary_in_dir(stage_dir, bin_name) is .Some(found_path) {
-            let args: Vec<str> = Vec.new<str>()
-            args.push("+x")
-            args.push(found_path)
-            let _ = try {
-                let _ = CommandRunner.run_capture("chmod", args, "")?
-                true
-            } catch {
-                StoreError.NoProject { .. }
-                | StoreError.UnsupportedShell { .. }
-                | StoreError.ChecksumMismatch { .. }
-                | StoreError.MissingChecksum { .. }
-                | StoreError.DownloadFailed { .. }
-                | StoreError.ExtractFailed { .. }
-                | StoreError.CommandFailed { .. }
-                | StoreError.ScriptNotFound { .. }
-                | StoreError.NotGitRepo { .. }
-                | StoreError.Core { .. }
-                | StoreError.Registry { .. }
-                | StoreError.Io { .. } => false,
+    // Ensure target bins inside extracted archive dir are executable.
+    // RawBinary already verified or chmod'd its freshly created regular file above.
+    if kind != ArchiveKind.RawBinary {
+        for i in 0u64..pkg.bins.len() {
+            let bin_name: str = pkg.bins[i].clone()
+            if find_binary_in_dir(stage_dir, bin_name) is .Some(found_path) {
+                let args: Vec<str> = Vec.new<str>()
+                args.push("+x")
+                args.push(found_path)
+                let _ = try {
+                    let _ = CommandRunner.run_capture("chmod", args, "")?
+                    true
+                } catch {
+                    StoreError.NoProject { .. }
+                    | StoreError.UnsupportedShell { .. }
+                    | StoreError.ChecksumMismatch { .. }
+                    | StoreError.MissingChecksum { .. }
+                    | StoreError.DownloadFailed { .. }
+                    | StoreError.ExtractFailed { .. }
+                    | StoreError.CommandFailed { .. }
+                    | StoreError.ScriptNotFound { .. }
+                    | StoreError.NotGitRepo { .. }
+                    | StoreError.Core { .. }
+                    | StoreError.Registry { .. }
+                    | StoreError.Io { .. } => false,
+                }
             }
         }
     }
