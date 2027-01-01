@@ -295,7 +295,7 @@ enabled = false
     assert select_deps_manager(multi_manifest, .Some(.Pnpm)) == .Ok(.Pnpm)
     assert select_deps_manager(multi_manifest, .Some(.Deno)).is_err()
 
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         let a_help: Vec<str> = Vec.new<str>()
         a_help.push("deps")
         a_help.push("--help")

@@ -1,7 +1,6 @@
 namespace marrow.store
 
-// The manifest preflight admits only Python tools for explicit lock. Reuse
-// each graph independently, even if a sibling changed or was removed.
+// Reuse each graph independently, even if a sibling changed or was removed.
 priv fn resolve_python_locks(
     tools: [marrow.core.ToolSpec],
     existing: Option<marrow.core.Lockfile>,
@@ -38,6 +37,48 @@ priv fn resolve_python_locks(
         let graph = resolve_python_tool(spec, uv, python3, scratch, offline)?
         let pin = try {
             marrow.core.PythonToolLock.from_graph(graph, target, runtime.packages.view_of())?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+        pins.push(move pin)
+    }
+    pins
+}
+
+priv fn resolve_npm_locks(
+    tools: [marrow.core.ToolSpec],
+    existing: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target,
+    store_root: str,
+    offline: bool,
+) -> Vec<marrow.core.NpmToolPin> needs { std.sys.Fs, std.sys.Process, CommandRunner } fails { StoreError } {
+    let pins = Vec.new<marrow.core.NpmToolPin>()
+    if tools.len == 0u64 { return pins }
+
+    let catalog = tool_runtime_packages(tools[0], target)?
+    let missing = Vec.new<marrow.core.ToolSpec>()
+    for spec in tools {
+        if existing is .Some(lock) && lock.find_npm_tool(spec.name) is .Some(pin)
+            && pin.graph().spec == spec && pin.matches_runtime(target, catalog.view_of()) {
+            pins.push(pin.to_owned())
+            continue
+        }
+        if offline {
+            fail StoreError.Core { detail: "offline: missing or stale [tools.npm] pin for '${spec.name}' version '${spec.version}' in marrow.lock" }
+        }
+        missing.push(spec.clone())
+    }
+    if missing.is_empty() { return pins }
+
+    let runtime = prepare_tool_runtime(store_root, missing[0], target, offline)?
+    let .Npm { node, npm } = runtime.executables else {
+        fail StoreError.Core { detail: "expected an npm tool runtime" }
+    }
+    let executable = NpmRuntime { node, npm_cli: npm }
+    for spec in missing {
+        let graph = resolve_npm_tool(spec, target, executable, store_root)?
+        let pin = try {
+            marrow.core.NpmToolPin.from_lock(graph, runtime.packages.view_of())?
         } catch {
             e => fail StoreError.Core { detail: e.message() },
         }

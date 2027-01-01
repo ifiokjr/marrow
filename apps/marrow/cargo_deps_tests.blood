@@ -52,7 +52,7 @@ priv fn setup_cargo_project(
     target: marrow.core.Target,
     with_mbx: bool,
     with_cargo_files: bool,
-) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } fails {
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, marrow.store.CommandRunner } fails {
     marrow.store.StoreError, std.sys.IoError, marrow.core.CoreError, marrow.registry.RustDistError,
 } {
     let (sysroot, _dist) = make_cargo_test_sysroot(store_root, target)?
@@ -123,7 +123,7 @@ toolchain = "rust-toolchain.toml"
     }
     assert select_deps_manager(rust_only_manifest, .None).is_err()
 
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         let a_help: Vec<str> = Vec.new<str>()
         a_help.push("deps")
         a_help.push("--help")
