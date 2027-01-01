@@ -152,6 +152,13 @@ pub fn toml_format_key(k: str) -> str {
 }
 
 pub fn parse_toml(input: str) -> TomlDoc fails { CoreError } {
+    parse_toml_with_strict_tables(input, "")?
+}
+
+// Opt one namespace into unique tables, keys and inline fields. Preserve
+// the existing merge behavior for all other readers and sections.
+priv fn parse_toml_with_strict_tables(input: str, namespace_key: str) -> TomlDoc fails { CoreError } {
+    let strict = false
     let root: Vec<TomlEntry> = Vec.new<TomlEntry>()
     let sections: Vec<TomlSection> = Vec.new<TomlSection>()
     let cur_sec_idx: Option<u64> = .None
@@ -171,7 +178,15 @@ pub fn parse_toml(input: str) -> TomlDoc fails { CoreError } {
             if is_array_table {
                 pos += 1u64
             }
+            let start = pos
             let sec_name: str = parse_dotted_key(input, mut pos, line)?
+            strict = !namespace_key.is_empty() && (sec_name == namespace_key || sec_name.starts_with("$namespace_key."))
+            if strict {
+                let first = start
+                if is_array_table || parse_key(input, mut first, line)? != namespace_key {
+                    fail CoreError.Toml { line, message: "expected a [$sec_name] table" }
+                }
+            }
             skip_inline_ws(input, mut pos)
             if pos >= n || input.byte(pos) != ']' {
                 fail CoreError.Toml { line, message: "expected ']' to close table header" }
@@ -187,6 +202,9 @@ pub fn parse_toml(input: str) -> TomlDoc fails { CoreError } {
             let found: Option<u64> = find_section_index(sections.view_of(), sec_name)
             match found {
                 .Some(idx) => {
+                    if strict {
+                        fail CoreError.Toml { line, message: "duplicate table [$sec_name]" }
+                    }
                     cur_sec_idx = .Some(idx)
                 },
                 .None => {
@@ -203,11 +221,11 @@ pub fn parse_toml(input: str) -> TomlDoc fails { CoreError } {
             }
             pos += 1u64
             skip_inline_ws(input, mut pos)
-            let val: TomlValue = parse_value(input, mut pos, mut line)?
+            let val: TomlValue = parse_value(input, mut pos, mut line, strict)?
             expect_eol(input, mut pos, mut line)?
             let entry: TomlEntry = TomlEntry { key, value: move val }
             match cur_sec_idx {
-                .None => upsert_entry(mut root, move entry, line)?,
+                .None => upsert_entry(mut root, move entry, line, false)?,
                 .Some(idx) => {
                     let placeholder: TomlSection = TomlSection { name: "", entries: Vec.new<TomlEntry>() }
                     let cur: TomlSection = try {
@@ -215,7 +233,7 @@ pub fn parse_toml(input: str) -> TomlDoc fails { CoreError } {
                     } catch {
                         NotFound => fail CoreError.Toml { line, message: "internal section index error" },
                     }
-                    upsert_entry(mut cur.entries, move entry, line)?
+                    upsert_entry(mut cur.entries, move entry, line, strict)?
                     try {
                         let _ = std.Vec.replace(mut sections, idx, move cur)?
                     } catch {
@@ -238,10 +256,13 @@ priv fn find_section_index(sections: [TomlSection], name: str) -> Option<u64> {
     .None
 }
 
-priv fn upsert_entry(mut entries: Vec<TomlEntry>, move entry: TomlEntry, line: u64) fails { CoreError } {
+priv fn upsert_entry(mut entries: Vec<TomlEntry>, move entry: TomlEntry, line: u64, strict: bool) fails { CoreError } {
     let n: u64 = entries.len()
     for i in 0u64..n {
         if entries[i].key == entry.key {
+            if strict {
+                fail CoreError.Toml { line, message: "duplicate key '${entry.key}'" }
+            }
             try {
                 let _ = std.Vec.replace(mut entries, i, move entry)?
             } catch {
@@ -481,7 +502,7 @@ priv fn parse_literal_string(s: str, mut pos: u64, line: u64) -> str fails { Cor
     fail CoreError.Toml { line, message: "unterminated literal string" }
 }
 
-priv fn parse_value(s: str, mut pos: u64, mut line: u64) -> TomlValue fails { CoreError } {
+priv fn parse_value(s: str, mut pos: u64, mut line: u64, strict: bool) -> TomlValue fails { CoreError } {
     skip_inline_ws(s, mut pos)
     let n: u64 = s.len()
     if pos >= n {
@@ -500,7 +521,7 @@ priv fn parse_value(s: str, mut pos: u64, mut line: u64) -> TomlValue fails { Co
         return parse_array(s, mut pos, mut line)?
     }
     if b == '{' {
-        return parse_inline_table(s, mut pos, mut line)?
+        return parse_inline_table(s, mut pos, mut line, strict)?
     }
     // bare token: bool or int
     let start: u64 = pos
@@ -540,7 +561,7 @@ priv fn parse_array(s: str, mut pos: u64, mut line: u64) -> TomlValue fails { Co
             pos += 1u64
             return .Array(move items)
         }
-        let item: TomlValue = parse_value(s, mut pos, mut line)?
+        let item: TomlValue = parse_value(s, mut pos, mut line, false)?
         items.push(move item)
         skip_ws_and_comments(s, mut pos, mut line)
         if pos >= n {
@@ -559,7 +580,7 @@ priv fn parse_array(s: str, mut pos: u64, mut line: u64) -> TomlValue fails { Co
     fail CoreError.Toml { line, message: "unterminated array" }
 }
 
-priv fn parse_inline_table(s: str, mut pos: u64, mut line: u64) -> TomlValue fails { CoreError } {
+priv fn parse_inline_table(s: str, mut pos: u64, mut line: u64, strict: bool) -> TomlValue fails { CoreError } {
     pos += 1u64
     let entries: Vec<TomlEntry> = Vec.new<TomlEntry>()
     let n: u64 = s.len()
@@ -579,8 +600,8 @@ priv fn parse_inline_table(s: str, mut pos: u64, mut line: u64) -> TomlValue fai
         }
         pos += 1u64
         skip_inline_ws(s, mut pos)
-        let val: TomlValue = parse_value(s, mut pos, mut line)?
-        upsert_entry(mut entries, TomlEntry { key, value: move val }, line)?
+        let val: TomlValue = parse_value(s, mut pos, mut line, strict)?
+        upsert_entry(mut entries, TomlEntry { key, value: move val }, line, strict)?
         skip_inline_ws(s, mut pos)
         if pos >= n {
             fail CoreError.Toml { line, message: "unterminated inline table" }

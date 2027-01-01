@@ -235,7 +235,8 @@ pub fn lockfile_matches_manifest(
     target: Target,
     cli_from_source: bool,
 ) -> bool {
-    if lock.target != target.as_str() {
+    // Package pins alone cannot satisfy a standalone tool request.
+    if !manifest.tools.is_empty() || lock.target != target.as_str() {
         return false
     }
     // Presence only. The store must compare the full pin against a fresh

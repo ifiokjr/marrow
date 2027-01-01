@@ -94,6 +94,31 @@ jq = "1.8.2"
 
 Each key corresponds to `<registry>/<package-name>.toml`. The version value must match the package manifest version (or resolved catalog version when locking).
 
+#### Standalone tools (manifest syntax only)
+
+**This build parses these declarations but cannot install or run them yet.**
+Projects with a nonempty tool table get an error from `lock`, `sync`, manual activation, `exec` and `run`. The automatic shell hook leaves the project inactive. An older package-only lock cannot satisfy these requests.
+
+```toml
+[tools.go]
+"github.com/google/yamlfmt/cmd/yamlfmt" = "v0.21.0"
+"example.org/project/v2/cmd/check" = { version = "v2.1.0", from_source = true }
+
+[tools.python]
+ruff = "0.12.0"
+
+[tools.npm]
+"@biomejs/biome" = "2.0.0"
+```
+
+Each key names an upstream tool within its provider. No Marrow catalog entry, language manifest or SDK is required to parse it. The key does not assign a local executable name.
+
+- Go accepts a quoted full command import path and an exact `v`-prefixed semantic version, including pseudo-versions. Only the Go inline table can request a source build. The default is `from_source = false`.
+- Python accepts distribution names and exact PEP 440 versions such as `1.0rc1` or `1.0.post2`. Names are lowercased and runs of `.`, `-` and `_` become one hyphen, so `My_Tool` and `my.tool` conflict.
+- npm accepts lowercase package names, including quoted `"@scope/name"` keys, and exact semantic versions.
+
+Use one table per provider and one entry per upstream name. Version ranges, tags such as `latest`, aliases and install commands are rejected.
+
 #### `[ecosystems.<name>]`
 Controls language-ecosystem binary exposure and integration inside the materialized view. Supported ecosystems: `pnpm`, `npm`, `deno`, `rust`.
 

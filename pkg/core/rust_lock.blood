@@ -253,7 +253,7 @@ priv fn check_unique_rust_section(text: str, section: TomlSection) fails { CoreE
             skip_inline_ws(text, mut pos)
             pos += 1u64
             skip_inline_ws(text, mut pos)
-            let _ = parse_value(text, mut pos, mut line)?
+            let _ = parse_value(text, mut pos, mut line, false)?
             if active {
                 count += 1u64
             }

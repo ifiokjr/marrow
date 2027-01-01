@@ -80,6 +80,22 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+// Explicit commands and the shell fast path must agree on which manifests
+// can be used, including environments cached by an older Marrow.
+priv fn parse_project_manifest(text: str) -> marrow.core.Manifest fails { StoreError } {
+    let manifest = try {
+        marrow.core.parse_manifest(text)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+    for tool in manifest.tools {
+        fail StoreError.Core {
+            detail: "[tools.${tool.provider.as_str()}] '${tool.name}' version '${tool.version}' cannot be installed: standalone tool execution is not supported in this build of Marrow",
+        }
+    }
+    manifest
+}
+
 pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
     let manifest_path: str = std.path.join(project_root, "marrow.toml")
     let manifest_text: str = try {
@@ -88,11 +104,7 @@ pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str,
         std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
         std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
     }
-    let manifest: marrow.core.Manifest = try {
-        marrow.core.parse_manifest(manifest_text)?
-    } catch {
-        e => fail StoreError.Core { detail: e.message() },
-    }
+    let manifest = parse_project_manifest(manifest_text)?
 
     let lock_path: str = std.path.join(project_root, "marrow.lock")
     let lock_exists: bool = try {
@@ -1489,13 +1501,13 @@ priv fn activate_env_with_mode(
     }
 
     let manifest: marrow.core.Manifest = try {
-        marrow.core.parse_manifest(manifest_text)?
+        parse_project_manifest(manifest_text)?
     } catch {
         e => {
             if synced_only {
                 return render_inactive_or_deactivate(shell)?
             }
-            fail StoreError.Core { detail: e.message() }
+            fail e
         },
     }
     let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
