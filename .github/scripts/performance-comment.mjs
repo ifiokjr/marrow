@@ -4,10 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const scenarios = [
+const scenariosV1 = [
   'warm_env_zsh', 'warm_env_json', 'cached_tool_exec', 'cached_script_run',
   'shell_activate_and_exec', 'warm_sync_noop', 'cold_sync', 'warm_rust_env_json',
 ];
+const scenariosV2 = [...scenariosV1, 'warm_mixed_tools_env_json'];
+const scenariosBySchema = new Map([
+  [1, scenariosV1],
+  [2, scenariosV2],
+]);
 const sizes = ['binary_bytes', 'binary_gzip_bytes'];
 const marker = '<!-- marrow-performance-v1 -->';
 const limits = 'Latency requires both median and minimum to rise by >15% and >1.5 ms. ' +
@@ -19,8 +24,10 @@ function check(condition, message = 'Invalid performance report') {
   if (!condition) throw new Error(message);
 }
 
-function verifySamples({ samples_us: values, count, min_us, median_us, p95_us }) {
-  // Schema 1 stores sorted samples. For 21 samples the nearest-rank p95 is #20.
+function verifySamples(stats) {
+  check(stats && typeof stats === 'object');
+  const { samples_us: values, count, min_us, median_us, p95_us } = stats;
+  // Schemas 1 and 2 store sorted samples. For 21 samples the nearest-rank p95 is #20.
   check(Array.isArray(values) && values.length === 21 && count === 21 &&
     values.every((v, i) => positive(v) && (!i || values[i - 1] <= v)) &&
     min_us === values[0] && median_us === values[10] && p95_us === values[19]);
@@ -62,8 +69,12 @@ function transfers(rows) {
 
 // Only return text built from local names, computed statuses and checked numbers.
 export function render(report, base, head) {
+  check(report && typeof report === 'object' &&
+    report.thresholds && typeof report.thresholds === 'object' &&
+    report.summary && typeof report.summary === 'object');
   const { thresholds: t, summary: s } = report;
-  check(report.schema_version === 1 && report.iterations === 21 && report.warmup === 3 &&
+  const scenarios = scenariosBySchema.get(report.schema_version);
+  check(scenarios && report.iterations === 21 && report.warmup === 3 &&
     report.base_label === `base:${base.slice(0, 12)}` && report.head_label === `head:${head.slice(0, 12)}` &&
     t.latency_relative_pct_x100 === 1500 && t.latency_absolute_us === 1500 &&
     t.size_relative_pct_x100 === 500 && t.size_absolute_bytes === 16384 &&
@@ -78,7 +89,7 @@ export function render(report, base, head) {
   let latency = 0;
   let size = 0;
   for (const name of scenarios) {
-    const row = report.scenarios.find(r => r.name === name);
+    const row = report.scenarios.find(r => r?.name === name);
     check(row);
     const { base: b, head: h } = row;
     verifySamples(b);
@@ -92,7 +103,7 @@ export function render(report, base, head) {
   }
   lines.push('', '| Binary (bytes) | Base | Head | Δ | Result |', '| --- | ---: | ---: | ---: | --- |');
   for (const name of sizes) {
-    const row = report.size_metrics.find(r => r.name === name);
+    const row = report.size_metrics.find(r => r?.name === name);
     check(row && positive(row.base_bytes) && positive(row.head_bytes));
     const result = change(row.base_bytes, row.head_bytes, 5, 16384);
     check(row.status === result && row.delta_bytes === row.head_bytes - row.base_bytes);
