@@ -80,6 +80,45 @@ lint:format
 jq --version
 ```
 
+### Run npm and Python commands in an empty folder
+
+Start in Bash or Zsh outside a Marrow project with `marrow` on `PATH` and its matching `packages/` directory beside the binary or one level above it. The first lock and sync need network access. Marrow supplies private runtimes. The parentheses keep the hook local to this demo.
+
+```sh
+(
+set -e
+mkdir marrow-demo
+cd marrow-demo
+cat > marrow.toml <<'TOML'
+[tools.npm]
+cowsay = "1.6.0"
+
+[tools.python]
+httpie = "3.2.4"
+TOML
+marrow lock
+marrow sync
+cd ..
+
+if [ -n "${ZSH_VERSION:-}" ]; then
+  eval "$(marrow hook zsh)"
+else
+  eval "$(marrow hook bash)"
+fi
+
+cd marrow-demo
+[ -z "${BASH_VERSION:-}" ] || _marrow_hook
+cowsay hello
+cowthink hello
+http --version
+marrow sync --offline
+cd ..
+[ -z "${BASH_VERSION:-}" ] || _marrow_hook
+)
+```
+
+Zsh activates on `cd`. Bash runs the hook at the next prompt, so the explicit `_marrow_hook` calls also make pasted blocks and scripts work. Expect `< hello >` from `cowsay`, `( hello )` from its `cowthink` alias and `3.2.4` from `http`. Leaving restores your previous `PATH`. See [standalone tools](docs/manifest-spec.md#standalone-npm-and-python-tools) for package limits and offline reuse.
+
 ### Example `marrow.toml`
 
 ```toml
