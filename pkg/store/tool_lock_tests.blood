@@ -211,10 +211,8 @@ test "go_lock_fetches_only_tag_metadata_and_reuses_exact_pins_without_commands" 
                     assert lock_project(root, offline, target)? == lock
                     assert std.sys.Fs.read_text("$root/marrow.lock")? == text
                 }
-                let sync = try sync_project(root, false, target)
                 let active = try activate_env(root, "bash", target)
-                assert sync is .Err(.Core { detail }) && detail.contains("[tools.go]")
-                assert active is .Err(.Core { detail }) && detail.contains("[tools.go]")
+                assert active is .Err(.Core { detail }) && detail.contains("marrow sync")
                 for changed in [manifest.replace("v2.3.4", "v2.3.5"), manifest.replace("org/", "other/")] {
                     std.sys.write_text("$root/marrow.toml", changed)?
                     let stale = try lock_project(root, true, target)

@@ -66,7 +66,7 @@ test "rust_activation_rechecks_input_sysroot_and_links_even_with_a_warm_snapshot
             assert activate_env(root, "sh", target)? == snapshot
             assert project_status(root, target)?.env_ready
             assert which_tool(root, target, "cargo")? == .Some("${env.bin_dir}/cargo")
-            let child = build_child_env(root, key, manifest, store)?
+            let child = build_child_env(root, key, manifest, store, .None)?
             assert child.get("PATH") == .Some("${env.bin_dir}:$root")
             assert exec_in_env(root, target, "cargo", Vec.new<str>())? == 0u8
             assert run_script(root, target, "probe", Vec.new<str>())? == 0u8

@@ -1,0 +1,21 @@
+name = "anchor"
+version = "1.2.2"
+tag = "v1.2.2"
+description = "Anchor CLI for developing Solana programs"
+homepage = "https://www.anchor-lang.com"
+license = "Apache-2.0"
+repo = "otter-sec/anchor"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = ""
+bins = ["anchor"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "anchor-{version}-aarch64-apple-darwin"
+linux-x86_64 = "anchor-{version}-x86_64-unknown-linux-gnu"
+
+[sha256]
+darwin-arm64 = "fbfa9dc5c130dde033970aad20271ca10f1d20e9abcb78506c29b6c1684cc7d1"
+linux-x86_64 = "e2c35a973bcfe476f3a89b120e99820f917229faf33d3e71f6625bd94199e741"

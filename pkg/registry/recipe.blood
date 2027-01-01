@@ -22,6 +22,12 @@ pub struct ChecksumIndex {
 }
 
 @derive(Eq, Show)
+pub struct VersionBins {
+    pub version: str,
+    pub bins: Vec<str>,
+}
+
+@derive(Eq, Show)
 pub struct Recipe {
     pub name: str,
     pub version: str,
@@ -35,6 +41,7 @@ pub struct Recipe {
     pub checksum_asset: str,
     pub checksum_index: Vec<TargetEntry> = Vec.new<TargetEntry>(),
     pub bins: Vec<str>,
+    pub bins_by_version: Vec<VersionBins>,
     pub strip_components: u64,
     pub mirrors: Vec<str>,
     pub assets: Vec<TargetEntry>,
@@ -58,6 +65,15 @@ pub struct ResolvedArtifact {
     pub pinned_sha256: Option<str>,
     pub source_build_kind: str,
     pub source_build_cmd: str,
+}
+
+pub fn Recipe.prebuilt_bins(r: Recipe, version: str) -> Vec<str> {
+    for entry in r.bins_by_version {
+        if entry.version == version {
+            return entry.bins.clone()
+        }
+    }
+    r.bins.clone()
 }
 
 pub fn Recipe.asset_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
@@ -144,6 +160,18 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
     let attestation: str = marrow.core.entry_str(root, "attestation") ?? "none"
     let checksum_asset: str = marrow.core.entry_str(root, "checksum_asset") ?? ""
     let bins: Vec<str> = marrow.core.entry_str_array(root, "bins") ?? default_bins(name)
+    let bins_by_version = Vec.new<VersionBins>()
+    if doc.get_section("bins_by_version") is .Some(sec) {
+        for entry in sec.entries {
+            let .Some(names) = marrow.core.entry_str_array(sec.entries.view_of(), entry.key) else {
+                fail RegistryError.Parse { name, message: "[bins_by_version] values must be arrays of binary names" }
+            }
+            if names.is_empty() || !marrow.core.is_valid_path_component(entry.key) {
+                fail RegistryError.Parse { name, message: "[bins_by_version] requires a version and at least one binary" }
+            }
+            bins_by_version.push(VersionBins { version: entry.key.clone(), bins: move names })
+        }
+    }
     let strip_i: i64 = marrow.core.entry_i64(root, "strip_components") ?? 0i64
     let strip_components: u64 = if strip_i < 0i64 { 0u64 } else { strip_i.to_u64() }
     let mirrors: Vec<str> = marrow.core.entry_str_array(root, "mirrors") ?? Vec.new<str>()
@@ -202,6 +230,7 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         checksum_asset,
         checksum_index: move checksum_index,
         bins: move bins,
+        bins_by_version: move bins_by_version,
         strip_components,
         mirrors: move mirrors,
         assets: move assets,

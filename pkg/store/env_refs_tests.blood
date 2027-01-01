@@ -1,0 +1,354 @@
+namespace marrow.store
+
+priv fn refs_manifest() -> str {
+    r#"[project]
+name = "refs"
+
+[packages]
+protoc = "29.3"
+jq = "1.8.2"
+
+[env]
+PROTOC = "{package:protoc}/bin/protoc"
+TOOL_DIR = "{root}/tool"
+LITERAL = "{{root}} $HOME ${{HOME}}"
+PATH = ["{root}/.bin"]
+
+[scripts]
+show-root = 'printf "%s\n" "$MARROW_PROJECT_ROOT" "$PWD"'
+"#
+}
+
+priv struct RefsFixture {
+    manifest: marrow.core.Manifest,
+    lock: marrow.core.Lockfile,
+    lock_text: str,
+    key: str,
+}
+
+priv fn refs_lock_package(name: str, version: str) -> marrow.core.LockPackage {
+    let sha: str = marrow.core.sha256_str("fixture-$name-$version")
+    marrow.core.LockPackage {
+        name: name.clone(),
+        version: version.clone(),
+        target: "darwin-arm64",
+        url: "https://example.com/$name",
+        sha256: sha.clone(),
+        source_kind: "github-release",
+        attestation: "none",
+        bins: [name.clone()],
+        strip_components: 0u64,
+        store_key: marrow.core.store_key(name, version, "darwin-arm64", sha),
+    }
+}
+
+// Install two fake packages, write the project files and materialize the
+// environment the way `marrow sync` does after resolving the lock.
+priv fn sync_refs_fixture(
+    store: str,
+    root: str,
+    manifest_text: str,
+    protoc_version: str,
+) -> RefsFixture needs { std.sys.Fs, CommandRunner } fails { StoreError, std.sys.IoError, marrow.core.CoreError } {
+    let lock = marrow.core.Lockfile {
+        target: "darwin-arm64",
+        packages: [refs_lock_package("protoc", protoc_version), refs_lock_package("jq", "1.8.2")],
+    }
+    for pkg in lock.packages {
+        let bin: str = "${pkg_store_dir(store, pkg)}/bin"
+        std.sys.Fs.make_dir_all(bin)?
+        write_executable_file("$bin/${pkg.name}", "#!/bin/sh\necho ${pkg.name}-ok\n")?
+    }
+    std.sys.Fs.make_dir_all("$root/sub dir")?
+    std.sys.Fs.make_dir_all("$root/.bin")?
+    write_executable_file("$root/.bin/project-tool", "#!/bin/sh\necho project-tool-ok\n")?
+    let lock_text: str = marrow.core.serialize_lockfile(lock)
+    std.sys.write_text("$root/marrow.toml", manifest_text)?
+    std.sys.write_text("$root/marrow.lock", lock_text)?
+    let manifest = marrow.core.parse_manifest(manifest_text)?
+    let key: str = marrow.core.env_key(manifest_text, lock_text, "darwin-arm64", root)
+    let _ = materialize_env(store, key, root, manifest, lock, "/tmp/home")?
+    RefsFixture { manifest: move manifest, lock: move lock, lock_text, key }
+}
+
+priv fn core_detail(result: Result<str, StoreError>) -> str {
+    match result {
+        .Err(StoreError.Core { detail }) => detail.clone(),
+        _ => "",
+    }
+}
+
+test "env_references_resolve_in_every_snapshot_and_child_env" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-refs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store: str = tmp.join("store")?
+        let root: str = tmp.join(r#"pro j'"x"#)?
+        let target = marrow.core.Target.DarwinArm64
+        let fx = sync_refs_fixture(store, root, refs_manifest(), "29.3")?
+
+        let protoc: str = "${pkg_store_dir(store, fx.lock.packages[0])}/bin/protoc"
+        let tool_dir: str = "$root/tool"
+        let literal: str = r"{root} $HOME ${HOME}"
+        let dir: str = env_dir(store, fx.key)
+        let env_bin: str = "$dir/bin"
+        let project_bin: str = "$root/.bin"
+        let joined: str = "$env_bin:$project_bin"
+        assert protoc.starts_with("$store/store/protoc-29.3-darwin-arm64-")
+
+        for shell in ["sh", "zsh", "bash"] {
+            let snap: str = std.sys.Fs.read_text(env_script_path(store, fx.key, shell))?
+            assert snap.contains("export MARROW_PROJECT_ROOT=${sh_single_quote(root)}\nexport MARROW_ENV_DIR=${sh_single_quote(dir)}\n")
+            assert snap.contains("export PATH=${sh_single_quote(joined)}:")
+            assert snap.contains("export PROTOC=${sh_single_quote(protoc)}\n")
+            assert snap.contains("export TOOL_DIR=${sh_single_quote(tool_dir)}\n")
+            assert snap.contains("export LITERAL=${sh_single_quote(literal)}\n")
+            assert snap.contains("export MARROW_MANAGED_VARS='PROTOC TOOL_DIR LITERAL'\n")
+        }
+        let fish: str = std.sys.Fs.read_text(env_script_path(store, fx.key, "fish"))?
+        assert fish.contains("set -gx MARROW_PROJECT_ROOT ${fish_single_quote(root)}\nset -gx MARROW_ENV_DIR ${fish_single_quote(dir)}\n")
+        assert fish.contains("set -gx PATH ${fish_single_quote(env_bin)} ${fish_single_quote(project_bin)} ")
+        assert fish.contains("set -gx PROTOC ${fish_single_quote(protoc)}\n")
+        assert fish.contains("set -gx TOOL_DIR ${fish_single_quote(tool_dir)}\n")
+        assert fish.contains("set -gx LITERAL ${fish_single_quote(literal)}\n")
+        let nu: str = std.sys.Fs.read_text(env_script_path(store, fx.key, "nu"))?
+        assert nu.contains("$$env.MARROW_PROJECT_ROOT = ${nu_double_quote(root)}\n$$env.MARROW_ENV_DIR = ${nu_double_quote(dir)}\n")
+        assert nu.contains("$$env.PATH = ([${nu_double_quote(env_bin)}, ${nu_double_quote(project_bin)}] ")
+        assert nu.contains("load-env { \"PROTOC\": ${nu_double_quote(protoc)} }\n")
+        assert nu.contains("load-env { \"TOOL_DIR\": ${nu_double_quote(tool_dir)} }\n")
+        assert nu.contains("load-env { \"LITERAL\": ${nu_double_quote(literal)} }\n")
+        let json: str = std.sys.Fs.read_text(env_script_path(store, fx.key, "json"))?
+        assert json.contains("\"project_root\":${marrow.core.json_str(root)},\"env_dir\":${marrow.core.json_str(dir)},\"mode\":")
+        assert json.contains(marrow.core.json_str(project_bin))
+        assert json.contains("\"PROTOC\":${marrow.core.json_str(protoc)}")
+        assert json.contains("\"TOOL_DIR\":${marrow.core.json_str(tool_dir)}")
+        assert json.contains("\"LITERAL\":${marrow.core.json_str(literal)}")
+
+        // An unsynced copy elsewhere: manual activation resolves from its own
+        // lock, and fails when that lock is missing.
+        let cold: str = tmp.join("cold")?
+        std.sys.Fs.make_dir_all(cold)?
+        std.sys.write_text("$cold/marrow.toml", refs_manifest())?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            for shell in ["sh", "zsh", "bash", "fish", "nu", "json"] {
+                let snap: str = std.sys.Fs.read_text(env_script_path(store, fx.key, shell))?
+                assert activate_env_synced_only("$root/sub dir", shell, target)? == snap
+                assert activate_env(root, shell, target)? == snap
+            }
+
+            let child = build_child_env(root, fx.key, fx.manifest, store, .Some(fx.lock.clone()))?
+            assert child.get("MARROW_PROJECT_ROOT") == .Some(root.clone())
+            assert child.get("MARROW_ENV_DIR") == .Some(dir.clone())
+            assert child.get("PROTOC") == .Some(protoc.clone())
+            assert child.get("TOOL_DIR") == .Some(tool_dir.clone())
+            assert child.get("LITERAL") == .Some(literal.clone())
+            assert child.get("PATH") == .Some("$dir/bin:$root/.bin:/usr/bin:/bin")
+
+            assert core_detail(try activate_env(cold, "zsh", target))
+                == "[env] 'PROTOC': package 'protoc' is not locked; run `marrow lock`"
+            assert activate_env_synced_only(cold, "zsh", target)? == ""
+            std.sys.write_text("$cold/marrow.lock", fx.lock_text)?
+            let cold_tool: str = "$cold/tool"
+            let manual: str = activate_env(cold, "zsh", target)?
+            assert manual.contains("export PROTOC=${sh_single_quote(protoc)}\n")
+            assert manual.contains("export TOOL_DIR=${sh_single_quote(cold_tool)}\n")
+            assert activate_env_synced_only(cold, "zsh", target)? == ""
+        }
+    }
+}
+
+priv fn refs_shell_check() -> str {
+    r#"#!/bin/sh
+set -eu
+same() {
+  [ "$2" = "$3" ] || { printf 'mismatch %s: %s\n' "$1" "$2"; exit 1; }
+}
+same root "$MARROW_PROJECT_ROOT" "$EXPECT_ROOT"
+same env_dir "$MARROW_ENV_DIR" "$EXPECT_ENV_DIR"
+same protoc "$PROTOC" "$EXPECT_PROTOC"
+same tool_dir "$TOOL_DIR" "$EXPECT_ROOT/tool"
+same literal "$LITERAL" '{root} $HOME ${HOME}'
+case "$PATH" in
+  "$EXPECT_ENV_DIR/bin:$EXPECT_ROOT/.bin:"*) ;;
+  *) printf 'mismatch path: %s\n' "$PATH"; exit 1 ;;
+esac
+"$PROTOC"
+cd "$EXPECT_ROOT/sub dir"
+show-root
+project-tool
+"#
+}
+
+test "env_references_keep_their_quoting_in_installed_shells" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-refs-shell-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let store: str = tmp.join("store")?
+        let root: str = tmp.join(r#"pro j'"x"#)?
+        let fx = sync_refs_fixture(store, root, refs_manifest(), "29.3")?
+        let protoc: str = "${pkg_store_dir(store, fx.lock.packages[0])}/bin/protoc"
+        let dir: str = env_dir(store, fx.key)
+        std.sys.write_text(tmp.join("check")?, refs_shell_check())?
+        write_executable_file(tmp.join("marrow")?, "#!/bin/sh\nprintf '%s\\n' \"$$FIXTURE_JSON\"\n")?
+
+        let dirs = (std.sys.Env.var("PATH") ?? "/usr/bin:/bin").split(":")
+        for shell in ["sh", "bash", "zsh", "fish", "nu", "json"] {
+            let program = if shell == "json" { "nu" } else { shell }
+            let .Some(path) = resolve_prog_in_dirs(program, dirs.view_of()) else { continue }
+            let args: Vec<str> = [
+                "-i", "HOME=$base", "PATH=$base:/usr/bin:/bin", "EXPECT_ROOT=$root", "EXPECT_ENV_DIR=$dir",
+                "EXPECT_PROTOC=$protoc", path,
+            ]
+            match program {
+                "nu" => args.push("-n"),
+                "fish" => args.push("--no-config"),
+                "zsh" => args.push("-f"),
+                "bash" => {
+                    args.push("--noprofile")
+                    args.push("--norc")
+                },
+                _ => {},
+            }
+            let script = std.bytes.Bytes.new()
+            if shell == "json" {
+                script.push_str(render_shell_hook("nu")?)
+            }
+            let snap: str = std.sys.Fs.read_text(env_script_path(store, fx.key, shell))?
+            append_shell_step(mut script, shell, snap, "refs")
+            args.push("-c")
+            args.push(script.to_str() ?? "")
+            let out = CommandRunner.run_capture("/usr/bin/env", args, base)?
+            std.test.assert_eq(shell, out.stderr, "")
+            std.test.assert_eq(shell, out.stdout, "protoc-ok\n$root\n$root/sub dir\nproject-tool-ok\n")
+            assert out.exit_code == 0u8
+        }
+    }
+}
+
+test "env_reference_changes_the_env_key_exactly_with_its_inputs" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-refs-key-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store: str = tmp.join("store")?
+        let root: str = tmp.join("project")?
+        let target = marrow.core.Target.DarwinArm64
+        let first = sync_refs_fixture(store, root, refs_manifest(), "29.3")?
+        let first_zsh: str = std.sys.Fs.read_text(env_script_path(store, first.key, "zsh"))?
+
+        // The lock stays portable: no store path, no project path, no reference.
+        assert !first.lock_text.contains(store)
+        assert !first.lock_text.contains(root)
+        assert !first.lock_text.contains("{")
+
+        // Unchanged inputs: same key, same snapshot.
+        let again = sync_refs_fixture(store, root, refs_manifest(), "29.3")?
+        assert again.key == first.key
+        assert std.sys.Fs.read_text(env_script_path(store, again.key, "zsh"))? == first_zsh
+
+        // Another store on the same inputs: same key, its own package root.
+        let other_store: str = tmp.join("other-store")?
+        let elsewhere = sync_refs_fixture(other_store, root, refs_manifest(), "29.3")?
+        assert elsewhere.key == first.key
+        assert elsewhere.lock_text == first.lock_text
+        let other_zsh: str = std.sys.Fs.read_text(env_script_path(other_store, elsewhere.key, "zsh"))?
+        assert other_zsh.contains("export PROTOC='$other_store/store/protoc-29.3-darwin-arm64-")
+        assert !other_zsh.contains("$store/")
+
+        // A moved project: new key, inactive until synced, then the new root.
+        let moved: str = tmp.join("moved")?
+        std.sys.Fs.make_dir_all(moved)?
+        std.sys.write_text("$moved/marrow.toml", refs_manifest())?
+        std.sys.write_text("$moved/marrow.lock", first.lock_text)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            assert activate_env_synced_only(moved, "zsh", target)? == ""
+            let synced = sync_refs_fixture(store, moved, refs_manifest(), "29.3")?
+            assert synced.key != first.key
+            let moved_zsh: str = activate_env_synced_only(moved, "zsh", target)?
+            assert moved_zsh.contains("export TOOL_DIR='$moved/tool'\n")
+            assert moved_zsh.contains("export MARROW_PROJECT_ROOT='$moved'\n")
+            assert !moved_zsh.contains("$root/")
+            // The old location keeps its own snapshot.
+            assert activate_env_synced_only(root, "zsh", target)? == first_zsh
+        }
+
+        // An edited reference: new key and new value.
+        let edited = sync_refs_fixture(store, root, refs_manifest().replace("{root}/tool", "{root}/tools"), "29.3")?
+        assert edited.key != first.key
+        assert std.sys.Fs.read_text(env_script_path(store, edited.key, "zsh"))?.contains("export TOOL_DIR='$root/tools'\n")
+
+        // A new locked version of the referenced package: new key and new root.
+        let bumped = sync_refs_fixture(store, root, refs_manifest().replace("protoc = \"29.3\"", "protoc = \"30.0\""), "30.0")?
+        assert bumped.key != first.key
+        assert bumped.key != edited.key
+        let bumped_zsh: str = std.sys.Fs.read_text(env_script_path(store, bumped.key, "zsh"))?
+        assert bumped_zsh.contains("export PROTOC='$store/store/protoc-30.0-darwin-arm64-")
+        assert !bumped_zsh.contains("protoc-29.3-")
+    }
+}
+
+test "env_reference_errors_stop_lock_and_sync" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-refs-err-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store: str = tmp.join("store")?
+        let root: str = tmp.join("project")?
+        let target = marrow.core.Target.DarwinArm64
+        std.sys.Fs.make_dir_all(root)?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("HOME", root)
+            let hint: str = "(use {root} or {package:<name>}; write '{{' and '}}' for literal braces)"
+            let cases: [(str, str); 5] = [
+                ("{package:ghost}/bin", "invalid marrow.toml: [env] 'BAD': package 'ghost' is not declared in [packages]"),
+                ("{nope}/bin", "invalid marrow.toml: [env] 'BAD': unknown reference '{nope}' $hint"),
+                (r"${HOME}/bin", "invalid marrow.toml: [env] 'BAD': unknown reference '{HOME}' $hint"),
+                ("{root/bin", "invalid marrow.toml: [env] 'BAD': unclosed '{' $hint"),
+                ("root}/bin", "invalid marrow.toml: [env] 'BAD': unmatched '}' $hint"),
+            ]
+            for (value, expected) in cases {
+                std.sys.write_text("$root/marrow.toml", "[project]\nname = \"bad\"\n\n[env]\nBAD = '$value'\n")?
+                let locked: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, true, target)
+                assert locked == .Err(StoreError.Core { detail: expected.clone() })
+                let synced: Result<SyncReport, StoreError> = try sync_project_offline(root, target)
+                assert synced == .Err(StoreError.Core { detail: expected.clone() })
+                assert !std.sys.Fs.exists("$root/marrow.lock")?
+                assert !std.sys.Fs.exists("$store/envs")?
+                // Directory entry stays quiet and inactive.
+                assert activate_env_synced_only(root, "zsh", target)? == ""
+            }
+        }
+
+        // A declared package without a lock entry cannot be resolved.
+        let fx = sync_refs_fixture(store, root, refs_manifest(), "29.3")?
+        let unlocked = marrow.core.Lockfile { target: "darwin-arm64" }
+        let stale: Result<MaterializedEnv, StoreError> = try materialize_env(store, "stale", root, fx.manifest, unlocked, "/tmp/home")
+        assert stale == .Err(StoreError.Core { detail: "[env] 'PROTOC': package 'protoc' is not locked; run `marrow lock`" })
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let no_lock: Result<std.sys.EnvMap, StoreError> = try build_child_env(root, fx.key, fx.manifest, store, .None)
+            let .Err(StoreError.Core { detail: unlocked_detail }) = no_lock else { assert false }
+            assert unlocked_detail == "[env] 'PROTOC': package 'protoc' is not locked; run `marrow lock`"
+            let relative: Result<std.sys.EnvMap, StoreError> = try build_child_env(root, fx.key, fx.manifest, "relative-store", .Some(fx.lock.clone()))
+            let .Err(StoreError.Core { detail: relative_detail }) = relative else { assert false }
+            assert relative_detail == "[env] 'PROTOC': {package:protoc} requires an absolute store path; set MARROW_HOME"
+
+            // A snapshot from before MARROW_ENV_DIR is not served. Sync replaces it.
+            let zsh_path: str = env_script_path(store, fx.key, "zsh")
+            let current: str = std.sys.Fs.read_text(zsh_path)?
+            assert activate_env_synced_only(root, "zsh", target)? == current
+            let line: str = "export MARROW_ENV_DIR=${sh_single_quote(env_dir(store, fx.key))}\n"
+            assert current.contains(line)
+            std.sys.write_text(zsh_path, current.replace(line, ""))?
+            assert activate_env_synced_only(root, "zsh", target)? == ""
+            let _ = materialize_env(store, fx.key, root, fx.manifest, fx.lock, "/tmp/home")?
+            assert activate_env_synced_only(root, "zsh", target)? == current
+        }
+    }
+}

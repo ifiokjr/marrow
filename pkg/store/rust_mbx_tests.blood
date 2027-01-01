@@ -71,7 +71,7 @@ test "rust_mbx_rejects_cache_overrides_before_downloads_or_activation" {
                 assert_rust_sync_unpublished(root, key)?
                 assert_rust_activation_refused(root, key)?
                 let manifest = marrow.core.parse_manifest(text)?
-                let child: Result<std.sys.EnvMap, StoreError> = try build_child_env(root, "unused", manifest, "$root/store")
+                let child: Result<std.sys.EnvMap, StoreError> = try build_child_env(root, "unused", manifest, "$root/store", .None)
                 let .Err(child_err) = child else { assert false; return }
                 assert child_err.message() == err.message()
             }
@@ -98,7 +98,7 @@ test "rust_mbx_cache_keys_remain_project_configurable_without_managed_dispatch" 
                 let report = sync_project_offline(root, target)?
                 assert activate_env_synced_only(root, "json", target)?.contains("project-cache")
                 let manifest = marrow.core.parse_manifest(text)?
-                let child = build_child_env(root, report.env_key, manifest, "$root/store")?
+                let child = build_child_env(root, report.env_key, manifest, "$root/store", .None)?
                 assert child.get("MBX_CACHE_DIR") == .Some("project-cache")
             }
         }

@@ -1,0 +1,23 @@
+name = "sbpf-linker"
+version = "0.3.0"
+tag = "v0.3.0"
+description = "Upstream BPF linker for SBPF V0 programs"
+homepage = "https://github.com/blueshift-gg/sbpf-linker"
+license = "MIT"
+repo = "blueshift-gg/sbpf-linker"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "SHA256SUMS"
+bins = ["sbpf-linker"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "sbpf-linker-aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "sbpf-linker-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "sbpf-linker-aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "a6a88ca0d431e2cdfd721ab4ac8c18d446afb50fd8faa00e26deba7210f512c8"
+linux-x86_64 = "eb6aefc0d10252f3fb48bdd9efc7ba17c63abb1140ca396c506fbd8274b5e5d1"
+linux-arm64 = "fe0bb599c920db719af87f9ff078920e806af6d20f6ab60b7ed682cfcd702df5"

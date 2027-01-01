@@ -269,7 +269,7 @@ test "go_buildinfo_strict_inline_framing" {
     let trailing = try go_inline_info(extra.view_of(), expected, false)
     assert trailing.is_err()
     assert go_release_compiler("go1.18") && go_release_compiler("go1.22.0")
-    for bad in ["go1.17.9", "devel go1.27", "go1.27.0-dirty", "go1.27rc1", "go1.018", "go1.27.", ""] {
+    for bad in ["go1.17.9", "devel go1.27", "go1.27.0-dirty", "go1.27rc1", "go1.018", "go1.27.", "go1.27.01", "go1.27.0.1", "go1.9999999999999999999999999999", ""] {
         assert !go_release_compiler(bad)
     }
 }

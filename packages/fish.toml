@@ -1,0 +1,22 @@
+name = "fish"
+# Not 4.10.0: upstream later replaced only its x86_64 Linux archive, which reports itself as 4.10.1.
+version = "4.9.3"
+tag = "4.9.3"
+description = "User-friendly command line shell (self-contained static Linux builds)"
+homepage = "https://fishshell.com"
+license = "GPL-2.0-only AND LGPL-2.0-or-later AND MIT AND PSF-2.0"
+repo = "fish-shell/fish-shell"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["fish"]
+strip_components = 0
+mirrors = []
+
+[assets]
+linux-x86_64 = "fish-{version}-linux-x86_64.tar.xz"
+linux-arm64 = "fish-{version}-linux-aarch64.tar.xz"
+
+[sha256]
+linux-x86_64 = "8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095"
+linux-arm64 = "57349f0111728c64b703a84e611aa97ff4d1fa8466385d64e67bd5bc3ffa49fc"

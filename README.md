@@ -34,14 +34,13 @@
 
 ## Install
 
-On Linux (x86_64 or arm64) or Apple silicon macOS, run the installer with `sh`.
+On Linux (x86_64 or arm64) or Apple silicon macOS, pipe the installer into `sh`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ifiokjr/marrow/main/scripts/install.sh -o install-marrow.sh &&
-  sh install-marrow.sh
+curl -fsSL https://raw.githubusercontent.com/ifiokjr/marrow/main/scripts/install.sh | sh
 ```
 
-Pass a version such as `sh install-marrow.sh 0.1.0` to pin a release. The installer checks SHA-256 and verifies build provenance if `gh` is installed. Put `~/.local/bin` on your `PATH` and add the printed hook line to your shell configuration.
+To pin a release, end the command with `sh -s -- 0.1.0`. The installer always checks SHA-256. It also verifies build provenance when [`gh`](https://cli.github.com) is installed and logged in, and otherwise says that it skipped that check. Put `~/.local/bin` on your `PATH` and add the printed hook line to your shell configuration.
 
 ## Quickstart
 
@@ -85,7 +84,7 @@ eval "$(marrow hook bash)"
 jq --version
 ```
 
-The templates use older versions than the bundled recipes. The Rust template also references `just`, which needs a separate recipe or removal before locking. The pnpm template exposes `node_modules/.bin` and defines scripts that call pnpm. Add `pnpm` to `[packages]` to pin the manager itself. For an existing DevEnv project, see [migration](docs/migration-from-devenv.md) before creating a manifest.
+The templates pin versions matching the bundled recipes, declare the tools their scripts call (including `pnpm` in the pnpm template), and each include a `check` script that runs in an empty project right after `marrow sync`. For an existing DevEnv project, see [migration](docs/migration-from-devenv.md) before creating a manifest.
 
 ### Run npm and Python commands in an empty folder
 
@@ -181,7 +180,7 @@ dev = "pnpm run dev"
 | `marrow cache <status\|path\|verify\|gc> [--json]` | Inspect the cache, verify blobs or remove temporary entries, incomplete environments and corrupt blobs. |
 | `marrow profile <plan\|sync\|switch\|rollback>` | Plan packages with `plan [path] [--target <triple>]`, prepare them with `sync [path] [--offline]`, activate installed binaries with `switch [path]` or restore the previous generation with `rollback`. |
 | `marrow hooks <install [--force]\|uninstall>` | Install one shim per `[hooks]` entry where Git reads hooks, leaving any hook Marrow did not write alone unless `--force` saves it, or remove the shims and restore what was saved. |
-| `marrow migrate devenv [path] [--write] [--target <triple>]` | Print a starter manifest or overwrite `./marrow.toml` with `--write`. |
+| `marrow migrate devenv [path] [--write] [--target <triple>] [--json] [--check]` | Print a starter manifest or overwrite `./marrow.toml` with `--write`, then report every DevEnv construct and what happened to it. `--json` prints the report as data; `--check` exits 1 when anything was not translated. |
 | `marrow bench [--iterations N] [--json]` | Time manifest parsing, key computation and snapshot lookup in a project. |
 | `marrow doctor [--json]` | Report the target, host tools, project files and cache integrity. |
 

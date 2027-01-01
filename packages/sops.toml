@@ -1,0 +1,23 @@
+name = "sops"
+version = "3.13.3"
+tag = "v3.13.3"
+description = "Simple and flexible tool for managing secrets"
+homepage = "https://getsops.io"
+license = "MPL-2.0"
+repo = "getsops/sops"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "sops-v{version}.checksums.txt"
+bins = ["sops"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "sops-v{version}.darwin.arm64"
+linux-x86_64 = "sops-v{version}.linux.amd64"
+linux-arm64 = "sops-v{version}.linux.arm64"
+
+[sha256]
+darwin-arm64 = "b97c0d434aab577dc40310e8d22ff9e45eef4c80638ab978daae9b4681c59286"
+linux-x86_64 = "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b"
+linux-arm64 = "53b0abacd38ef1b12a66d6c100956691b9cefce018d91f81e73ddf7438b94d77"
