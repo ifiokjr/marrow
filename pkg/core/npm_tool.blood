@@ -167,16 +167,16 @@ priv fn npm_dependency(index: Map<str, u64>, parent: str, name: str) -> Option<u
     let end = parent.len()
     loop {
         let prefix = parent[0u64..end].clone()
-        if index.get_cloned_str("$prefix/node_modules/$name") is .Some(i) { return .Some(i) }
+        if index.get_cloned("$prefix/node_modules/$name") is .Some(i) { return .Some(i) }
         let pos = try std.text.rfind(prefix, "/node_modules/")
-        let .Ok(offset) = pos else { return index.get_cloned_str("node_modules/$name") }
+        let .Ok(offset) = pos else { return index.get_cloned("node_modules/$name") }
         end = offset
     }
 }
 
 priv fn npm_edges(
     pkg: std.json.Value, path: str, index: Map<str, u64>, packages: buf<std.json.Value>,
-    mut seen: Set<u64>, mut queue: Vec<u64>,
+    mut seen: Vec<bool>, mut queue: Vec<u64>,
 ) fails { CoreError } {
     for kind in ["dependencies", "optionalDependencies", "peerDependencies"] {
         let .Some(deps) = pkg.get_view(kind) else { continue }
@@ -197,7 +197,10 @@ priv fn npm_edges(
             if exact_semver(pin, false) && npm_string(packages.get(i), "version")? != pin {
                 fail bad_npm_lock("wrong version of '$name' required by $path")
             }
-            if seen.insert(i) { queue.push(i) }
+            if !seen[i] {
+                seen[i] = true
+                queue.push(i)
+            }
         }
     }
 }
@@ -222,10 +225,11 @@ pub fn NpmToolLock.parse(spec: ToolSpec, target: Target, input: str) -> NpmToolL
     npm_root(root, spec, target)?
     let index = Map.new<str, u64>()
     for i in 0u64..keys.len() { index.insert(keys.get(i).clone(), i) }
-    let .Some(direct) = index.get_cloned_str("node_modules/${spec.name}") else { fail bad_npm_lock("missing direct package") }
+    let .Some(direct) = index.get_cloned("node_modules/${spec.name}") else { fail bad_npm_lock("missing direct package") }
     let queue = Vec.new<u64>()
-    let seen = Set.new<u64>()
-    let _ = seen.insert(direct)
+    // The index maps every package path to its position in keys.
+    let seen = Vec.filled(keys.len(), false)
+    seen[direct] = true
     queue.push(direct)
     let bins = Vec.new<NpmBin>()
     let cursor = 0u64

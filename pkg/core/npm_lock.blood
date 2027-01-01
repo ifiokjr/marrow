@@ -1,0 +1,122 @@
+namespace marrow.core
+
+/// A validated package-lock and the private Node artifact needed to replay it.
+@derive(Eq, Show)
+pub struct NpmToolPin {
+    priv resolution: NpmToolLock,
+    priv node: RuntimePin,
+}
+
+pub fn NpmToolPin.graph(pin: NpmToolPin) -> view NpmToolLock {
+    pin.resolution
+}
+
+pub fn Lockfile.find_npm_tool(lock: Lockfile, name: str) -> Option<view NpmToolPin> {
+    for i in 0u64..lock.npm_tools.len() {
+        if lock.npm_tools[i].graph().spec.name == name {
+            return lock.npm_tools.get_view(i)
+        }
+    }
+    .None
+}
+
+priv fn npm_runtime(target: Target, packages: [LockPackage]) -> bool {
+    packages.len == 1u64 && packages[0].name == "node" && packages[0].target == target.as_str()
+}
+
+/// Compare with the trusted catalog's Node package before installation.
+pub fn NpmToolPin.matches_runtime(pin: NpmToolPin, target: Target, runtimes: [LockPackage]) -> bool {
+    pin.graph().target == target && npm_runtime(target, runtimes)
+        && pin.node.version == runtimes[0].version && pin.node.sha256 == runtimes[0].sha256
+}
+
+/// Recheck the public resolution fields before accepting caller-provided data.
+pub fn NpmToolPin.from_lock(lock: NpmToolLock, runtimes: [LockPackage]) -> NpmToolPin fails { CoreError } {
+    if !npm_runtime(lock.target, runtimes) {
+        fail bad_npm_lock("expected node for ${lock.target.as_str()}")
+    }
+    let graph = NpmToolLock.parse(lock.spec, lock.target, lock.package_lock)?
+    if graph != lock { fail bad_npm_lock("inconsistent resolution") }
+    NpmToolPin {
+        resolution: move graph,
+        node: runtime_pin(runtimes[0].version, runtimes[0].sha256)?,
+    }
+}
+
+priv fn npm_lock_string(fields: [TomlEntry], key: str) -> str fails { CoreError } {
+    let .Some(value) = entry_str(fields, key) else {
+        fail bad_npm_lock("missing or non-string npm lock field")
+    }
+    value
+}
+
+// Only direct tools are sorted. Avoid linking a full sort specialization
+// for this typically short, already ordered list.
+@inline(never)
+priv fn sort_npm_pins(mut pins: Vec<NpmToolPin>) {
+    for i in 1u64..pins.len() {
+        let j = i
+        while j > 0u64 && std.text.cmp(pins[j - 1u64].graph().spec.name, pins[j].graph().spec.name) == Ordering.Greater {
+            pins.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+// The general TOML reader merges duplicate root keys. For npm pins, check
+// just the header so two targets cannot silently resolve to the last one.
+priv fn check_npm_lock_header(text: str, expected: u64) fails { CoreError } {
+    let pos = 0u64
+    let line = 1u64
+    let count = 0u64
+    loop {
+        skip_ws_and_comments(text, mut pos, mut line)
+        if pos == text.len() || text.byte(pos) == '[' { break }
+        let _ = parse_key(text, mut pos, line)?
+        skip_inline_ws(text, mut pos)
+        pos += 1u64
+        let _ = parse_value(text, mut pos, mut line, false)?
+        count += 1u64
+    }
+    if count != expected { fail bad_npm_lock("duplicate lockfile header field") }
+}
+
+priv fn parse_npm_locks(section: TomlSection, target: str) -> Vec<NpmToolPin> fails { CoreError } {
+    if section.entries.is_empty() { fail bad_npm_lock("empty [tools.npm]") }
+    let platform = Target.parse(target)?
+    let pins = Vec.new<NpmToolPin>()
+    for entry in section.entries {
+        let .Table(record) = entry.value else { fail bad_npm_lock("expected a pin in [tools.npm]") }
+        let fields = record.view_of()
+        if fields.len != 6u64 || npm_lock_string(fields, "target")? != target {
+            fail bad_npm_lock("invalid fields or target in [tools.npm]")
+        }
+        let spec = ToolSpec { provider: .Npm, name: entry.key.clone(), version: npm_lock_string(fields, "version")? }
+        let node = runtime_pin(npm_lock_string(fields, "node_version")?, npm_lock_string(fields, "node_sha256")?)?
+        let graph = NpmToolLock.parse(spec, platform, npm_lock_string(fields, "package_lock")?)?
+        if graph.sha256 != npm_lock_string(fields, "sha256")? { fail bad_npm_lock("SHA-256 mismatch") }
+        pins.push(NpmToolPin { resolution: move graph, node })
+    }
+    sort_npm_pins(mut pins)
+    move pins
+}
+
+// Keep the upstream name in a single quoted key, never a dotted table path.
+priv fn write_npm_locks(mut out: std.bytes.Bytes, pins: [NpmToolPin]) {
+    let sorted = pins.to_vec()
+    sort_npm_pins(mut sorted)
+    buf_push_str(mut out, "\n[tools.npm]\n")
+    for pin in sorted {
+        let graph = pin.graph()
+        buf_push_byte(mut out, '"')
+        buf_push_str(mut out, graph.spec.name)
+        buf_push_str(mut out, "\" = { ")
+        write_lock_string(mut out, "version", graph.spec.version)
+        write_lock_string(mut out, ", target", graph.target.as_str())
+        write_lock_string(mut out, ", node_version", pin.node.version)
+        write_lock_string(mut out, ", node_sha256", pin.node.sha256)
+        write_lock_string(mut out, ", sha256", graph.sha256)
+        write_lock_string(mut out, ", package_lock", graph.package_lock)
+        buf_push_str(mut out, " }\n")
+    }
+}
