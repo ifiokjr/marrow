@@ -1,0 +1,1101 @@
+namespace marrow.core
+
+/// What `marrow migrate devenv` did with one construct it found.
+@derive(Copy, Eq, Show)
+pub enum ConstructStatus {
+    Translated,
+    Changed,
+    NotTranslated,
+}
+
+pub fn ConstructStatus.as_str(s: ConstructStatus) -> str {
+    match s {
+        .Translated => "translated",
+        .Changed => "translated-with-change",
+        .NotTranslated => "not-translated",
+    }
+}
+
+/// One DevEnv construct from `devenv.nix` or `devenv.yaml` and its outcome.
+///
+/// `detail` holds the kind-specific value (a resolved pin, hook stages or the
+/// runtime reference). `waits_on` names the Marrow reference that would let
+/// the migrator translate a construct that is still not translated:
+/// `project-root`, `package-root`, both joined by `+`, or empty.
+@derive(Eq, Show)
+pub struct Construct {
+    pub kind: str,
+    pub name: str,
+    pub file: str,
+    pub line: u64,
+    pub status: ConstructStatus,
+    pub reason: str,
+    pub action: str,
+    pub detail: str = "",
+    pub waits_on: str = "",
+}
+
+priv const NIX_FILE: str = "devenv.nix"
+priv const YAML_FILE: str = "devenv.yaml"
+
+/// Interpolation classes found in a Nix string, as bits for `waits_on`.
+priv const WAITS_PROJECT_ROOT: u8 = 1u8
+priv const WAITS_PACKAGE_ROOT: u8 = 2u8
+priv const WAITS_OTHER: u8 = 4u8
+
+@inline(never)
+priv fn waits_label(bits: u8) -> str {
+    match bits {
+        1u8 => "project-root",
+        2u8 => "package-root",
+        3u8 => "project-root+package-root",
+        _ => "",
+    }
+}
+
+@inline(never)
+priv fn nix_construct(kind: str, name: str, line: u64, status: ConstructStatus, reason: str, action: str) -> Construct {
+    Construct { kind: kind.clone(), name: name.clone(), file: NIX_FILE, line, status, reason: reason.clone(), action: action.clone() }
+}
+
+@derive(Copy, Eq)
+priv enum InputRole {
+    Packages,
+    Nixpkgs,
+    Hooks,
+    Devenv,
+    Overlay,
+}
+
+/// One `inputs.<name>` entry of `devenv.yaml` with the revision it resolves to.
+priv struct InputPin {
+    name: str,
+    line: u64,
+    /// `github:owner/repo`, or only the URL scheme for other sources so that
+    /// credentials inside a URL are never repeated.
+    repo: str = "",
+    reference: str = "",
+    rev: str = "",
+    rev_file: str = "",
+    role: InputRole = .Packages,
+    readable: bool = true,
+    /// The input this one is another name for (`follows: <input>`).
+    follows: str = "",
+}
+
+@inline(never)
+priv fn describe_pin(pin: InputPin) -> str {
+    if pin.repo.is_empty() {
+        return "no url"
+    }
+    if !pin.rev.is_empty() {
+        return "${pin.repo}@${pin.rev} (${pin.rev_file})"
+    }
+    if !pin.reference.is_empty() {
+        return "${pin.repo}/${pin.reference} (no locked revision)"
+    }
+    "${pin.repo} (no locked revision)"
+}
+
+priv fn is_commit_rev(s: str) -> bool {
+    if s.len() != 40u64 {
+        return false
+    }
+    for i in 0u64..40u64 {
+        let b: u8 = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn yaml_strip_comment(line: str) -> str {
+    for i in 0u64..line.len() {
+        if line.byte(i) == '#' && (i == 0u64 || line.byte(i - 1u64) == ' ' || line.byte(i - 1u64) == '\t') {
+            return line[0u64..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn yaml_indent(line: str) -> u64 {
+    let n: u64 = 0u64
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1u64
+    }
+    n
+}
+
+priv fn yaml_unquote(v: str) -> str {
+    let t: str = v.trim()
+    let n: u64 = t.len()
+    if n >= 2u64 && (t.byte(0u64) == '"' || t.byte(0u64) == '\'') && t.byte(n - 1u64) == t.byte(0u64) {
+        return t[1u64..n - 1u64].clone()
+    }
+    t
+}
+
+/// Splits `key: value`. The value is empty for a key that opens a block.
+priv fn yaml_split(text: str) -> (str, str) {
+    let n: u64 = text.len()
+    for i in 0u64..n {
+        if text.byte(i) == ':' && (i + 1u64 == n || text.byte(i + 1u64) == ' ') {
+            return (yaml_unquote(text[0u64..i]), text[i + 1u64..n].trim())
+        }
+    }
+    (yaml_unquote(text), "")
+}
+
+@inline(never)
+priv fn yaml_option_construct(key: str, line: u64) -> Construct {
+    let status: ConstructStatus = .NotTranslated
+    let reason: str = "no Marrow equivalent; not translated"
+    let action: str = "decide whether the project still needs it"
+    match key {
+        "allowUnfree" | "allow_unfree" | "allowBroken" | "allow_broken" => {
+            status = .Changed
+            reason = "not needed: Marrow has no nixpkgs licence or broken-package gate"
+            action = ""
+        },
+        "require_version" => {
+            status = .Changed
+            reason = "not needed: it constrains the DevEnv CLI version"
+            action = ""
+        },
+        "clean" => {
+            reason = "Marrow does not clear inherited environment variables, so the keep list is not carried"
+            action = "set [isolation] mode = \"strict\" to restrict PATH and unset other variables in the scripts that need a clean environment"
+        },
+        "imports" => {
+            reason = "imported modules are not read"
+            action = "migrate each imported file as well"
+        },
+        _ => {},
+    }
+    Construct { kind: "yaml-option", name: key.clone(), file: YAML_FILE, line, status, reason, action }
+}
+
+@inline(never)
+priv fn apply_input_url(mut pin: InputPin, raw: str) {
+    let url: str = yaml_unquote(raw)
+    let n: u64 = url.len()
+    let end: u64 = n
+    for i in 0u64..n {
+        if url.byte(i) == '?' || url.byte(i) == '#' {
+            end = i
+            break
+        }
+    }
+    if !url.starts_with("github:") {
+        let colon: u64 = 0u64
+        while colon < end && url.byte(colon) != ':' {
+            colon += 1u64
+        }
+        pin.repo = url[0u64..colon].clone()
+        return
+    }
+    let parts: Vec<str> = url[7u64..end].clone().split("/")
+    if parts.len() < 2u64 {
+        return
+    }
+    pin.repo = "github:${parts[0]}/${parts[1]}"
+    if parts.len() > 2u64 {
+        let tail: Vec<str> = Vec.new<str>()
+        for i in 2u64..parts.len() {
+            tail.push(parts[i].clone())
+        }
+        pin.reference = std.text.join(tail, "/")
+    }
+    if is_commit_rev(pin.reference) {
+        pin.rev = pin.reference.clone()
+        pin.rev_file = YAML_FILE
+    }
+    pin.role = match pin.repo {
+        "github:NixOS/nixpkgs" => .Nixpkgs,
+        "github:cachix/git-hooks.nix" | "github:cachix/pre-commit-hooks.nix" => .Hooks,
+        "github:cachix/devenv" => .Devenv,
+        _ => pin.role,
+    }
+}
+
+@inline(never)
+priv fn push_overlay(mut inputs: Vec<InputPin>, mut report: Vec<Construct>, input_name: str, overlay: str, line: u64) {
+    if overlay.is_empty() {
+        return
+    }
+    for pin in mut inputs {
+        if pin.name == input_name {
+            pin.role = .Overlay
+        }
+    }
+    report.push(Construct {
+        kind: "overlay",
+        name: "$input_name.$overlay",
+        file: YAML_FILE,
+        line,
+        status: .NotTranslated,
+        reason: "Marrow has no package overlays; packages the overlay adds or replaces are not provided",
+        action: "pin the tools it supplied in [packages], or for Rust in rust-toolchain.toml",
+    })
+}
+
+/// Reads the `inputs` block and top-level options of `devenv.yaml`.
+///
+/// This follows the block style DevEnv writes. Anything written another way is
+/// reported as not translated instead of being parsed loosely.
+priv fn read_devenv_yaml(yaml: str, lock: str, mut inputs: Vec<InputPin>, mut report: Vec<Construct>) {
+    let lines: Vec<str> = yaml.lines()
+    let section: str = ""
+    let input_name: str = ""
+    let input_indent: u64 = 0u64
+    let field_indent: u64 = 0u64
+    let field: str = ""
+    for i in 0u64..lines.len() {
+        let raw: str = yaml_strip_comment(lines[i])
+        let text: str = raw.trim()
+        if text.is_empty() || text == "---" {
+            continue
+        }
+        let indent: u64 = yaml_indent(raw)
+        let line_no: u64 = i + 1u64
+        if indent == 0u64 {
+            let (key, value) = yaml_split(text)
+            input_indent = 0u64
+            if key != "inputs" {
+                report.push(yaml_option_construct(key, line_no))
+            } else if !value.is_empty() {
+                report.push(Construct {
+                    kind: "input",
+                    name: "inputs",
+                    file: YAML_FILE,
+                    line: line_no,
+                    status: .NotTranslated,
+                    reason: "inputs are written as an inline mapping, which the migrator does not read",
+                    action: "rewrite the inputs in block style and migrate again",
+                })
+            }
+            section = key
+            continue
+        }
+        if section != "inputs" {
+            continue
+        }
+        if input_indent == 0u64 || indent <= input_indent {
+            let (key, value) = yaml_split(text)
+            input_indent = indent
+            field_indent = 0u64
+            field = ""
+            input_name = key.clone()
+            inputs.push(InputPin { name: key, line: line_no, readable: value.is_empty() })
+            continue
+        }
+        if field_indent == 0u64 || indent <= field_indent {
+            let (key, value) = yaml_split(text)
+            field_indent = indent
+            if key == "url" || key == "follows" {
+                for pin in mut inputs {
+                    if pin.name != input_name {
+                        continue
+                    }
+                    if key == "url" {
+                        apply_input_url(mut pin, value)
+                    } else {
+                        pin.follows = yaml_unquote(value)
+                    }
+                }
+            } else if key == "overlays" && value.starts_with("[") && value.ends_with("]") {
+                for item in value[1u64..value.len() - 1u64].clone().split(",") {
+                    push_overlay(mut inputs, mut report, input_name, yaml_unquote(item), line_no)
+                }
+            }
+            field = key
+            continue
+        }
+        if field == "overlays" && text.starts_with("-") {
+            push_overlay(mut inputs, mut report, input_name, yaml_unquote(text[1u64..text.len()]), line_no)
+        }
+    }
+    resolve_locked_revs(lock, mut inputs)
+    // An input that only follows another one is that input under a second name.
+    for i in 0u64..inputs.len() {
+        if inputs[i].follows.is_empty() || !inputs[i].repo.is_empty() {
+            continue
+        }
+        let .Some(at) = find_input(inputs.view_of(), inputs[i].follows) else { continue }
+        let target: InputPin = inputs[at].clone()
+        inputs[i] = InputPin { name: inputs[i].name.clone(), line: inputs[i].line, follows: inputs[i].follows.clone(), ..target }
+    }
+}
+
+/// Fills in the revision of each input that `devenv.yaml` leaves to the lock.
+@inline(never)
+priv fn resolve_locked_revs(lock: str, mut inputs: Vec<InputPin>) {
+    let pending: bool = for pin in inputs {
+        if pin.rev.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !pending || lock.trim().is_empty() {
+        return
+    }
+    let doc = try { std.json.Value.parse(lock)? } catch {
+        std.json.Bad { .. } => return,
+    }
+    let .Some(nodes) = doc.get_view("nodes") else { return }
+    let root_name: str = "root"
+    if doc.get_view("root") is .Some(r) && r.as_str() is .Some(name) {
+        root_name = name
+    }
+    let .Some(root) = nodes.get_view(root_name) else { return }
+    let .Some(root_inputs) = root.get_view("inputs") else { return }
+    for pin in mut inputs {
+        if !pin.rev.is_empty() {
+            continue
+        }
+        let .Some(node_ref) = root_inputs.get_view(pin.name) else { continue }
+        let .Some(node_name) = node_ref.as_str() else { continue }
+        let .Some(node) = nodes.get_view(node_name) else { continue }
+        let .Some(locked) = node.get_view("locked") else { continue }
+        if locked.get_view("rev") is .Some(r) && r.as_str() is .Some(rev) && is_commit_rev(rev) {
+            pin.rev = rev
+            pin.rev_file = "devenv.lock"
+        }
+    }
+}
+
+priv fn find_input(inputs: [InputPin], name: str) -> Option<u64> {
+    for i in 0u64..inputs.len {
+        if inputs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// How many package entries of `devenv.nix` came from one input.
+@derive(Copy)
+priv struct InputUse {
+    resolved: u64,
+    missing: u64,
+}
+
+priv fn input_construct(pin: InputPin, used: InputUse) -> Construct {
+    let status: ConstructStatus = .Changed
+    let reason: str = ""
+    let action: str = ""
+    if !pin.readable {
+        status = .NotTranslated
+        reason = "written as an inline mapping, which the migrator does not read"
+        action = "rewrite the input in block style and migrate again"
+    } else {
+        match pin.role {
+            .Nixpkgs => {
+                reason = "replaced by the Marrow registry: package versions come from recipes, not from this nixpkgs revision"
+                action = "check the pinned versions in [packages] against the ones this revision gave you"
+            },
+            .Hooks => {
+                reason = "not needed: Marrow installs git hooks itself from [hooks]"
+            },
+            .Devenv => {
+                reason = "not needed: it supplies DevEnv's own modules"
+            },
+            .Overlay => {
+                status = .NotTranslated
+                reason = "it supplies a package overlay, which Marrow does not have"
+                action = "pin the tools it supplied in [packages], or for Rust in rust-toolchain.toml"
+            },
+            .Packages => {
+                if used.resolved > 0u64 {
+                    reason = "${used.resolved} package(s) from this input now come from Marrow recipes at the catalog version; the pinned revision is not carried because the project files do not record package versions"
+                    action = "set the exact versions in [packages] if they must match this revision"
+                } else if used.missing > 0u64 {
+                    status = .NotTranslated
+                    reason = "none of the ${used.missing} package(s) taken from this input has a Marrow recipe"
+                    action = "add recipes for them or install them outside Marrow"
+                } else {
+                    status = .NotTranslated
+                    reason = "no package taken from this input was recognized in the packages list of devenv.nix"
+                    action = "find where devenv.nix uses this input and translate that by hand"
+                }
+            },
+        }
+    }
+    let detail: str = if pin.follows.is_empty() { describe_pin(pin) } else { "follows ${pin.follows}" }
+    Construct { kind: "input", name: pin.name.clone(), file: YAML_FILE, line: pin.line, status, reason, action, detail }
+}
+
+/// A `let` binding that names an input's package set (`attr` empty) or one
+/// package of it.
+priv struct InputAlias {
+    name: str,
+    input: str,
+    attr: str,
+}
+
+/// Maps a packages token to the recipe name to look up and the input it
+/// comes from (`nixpkgs` for plain and `pkgs.` tokens).
+priv fn resolve_pkg_source(token: str, aliases: [InputAlias]) -> (str, str) {
+    let n: u64 = token.len()
+    let dot: u64 = n
+    for i in 0u64..n {
+        if token.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    for i in 0u64..aliases.len {
+        let a: InputAlias = aliases[i].clone()
+        if a.attr.is_empty() {
+            if dot < n && token[0u64..dot] == a.name {
+                return (map_nix_pkg_name(token[dot + 1u64..n]), a.input)
+            }
+        } else if token == a.name {
+            return (map_nix_pkg_name(a.attr), a.input)
+        }
+    }
+    (map_nix_pkg_name(token), "nixpkgs")
+}
+
+/// Reads the right-hand side of a `let` binding and records it when it is an
+/// alias for an input's packages. Never moves the caller's position.
+priv fn record_input_alias(s: str, start: u64, name: str, mut aliases: Vec<InputAlias>) {
+    let pos: u64 = start
+    skip_nix_ws_and_comments(s, mut pos)
+    let imported: bool = is_keyword_at(s, pos, "import")
+    if imported {
+        pos += 6u64
+    }
+    let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
+    let input: str = ""
+    let attr: str = ""
+    if segs.len() >= 2u64 && segs[0] == "inputs" {
+        if imported && segs.len() == 2u64 && dyn_hint is .None {
+            input = segs[1].clone()
+        } else if !imported && dyn_hint is .Some(_) && segs.len() >= 3u64 && segs.len() <= 4u64
+            && (segs[2] == "packages" || segs[2] == "legacyPackages") {
+            input = segs[1].clone()
+            if segs.len() == 4u64 {
+                attr = segs[3].clone()
+            }
+        }
+    } else if !imported && segs.len() == 2u64 && dyn_hint is .None {
+        for i in 0u64..aliases.len() {
+            if aliases[i].attr.is_empty() && aliases[i].name == segs[0] {
+                input = aliases[i].input.clone()
+                attr = segs[1].clone()
+            }
+        }
+    }
+    if input.is_empty() {
+        return
+    }
+    skip_nix_ws_and_comments(s, mut pos)
+    // `or <default>` and the argument of `import` do not change which input this is.
+    if pos < s.len() && (s.byte(pos) == ';' || s.byte(pos) == '{' || is_keyword_at(s, pos, "or")) {
+        aliases.push(InputAlias { name: name.clone(), input, attr })
+    }
+}
+
+/// Classifies every `${...}` in the raw Nix text `s[start..end]`.
+priv fn classify_interps(s: str, start: u64, end: u64) -> u8 {
+    let bits: u8 = 0u8
+    let pos: u64 = start
+    let stop: u64 = if end < s.len() { end } else { s.len() }
+    while pos + 1u64 < stop {
+        let b: u8 = s.byte(pos)
+        if b == '\\' {
+            pos += 2u64
+        } else if b == '\'' && pos + 2u64 < stop && s.byte(pos + 1u64) == '\'' && s.byte(pos + 2u64) == '$' {
+            pos += 3u64
+        } else if b == '$' && s.byte(pos + 1u64) == '{' {
+            let expr_start: u64 = pos + 2u64
+            pos = expr_start
+            let _ = skip_nix_span(s, mut pos, true)
+            let expr_end: u64 = if pos > expr_start { pos - 1u64 } else { expr_start }
+            bits = bits | classify_interp_expr(sanitize_single_line_text(s[expr_start..expr_end]))
+        } else {
+            pos += 1u64
+        }
+    }
+    bits
+}
+
+priv fn classify_interp_expr(expr: str) -> u8 {
+    match expr {
+        "config.env.DEVENV_ROOT" | "config.devenv.root" => return WAITS_PROJECT_ROOT,
+        "config.env.DEVENV_PROFILE" | "config.devenv.profile" => return WAITS_PACKAGE_ROOT,
+        _ => {},
+    }
+    let rest: str = expr.clone()
+    for prefix in ["lib.getExe' ", "lib.getExe ", "pkgs.lib.getExe' ", "pkgs.lib.getExe "] {
+        if rest.starts_with(prefix) {
+            rest = rest[prefix.len()..rest.len()].clone()
+            break
+        }
+    }
+    if !rest.starts_with("pkgs.") || rest.len() == 5u64 {
+        return WAITS_OTHER
+    }
+    for i in 5u64..rest.len() {
+        let b: u8 = rest.byte(i)
+        if !(is_ascii_ident_char(b) || b == '.' || b == '-' || b == ' ' || b == '"') {
+            return WAITS_OTHER
+        }
+    }
+    WAITS_PACKAGE_ROOT
+}
+
+/// Control bytes that stand around a reference while an `env` value is carried
+/// from the scan to the point where the packages are known. They cannot occur
+/// in the value itself: the scan rejects control bytes.
+priv const REF_OPEN: u8 = 1u8
+priv const REF_CLOSE: u8 = 2u8
+
+/// Copies the raw Nix string in `s[start..end]` with each `${...}` replaced by
+/// a marked reference: empty for the project root, else the package expression.
+/// `.None` when it interpolates anything that is neither.
+priv fn mark_env_refs(s: str, start: u64, end: u64) -> Option<str> {
+    if !is_representable_env_value(s[start..end].clone()) {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Step over the opening quotes: in `''${x}` they are not an escape.
+    let pos: u64 = if bytes_eq_at(s, start, "''") { start + 2u64 } else { start + 1u64 }
+    let copied: u64 = start
+    while pos + 1u64 < end {
+        let b: u8 = s.byte(pos)
+        if b == '\\' || (b == '$' && s.byte(pos + 1u64) == '$') {
+            // Nix reads the second dollar of a pair as text, even before a brace.
+            pos += 2u64
+        } else if b == '\'' && pos + 2u64 < end && s.byte(pos + 1u64) == '\'' && s.byte(pos + 2u64) == '$' {
+            pos += 3u64
+        } else if b == '$' && s.byte(pos + 1u64) == '{' {
+            buf_push_str(mut out, s[copied..pos])
+            pos += 2u64
+            let expr_start: u64 = pos
+            while pos < end && s.byte(pos) != '}' {
+                let c: u8 = s.byte(pos)
+                if !(is_ascii_ident_char(c) || c == '.' || c == '-') {
+                    return .None
+                }
+                pos += 1u64
+            }
+            let expr: str = s[expr_start..pos].clone()
+            out.push_byte(REF_OPEN)
+            if expr != "config.env.DEVENV_ROOT" && expr != "config.devenv.root" {
+                if expr.is_empty() || expr.starts_with("config.") {
+                    return .None
+                }
+                buf_push_str(mut out, expr)
+            }
+            out.push_byte(REF_CLOSE)
+            pos += 1u64
+            copied = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    if copied == start || copied > end {
+        return .None
+    }
+    buf_push_str(mut out, s[copied..end])
+    // Empty only if the bytes were not UTF-8: a Nix string has its quotes.
+    let marked: str = out.to_str() ?? ""
+    if marked.is_empty() { .None } else { .Some(marked) }
+}
+
+/// An `env` value as `marrow.toml` holds it. `refs` lists the references in
+/// it. `missing` is the first expression that is not a package in `[packages]`.
+priv struct EnvText {
+    value: str,
+    refs: str = "",
+    missing: str = "",
+}
+
+/// Writes a scanned `env` value in `[env]` syntax: marked references become
+/// `{root}` or `{package:<name>}` and literal braces are doubled.
+priv fn env_text(v: str, aliases: [InputAlias], packages: [PackagePin]) -> EnvText {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let refs: Vec<str> = Vec.new<str>()
+    let n: u64 = v.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b: u8 = v.byte(pos)
+        pos += 1u64
+        if b == '{' || b == '}' {
+            out.push_byte(b)
+        }
+        if b != REF_OPEN {
+            out.push_byte(b)
+            continue
+        }
+        let start: u64 = pos
+        while pos < n && v.byte(pos) != REF_CLOSE {
+            pos += 1u64
+        }
+        let text: str = "{root}"
+        if pos > start {
+            let expr: str = v[start..pos].clone()
+            let (recipe, input) = resolve_pkg_source(expr, aliases)
+            // A bare name is a local variable, whatever package shares its name.
+            let is_package: bool = expr.starts_with("pkgs.") || input != "nixpkgs"
+            let listed: bool = for i in 0u64..packages.len {
+                if is_package && packages[i].name == recipe {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !listed {
+                return EnvText { value: "", missing: expr }
+            }
+            text = cat3("{package:", recipe, "}")
+        }
+        buf_push_str(mut out, text)
+        if !refs.contains(text) {
+            refs.push(text)
+        }
+        pos += 1u64
+    }
+    EnvText { value: out.to_str() ?? "", refs: std.text.join(refs, " ") }
+}
+
+/// One DevEnv runtime reference inside a script body.
+priv struct ScriptRef {
+    line: u64,
+    token: str,
+    /// What replaces it, or empty when Marrow has no exact equivalent.
+    becomes: str = "",
+}
+
+priv fn is_path_or_sigil_byte(b: u8) -> bool {
+    b == '.' || b == '-' || b == '/' || b == '$'
+}
+
+priv const DEVENV_SUBCOMMANDS: str = "shell update up test processes tasks gc info build search container inputs init"
+priv const PROFILE_DIR: str = "/.devenv/profile"
+
+/// Whether `/bin` stands at `pos` as a whole path segment. The environment
+/// directory matches DevEnv's profile only there: it holds no `lib` or `share`.
+priv fn bin_dir_at(cmd: str, pos: u64) -> bool {
+    if !bytes_eq_at(cmd, pos, "/bin") {
+        return false
+    }
+    let end: u64 = pos + 4u64
+    end == cmd.len() || !(is_ascii_ident_char(cmd.byte(end)) || cmd.byte(end) == '-' || cmd.byte(end) == '.')
+}
+
+/// Whether the word at `pos` is the command of a simple command.
+priv fn starts_command(cmd: str, pos: u64) -> bool {
+    let at: u64 = pos
+    while at > 0u64 && (cmd.byte(at - 1u64) == ' ' || cmd.byte(at - 1u64) == '\t') {
+        at -= 1u64
+    }
+    if at == 0u64 {
+        return true
+    }
+    match cmd.byte(at - 1u64) {
+        // A line that continues the one above holds its arguments.
+        '\n' => at < 2u64 || cmd.byte(at - 2u64) != '\\',
+        ';' | '&' | '|' | '(' => true,
+        _ => false,
+    }
+}
+
+/// Whether the `$` at `dollar` is escaped by an odd run of backslashes.
+priv fn dollar_escaped(cmd: str, dollar: u64) -> bool {
+    let escaped: bool = false
+    let at: u64 = dollar
+    while at > 0u64 && cmd.byte(at - 1u64) == '\\' {
+        escaped = !escaped
+        at -= 1u64
+    }
+    escaped
+}
+
+priv fn is_simple_tool_char(b: u8) -> bool {
+    is_ascii_ident_char(b) || b == '-' || b == '.' || b == '+'
+}
+
+/// Shell bytes that can end a bare command word after a simple tool name.
+priv fn is_tool_word_terminator(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == ';' || b == '&' || b == '|' || b == '<' || b == '>' || b == ')'
+}
+
+/// End of a direct tool name after `slash`, or 0 when this is not `/name`
+/// followed by EOF or a shell word terminator. Nested paths, assignments,
+/// expansions, quoting, globs and escapes stay as written.
+priv fn profile_tool_end(cmd: str, slash: u64) -> u64 {
+    let n: u64 = cmd.len()
+    if slash >= n || cmd.byte(slash) != '/' {
+        return 0u64
+    }
+    let name: u64 = slash + 1u64
+    if name >= n || !is_ascii_ident_char(cmd.byte(name)) {
+        return 0u64
+    }
+    let end: u64 = name + 1u64
+    while end < n && is_simple_tool_char(cmd.byte(end)) {
+        end += 1u64
+    }
+    if end < n && !is_tool_word_terminator(cmd.byte(end)) {
+        return 0u64
+    }
+    end
+}
+
+/// Finds DevEnv runtime references in a shell script body and rewrites those
+/// with an exact Marrow equivalent: expansions of `DEVENV_ROOT`, the `bin`
+/// directory of the profile, and a tool called by its relative profile path.
+/// Shell comment lines and single-quoted or escaped text are copied unchanged.
+priv fn rewrite_devenv_refs(cmd: str, mut refs: Vec<ScriptRef>) -> str {
+    if !cmd.contains("DEVENV_") && !cmd.contains("devenv") {
+        return cmd.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cmd.len() + 32u64)
+    let n: u64 = cmd.len()
+    let pos: u64 = 0u64
+    let line: u64 = 0u64
+    let copied: u64 = 0u64
+    let line_start: bool = true
+    let in_single: bool = false
+    let in_double: bool = false
+    while pos < n {
+        let b: u8 = cmd.byte(pos)
+        if b == '\n' {
+            line += 1u64
+            line_start = true
+            pos += 1u64
+            continue
+        }
+        if b == '\\' && !in_single && pos + 1u64 < n {
+            line_start = false
+            if cmd.byte(pos + 1u64) == '\n' {
+                line += 1u64
+                line_start = true
+            }
+            pos += 2u64
+            continue
+        }
+        if b == '\'' && !in_double {
+            in_single = !in_single
+            line_start = false
+            pos += 1u64
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+            line_start = false
+            pos += 1u64
+            continue
+        }
+        if line_start {
+            if b == ' ' || b == '\t' {
+                pos += 1u64
+                continue
+            }
+            line_start = false
+            if b == '#' && !in_single && !in_double {
+                while pos < n && cmd.byte(pos) != '\n' {
+                    pos += 1u64
+                }
+                continue
+            }
+        }
+        let boundary: bool = pos == 0u64 || !is_ascii_ident_char(cmd.byte(pos - 1u64))
+        if boundary && b == 'D' && bytes_eq_at(cmd, pos, "DEVENV_") {
+            let end: u64 = pos
+            while end < n && is_ascii_ident_char(cmd.byte(end)) {
+                end += 1u64
+            }
+            let name: str = cmd[pos..end].clone()
+            let braced: bool = pos > 1u64 && cmd.byte(pos - 1u64) == '{' && cmd.byte(pos - 2u64) == '$'
+            let has_dollar: bool = braced || (pos > 0u64 && cmd.byte(pos - 1u64) == '$')
+            let dollar: u64 = if braced { pos - 2u64 } else if pos > 0u64 { pos - 1u64 } else { 0u64 }
+            let expands: bool = has_dollar && !in_single && !dollar_escaped(cmd, dollar)
+            let token: str = if has_dollar { "$$$name" } else { name.clone() }
+            let after: u64 = if braced && end < n && cmd.byte(end) == '}' { end + 1u64 } else { end }
+            let becomes: str = ""
+            if expands && name == "DEVENV_ROOT" {
+                becomes = "MARROW_PROJECT_ROOT"
+                if bytes_eq_at(cmd, after, PROFILE_DIR) && bin_dir_at(cmd, after + PROFILE_DIR.len()) {
+                    becomes = "MARROW_ENV_DIR"
+                    token = cat3(token, PROFILE_DIR, "/bin")
+                }
+            } else if expands && name == "DEVENV_PROFILE" && bin_dir_at(cmd, after) {
+                becomes = "MARROW_ENV_DIR"
+            }
+            pos = end
+            if !becomes.is_empty() {
+                buf_push_str(mut out, cmd[copied..end - name.len()])
+                buf_push_str(mut out, becomes)
+                copied = end
+                if token.ends_with("/bin") {
+                    buf_push_str(mut out, cmd[end..after])
+                    copied = after + PROFILE_DIR.len()
+                    pos = copied
+                }
+                becomes = cat3("$$", becomes, "")
+            }
+            refs.push(ScriptRef { line, token, becomes })
+        } else if boundary && b == '.' && bytes_eq_at(cmd, pos, ".devenv/") {
+            let end: u64 = pos + 8u64
+            let slashes: u64 = 1u64
+            while end < n {
+                let c: u8 = cmd.byte(end)
+                if c == '/' {
+                    slashes += 1u64
+                    if slashes == 3u64 {
+                        break
+                    }
+                } else if !(is_ascii_ident_char(c) || c == '.' || c == '-') {
+                    break
+                }
+                end += 1u64
+            }
+            let token: str = cmd[pos..end].clone()
+            let becomes: str = ""
+            let rewritten_end: u64 = if token == ".devenv/profile/bin" && !in_single && !in_double && starts_command(cmd, pos) {
+                profile_tool_end(cmd, end)
+            } else {
+                0u64
+            }
+            if rewritten_end > 0u64 {
+                becomes = "the tool's name"
+                buf_push_str(mut out, cmd[copied..pos])
+                copied = end + 1u64
+                pos = rewritten_end
+            } else {
+                pos = end
+            }
+            refs.push(ScriptRef { line, token, becomes })
+        } else if boundary && b == 'd' && bytes_eq_at(cmd, pos, "devenv ") && !(pos > 0u64 && is_path_or_sigil_byte(cmd.byte(pos - 1u64))) {
+            let word_start: u64 = pos + 7u64
+            while word_start < n && cmd.byte(word_start) == ' ' {
+                word_start += 1u64
+            }
+            let word_end: u64 = word_start
+            while word_end < n && cmd.byte(word_end) >= 'a' && cmd.byte(word_end) <= 'z' {
+                word_end += 1u64
+            }
+            let word: str = cmd[word_start..word_end].clone()
+            if word_in_list(word, DEVENV_SUBCOMMANDS) {
+                refs.push(ScriptRef { line, token: "devenv $word" })
+            }
+            pos += 6u64
+        } else {
+            pos += 1u64
+        }
+    }
+    if copied == 0u64 {
+        return cmd.clone()
+    }
+    buf_push_str(mut out, cmd[copied..n])
+    out.to_str() ?? cmd.clone()
+}
+
+/// `copied` is false for a reference inside a script that was not translated:
+/// nothing was rewritten there, so every reference is still to do.
+priv fn ref_construct(script: str, line: u64, r: ScriptRef, copied: bool) -> Construct {
+    let c: Construct = nix_construct("runtime-reference", script, line, .NotTranslated, "", "")
+    c.detail = r.token.clone()
+    if !r.becomes.is_empty() {
+        if copied {
+            c.status = .Changed
+            c.reason = cat3("rewritten to ", r.becomes, "; `marrow run`, `marrow exec`, `marrow up` and activated shells provide it")
+        } else {
+            c.reason = "not rewritten: the script it is in was not translated"
+            c.action = cat3("use ", r.becomes, " when you translate the script")
+        }
+        return c
+    }
+    let fate: str = if copied { "; the command is copied unchanged and fails where it uses this" } else { "; the script it is in was not translated" }
+    if r.token.contains("DEVENV_PROFILE") || r.token.starts_with(".devenv/profile") {
+        c.reason = cat3("DevEnv's profile directory does not exist under Marrow", fate, "")
+        c.action = "use $$MARROW_ENV_DIR/bin for its commands; Marrow has no directory that matches the rest of the profile"
+        c.waits_on = waits_label(WAITS_PACKAGE_ROOT)
+    } else {
+        c.reason = cat3("only DevEnv provides this", fate, "")
+        c.action = if r.token.starts_with("devenv ") {
+            "use the matching marrow command (marrow run, marrow exec, marrow lock or marrow sync)"
+        } else {
+            "replace it with a path or variable the project owns"
+        }
+    }
+    c
+}
+
+/// Offset of the first body line of the script whose string literal opens at `start`.
+priv fn script_body_offset(s: str, start: u64) -> u64 {
+    let pos: u64 = start
+    let n: u64 = s.len()
+    if pos + 1u64 < n && s.byte(pos) == '\'' {
+        pos += 2u64
+    } else if pos < n {
+        pos += 1u64
+    }
+    while pos < n && (s.byte(pos) == ' ' || s.byte(pos) == '\t' || s.byte(pos) == '\r' || s.byte(pos) == '\n') {
+        pos += 1u64
+    }
+    pos
+}
+
+@inline(never)
+priv fn option_construct(name: str, value: str, line: u64) -> Construct {
+    let c: Construct = nix_construct("option", name, line, .NotTranslated, "no Marrow equivalent; not translated", "decide whether the project still needs it and set it up by hand")
+    if name == "apple.sdk" && value == "null" {
+        c.status = .Changed
+        c.reason = "not needed: Marrow never adds an Apple SDK, so the system SDK is used as this setting asked"
+        c.action = ""
+    } else if name == "dotenv.disableHint" || name.starts_with("cachix") {
+        c.status = .Changed
+        c.reason = "not needed: it configures DevEnv itself"
+        c.action = ""
+    } else if name == "git-hooks.package" || name == "pre-commit.package" {
+        c.status = .Changed
+        c.reason = "not needed: `marrow hooks install` writes the hooks, so no hook runner is installed"
+        c.action = ""
+    } else if name == "stdenv" {
+        c.reason = "Marrow has no stdenv: it does not provide a C compiler toolchain"
+        c.action = "install the compiler this override selected on the host, or add a recipe for it"
+    } else if name == "enterTest" {
+        c.kind = "enter-test"
+        c.reason = "Marrow has no test entry point"
+        c.action = "move the commands into a [scripts] entry and call it from CI"
+    } else if name.starts_with("devcontainer") {
+        c.reason = "Marrow does not generate a devcontainer"
+        c.action = "keep .devcontainer.json in the repository and maintain it by hand"
+    } else if name == "imports" {
+        c.reason = "imported modules are not read"
+        c.action = "migrate each imported file as well"
+    }
+    c
+}
+
+pub fn MigrationResult.count(r: MigrationResult, status: ConstructStatus) -> u64 {
+    let n: u64 = 0u64
+    for c in r.constructs {
+        if c.status == status {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Packages whose version is the one the project had, not the catalog default.
+pub fn MigrationResult.exact_versions(r: MigrationResult) -> u64 {
+    let n: u64 = 0u64
+    for c in r.constructs {
+        if c.kind == "package" && c.status is .Translated {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn push_report_group(mut out: std.bytes.Bytes, r: MigrationResult, status: ConstructStatus, title: str) {
+    let first: bool = true
+    for c in r.constructs {
+        if c.status != status {
+            continue
+        }
+        if first {
+            push3(mut out, "  ", title, ":\n")
+            first = false
+        }
+        push3(mut out, "    ", c.file, ":")
+        out.push_u64(c.line)
+        push3(mut out, ": ", c.kind, "")
+        if !c.name.is_empty() {
+            push3(mut out, " ", c.name, "")
+        }
+        if !c.detail.is_empty() {
+            push3(mut out, " [", c.detail, "]")
+        }
+        if !c.reason.is_empty() {
+            push3(mut out, ": ", c.reason, "")
+        }
+        if !c.action.is_empty() {
+            push3(mut out, ". To do: ", c.action, "")
+        }
+        buf_push_str(mut out, "\n")
+    }
+}
+
+/// The completeness report as text, one line per construct grouped by outcome.
+pub fn MigrationResult.report_text(r: MigrationResult) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf_push_str(mut out, "migration report: ")
+    out.push_u64(r.constructs.len())
+    buf_push_str(mut out, " construct(s) found: ")
+    out.push_u64(r.count(.Translated))
+    buf_push_str(mut out, " translated, ")
+    out.push_u64(r.count(.Changed))
+    buf_push_str(mut out, " translated with a change, ")
+    out.push_u64(r.count(.NotTranslated))
+    buf_push_str(mut out, " not translated; ")
+    out.push_u64(r.exact_versions())
+    buf_push_str(mut out, " exact package version(s) preserved\n")
+    push_report_group(mut out, r, .NotTranslated, "not translated")
+    push_report_group(mut out, r, .Changed, "translated with a change")
+    push_report_group(mut out, r, .Translated, "translated")
+    out.to_str() ?? ""
+}
+
+@inline(never)
+priv fn push_json_field(mut out: std.bytes.Bytes, key: str, value: str, last: bool) {
+    push3(mut out, "\"", key, "\":")
+    buf_push_str(mut out, json_str(value))
+    if !last {
+        buf_push_str(mut out, ",")
+    }
+}
+
+@inline(never)
+priv fn push_json_count(mut out: std.bytes.Bytes, key: str, value: u64, last: bool) {
+    push3(mut out, "\"", key, "\":")
+    out.push_u64(value)
+    if !last {
+        buf_push_str(mut out, ",")
+    }
+}
+
+/// The completeness report as one JSON document. `files` lists the project
+/// files that were read and `target` the platform conditionals were resolved for.
+pub fn MigrationResult.report_json(r: MigrationResult, files: [str], target: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push3(mut out, "{\"schema\":1,\"files\":", json_str_array(files), ",")
+    push_json_field(mut out, "target", target, false)
+    buf_push_str(mut out, "\"summary\":{")
+    push_json_count(mut out, "constructs", r.constructs.len(), false)
+    push_json_count(mut out, "translated", r.count(.Translated), false)
+    push_json_count(mut out, "translated_with_change", r.count(.Changed), false)
+    push_json_count(mut out, "not_translated", r.count(.NotTranslated), false)
+    push_json_count(mut out, "exact_versions_preserved", r.exact_versions(), true)
+    buf_push_str(mut out, "},\"constructs\":[")
+    let first: bool = true
+    for c in r.constructs {
+        if !first {
+            buf_push_str(mut out, ",")
+        }
+        first = false
+        buf_push_str(mut out, "\n{")
+        push_json_field(mut out, "kind", c.kind, false)
+        push_json_field(mut out, "name", c.name, false)
+        push_json_field(mut out, "file", c.file, false)
+        push_json_count(mut out, "line", c.line, false)
+        push_json_field(mut out, "status", c.status.as_str(), false)
+        push_json_field(mut out, "reason", c.reason, false)
+        push_json_field(mut out, "action", c.action, false)
+        push_json_field(mut out, "detail", c.detail, false)
+        push_json_field(mut out, "waits_on", c.waits_on, true)
+        buf_push_str(mut out, "}")
+    }
+    buf_push_str(mut out, "\n],")
+    push_json_field(mut out, "manifest", r.manifest, true)
+    buf_push_str(mut out, "}\n")
+    out.to_str() ?? ""
+}

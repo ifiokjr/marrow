@@ -19,6 +19,9 @@ pub fn main() -> u8 {
                 },
             }
         }
+        if !args.is_empty() && args[0] == "setup" {
+            return cmd_setup(slice_args(args.view_of(), 1u64).view_of())
+        }
         dispatch(args)
     }
 }

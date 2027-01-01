@@ -1,0 +1,597 @@
+namespace marrow.store
+
+test "setup_globs_skip_git_do_not_follow_symlinks_and_reject_plain_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-glob-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        std.sys.Fs.make_dir_all("$root/src/sub")?
+        std.sys.Fs.make_dir_all("$root/.git")?
+        std.sys.Fs.make_dir_all("$root/outside")?
+        std.sys.write_text("$root/src/b.txt", "b")?
+        std.sys.write_text("$root/src/sub/a.txt", "a")?
+        std.sys.write_text("$root/.git/ignored.txt", "g")?
+        std.sys.write_text("$root/outside/secret.txt", "s")?
+        std.sys.Fs.symlink("$root/outside", "$root/src/linkdir")?
+        std.sys.Fs.symlink("target-val", "$root/src/link.txt")?
+
+        let (paths, missing) = collect_step_inputs(root, "s", ["src/**/*.txt", "src/b.txt", "none/*.zzz"])?
+        assert missing.is_none()
+        assert paths.len() == 3u64
+        assert paths[0] == "src/b.txt"
+        assert paths[1] == "src/link.txt"
+        assert paths[2] == "src/sub/a.txt"
+
+        let dir_err = try collect_step_inputs(root, "s", ["src"])
+        match dir_err {
+            .Err(e) => assert e.message().contains("src/**"),
+            .Ok(_) => assert false,
+        }
+
+        let (_, miss_plain) = collect_step_inputs(root, "s", ["missing.txt"])?
+        assert miss_plain == .Some("missing.txt")
+    }
+}
+
+test "setup_racy_entry_rule_and_separate_root_records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-racy-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store = tmp.join("store")?
+        let proj_a = tmp.join("a")?
+        let proj_b = tmp.join("b")?
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.make_dir_all(proj_a)?
+        std.sys.Fs.make_dir_all(proj_b)?
+        std.sys.write_text("$proj_a/in.txt", "hello")?
+
+        let dir_a = setup_record_dir(store, proj_a)
+        let dir_b = setup_record_dir(store, proj_b)
+        assert dir_a != dir_b
+
+        let now_ns = std.sys.Clock.wall().ns
+        let (fp1, _, cache1, _, dirty1) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .None, now_ns)?
+        assert dirty1
+        assert cache1.len() == 1u64
+
+        // Snapshot taken right now: entry mtime is within the 2s racy window, so it must be re-read.
+        let racy_rec = SetupRecord {
+            token: "t1",
+            shell: "sh",
+            cmd: "echo hi",
+            fp: fp1.clone(),
+            snap_ns: now_ns,
+            deps: Vec.new<StepValue>(),
+            inputs: cache1.clone(),
+        }
+        let (fp2, _, _, _, dirty2) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(racy_rec), now_ns)?
+        assert fp2 == fp1
+        assert dirty2
+
+        // Snapshot 10 seconds in the future: entry is old enough to reuse cached hash without re-read.
+        let old_rec = SetupRecord {
+            token: "t1",
+            shell: "sh",
+            cmd: "echo hi",
+            fp: fp1.clone(),
+            snap_ns: now_ns + 10000000000i64,
+            deps: Vec.new<StepValue>(),
+            inputs: cache1,
+        }
+        let (fp3, _, _, _, dirty3) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(old_rec), now_ns + 10000000000i64)?
+        assert fp3 == fp1
+        assert !dirty3
+    }
+}
+
+test "setup_due_reasons_tokens_failure_missing_output_and_sync_line" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-setup-flow-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.write_text("$root/a.txt", "1")?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "t"
+
+[setup.first]
+run = "touch out-first"
+inputs = ["a.txt"]
+outputs = ["out-first"]
+
+[setup.second]
+run = "touch out-second"
+depends_on = ["first"]
+outputs = ["out-second"]
+
+[setup.noout]
+run = "true"
+outputs = ["never-created"]
+""")?
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+
+            let (_, due_manifest, _, _) = load_project_files(root)?
+            let due_before = setup_due_line(root, due_manifest)
+            assert due_before == "setup due: first, second, noout (run `marrow setup`)\n"
+
+            // --check reports never run and writes nothing
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["first", "second"] })? == 1u8
+            assert !std.sys.Fs.exists("$root/out-first")?
+
+            // Run first and second: both succeed
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: false, force: false, names: ["second"] })? == 0u8
+            assert std.sys.Fs.exists("$root/out-first")?
+            assert std.sys.Fs.exists("$root/out-second")?
+
+            // No-op check passes
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["second"] })? == 0u8
+
+            // Delete output -> first due, second due because dependency 'first' is due
+            std.sys.Fs.remove("$root/out-first")?
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["second"] })? == 1u8
+
+            // Missing output after exit 0 fails and leaves nothing recorded
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: false, force: false, names: ["noout"] })? == 1u8
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["noout"] })? == 1u8
+        }
+    }
+}
+
+test "setup_defect1_non_regular_fifo_not_in_inputs_or_fingerprint" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-fifo-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/a.txt", "a")?
+        std.sys.write_text("$root/src/z.txt", "z")?
+        let rc = CommandRunner.run_inherit("mkfifo", ["$root/src/m.txt"], root, .None)?
+        assert rc == 0u8
+
+        let (paths, missing) = collect_step_inputs(root, "s", ["src/*"])?
+        assert missing.is_none()
+        assert paths.len() == 2u64
+        assert paths[0] == "src/a.txt" && paths[1] == "src/z.txt"
+
+        let (fp, _, cache, _, _) = compute_step_fingerprint(root, "s", ["src/*"], .None, 0i64)?
+        assert cache.len() == 2u64
+        let expected_fp = marrow.core.setup_fingerprint(
+            ["src/*"],
+            ["src/a.txt", "src/z.txt"],
+            ['f', 'f'],
+            [marrow.core.sha256_str("a"), marrow.core.sha256_str("z")],
+        )
+        assert fp == expected_fp
+    }
+}
+
+test "setup_defect2_rejects_symlink_ancestor_in_inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-symanc-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("$outside/sub")?
+        std.sys.write_text("$outside/sub/file.txt", "secret")?
+        std.sys.Fs.symlink(outside, "$root/link")?
+        std.sys.Fs.symlink("target-val", "$root/leaf-link")?
+
+        // Plain path through symlink ancestor must fail naming step, pattern, and link.
+        let r1 = try collect_step_inputs(root, "prep", ["link/sub/file.txt"])
+        match r1 {
+            .Err(e) => {
+                let msg = e.message()
+                assert msg.contains("setup step 'prep' input 'link/sub/file.txt' goes through the symbolic link 'link'")
+            },
+            .Ok(_) => assert false,
+        }
+
+        // Wildcard prefix through symlink ancestor must also fail.
+        let r2 = try collect_step_inputs(root, "prep", ["link/sub/**"])
+        match r2 {
+            .Err(e) => {
+                let msg = e.message()
+                assert msg.contains("setup step 'prep' input 'link/sub/**' goes through the symbolic link 'link'")
+            },
+            .Ok(_) => assert false,
+        }
+
+        // A symlink as the LAST component of a plain path stays allowed.
+        let (paths, missing) = collect_step_inputs(root, "prep", ["leaf-link"])?
+        assert missing.is_none()
+        assert paths.len() == 1u64 && paths[0] == "leaf-link"
+    }
+}
+
+test "setup_defect3_rejects_newline_in_matched_input_path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-nl-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/a\nb.txt", "hi")?
+
+        let res = try compute_step_fingerprint(root, "gen", ["src/*"], .None, 0i64)
+        match res {
+            .Err(e) => {
+                let msg = e.message()
+                assert msg.contains("gen") && msg.contains("newline")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "setup_input_cmd_force_failure_restore_and_multiline_record" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-setup-b7-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all(root)?
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let target = marrow.core.Target.detect()
+
+            // (a) Input change reruns only that step and its dependent, skipping unrelated.
+            std.sys.write_text("$root/a.txt", "1")?
+            std.sys.write_text("$root/u.txt", "1")?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "b7"
+
+[setup.base]
+run = "echo base >> run.log"
+inputs = ["a.txt"]
+
+[setup.dep]
+run = "echo dep >> run.log"
+depends_on = ["base"]
+
+[setup.other]
+run = "echo other >> run.log"
+inputs = ["u.txt"]
+""")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            std.sys.write_text("$root/run.log", "")?
+            std.sys.write_text("$root/a.txt", "2")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            assert std.sys.Fs.read_text("$root/run.log")? == "base\ndep\n"
+
+            // (c) Forcing only a dependency makes its dependent due with 'dependency ran again'.
+            assert run_setup(root, target, SetupOptions { force: true, names: ["base"] })? == 0u8
+            let (_, m1, _, _) = load_project_files(root)?
+            let due_c = collect_due_steps(root, m1, m1.setup.view_of(), setup_record_dir(store, root))?
+            assert due_c.len() == 1u64 && due_c[0].step == "dep" && due_c[0].value == "dependency 'base' ran again"
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+
+            // (b) Command change reruns.
+            std.sys.write_text("$root/run.log", "")?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "b7"
+
+[setup.base]
+run = "echo base2 >> run.log"
+inputs = ["a.txt"]
+
+[setup.dep]
+run = "echo dep >> run.log"
+depends_on = ["base"]
+
+[setup.other]
+run = "echo other >> run.log"
+inputs = ["u.txt"]
+""")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            assert std.sys.Fs.read_text("$root/run.log")? == "base2\ndep\n"
+
+            // (e) Failed rerun deletes record before run: even restoring old input leaves step due.
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "b7"
+
+[setup.base]
+run = "echo try >> run.log; if [ -f fail.flag ]; then exit 23; fi"
+inputs = ["a.txt"]
+
+[setup.dep]
+run = "echo dep >> run.log"
+depends_on = ["base"]
+""")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            std.sys.write_text("$root/run.log", "")?
+            std.sys.write_text("$root/fail.flag", "1")?
+            std.sys.write_text("$root/a.txt", "3")?
+            // (d) Failing command returns exit status 23, is not recorded, later step does not run.
+            assert run_setup(root, target, SetupOptions {})? == 23u8
+            assert std.sys.Fs.read_text("$root/run.log")? == "try\n"
+            std.sys.write_text("$root/a.txt", "2")?
+            assert run_setup(root, target, SetupOptions { check: true })? == 1u8
+
+            // (f) Record survives round trip with a multi-line command.
+            let rec_dir = setup_record_dir(store, root)
+            let multi = "echo line1\necho line2\n"
+            let rec = SetupRecord {
+                token: "tok-1",
+                shell: "sh",
+                cmd: multi.clone(),
+                fp: marrow.core.sha256_str("fp"),
+                snap_ns: 12345i64,
+                deps: Vec.new<StepValue>(),
+                inputs: Vec.new<SetupInputCache>(),
+            }
+            write_setup_record(rec_dir, "multi", rec)?
+            let loaded = read_setup_record(setup_record_path(rec_dir, "multi"))
+            match loaded {
+                .Some(r) => assert r.cmd == multi && r.token == "tok-1" && r.snap_ns == 12345i64,
+                .None => assert false,
+            }
+        }
+    }
+}
+
+priv fn setup_test_wait_for_path(path: str, timeout_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let start = std.perf.now_ns()
+    loop {
+        let exists = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists { return true }
+        let now = std.perf.now_ns()
+        if now >= start && now - start >= timeout_ns { return false }
+        std.sys.Clock.sleep(std.time.nanos(5_000_000u64))
+    }
+}
+
+test "setup_fresh_checkout_syncs_lock_then_skips_and_requests_changed_input" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-setup-fresh-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.write_text("$root/a.txt", "1")?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "fresh"
+
+[setup.build]
+run = "echo $$MARROW_ACTIVE_ENV > env.txt; echo run >> runs.log"
+inputs = ["a.txt"]
+outputs = ["env.txt"]
+""")?
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let target = marrow.core.Target.detect()
+            let rec_dir = setup_record_dir(store, root)
+
+            // --check is read-only on a fresh checkout with no lockfile.
+            assert !std.sys.Fs.exists("$root/marrow.lock")?
+            assert run_setup(root, target, SetupOptions { check: true, force: false, names: Vec.new<str>() })? == 1u8
+            assert !std.sys.Fs.exists("$root/marrow.lock")?
+            assert !std.sys.Fs.exists("$root/env.txt")?
+            assert !std.sys.Fs.exists("$root/runs.log")?
+            assert !std.sys.Fs.exists(rec_dir)?
+
+            // First run syncs a lockfile and builds the child env from the post-sync key.
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            let (manifest_text, _, lock_text, _) = load_project_files(root)?
+            let post_sync_key = marrow.core.env_key(manifest_text, lock_text, target.as_str(), root)
+            assert std.sys.Fs.read_text("$root/env.txt")? == "$post_sync_key\n"
+            assert std.sys.Fs.read_text("$root/runs.log")? == "run\n"
+
+            // Second run skips.
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            assert std.sys.Fs.read_text("$root/runs.log")? == "run\n"
+
+            // Changed input reruns.
+            std.sys.write_text("$root/a.txt", "2")?
+            assert run_setup(root, target, SetupOptions {})? == 0u8
+            assert std.sys.Fs.read_text("$root/runs.log")? == "run\nrun\n"
+        }
+    }
+}
+
+test "setup_reloads_manifest_after_waiting_for_lock" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-setup-wait-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "wait"
+
+[setup.one]
+run = "echo old > result.txt"
+""")?
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let target = marrow.core.Target.detect()
+            let rec_dir = setup_record_dir(store, root)
+            ensure_dir(rec_dir)?
+            let attempt = try_acquire_blob_lock_at_path(std.path.join(rec_dir, ".lock"))?
+            let BlobLockAttempt { fd: lock_opt, contended } = move attempt
+            assert !contended
+            let .Some(lock_fd) = move lock_opt else {
+                fail StoreError.Core { detail: "expected setup lock fd in wait test" }
+            }
+
+            scope {
+                let runner = fork { run_setup(root, target, SetupOptions {})? }
+                let saw_lock = setup_test_wait_for_path("$root/marrow.lock", 5_000_000_000u64)
+                // The runner has read the old manifest and is inside/behind the held lock.
+                let wrote = try {
+                    std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "wait"
+
+[setup.one]
+run = "echo new > result.txt"
+""")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                close_blob_lock(.Some(move lock_fd))
+                let joined = std.tasks.Task.join(move runner)
+                assert saw_lock && wrote
+                let rc = joined?
+                assert rc == 0u8
+            }
+            assert std.sys.Fs.read_text("$root/result.txt")? == "new\n"
+        }
+    }
+}
+
+test "setup_streams_regular_input_hash_and_preserves_symlink_target_hash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-stream-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(root)?
+        let payload = "0123456789abcdef".repeat(10_000u64)
+        std.sys.write_text("$root/big.bin", payload)?
+        std.sys.write_text("$root/target.bin", "target contents")?
+        std.sys.Fs.symlink("target.bin", "$root/link.bin")?
+
+        let (fp, _, cache, _, _) = compute_step_fingerprint(root, "s", ["big.bin", "link.bin"], .None, 0i64)?
+        assert cache.len() == 2u64
+        assert cache[0].kind == 'f' && cache[0].len == payload.len
+        assert cache[0].sha256 == marrow.core.sha256_str(payload)
+        assert cache[1].kind == 'l'
+        assert cache[1].sha256 == marrow.core.sha256_str("target.bin")
+        let expected_fp = marrow.core.setup_fingerprint(
+            ["big.bin", "link.bin"],
+            ["big.bin", "link.bin"],
+            ['f', 'l'],
+            [marrow.core.sha256_str(payload), marrow.core.sha256_str("target.bin")],
+        )
+        assert fp == expected_fp
+    }
+}
+
+test "setup_due_line_uses_supplied_manifest_and_surfaces_warnings" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-setup-due-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all("$root/src")?
+            std.sys.write_text("$root/src/a\nb.txt", "hi")?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "due"
+
+[setup.gen]
+run = "true"
+inputs = ["src/*"]
+""")?
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+
+            let empty = marrow.core.parse_manifest("[project]\nname = \"empty\"\n")?
+            assert setup_due_line(root, empty).is_empty()
+            let (_, manifest, _, _) = load_project_files(root)?
+            let warning = setup_due_line(root, manifest)
+            assert warning.starts_with("warning: ")
+            assert warning.contains("newline")
+            assert warning.contains("marrow setup --check")
+            let target = marrow.core.Target.detect()
+            let (_, sync_warning) = sync_project_with_setup_due(root, false, target)?
+            assert sync_warning.starts_with("warning: ")
+            assert sync_warning.contains("newline") && sync_warning.contains("marrow setup --check")
+        }
+    }
+}
+
+test "setup_record_removal_ignores_only_not_found_and_propagates_errors" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-setup-remove-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all(root)?
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let rec_dir = setup_record_dir(store, root)
+            ensure_dir(rec_dir)?
+            remove_setup_record(rec_dir, "missing")?
+
+            let blocked = setup_record_path(rec_dir, "one")
+            std.sys.Fs.make_dir_all(blocked)?
+            std.sys.write_text("$blocked/keep", "x")?
+            let removal = try remove_setup_record(rec_dir, "one")
+            assert removal.is_err()
+            assert std.sys.Fs.exists("$blocked/keep")?
+
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "remove"
+
+[setup.one]
+run = "echo ran > ran.txt"
+""")?
+            let target = marrow.core.Target.detect()
+            let attempted = try run_setup(root, target, SetupOptions {})
+            assert attempted.is_err()
+            assert !std.sys.Fs.exists("$root/ran.txt")?
+        }
+    }
+}

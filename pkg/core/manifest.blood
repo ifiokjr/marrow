@@ -101,6 +101,7 @@ pub struct Manifest {
     pub path_dirs: Vec<str> = Vec.new<str>(),
     pub scripts: Vec<ScriptSpec>,
     pub processes: Vec<ProcessSpec> = Vec.new<ProcessSpec>(),
+    pub setup: Vec<SetupSpec> = Vec.new<SetupSpec>(),
     pub hooks: Vec<HookSpec>,
 }
 
@@ -325,6 +326,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         path_dirs: move path_dirs,
         scripts: move scripts,
         processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
+        setup: if processes { parse_setup_steps(doc)? } else { Vec.new<SetupSpec>() },
         hooks: move hooks,
     }
 }

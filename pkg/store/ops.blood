@@ -579,15 +579,14 @@ priv fn resolve_package_sha256(
 
     download_from_ordered_urls(resolved.urls.view_of(), tmp_file, github_token)?
 
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(tmp_file)?
+    let hex: str = try {
+        sha256_file(tmp_file)?
     } catch {
         e => {
             remove_file_if_exists(tmp_file)
             fail io_err(e)
         },
     }
-    let hex: str = marrow.core.sha256_bytes(bytes.view_of())
     let dest_blob: str = blob_path(store_root, hex)
     let blob_exists: bool = try {
         std.sys.Fs.exists(dest_blob)?
@@ -700,15 +699,14 @@ priv fn verify_cached_blob_path(
         }
     }
 
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(dest)?
+    let actual: str = try {
+        sha256_file(dest)?
     } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
         e => fail StoreError.Core {
             detail: "cached blob for package '$pkg_name' at '$dest' is unreadable (${e.kind.message()}); run `marrow cache gc` and re-sync online",
         },
     }
-    let actual: str = marrow.core.sha256_bytes(bytes.view_of())
     if !std.text.eq_ignore_ascii_case(actual, expected_lower) {
         fail StoreError.Core {
             detail: "corrupt cached blob for package '$pkg_name' at '$dest': SHA-256 mismatch (expected $expected_lower, got $actual); run `marrow cache gc` and re-sync online",
@@ -788,15 +786,14 @@ priv fn fetch_and_verify_blob_with_timeout(
         fail e
     }
 
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(tmp_file)?
+    let actual: str = try {
+        sha256_file(tmp_file)?
     } catch {
         e => {
             remove_file_if_exists(tmp_file)
             fail io_err(e)
         },
     }
-    let actual: str = marrow.core.sha256_bytes(bytes.view_of())
     if !std.text.eq_ignore_ascii_case(actual, expected_lower) {
         remove_file_if_exists(tmp_file)
         fail StoreError.ChecksumMismatch {
@@ -864,6 +861,15 @@ pub fn prepare_prebuilt_package(
     }
 }
 
+priv fn sync_project_with_mode(
+    project_root: str,
+    mode: SyncMode,
+    target: marrow.core.Target,
+) -> SyncReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    let (report, _) = sync_project_with_mode_due(project_root, mode, target, false)?
+    report
+}
+
 pub fn sync_project(
     project_root: str,
     from_source: bool,
@@ -878,6 +884,22 @@ pub fn sync_project_offline(
     target: marrow.core.Target,
 ) -> SyncReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
     sync_project_with_mode(project_root, .Offline, target)?
+}
+
+pub fn sync_project_with_setup_due(
+    project_root: str,
+    from_source: bool,
+    target: marrow.core.Target,
+) -> (SyncReport, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    let mode: SyncMode = if from_source { .OnlineFromSource } else { .Online }
+    sync_project_with_mode_due(project_root, mode, target, true)?
+}
+
+pub fn sync_project_offline_with_setup_due(
+    project_root: str,
+    target: marrow.core.Target,
+) -> (SyncReport, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    sync_project_with_mode_due(project_root, .Offline, target, true)?
 }
 
 priv fn ensure_reg_dirs(
@@ -1037,11 +1059,12 @@ priv fn run_blob_download_tasks(
 
 // Sync runs once per invocation. Favor code size for this installation path.
 @cold
-priv fn sync_project_with_mode(
+priv fn sync_project_with_mode_due(
     project_root: str,
     mode: SyncMode,
     target: marrow.core.Target,
-) -> SyncReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    include_setup_due: bool,
+) -> (SyncReport, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
     let offline: bool = mode == .Offline
     let from_source: bool = mode == .OnlineFromSource
     let store_root: str = resolve_store_root()
@@ -1256,11 +1279,16 @@ priv fn sync_project_with_mode(
     if need_write_lock {
         write_lockfile_text(project_root, final_lock_text)?
     }
+    let setup_due: str = if include_setup_due && !manifest.setup.is_empty() {
+        setup_due_line(project_root, manifest)
+    } else {
+        ""
+    }
 
     let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
     let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools, npm_tools, go_tools)?
 
-    SyncReport {
+    (SyncReport {
         env_key: mat.env_key,
         env_dir: mat.env_dir,
         total_packages: lock.packages.len(),
@@ -1270,7 +1298,7 @@ priv fn sync_project_with_mode(
         source_built,
         linked_bins: mat.linked_bins.len(),
         script_wrappers: mat.script_bins.len(),
-    }
+    }, setup_due)
 }
 
 priv fn source_build_requested_for(
