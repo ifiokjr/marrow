@@ -41,11 +41,16 @@ priv fn DepsManager.lockfiles(m: DepsManager) -> Vec<str> {
     out
 }
 
-priv fn DepsManager.install_args(m: DepsManager) -> Vec<str> {
+priv fn DepsManager.install_args(m: DepsManager, offline: bool) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     match m {
         .Npm => {
             out.push("ci")
+            if offline {
+                out.push("--offline")
+                // npm's update check can contact the registry even in offline mode.
+                out.push("--no-update-notifier")
+            }
             out.push("--ignore-scripts")
             out.push("--no-audit")
             out.push("--no-fund")
@@ -318,6 +323,7 @@ priv fn prepare_deps(
     cwd: str,
     target: marrow.core.Target,
     explicit: Option<DepsManager>,
+    offline: bool,
 ) -> Result<(DepsPlan, marrow.core.Manifest, str), str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(project_root) = marrow.store.find_project_root(cwd) else {
         return .Err("no marrow.toml found in '$cwd' or parent directories")
@@ -355,7 +361,7 @@ priv fn prepare_deps(
     let manager_name: str = manager.as_str()
     let manager_store_bin: str = resolve_locked_executable(store_root, bin_dir, manifest, lock, target, manager_name)?
 
-    let install_args: Vec<str> = manager.install_args()
+    let install_args: Vec<str> = manager.install_args(offline)
     let (program_path, args, path_env) = match manager {
         .Npm => {
             let node_store_bin: str = resolve_locked_executable(store_root, bin_dir, manifest, lock, target, "node")?
@@ -497,8 +503,13 @@ pub fn run_deps(
     cwd: str,
     target: marrow.core.Target,
     explicit: Option<DepsManager>,
+    offline: bool = false,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
-    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_deps(cwd, target, explicit)
+    if offline && explicit != .Some(.Npm) {
+        write_stderr("usage: marrow $DEPS_USAGE")
+        return 2u8
+    }
+    let prepared: Result<(DepsPlan, marrow.core.Manifest, str), str> = prepare_deps(cwd, target, explicit, offline)
     let (plan, manifest, store_root) = match prepared {
         .Ok(tuple) => move tuple,
         .Err(msg) => {
