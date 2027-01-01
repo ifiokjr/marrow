@@ -1,0 +1,59 @@
+namespace marrow.registry
+
+test "go_official_dist_resolves_only_verified_sdk_archives" {
+    provide { std.sys.Host } {
+        let index: str = std.sys.Fs.read_text("packages/index.toml")?
+        assert index.contains("\"go\" = { version = \"1.27.5\", manifest = \"go.toml\" }")
+
+        let dirs: [str; 1] = ["packages"]
+        let r: Recipe = load_recipe(dirs, "go")?
+        assert r.name == "go"
+        assert r.version == "1.27.5"
+        assert r.tag == "go1.27.5"
+        assert r.source_kind == "official-dist"
+        assert r.attestation == "checksum"
+        assert r.strip_components == 1u64
+        assert r.bins.len() == 2u64
+        assert r.bins[0] == "go"
+        assert r.bins[1] == "gofmt"
+        assert r.source_build.is_none()
+        assert r.assets.len() == 4u64
+        assert r.sha256.len() == 4u64
+
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let platforms: [str; 4] = ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"]
+        let digests: [str; 4] = [
+            "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
+            "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597",
+            "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+            "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb",
+        ]
+        let mirrors: Vec<str> = Vec.new<str>()
+        for i in 0u64..4u64 {
+            let res: ResolvedArtifact = resolve_artifact(r, targets[i], "1.27.5", mirrors.view_of(), false)?
+            let url: str = "https://go.dev/dl/go1.27.5.${platforms[i]}.tar.gz"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.asset_name == url
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == url
+            assert res.checksum_url == .Some("https://go.dev/dl/?mode=json")
+            assert res.pinned_sha256 == .Some(digests[i].clone())
+        }
+
+        let unsupported: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r, marrow.core.Target.WindowsX86_64, "1.27.5", mirrors.view_of(), false,
+        )
+        assert unsupported.is_err()
+        let source: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r, targets[0], "1.27.5", mirrors.view_of(), true,
+        )
+        assert source.is_err()
+        let other: ResolvedArtifact = resolve_artifact(r, targets[0], "1.26.12", mirrors.view_of(), false)?
+        assert other.pinned_sha256.is_none()
+    }
+}

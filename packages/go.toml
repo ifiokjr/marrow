@@ -1,0 +1,26 @@
+name = "go"
+version = "1.27.5"
+tag = "go1.27.5"
+description = "Go SDK with the Go toolchain and gofmt"
+homepage = "https://go.dev"
+license = "BSD-3-Clause"
+repo = "golang/go"
+source_kind = "official-dist"
+attestation = "checksum"
+# Go publishes JSON, so Marrow uses the verified pins below and fails closed on unpinned overrides.
+checksum_asset = "https://go.dev/dl/?mode=json"
+bins = ["go", "gofmt"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "https://go.dev/dl/go{version}.darwin-arm64.tar.gz"
+darwin-x86_64 = "https://go.dev/dl/go{version}.darwin-amd64.tar.gz"
+linux-x86_64 = "https://go.dev/dl/go{version}.linux-amd64.tar.gz"
+linux-arm64 = "https://go.dev/dl/go{version}.linux-arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
+darwin-x86_64 = "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"
+linux-x86_64 = "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+linux-arm64 = "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
