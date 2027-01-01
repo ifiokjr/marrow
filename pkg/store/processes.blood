@@ -43,7 +43,7 @@ priv fn process_plan(
 }
 
 pub fn up(cwd: str, target: marrow.core.Target, names: [str]) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.ProcSys, std.os.Libc, CommandRunner } fails { StoreError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.os.Libc, CommandRunner } fails { StoreError } {
     if !is_unix_target() || !std.sys.allows_native_spawn() {
         fail StoreError.Core { detail: "marrow up requires native POSIX processes" }
     }
@@ -68,6 +68,7 @@ priv struct Job {
     output: i32,
     prefix: str,
     line: std.bytes.Bytes,
+    eof: bool = false,
     reaped: bool = false,
 }
 
@@ -95,7 +96,6 @@ priv fn start_job(spec: marrow.core.ProcessSpec, env: std.sys.EnvMap, shell: str
     let actions = std.sys.SpawnActions { words: [0u64; 12] }
     check_tar_action(std.sys.ProcSys.actions_init(mut actions))?
     defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
-    check_tar_action(std.sys.ProcSys.actions_dir(mut actions, spec.cwd)?)?
     check_tar_action(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0u16))?
     check_tar_action(std.sys.ProcSys.actions_dup(mut actions, pair.write, 1))?
     check_tar_action(std.sys.ProcSys.actions_dup(mut actions, pair.write, 2))?
@@ -113,7 +113,10 @@ priv fn start_job(spec: marrow.core.ProcessSpec, env: std.sys.EnvMap, shell: str
         mask.words[0] |= 1u64 << (sig - 1).to_u64()
     }
     check_tar_action(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut mask))?
-    let argv: Vec<str> = [shell.clone(), "-c", spec.cmd.clone(), spec.name.clone()]
+    // Blood's spawn chdir action is Darwin-only. Pass the resolved absolute path
+    // as data and consume it before running the command with its original $0.
+    let command = "cd -P \"$$1\" || exit 1\nshift\n${spec.cmd}"
+    let argv: Vec<str> = [shell.clone(), "-c", command, spec.name.clone(), spec.cwd.clone()]
     let pid = std.sys.SpawnPid { value: 0 }
     check_tar_action(std.sys.ProcSys.spawn_attrs(mut pid, shell, .Some(actions), .Some(attrs), argv, envp)?)?
     if pid.value <= 0 { fail std.os.Errno { code: std.os.ECHILD } }
@@ -136,6 +139,7 @@ priv fn drain_job(mut job: Job) -> bool needs { std.os.Libc, std.sys.Stdio } fai
         std.os.Errno { code } if code == std.os.EAGAIN || code == std.os.EINTR => return false,
         e => fail e,
     }
+    job.eof = n == 0
     for i in 0u64..n.to_u64() {
         if job.line.is_empty() { job.line.push_str(job.prefix) }
         if chunk[i] == '\n' {
@@ -159,7 +163,7 @@ priv fn close_jobs(jobs: Vec<Job>) needs { std.os.Libc, std.sys.ProcSys, std.sys
 }
 
 priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: str) -> u8
-    needs { std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { StoreError } {
+    needs { std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock } fails { StoreError } {
     let jobs = Vec.new<Job>()
     try {
         let guard = std.sys.ignore_sigpipe_scoped()?
@@ -167,24 +171,41 @@ priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: s
         let watcher = std.sys.Signals.open([.Int, .Term])?
         defer { close_interrupt_watcher(.Some(move watcher)) }
         defer { close_jobs(jobs) }
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let events = Vec.new<std.sys.PollEvent>()
+        let readable = std.sys.Interest.of(.Readable)
+        let .Some(fd) = std.sys.Signals.poll_fd(watcher) else {
+            fail StoreError.Core { detail: "signal watcher is not pollable" }
+        }
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, readable)?
         let pending: Option<std.sys.Signal> = .None
         for spec in plan {
             pending = std.sys.Signals.try_recv(watcher)?
             if pending.is_some() { break }
             jobs.push(start_job(spec, env, shell)?)
+            let output = jobs[jobs.len() - 1u64].output
+            std.sys.Poll.register(mut poller, output, std.sys.Token { raw: jobs.len() }, readable)?
         }
         let result = 0u8
         let deadline = 0u64
         loop {
-            let busy = false
             let alive = false
+            let just_closed = false
             for i in 0u64..jobs.len() {
                 if jobs[i].reaped { continue }
-                if drain_job(mut jobs[i])? { busy = true }
+                if !jobs[i].eof {
+                    let _ = drain_job(mut jobs[i])?
+                    if jobs[i].eof {
+                        std.sys.Poll.deregister(mut poller, jobs[i].output)?
+                        just_closed = true
+                    }
+                }
                 if try_wait_rust_tar(jobs[i].pid)? is .Exited { code } {
                     jobs[i].reaped = true
                     // The shell can exit with descendants still holding its pipe.
                     let _ = std.sys.ProcSys.kill(-jobs[i].pid, std.sys.SIGKILL)
+                    if !jobs[i].eof { std.sys.Poll.deregister(mut poller, jobs[i].output)? }
                     while drain_job(mut jobs[i])? {}
                     if !jobs[i].line.is_empty() { emit_line(mut jobs[i])? }
                     if result == 0u8 { result = code }
@@ -193,13 +214,18 @@ priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: s
                 }
             }
             if !alive && pending.is_none() { break result }
-            let signal = if pending.is_some() {
-                pending
-            } else if busy || (result != 0u8 && deadline == 0u64) {
-                std.sys.Signals.try_recv(watcher)?
-            } else {
-                std.sys.Signals.wait(watcher, .Some(20000000u64))?
+            if pending.is_none() && (result == 0u8 || deadline != 0u64) {
+                // SIGCHLD isn't watchable. Bound the wait for a leader that exits
+                // after closing stdout or leaves a descendant holding the pipe.
+                let now = std.sys.Clock.now()
+                if deadline != 0u64 && now >= deadline { break result }
+                // On Linux pipe EOF can precede waitpid readiness by a few microseconds.
+                let limit = if just_closed { 1000000u64 } else { 500000000u64 }
+                if deadline != 0u64 && deadline - now < limit { limit = deadline - now }
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(limit))?
+                pending = std.sys.Signals.try_recv(watcher)?
             }
+            let signal = pending
             pending = .None
             if deadline != 0u64 {
                 if signal.is_some() || std.sys.Clock.now() >= deadline { break result }

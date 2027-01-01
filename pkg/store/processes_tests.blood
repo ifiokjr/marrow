@@ -38,9 +38,12 @@ test "processes_supervise_shell_output_failure_and_success" {
         let tmp = std.r#test.TempDir.with_prefix("marrow-up-")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = std.sys.Fs.resolve(tmp.path())?
+        let dir = "-child's \"dir\" $$(false)"
+        std.sys.Fs.make_dir_all("$root/$dir")?
         let m = marrow.core.parse_manifest(r#"
 [processes.api]
-cmd = 'printf "%s\n\n" "$PORT"; printf last >&2'
+cwd = "-child's \"dir\" $(false)"
+cmd = 'printf "%s\n%s\n\n" "$PWD" "$0:$#:$PORT"; printf last >&2'
 env = { PORT = "3000" }
 [processes.peer]
 cmd = "exec tail -f /dev/null"
@@ -54,7 +57,7 @@ cmd = "echo failed >&2; exit 17"
             if !std.sys.Fs.exists(shell)? { continue }
             provide { std.sys.Stdio.Capture } {
                 assert supervise(good.view_of(), env, shell)? == 0u8
-                assert std.sys.Stdio.Capture.stdout_text()? == "[api] 3000\n[api] \n[api] last\n"
+                assert std.sys.Stdio.Capture.stdout_text()? == "[api] $root/$dir\n[api] api:0:3000\n[api] \n[api] last\n"
                 std.sys.Stdio.Capture.clear_stdout()
                 assert supervise(bad.view_of(), env, shell)? == 17u8
                 assert std.sys.Stdio.Capture.stdout_text()?.contains("[fail] failed\n")
