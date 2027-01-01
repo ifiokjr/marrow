@@ -1,0 +1,21 @@
+name = "swiftformat"
+version = "0.64.8"
+tag = "0.64.8"
+description = "Command-line tool for formatting Swift code"
+homepage = "https://swiftformat.info"
+license = "MIT"
+repo = "swiftformat/SwiftFormat"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["swiftformat"]
+strip_components = 0
+mirrors = []
+
+# Upstream's Linux archives name the binary swiftformat_linux and swiftformat_linux_aarch64.
+# A recipe cannot rename a binary per target, so only macOS is covered.
+[assets]
+darwin-arm64 = "swiftformat.zip"
+
+[sha256]
+darwin-arm64 = "0e72c4bbd35c795723fcb1d9baf672eecac1a9569fed1bd8afc2f79f0c0ce67b"
