@@ -441,8 +441,13 @@ priv fn run_curl(
     dest_path: Option<str>,
     retry: bool,
     github_token: Option<str>,
+    max_bytes: Option<u64>,
 ) -> RunnerOutput needs { CommandRunner } fails { StoreError } {
     let prep: PreparedCurl = prepare_curl_request(url, dest_path, retry, github_token)?
+    if max_bytes is .Some(limit) {
+        prep.args.push("--max-filesize")
+        prep.args.push("$limit")
+    }
     let out: RunnerOutput = if prep.use_github_auth {
         let tok: str = github_token ?? ""
         CommandRunner.run_capture_stdin("curl", prep.args, "", "Authorization: Bearer $tok\n")?
@@ -456,9 +461,9 @@ priv fn run_curl(
 }
 
 pub fn download_file(url: str, dest_path: str, github_token: Option<str>) needs { CommandRunner } fails { StoreError } {
-    let _ = run_curl(url, .Some(dest_path.clone()), true, github_token)?
+    let _ = run_curl(url, .Some(dest_path.clone()), true, github_token, .None)?
 }
 
 pub fn fetch_text(url: str, github_token: Option<str>) -> str needs { CommandRunner } fails { StoreError } {
-    run_curl(url, .None, false, github_token)?.stdout
+    run_curl(url, .None, false, github_token, .None)?.stdout
 }
