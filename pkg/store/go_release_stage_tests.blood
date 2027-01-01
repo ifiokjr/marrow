@@ -386,3 +386,92 @@ test "go_release_stage_rejects_growth_after_descriptor_size_check" {
         assert detail.contains("changed before publication")
     }
 }
+
+priv fn fixture_full_gzip_member(data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x1fu8, 0x8bu8, 8u8, 0x1eu8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    b.push_u16_le(3u16)
+    b.push_str("ext")
+    b.push_str("run.tar\0")
+    b.push_str("note\0")
+    let hcrc = (std.hash.crc32(b.view_of()) & 0xffffu32).to_u16()
+    b.push_u16_le(hcrc)
+    b.push_bytes(std.compress.deflate.deflate(data).view_of())
+    b.push_u32_le(std.hash.crc32(data))
+    b.push_u32_le(data.len.to_u32())
+    b
+}
+
+test "go_release_stage_compact_crc32_gzip_and_zip_deflate_edges" {
+    assert go_crc32("") == 0u32 && go_crc32("") == std.hash.crc32("")
+    assert go_crc32("123456789") == 0xcbf43926u32 && go_crc32("123456789") == std.hash.crc32("123456789")
+    let bin = release_binary()
+    assert go_crc32(bin.view_of()) == std.hash.crc32(bin.view_of())
+
+    let p1 = "alpha-payload"
+    let p2 = "beta-payload!"
+    let m1 = fixture_full_gzip_member(p1)
+    let m2 = std.bytes.Bytes.from_vec(std.compress.gzip.compress(p2))
+    assert go_gzip_decompress(m1.view_of(), p1.len())? == std.bytes.of_str(p1)
+    assert (try go_gzip_decompress(m1.view_of(), p1.len() - 1u64)) is .Err(.Core { .. })
+    assert (try go_gzip_decompress("", 64u64)) is .Err(.Core { .. })
+    let zeroes = std.bytes.Bytes.zeroed(32u64)
+    assert (try go_gzip_decompress(zeroes.view_of(), 64u64)) is .Err(.Core { .. })
+    for i in 0u64..m1.len() {
+        assert (try go_gzip_decompress(m1.view_of()[0..i], 64u64)).is_err()
+    }
+    let bad_offsets: Vec<(u64, u8)> = [
+        (2u64, 9u8), (3u64, 0x3eu8), (3u64, 0x5eu8), (3u64, 0x9eu8),
+        (28u64, m1.byte(28u64) ^ 1u8), (m1.len() - 8u64, m1.byte(m1.len() - 8u64) ^ 1u8),
+        (m1.len() - 4u64, m1.byte(m1.len() - 4u64) ^ 1u8),
+    ]
+    for (off, val) in bad_offsets {
+        let mut_m = m1.clone()
+        mut_m.set(off, val)
+        assert (try go_gzip_decompress(mut_m.view_of(), 64u64)).is_err()
+    }
+
+    let combined = m1.clone()
+    combined.push_bytes(m2.view_of())
+    combined.resize(combined.len() + 8u64, 0u8)
+    let want = std.bytes.of_str("$p1$p2")
+    assert go_gzip_decompress(combined.view_of(), want.len())? == want
+    assert (try go_gzip_decompress(combined.view_of(), want.len() - 1u64)).is_err()
+    combined.set(combined.len() - 1u64, 1u8)
+    assert (try go_gzip_decompress(combined.view_of(), want.len())).is_err()
+
+    let body = "hello-deflated-zip"
+    let deflated = fixture_go_zip(body, true)
+    assert go_zip_member(deflated.view_of(), "run")? == std.bytes.of_str(body)
+
+    let bad_crc = deflated.clone()
+    bad_crc.set(14u64, bad_crc.byte(14u64) ^ 1u8)
+    let dir = bad_crc.len() - 71u64
+    bad_crc.set(dir + 16u64, bad_crc.byte(14u64))
+    let crc_err = try go_zip_member(bad_crc.view_of(), "run")
+    assert crc_err is .Err(.Core { detail }) && detail.contains("zip size or CRC mismatch")
+
+    let under = deflated.clone()
+    under.set(22u64, (body.len() - 1u64).to_u8())
+    under.set(dir + 24u64, (body.len() - 1u64).to_u8())
+    let under_err = try go_zip_member(under.view_of(), "run")
+    assert under_err is .Err(.Core { detail }) && detail.contains("invalid zip deflate stream")
+
+    let over = deflated.clone()
+    over.set(22u64, (body.len() + 1u64).to_u8())
+    over.set(dir + 24u64, (body.len() + 1u64).to_u8())
+    let over_err = try go_zip_member(over.view_of(), "run")
+    assert over_err is .Err(.Core { detail }) && detail.contains("zip size or CRC mismatch")
+
+    // Append 1 trailing byte inside the deflated entry payload with matching ZIP headers.
+    let trailing = std.bytes.Bytes.new()
+    trailing.push_bytes(deflated.view_of()[0..dir])
+    trailing.push_byte(0x7fu8)
+    let new_dir = trailing.len()
+    trailing.put_u32_le(18u64, (new_dir - 33u64).to_u32())
+    trailing.push_bytes(deflated.view_of()[dir..deflated.len()])
+    trailing.put_u32_le(new_dir + 20u64, (new_dir - 33u64).to_u32())
+    trailing.put_u32_le(trailing.len() - 6u64, new_dir.to_u32())
+    let trail_err = try go_zip_member(trailing.view_of(), "run")
+    assert trail_err is .Err(.Core { detail }) && detail.contains("trailing zip data")
+}

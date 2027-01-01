@@ -3,22 +3,40 @@ namespace marrow.store
 priv const GO_ARCHIVE_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
 priv const GO_EXPANDED_LIMIT: u64 = 128u64 * 1024u64 * 1024u64
 
+@cold
 priv fn bad_go_archive(detail: str) -> StoreError {
     StoreError.Core { detail: "invalid or unsupported Go release archive: $detail" }
 }
 
+@cold
+priv fn bad_go_gzip() -> StoreError {
+    bad_go_archive("invalid or oversized gzip stream")
+}
+
+@inline(never)
+priv fn go_find_byte(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let i = from
+    while i < to && buf[i] != needle { i += 1u64 }
+    i
+}
+
+@cold
+priv fn check_go_path_tree(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let i = 1u64
+    while i < path.len() {
+        let next = go_find_byte(path, i, path.len(), '/')
+        if !check_store_pkg_dir_hit(path[0..next].clone(), "Go releases")? { break }
+        i = next + 1u64
+    }
+}
+
+@cold
 priv fn check_go_release_paths(scratch: str, root: str) needs { std.sys.Fs } fails { StoreError } {
     if !go_private_path(scratch) || !go_private_path(root) {
         fail StoreError.Core { detail: "expected absolute normalized Go scratch and store paths" }
     }
-    for path in [scratch.clone(), blobs_dir(root)] {
-        let current = "/"
-        for part in path.split("/") {
-            if part.is_empty() { continue }
-            current = std.path.join(current, part)
-            if !check_store_pkg_dir_hit(current, "Go releases")? { break }
-        }
-    }
+    check_go_path_tree(scratch)?
+    check_go_path_tree(blobs_dir(root))?
     let st = try { std.sys.Fs.lstat(scratch)? } catch { e => fail io_err(e), }
     if st.kind != .Dir || (st.mode & 511u16) != 448u16 {
         fail StoreError.Core { detail: "expected an existing private Go scratch directory (0700)" }
@@ -26,6 +44,7 @@ priv fn check_go_release_paths(scratch: str, root: str) needs { std.sys.Fs } fai
 }
 
 // Only decode the exact bytes hashed here, even after a verified download.
+@cold
 priv fn go_release_bytes(
     release: GoRelease, root: str, offline: bool,
 ) -> std.bytes.Bytes needs { std.sys.Fs, CommandRunner } fails { StoreError } {
@@ -47,7 +66,7 @@ priv fn go_release_bytes(
         defer cleanup_exclusive_download_dir(stage)
         let task = BlobDownloadTask {
             pkg_name: name.clone(), expected_sha256: digest.clone(), expected_lower: digest.clone(),
-            dest_blob: path.clone(), tmp_file: "$stage/archive", urls: [release.url.clone()],
+            dest_blob: path.clone(), tmp_file: std.path.join(stage, "archive"), urls: [release.url.clone()],
         }
         require_absent_download_target(task.tmp_file)?
         let _ = run_curl(release.url, .Some(task.tmp_file.clone()), true, .None, .Some(GO_ARCHIVE_LIMIT))?
@@ -83,6 +102,7 @@ priv fn go_zero_bytes(data: [u8]) -> bool {
 
 // Plain ustar files only. Reject extension headers (including PAX overrides),
 // links and nonzero tails. Names are selectors, never output paths.
+@cold
 priv fn go_tar_member(data: [u8], executable: str) -> (u64, u64) fails { StoreError } {
     let candidate: Option<(u64, u64)> = .None
     let pos = 0u64
@@ -105,17 +125,23 @@ priv fn go_tar_member(data: [u8], executable: str) -> (u64, u64) fails { StoreEr
             checksum += if i >= 148u64 && i < 156u64 { 32u64 } else { h[i].to_u64() }
         }
         if checksum != go_tar_octal(h[148..156])? { fail bad_go_archive("tar checksum mismatch") }
-        let end = std.bytes.find_byte(h, 0u64, 100u64, 0u8)
+        let end = go_find_byte(h, 0u64, 100u64, 0u8)
         let name = std.text.from_utf8_slice(h[0..end]) ?? ""
         if name.is_empty() || !go_zero_bytes(h[end..100]) { fail bad_go_archive("ambiguous tar name") }
-        let parts = name.split("/")
-        for part in parts {
-            if !marrow.core.release_segment(part) { fail bad_go_archive("unsafe tar path") }
+        let seg_start = 0u64
+        let file_start = 0u64
+        while true {
+            let slash = go_find_byte(name, seg_start, name.len(), '/')
+            let seg: view str = name[seg_start..slash]
+            if !marrow.core.release_segment(seg) { fail bad_go_archive("unsafe tar path") }
+            file_start = seg_start
+            if slash >= name.len() { break }
+            seg_start = slash + 1u64
         }
         let size = go_tar_octal(h[124..136])?
         pos += 512u64
         if size > data.len - pos { fail bad_go_archive("truncated tar member") }
-        let file = parts[parts.len() - 1u64]
+        let file: view str = name[file_start..name.len()]
         if std.text.eq_ignore_ascii_case(file, executable) {
             let mode = go_tar_octal(h[100..108])?
             if file != executable || candidate.is_some() || mode > 511u64 || !is_valid_script_wrapper_mode(mode.to_u16()) {
@@ -128,8 +154,99 @@ priv fn go_tar_member(data: [u8], executable: str) -> (u64, u64) fails { StoreEr
     fail bad_go_archive("incomplete tar archive")
 }
 
+@inline(never)
+priv fn go_crc32(data: [u8]) -> u32 {
+    let table = [0u32; 256]
+    for i in 0u64..256u64 {
+        let c = i.to_u32()
+        for _ in 0u64..8u64 {
+            c = if (c & 1u32) != 0u32 { 0xedb88320u32 ^ (c >> 1u32) } else { c >> 1u32 }
+        }
+        table[i] = c
+    }
+    let crc = 0xffffffffu32
+    for b in data {
+        crc = table[((crc ^ b.to_u32()) & 0xffu32).to_u64()] ^ (crc >> 8u32)
+    }
+    crc ^ 0xffffffffu32
+}
+
+@cold
+priv fn go_inflate_into(
+    input: [u8], max_out: u64, max_blocks: u64, mut out: Vec<u8>, detail: str,
+) -> (u64, u64) fails { StoreError } {
+    let options = std.compress.deflate.Options { max_out, max_blocks }
+    let status = try {
+        std.compress.deflate.inflate_prefix_into(input, options, 32768u64, mut out)?
+    } catch {
+        _ => fail bad_go_archive(detail),
+    }
+    match status {
+        .Complete { written, consumed } => (written, consumed),
+        .PrefixReached { .. } | .NeedInput { .. } => fail bad_go_archive(detail),
+    }
+}
+
+priv fn go_gzip_header_end(input: [u8], pos: u64) -> Option<u64> {
+    if input.len - pos < 18u64 || input[pos] != 0x1fu8 || input[pos + 1u64] != 0x8bu8
+        || input[pos + 2u64] != 8u8 || (input[pos + 3u64] & 0xe0u8) != 0u8 {
+        return .None
+    }
+    let flags = input[pos + 3u64]
+    let at = pos + 10u64
+    if (flags & 4u8) != 0u8 {
+        if input.len - at < 2u64 { return .None }
+        let xlen = std.bytes.load_u16_le(input, at).to_u64()
+        at += 2u64
+        if xlen > input.len - at { return .None }
+        at += xlen
+    }
+    if (flags & 8u8) != 0u8 {
+        let end = go_find_byte(input, at, input.len, 0u8)
+        if end >= input.len { return .None }
+        at = end + 1u64
+    }
+    if (flags & 16u8) != 0u8 {
+        let end = go_find_byte(input, at, input.len, 0u8)
+        if end >= input.len { return .None }
+        at = end + 1u64
+    }
+    if (flags & 2u8) != 0u8 {
+        if input.len - at < 2u64
+            || (go_crc32(input[pos..at]) & 0xffffu32).to_u16() != std.bytes.load_u16_le(input, at) {
+            return .None
+        }
+        at += 2u64
+    }
+    .Some(at)
+}
+
+@cold
+priv fn go_gzip_decompress(input: [u8], max_out: u64) -> Vec<u8> fails { StoreError } {
+    if input.len == 0u64 { fail bad_go_gzip() }
+    let out = Vec.new<u8>()
+    let pos = 0u64
+    while pos < input.len {
+        let .Some(at) = go_gzip_header_end(input, pos) else { fail bad_go_gzip() }
+        let out_start = out.len()
+        let (written, consumed) = go_inflate_into(
+            input[at..input.len], max_out - out_start, std.u64.MAX, mut out, "invalid or oversized gzip stream",
+        )?
+        let trailer = at + consumed
+        if input.len - trailer < 8u64
+            || go_crc32(out.view_of()[out_start..out.len()]) != std.bytes.load_u32_le(input, trailer)
+            || (written & 0xffffffffu64).to_u32() != std.bytes.load_u32_le(input, trailer + 4u64) {
+            fail bad_go_gzip()
+        }
+        pos = trailer + 8u64
+        while pos < input.len && input[pos] == 0u8 { pos += 1u64 }
+    }
+    out
+}
+
 // A single Unix ZIP entry with no extensions, descriptor, comments, or gaps.
 // Cross-check the directory and local header before decoding the payload.
+@cold
 priv fn go_zip_member(data: [u8], executable: str) -> Vec<u8> fails { StoreError } {
     let n = executable.len()
     if data.len < 98u64 + 2u64 * n { fail bad_go_archive("short zip") }
@@ -156,21 +273,22 @@ priv fn go_zip_member(data: [u8], executable: str) -> Vec<u8> fails { StoreError
     let bytes = match std.bytes.load_u16_le(data, 8) {
         0u16 => payload.to_vec(),
         8u16 => {
-            let options = std.compress.deflate.Options { max_out: size }
-            let inflated = try { std.compress.deflate.inflate_consumed(payload, options, 32768u64)? } catch {
-                _ => fail bad_go_archive("invalid zip deflate stream"),
-            }
-            if inflated.consumed != payload.len { fail bad_go_archive("trailing zip data") }
-            inflated.bytes
+            let out = Vec.new<u8>()
+            let (_, consumed) = go_inflate_into(
+                payload, size, std.compress.deflate.DEFAULT_MAX_BLOCKS, mut out, "invalid zip deflate stream",
+            )?
+            if consumed != payload.len { fail bad_go_archive("trailing zip data") }
+            out
         },
         _ => fail bad_go_archive("unsupported zip compression"),
     }
-    if bytes.len() != size || std.hash.crc32(bytes.view_of()) != std.bytes.load_u32_le(data, 14) {
+    if bytes.len() != size || go_crc32(bytes.view_of()) != std.bytes.load_u32_le(data, 14) {
         fail bad_go_archive("zip size or CRC mismatch")
     }
     bytes
 }
 
+@cold
 priv fn write_go_member(path: str, data: [u8]) needs { std.sys.Fs } fails { StoreError } {
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448u32)?
@@ -187,6 +305,7 @@ priv fn write_go_member(path: str, data: [u8]) needs { std.sys.Fs } fails { Stor
 /// scratch exclusively. Offline requires the verified blob in the store.
 /// Accept plain ustar files or a single Unix ZIP entry (stored or deflated).
 /// Remove the returned path's parent with cleanup_exclusive_download_dir.
+@cold
 pub fn stage_go_release(
     release: GoRelease, scratch: str, store_root: str, offline: bool,
 ) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
@@ -202,11 +321,9 @@ pub fn stage_go_release(
     let archive = go_release_bytes(release, store_root, offline)?
     let dir = create_exclusive_download_dir(scratch)?
     errdefer cleanup_exclusive_download_dir(dir)
-    let path = "$dir/${request.executable}"
+    let path = std.path.join(dir, request.executable)
     if release.asset_name.ends_with(".tar.gz") {
-        let tar = try { std.compress.gzip.decompress(archive.view_of(), GO_EXPANDED_LIMIT)? } catch {
-            _ => fail bad_go_archive("invalid or oversized gzip stream"),
-        }
+        let tar = go_gzip_decompress(archive.view_of(), GO_EXPANDED_LIMIT)?
         let (start, size) = go_tar_member(tar.view_of(), request.executable)?
         write_go_member(path, tar.view_of()[start..start + size])?
     } else {
