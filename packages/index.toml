@@ -49,3 +49,8 @@ schema_version = 1
 "cargo-udeps" = { version = "0.1.61", manifest = "cargo-udeps.toml" }
 "yamlfmt" = { version = "0.21.0", manifest = "yamlfmt.toml" }
 "prek" = { version = "0.6.2", manifest = "prek.toml" }
+"cargo-audit" = { version = "0.23.0", manifest = "cargo-audit.toml" }
+"pina" = { version = "0.27.0", manifest = "pina.toml" }
+"surfpool" = { version = "1.10.0", manifest = "surfpool.toml" }
+"sbpf-linker" = { version = "0.3.0", manifest = "sbpf-linker.toml" }
+"solana-verify" = { version = "0.6.1", manifest = "solana-verify.toml" }

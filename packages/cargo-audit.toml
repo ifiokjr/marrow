@@ -1,0 +1,23 @@
+name = "cargo-audit"
+version = "0.23.0"
+tag = "cargo-audit/v0.23.0"
+description = "Audit Cargo.lock files for crates with security vulnerabilities"
+homepage = "https://rustsec.org"
+license = "Apache-2.0 OR MIT"
+repo = "rustsec/rustsec"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["cargo-audit"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "cargo-audit-aarch64-apple-darwin-v{version}.tgz"
+linux-x86_64 = "cargo-audit-x86_64-unknown-linux-musl-v{version}.tgz"
+linux-arm64 = "cargo-audit-aarch64-unknown-linux-gnu-v{version}.tgz"
+
+[sha256]
+darwin-arm64 = "84101204e5b8013c9a8d7251766aebdef3e7fa1a3ef040cde44d65b48b8c4056"
+linux-x86_64 = "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+linux-arm64 = "00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8"
