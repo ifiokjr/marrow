@@ -2252,3 +2252,203 @@ test "cross_process_blob_lock_rejects_unsafe_paths_corrupt_peer_and_classifies_e
         assert blob_lock_dirs_for_dest("/a").is_none()
     }
 }
+
+test "cross_process_large_deferred_queue_stable_linear_and_accurate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Verify refill_deferred_ready preserves exact FIFO order when popped.
+        let ready: Vec<DeferredDownload> = Vec.new<DeferredDownload>()
+        let next: Vec<DeferredDownload> = Vec.new<DeferredDownload>()
+        for idx in 0u64..8u64 {
+            next.push(DeferredDownload {
+                task_idx: idx,
+                start_url_idx: 0u64,
+                fallback_err: .None,
+                first_contended_ns: 0u64,
+                lock_path: "lock-$idx",
+            })
+        }
+        refill_deferred_ready(mut ready, mut next)
+        assert next.is_empty()
+        for expected in 0u64..8u64 {
+            let .Some(item) = pop_deferred(mut ready) else { assert false; return }
+            assert item.task_idx == expected
+        }
+        assert ready.is_empty()
+
+        // 2. 64 peer-contended shared blobs + 6 uncontested unique blobs (70 total):
+        //    unique blobs must run immediately while all 64 shared locks are held,
+        //    then release the peer so all 64 shared blobs resolve as verified cache hits.
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-xproc-large-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let state_dir: str = tmp.join("state")?
+        let calls_dir: str = std.path.join(state_dir, "calls")
+        let done_dir: str = std.path.join(state_dir, "u-done")
+        let ready_fifo: str = std.path.join(state_dir, "ready.fifo")
+        let release_fifo: str = std.path.join(state_dir, "release.fifo")
+        let bdir: str = blobs_dir(cache_dir)
+
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(calls_dir)?
+        std.sys.Fs.make_dir_all(done_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+        dl_test_make_fifo(ready_fifo)?
+        dl_test_make_fifo(release_fifo)?
+
+        let shared_count: u64 = 64u64
+        let unique_count: u64 = 6u64
+        let shared_blobs: Vec<str> = Vec.with_capacity<str>(shared_count)
+        let shared_shas: Vec<str> = Vec.with_capacity<str>(shared_count)
+        let shared_bodies: Vec<str> = Vec.with_capacity<str>(shared_count)
+        let manifest_buf: str = "[project]\nname = \"xproc-large\"\n\n[registries]\ndefault = \"packages\"\n\n[packages]\n"
+
+        for i in 0u64..shared_count {
+            let name: str = "shared-$i"
+            let body: str = "#!/bin/sh\necho $name-ok\n"
+            let sha: str = marrow.core.sha256_str(body)
+            let bpath: str = blob_path(cache_dir, sha)
+            dl_test_write_raw_recipe(DlTestRecipe {
+                reg_dir: reg_dir.clone(),
+                name: name.clone(),
+                asset: "$name.bin",
+                sha: sha.clone(),
+                mirrors_line: "",
+            })?
+            manifest_buf = "$manifest_buf\"$name\" = \"1.0.0\"\n"
+            shared_blobs.push(bpath)
+            shared_shas.push(sha)
+            shared_bodies.push(body)
+        }
+
+        for j in 0u64..unique_count {
+            let name: str = "uniq-$j"
+            let body: str = "#!/bin/sh\necho $name-ok\n"
+            let sha: str = marrow.core.sha256_str(body)
+            dl_test_write_raw_recipe(DlTestRecipe {
+                reg_dir: reg_dir.clone(),
+                name: name.clone(),
+                asset: "$name.bin",
+                sha,
+                mirrors_line: "",
+            })?
+            manifest_buf = "$manifest_buf\"$name\" = \"1.0.0\"\n"
+        }
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_buf)?
+
+        let fake_curl: str = tmp.join("fake-curl-large.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+CALLS="$calls_dir"
+DONE="$done_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+name="$${asset%.bin}"
+case "$$name" in
+  uniq-*)
+    : > "$$CALLS/$$name-$$$$"
+    printf '#!/bin/sh\necho %s-ok\n' "$$name" > "$$dest"
+    : > "$$DONE/$$name"
+    cnt=$$(ls -1 "$$DONE" | wc -l | tr -d ' ')
+    if [[ "$$cnt" -ge $unique_count ]] && mkdir "$state_dir/released" 2>/dev/null; then
+      exec 7<>"$release_fifo"
+      printf 'go\n' >&7
+    fi
+    ;;
+  *)
+    exit 99
+    ;;
+esac
+"""
+        write_executable_file(fake_curl, script)?
+
+        scope {
+            let peer = fork {
+                let peer_locks: Vec<std.os.Fd> = std.Vec.new_linear<std.os.Fd>()
+                defer std.Vec.drain_with(move peer_locks, |move fd: std.os.Fd| {
+                    std.sys.Fs.close_quiet(move fd)
+                })
+                let cached_locks_dir: Option<str> = .None
+                for k in 0u64..shared_blobs.len() {
+                    let .Some(lpath) = prepare_blob_lock_path(shared_blobs[k], shared_shas[k], mut cached_locks_dir)? else {
+                        fail StoreError.Core { detail: "missing lock path in large contention test" }
+                    }
+                    let attempt: BlobLockAttempt = try_acquire_blob_lock_at_path(lpath)?
+                    let BlobLockAttempt { fd: lfd_opt, contended } = move attempt
+                    if contended {
+                        close_blob_lock(move lfd_opt)
+                        fail StoreError.Core { detail: "unexpected contention acquiring peer test lock" }
+                    }
+                    let .Some(lfd) = move lfd_opt else {
+                        fail StoreError.Core { detail: "expected lock fd in large contention test" }
+                    }
+                    std.Vec.push_linear(mut peer_locks, move lfd)
+                }
+
+                try {
+                    let sig_cmd: std.sys.Command = std.sys.command("/bin/sh")
+                    std.sys.arg(mut sig_cmd, "-c")
+                    std.sys.arg(mut sig_cmd, "exec 6<>\"$ready_fifo\"; printf 'ready\\n' >&6")
+                    let _ = std.sys.Process.run_status(sig_cmd)?
+
+                    let wait_cmd: std.sys.Command = std.sys.command("/bin/sh")
+                    std.sys.arg(mut wait_cmd, "-c")
+                    std.sys.arg(mut wait_cmd, "exec 7<>\"$release_fifo\"; read -t 15 _ <&7")
+                    let _ = std.sys.Process.run_status(wait_cmd)?
+
+                    for k in 0u64..shared_blobs.len() {
+                        let tmp_pub: str = "${shared_blobs[k]}.peer-pub"
+                        std.sys.write_text(tmp_pub, shared_bodies[k])?
+                        std.sys.Fs.rename(tmp_pub, shared_blobs[k])?
+                    }
+                } catch {
+                    e => fail io_err(e),
+                }
+            }
+
+            let wait_ready: std.sys.Command = std.sys.command("/bin/sh")
+            std.sys.arg(mut wait_ready, "-c")
+            std.sys.arg(mut wait_ready, "exec 6<>\"$ready_fifo\"; read -t 15 _ <&6")
+            let ready_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(wait_ready)
+
+            let sync_res: Result<SyncReport, StoreError> = provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+                std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+                std.sys.Env.Test.set("HOME", root)
+                try sync_project(root, false, marrow.core.Target.DarwinArm64)
+            }
+            let peer_res = std.tasks.Task.join(move peer)
+            let _ = ready_res?
+            let _ = peer_res?
+            let rep: SyncReport = sync_res?
+
+            assert rep.total_packages == shared_count + unique_count
+            assert rep.downloaded == unique_count
+            assert rep.cache_hits == shared_count
+            assert rep.linked_bins == shared_count + unique_count
+            assert std.sys.Fs.list(calls_dir)?.len() == unique_count
+            assert std.sys.Fs.list(bdir)?.len() == shared_count + unique_count
+            assert dl_test_count_owned_temps(bdir) == 0u64
+
+            provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+                std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+                std.sys.Env.Test.set("HOME", root)
+                let warm: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+                assert warm.total_packages == shared_count + unique_count
+                assert warm.downloaded == 0u64
+                assert warm.cache_hits == shared_count + unique_count
+                assert std.sys.Fs.list(calls_dir)?.len() == unique_count
+            }
+        }
+    }
+}

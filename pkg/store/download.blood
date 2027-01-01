@@ -30,6 +30,7 @@ priv struct DeferredDownload {
     start_url_idx: u64,
     fallback_err: Option<StoreError>,
     first_contended_ns: u64,
+    lock_path: str,
 }
 
 linear struct BlobLockAttempt {
@@ -170,13 +171,13 @@ priv fn blob_lock_dirs_for_dest(dest_blob: str) -> Option<(str, str)> {
     .Some((blobs_parent.clone(), std.path.join(blobs_parent, ".locks")))
 }
 
-// Acquire a non-blocking cross-process flock on `<store>/blobs/.locks/<sha256>.lock`.
-// Lock files live outside `blobs/sha256/` and are never unlinked on release (avoiding
-// the POSIX flock unlink race); closing the O_CLOEXEC fd releases the kernel lock even on SIGKILL.
-priv fn try_acquire_blob_lock(
+// Validate the expected digest and ensure `<store>/blobs/.locks` is a real 0700 directory
+// (skipping repeated directory syscalls when `cached_locks_dir` already matches).
+priv fn prepare_blob_lock_path(
     dest_blob: str,
     expected_lower: str,
-) -> BlobLockAttempt needs { std.sys.Fs } fails { StoreError } {
+    mut cached_locks_dir: Option<str>,
+) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
     let trimmed: str = expected_lower.trim()
     if !marrow.core.is_valid_sha256_hex(trimmed) {
         fail StoreError.Core {
@@ -185,55 +186,56 @@ priv fn try_acquire_blob_lock(
     }
     let sha_lower: str = std.text.ascii_lower_str(trimmed)
     let .Some((blobs_parent, locks_dir)) = blob_lock_dirs_for_dest(dest_blob) else {
-        return BlobLockAttempt { fd: .None, contended: false }
+        return .None
     }
 
-    ensure_dir(blobs_parent)?
-    let parent_st: std.sys.Stat = try {
-        std.sys.Fs.lstat(blobs_parent)?
-    } catch {
-        e => fail io_err(e),
+    let already_prepared: bool = match cached_locks_dir {
+        .Some(prev) => prev == locks_dir,
+        .None => false,
     }
-    if parent_st.kind != std.sys.FileKind.Dir {
-        fail StoreError.Core {
-            detail: "blob store parent directory '$blobs_parent' must be a real directory (symlinks are not allowed)",
+    if !already_prepared {
+        ensure_dir(blobs_parent)?
+        let parent_st: std.sys.Stat = try {
+            std.sys.Fs.lstat(blobs_parent)?
+        } catch {
+            e => fail io_err(e),
         }
-    }
-
-    let mk_res: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.create_dir_mode(locks_dir, BLOB_LOCK_DIR_MODE)?
-    }
-    match mk_res {
-        .Ok(_) => {},
-        .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {},
-        .Err(e) => fail io_err(e),
-    }
-    let dir_st: std.sys.Stat = try {
-        std.sys.Fs.lstat(locks_dir)?
-    } catch {
-        e => fail io_err(e),
-    }
-    if dir_st.kind != std.sys.FileKind.Dir {
-        fail StoreError.Core {
-            detail: "blob lock directory '$locks_dir' must be a real directory (symlinks are not allowed)",
-        }
-    }
-
-    let lock_path: str = std.path.join(locks_dir, "$sha_lower.lock")
-    let pre_st: Option<std.sys.Stat> = try {
-        .Some(std.sys.Fs.lstat(lock_path)?)
-    } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
-        e => fail io_err(e),
-    }
-    if pre_st is .Some(st) {
-        if st.kind != std.sys.FileKind.File || st.nlink > 1u64 {
+        if parent_st.kind != std.sys.FileKind.Dir {
             fail StoreError.Core {
-                detail: "blob lock file '$lock_path' must be a regular unshared file",
+                detail: "blob store parent directory '$blobs_parent' must be a real directory (symlinks are not allowed)",
             }
         }
+
+        let mk_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.create_dir_mode(locks_dir, BLOB_LOCK_DIR_MODE)?
+        }
+        match mk_res {
+            .Ok(_) => {},
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {},
+            .Err(e) => fail io_err(e),
+        }
+        let dir_st: std.sys.Stat = try {
+            std.sys.Fs.lstat(locks_dir)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if dir_st.kind != std.sys.FileKind.Dir {
+            fail StoreError.Core {
+                detail: "blob lock directory '$locks_dir' must be a real directory (symlinks are not allowed)",
+            }
+        }
+        cached_locks_dir = .Some(locks_dir.clone())
     }
 
+    .Some(std.path.join(locks_dir, "$sha_lower.lock"))
+}
+
+// Acquire a non-blocking cross-process flock on an already-prepared `<store>/blobs/.locks/<sha256>.lock`.
+// Lock files live outside `blobs/sha256/` and are never unlinked on release (avoiding
+// the POSIX flock unlink race); closing the O_CLOEXEC fd releases the kernel lock even on SIGKILL.
+priv fn try_acquire_blob_lock_at_path(
+    lock_path: str,
+) -> BlobLockAttempt needs { std.sys.Fs } fails { StoreError } {
     let lock_os: std.path.OsPath = std.path.OsPath.from_str(lock_path)
     let fd: std.os.Fd = try {
         std.sys.Fs.open_mode_os(lock_os, std.sys.OpenHow.ReadWriteCreateNoFollow, BLOB_LOCK_FILE_MODE)?
@@ -289,6 +291,17 @@ priv fn try_acquire_blob_lock(
     BlobLockAttempt { fd: .Some(move fd), contended: false }
 }
 
+priv fn try_acquire_blob_lock(
+    dest_blob: str,
+    expected_lower: str,
+) -> BlobLockAttempt needs { std.sys.Fs } fails { StoreError } {
+    let cached: Option<str> = .None
+    let .Some(lock_path) = prepare_blob_lock_path(dest_blob, expected_lower, mut cached)? else {
+        return BlobLockAttempt { fd: .None, contended: false }
+    }
+    try_acquire_blob_lock_at_path(lock_path)?
+}
+
 priv fn sleep_lock_wait_slice() {
     let flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
     let _ = std.sync.WaitFlag.wait_timeout(flag, DOWNLOAD_WAIT_SLICE_NS)
@@ -303,9 +316,13 @@ priv fn acquire_blob_lock_bounded(
     expected_lower: str,
     timeout_ns: u64,
 ) -> Option<std.os.Fd> needs { std.sys.Fs } fails { StoreError } {
+    let cached: Option<str> = .None
+    let .Some(lock_path) = prepare_blob_lock_path(dest_blob, expected_lower, mut cached)? else {
+        return .None
+    }
     let start_ns: u64 = std.perf.now_ns()
     while true {
-        let attempt: BlobLockAttempt = try_acquire_blob_lock(dest_blob, expected_lower)?
+        let attempt: BlobLockAttempt = try_acquire_blob_lock_at_path(lock_path)?
         let BlobLockAttempt { fd, contended } = move attempt
         if !contended {
             return move fd
@@ -730,20 +747,22 @@ priv fn take_next_retry(mut retries: Vec<PendingRetry>) -> Option<PendingRetry> 
     }
 }
 
-priv fn take_next_deferred(mut deferred: Vec<DeferredDownload>) -> Option<DeferredDownload> {
-    if deferred.is_empty() {
-        return .None
-    }
-    let best_pos: u64 = 0u64
-    for i in 1u64..deferred.len() {
-        if deferred[i].task_idx < deferred[best_pos].task_idx {
-            best_pos = i
-        }
-    }
+priv fn pop_deferred(mut items: Vec<DeferredDownload>) -> Option<DeferredDownload> {
     try {
-        .Some(std.Vec.remove(mut deferred, best_pos)?)
+        .Some(std.Vec.pop(mut items)?)
     } catch {
         std.NotFound => .None,
+    }
+}
+
+// Reverse `deferred_next` once into `deferred_ready` so `pop_deferred` visits every
+// contended task in stable FIFO order in O(1) without repeated Vec front removals.
+priv fn refill_deferred_ready(
+    mut deferred_ready: Vec<DeferredDownload>,
+    mut deferred_next: Vec<DeferredDownload>,
+) {
+    while pop_deferred(mut deferred_next) is .Some(item) {
+        deferred_ready.push(move item)
     }
 }
 
@@ -754,12 +773,21 @@ priv fn try_launch_blob_task(
     start_url_idx: u64,
     move fallback_err: Option<StoreError>,
     first_contended_ns: Option<u64>,
+    precomputed_lock_path: Option<str>,
     lock_wait_timeout_ns: u64,
     github_token: Option<str>,
+    mut cached_locks_dir: Option<str>,
     mut active: Vec<ActiveDownload>,
     mut deferred_out: Vec<DeferredDownload>,
 ) needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
-    let attempt: BlobLockAttempt = try_acquire_blob_lock(task.dest_blob, task.expected_lower)?
+    let lock_path_opt: Option<str> = match precomputed_lock_path {
+        .Some(p) => .Some(p.clone()),
+        .None => prepare_blob_lock_path(task.dest_blob, task.expected_lower, mut cached_locks_dir)?,
+    }
+    let attempt: BlobLockAttempt = match lock_path_opt {
+        .Some(p) => try_acquire_blob_lock_at_path(p)?,
+        .None => BlobLockAttempt { fd: .None, contended: false },
+    }
     let BlobLockAttempt { fd: lock_fd, contended } = move attempt
 
     if contended {
@@ -768,11 +796,13 @@ priv fn try_launch_blob_task(
         let started_ns: u64 = first_contended_ns ?? now_ns
         let elapsed_ns: u64 = if now_ns >= started_ns { now_ns - started_ns } else { 0u64 }
         if elapsed_ns < lock_wait_timeout_ns {
+            let saved_path: str = lock_path_opt ?? ""
             deferred_out.push(DeferredDownload {
                 task_idx,
                 start_url_idx,
                 fallback_err: move fallback_err,
                 first_contended_ns: started_ns,
+                lock_path: saved_path,
             })
             return
         }
@@ -864,15 +894,28 @@ priv fn run_download_multiplexer(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { StoreError } {
     let next_task: u64 = 0u64
     let wait_cursor: u64 = 0u64
+    let cached_locks_dir: Option<str> = .None
     let retries: Vec<PendingRetry> = Vec.new<PendingRetry>()
-    let deferred: Vec<DeferredDownload> = Vec.new<DeferredDownload>()
+    let deferred_ready: Vec<DeferredDownload> = Vec.new<DeferredDownload>()
+    let deferred_next: Vec<DeferredDownload> = Vec.new<DeferredDownload>()
 
-    while next_task < tasks.len || !retries.is_empty() || !deferred.is_empty() || !active.is_empty() {
+    while next_task < tasks.len
+        || !retries.is_empty()
+        || !deferred_ready.is_empty()
+        || !deferred_next.is_empty()
+        || !active.is_empty()
+    {
         check_interrupt(watcher)?
 
-        // 1. Fill available concurrency slots: mirror retries first, then deferred
-        //    tasks (tried at most once per tick), then newly queued tasks so uncontested
-        //    blobs download immediately without waiting behind peers.
+        // Prepare deferred tasks from prior ticks once at the start of the tick so
+        // items deferred during this tick (from retries or new work) wait for the next tick.
+        if active.len() < limit && deferred_ready.is_empty() && !deferred_next.is_empty() {
+            refill_deferred_ready(mut deferred_ready, mut deferred_next)
+        }
+
+        // 1. Fill available concurrency slots: mirror retries first (deterministic order),
+        //    then deferred tasks in one O(1)-pop linear pass (stopping as soon as slots fill),
+        //    then newly queued tasks so uncontested blobs start immediately.
         while active.len() < limit && !retries.is_empty() {
             check_interrupt(watcher)?
             if take_next_retry(mut retries) is .Some(retry) {
@@ -883,37 +926,33 @@ priv fn run_download_multiplexer(
                     retry.next_url_idx,
                     move Option.Some(retry.last_err),
                     .None,
+                    .None,
                     lock_wait_timeout_ns,
                     github_token,
+                    mut cached_locks_dir,
                     mut active,
-                    mut deferred,
+                    mut deferred_next,
                 )?
             }
         }
-        if active.len() < limit && !deferred.is_empty() {
-            let still_deferred: Vec<DeferredDownload> = Vec.new<DeferredDownload>()
-            while !deferred.is_empty() {
-                if take_next_deferred(mut deferred) is .Some(item) {
-                    if active.len() < limit {
-                        check_interrupt(watcher)?
-                        try_launch_blob_task(
-                            program,
-                            tasks[item.task_idx],
-                            item.task_idx,
-                            item.start_url_idx,
-                            move item.fallback_err,
-                            .Some(item.first_contended_ns),
-                            lock_wait_timeout_ns,
-                            github_token,
-                            mut active,
-                            mut still_deferred,
-                        )?
-                    } else {
-                        still_deferred.push(move item)
-                    }
-                }
+        while active.len() < limit && !deferred_ready.is_empty() {
+            check_interrupt(watcher)?
+            if pop_deferred(mut deferred_ready) is .Some(item) {
+                try_launch_blob_task(
+                    program,
+                    tasks[item.task_idx],
+                    item.task_idx,
+                    item.start_url_idx,
+                    move item.fallback_err,
+                    .Some(item.first_contended_ns),
+                    .Some(item.lock_path),
+                    lock_wait_timeout_ns,
+                    github_token,
+                    mut cached_locks_dir,
+                    mut active,
+                    mut deferred_next,
+                )?
             }
-            deferred = move still_deferred
         }
         while active.len() < limit && next_task < tasks.len {
             check_interrupt(watcher)?
@@ -926,15 +965,17 @@ priv fn run_download_multiplexer(
                 0u64,
                 move Option.None,
                 .None,
+                .None,
                 lock_wait_timeout_ns,
                 github_token,
+                mut cached_locks_dir,
                 mut active,
-                mut deferred,
+                mut deferred_next,
             )?
         }
 
         if active.is_empty() {
-            if !deferred.is_empty() {
+            if !deferred_ready.is_empty() || !deferred_next.is_empty() {
                 wait_download_slice(watcher)?
                 continue
             }
