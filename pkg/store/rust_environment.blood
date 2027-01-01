@@ -151,7 +151,7 @@ priv fn require_bin_claims(
 ) needs { std.sys.Fs } fails { StoreError } {
     let claimed = claim_env_bins(tools, manifest, file, python, npm)?
     let listing = try { std.sys.Fs.list_lossless(bin)? } catch { e => fail io_err(e), }
-    let kind = if !npm.is_empty() { "npm" } else if python.is_empty() { "Rust" } else { "Python" }
+    let kind = if !npm.is_empty() { "npm" } else if !file.go_tools.is_empty() { "Go" } else if python.is_empty() { "Rust" } else { "Python" }
     if !listing.invalid.is_empty() || listing.entries.len() != claimed.len() {
         fail StoreError.Core { detail: "unexpected entries in $kind environment '$bin'; run `marrow sync` first" }
     }

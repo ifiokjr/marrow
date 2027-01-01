@@ -1,0 +1,23 @@
+name = "maturin"
+version = "1.17.3"
+tag = "v1.17.3"
+description = "Build and publish Rust crates as Python packages"
+homepage = "https://maturin.rs"
+license = "MIT OR Apache-2.0"
+repo = "PyO3/maturin"
+source_kind = "github-release"
+attestation = "github-provenance"
+checksum_asset = ""
+bins = ["maturin"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "maturin-aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "maturin-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "maturin-aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "ebde9d70b2ddb90d2f6612172ec2cbde900ca8eed1044ee71b67bc1502a87191"
+linux-x86_64 = "694350d6f5d0fb3922240ddfa991679e5f854b1cd0b4bd3014e5dddeff32ee15"
+linux-arm64 = "1f9692049b8f20a0d8b9eb4c4d5c4cc4edfa91026df711d775ab3c2d0f2104a6"

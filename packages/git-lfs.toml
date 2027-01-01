@@ -1,0 +1,23 @@
+name = "git-lfs"
+version = "3.8.1"
+tag = "v3.8.1"
+description = "Git extension for versioning large files"
+homepage = "https://git-lfs.com"
+license = "MIT"
+repo = "git-lfs/git-lfs"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "sha256sums.asc"
+bins = ["git-lfs"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "git-lfs-darwin-arm64-v{version}.zip"
+linux-x86_64 = "git-lfs-linux-amd64-v{version}.tar.gz"
+linux-arm64 = "git-lfs-linux-arm64-v{version}.tar.gz"
+
+[sha256]
+darwin-arm64 = "0ba10e897e0496412cd86eacaed4ed554c97ddc29bc5c709d28faa5eaaa2222c"
+linux-x86_64 = "e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75"
+linux-arm64 = "67895dd77b63329796bc5efdd47b57f218e1f7b98717ebaf936a8238dbcaec0f"
