@@ -494,6 +494,8 @@ ref = "refs/tags/{tag}"
   | `ref` | Yes | Source ref the release is built from, `refs/tags/...` or `refs/heads/...`. May contain `{tag}` or `{version}`, so a version override is held to its own tag. |
   | `signer_repository` | No | Repository holding `workflow` when it is a reusable workflow elsewhere. Defaults to `repo`. |
   | `runner` | No | `github-hosted` (default) or `self-hosted`. Must equal what the certificate states, so a self-hosted build is accepted only when the recipe says so. |
+
+- **Version-specific binaries** — An optional `[bins_by_version]` table replaces `bins` for an exact prebuilt version, for example `"2.0.0" = ["tool", "tool-fmt"]`. Other versions and source builds use the top-level `bins`. Marrow records the selected list in the lockfile.
 - **Supported archive/binary formats**:
   - Marrow extracts `.tar.gz` / `.tgz`, `.tar.xz` / `.txz` and `.tar.bz2` / `.tbz2` with tar. It passes `strip_components` when set and retries without stripping if that command fails.
   - ZIP extraction preserves the archive layout and ignores `strip_components`.
