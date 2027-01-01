@@ -180,7 +180,7 @@ dev = "pnpm run dev"
 | `marrow pkg <list\|info <name>\|search <query>> [--json]` | Inspect local package recipes. |
 | `marrow cache <status\|path\|verify\|gc> [--json]` | Inspect the cache, verify blobs or remove temporary entries, incomplete environments and corrupt blobs. |
 | `marrow profile <plan\|sync\|switch\|rollback>` | Plan packages with `plan [path] [--target <triple>]`, prepare them with `sync [path] [--offline]`, activate installed binaries with `switch [path]` or restore the previous generation with `rollback`. |
-| `marrow hooks install` | Write Git hooks from `[hooks]` into `.git/hooks/`. |
+| `marrow hooks <install [--force]\|uninstall>` | Install one shim per `[hooks]` entry where Git reads hooks, leaving any hook Marrow did not write alone unless `--force` saves it, or remove the shims and restore what was saved. |
 | `marrow migrate devenv [path] [--write] [--target <triple>]` | Print a starter manifest or overwrite `./marrow.toml` with `--write`. |
 | `marrow bench [--iterations N] [--json]` | Time manifest parsing, key computation and snapshot lookup in a project. |
 | `marrow doctor [--json]` | Report the target, host tools, project files and cache integrity. |

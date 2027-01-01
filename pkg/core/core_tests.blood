@@ -118,9 +118,50 @@ dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
 
     assert m.hooks.len() == 2u64
     assert m.hooks[0].name == "pre-commit"
-    assert m.hooks[0].target == "lint:format"
+    assert m.hooks[0].checks.len() == 1u64
+    assert m.hooks[0].checks[0] == HookCheck { run: "lint:format" }
     assert m.hooks[1].name == "pre-push"
-    assert m.hooks[1].target == "test"
+    assert m.hooks[1].checks[0].run == "test"
+}
+
+test "manifest_hooks_accept_ordered_checks_and_staged_file_filters" {
+    let m: Manifest = parse_manifest(r#"
+[hooks]
+"pre-commit" = [
+  { run = 'dprint fmt "$@"', files = ["*.md", ":(glob)src/**/*.ts"] },
+  { run = "cargo fmt --check", files = "*.rs", always = true },
+  "lint",
+]
+"commit-msg" = { run = 'grep -q . "$1"' }
+"pre-push" = ["lint", "test"]
+"#)?
+    assert m.hooks.len() == 3u64
+    let pre: Vec<HookCheck> = m.hooks[0].checks.clone()
+    assert pre.len() == 3u64
+    assert pre[0].run == "dprint fmt \"$$@\"" && !pre[0].always
+    assert pre[0].files.len() == 2u64 && pre[0].files[1] == ":(glob)src/**/*.ts"
+    assert pre[1].files.len() == 1u64 && pre[1].files[0] == "*.rs" && pre[1].always
+    assert pre[2] == HookCheck { run: "lint" }
+    assert m.hooks[1].name == "commit-msg" && m.hooks[1].checks[0].run == "grep -q . \"$$1\""
+    assert m.hooks[2].checks.len() == 2u64 && m.hooks[2].checks[1].run == "test"
+
+    // Each of these would otherwise change what a commit checks without saying so.
+    let rejected: [(str, str); 9] = [
+        ("\"pre-commit\" = []", "has no checks"),
+        ("\"pre-commit\" = [\"\"]", "without a command"),
+        ("\"pre-commit\" = { files = \"*.rs\" }", "without a command"),
+        ("\"pre-commit\" = { run = \"x\", file = \"*.rs\" }", "invalid 'file'"),
+        ("\"pre-commit\" = { run = \"x\", files = [] }", "non-empty array"),
+        ("\"pre-commit\" = { run = \"x\", files = [\"\"] }", "empty pathspec"),
+        ("\"pre-commit\" = { run = \"x\", always = true }", "needs 'files'"),
+        ("\"pre-push\" = { run = \"x\", files = \"*.rs\" }", "only for pre-commit"),
+        ("\"../pre-commit\" = \"x\"", "invalid hook name"),
+    ]
+    for i in 0u64..rejected.len {
+        let (entry, reason) = rejected[i]
+        let parsed: Result<Manifest, CoreError> = try parse_manifest("[hooks]\n$entry\n")
+        assert parsed is .Err(CoreError.InvalidManifest { message }) && message.contains(reason)
+    }
 }
 
 test "manifest_templates_parse_cleanly" {

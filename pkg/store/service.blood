@@ -28,6 +28,16 @@ pub service CommandRunner default CommandRunner.Live {
     fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError }
     fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError }
     fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError }
+    // Like run_inherit, but the child reads `stdin` instead of this process's input.
+    fn run_inherit_stdin(
+        program: str,
+        _args: Vec<str>,
+        _cwd: str,
+        _env: Option<std.sys.EnvMap>,
+        _stdin: std.bytes.Bytes,
+    ) -> u8 fails { StoreError } {
+        fail StoreError.Core { detail: "running '$program' with standard input requires the live runner" }
+    }
     fn download_blobs_batch(tasks: Vec<BlobDownloadTask>, github_token: Option<str>, max_concurrency: u64) -> bool fails { StoreError }
     fn self_path() -> str
     fn pid() -> u32
@@ -115,31 +125,42 @@ pub layer CommandRunner.Live: CommandRunner needs { std.sys.Fs, std.sys.Clock, s
     }
 
     fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
-        let argv: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
-        let pbytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(program.len())
-        pbytes.push_str(program)
-        argv.push(move pbytes)
-        for i in 0u64..args.len() {
-            let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(args[i].len())
-            ab.push_str(args[i])
-            argv.push(move ab)
+        let status: std.sys.Exit = try {
+            std.sys.run_raw_inherit(raw_command(program, args, cwd, env), inherit_options(.Inherit))?
+        } catch {
+            e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
         }
-        let raw: std.sys.RawCommand = std.sys.RawCommand {
-            argv: move argv,
-            cwd: cwd.clone(),
-            env: env.clone(),
-            raw_win_args: .None,
+        exit_to_u8(status)
+    }
+
+    fn run_inherit_stdin(
+        program: str,
+        args: Vec<str>,
+        cwd: str,
+        env: Option<std.sys.EnvMap>,
+        stdin: std.bytes.Bytes,
+    ) -> u8 fails { StoreError } {
+        let child: std.sys.PipeChild = try {
+            std.sys.spawn_stdin_raw(raw_command(program, args, cwd, env), inherit_options(.Pipe))?
+        } catch {
+            e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
         }
-        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
-            stdin: .Inherit,
-            stdout: .Inherit,
-            stderr: .Inherit,
-            own_group: false,
-            reset_sigpipe: true,
-            detached: false,
+        let write_res: Result<(), std.sys.IoError> = try {
+            child.write_all(stdin.view_of())?
+        }
+        child.close_stdin()
+        if write_res is .Err(e) {
+            match e.kind {
+                // The child may exit without reading its input.
+                .BrokenPipe => {},
+                _ => {
+                    child.abort()
+                    fail StoreError.Io { path: program.clone(), detail: e.kind.message() }
+                },
+            }
         }
         let status: std.sys.Exit = try {
-            std.sys.run_raw_inherit(raw, opts)?
+            child.close_exit()?
         } catch {
             e => fail StoreError.Io { path: program.clone(), detail: e.kind.message() },
         }
@@ -188,6 +209,35 @@ pub layer CommandRunner.Noop: CommandRunner {
 
     fn pid() -> u32 {
         42u32
+    }
+}
+
+priv fn raw_command(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+    let pbytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(program.len())
+    pbytes.push_str(program)
+    argv.push(move pbytes)
+    for i in 0u64..args.len() {
+        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(args[i].len())
+        ab.push_str(args[i])
+        argv.push(move ab)
+    }
+    std.sys.RawCommand {
+        argv: move argv,
+        cwd: cwd.clone(),
+        env: env.clone(),
+        raw_win_args: .None,
+    }
+}
+
+priv fn inherit_options(stdin: std.sys.StdinMode) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
     }
 }
 
