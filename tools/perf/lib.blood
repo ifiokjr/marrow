@@ -114,6 +114,28 @@ pub struct SizeMetricResult {
     pub status: GateStatus,
 }
 
+@derive(Copy, Eq, Show)
+pub struct TransferCounts {
+    pub requests: u64,
+    pub bytes: u64,
+}
+
+@derive(Eq, Show)
+pub struct TransferMetricResult {
+    pub name: str,
+    pub description: str,
+    pub status: str,
+    pub expected_requests: u64,
+    pub expected_bytes: u64,
+    pub base_requests: u64,
+    pub head_requests: u64,
+    pub delta_requests: i64,
+    pub base_bytes: u64,
+    pub head_bytes: u64,
+    pub delta_bytes: i64,
+    pub delta_bytes_pct_x100: i64,
+}
+
 @derive(Eq, Show)
 pub struct ComparisonReport {
     pub schema_version: u64,
@@ -130,6 +152,7 @@ pub struct ComparisonReport {
     pub thresholds: Thresholds,
     pub scenarios: Vec<ScenarioResult>,
     pub size_metrics: Vec<SizeMetricResult>,
+    pub transfer_metrics: Vec<TransferMetricResult>,
     pub latency_regressions: u64,
     pub size_regressions: u64,
     pub invalid_count: u64,
@@ -455,12 +478,76 @@ priv fn signed_pct_x100(delta: i64, base: u64) -> i64 {
     }
 }
 
+priv fn checked_i64_delta(base: u64, head: u64) -> Option<i64> {
+    let max_i64: u64 = 9223372036854775807u64
+    if head >= base {
+        let diff: u64 = head - base
+        if diff > max_i64 {
+            return .None
+        }
+        return .Some(diff.to_i64())
+    }
+    let diff: u64 = base - head
+    if diff > max_i64 {
+        return .None
+    }
+    .Some(-(diff.to_i64()))
+}
+
+pub fn evaluate_transfer_metric(
+    name: str,
+    description: str,
+    expected: TransferCounts,
+    base: TransferCounts,
+    head: TransferCounts,
+) -> TransferMetricResult {
+    let req_delta_opt: Option<i64> = checked_i64_delta(base.requests, head.requests)
+    let bytes_delta_opt: Option<i64> = checked_i64_delta(base.bytes, head.bytes)
+    let delta_requests: i64 = req_delta_opt ?? 0i64
+    let delta_bytes: i64 = bytes_delta_opt ?? 0i64
+    let delta_bytes_pct_x100: i64 = if bytes_delta_opt.is_some() {
+        signed_pct_x100(delta_bytes, base.bytes)
+    } else {
+        0i64
+    }
+    let budget_well_formed: bool = if name == TRANSFER_METRIC_COLD_SYNC {
+        expected.requests == COLD_SYNC_TOOL_COUNT && expected.bytes > 0u64
+    } else if name == TRANSFER_METRIC_WARM_REPEAT {
+        expected.requests == 0u64 && expected.bytes == 0u64
+    } else {
+        false
+    }
+    let ok: bool = budget_well_formed
+        && req_delta_opt.is_some()
+        && bytes_delta_opt.is_some()
+        && base.requests == expected.requests
+        && head.requests == expected.requests
+        && base.bytes == expected.bytes
+        && head.bytes == expected.bytes
+    let status: str = if ok { "ok" } else { "invalid" }
+    TransferMetricResult {
+        name: name.clone(),
+        description: description.clone(),
+        status,
+        expected_requests: expected.requests,
+        expected_bytes: expected.bytes,
+        base_requests: base.requests,
+        head_requests: head.requests,
+        delta_requests,
+        base_bytes: base.bytes,
+        head_bytes: head.bytes,
+        delta_bytes,
+        delta_bytes_pct_x100,
+    }
+}
+
 pub fn aggregate_report(
     cfg: BenchConfig,
     host_target: str,
     verification_ok: bool,
     move scenarios: Vec<ScenarioResult>,
     move size_metrics: Vec<SizeMetricResult>,
+    move transfer_metrics: Vec<TransferMetricResult>,
     move extra_failures: Vec<str>,
 ) -> ComparisonReport {
     let latency_regressions: u64 = 0u64
@@ -480,6 +567,10 @@ pub fn aggregate_report(
     if size_metrics.is_empty() {
         invalid_count += 1u64
         failure_reasons.push("no binary size metrics were recorded")
+    }
+    if transfer_metrics.is_empty() {
+        invalid_count += 1u64
+        failure_reasons.push("no offline transfer metrics were recorded")
     }
 
     for i in 0u64..scenarios.len() {
@@ -522,6 +613,48 @@ pub fn aggregate_report(
         }
     }
 
+    let seen_cold_transfer: bool = false
+    let seen_warm_transfer: bool = false
+    for i in 0u64..transfer_metrics.len() {
+        let tm: TransferMetricResult = transfer_metrics[i].clone()
+        let well_formed: bool = if tm.name == TRANSFER_METRIC_COLD_SYNC {
+            if seen_cold_transfer {
+                false
+            } else {
+                seen_cold_transfer = true
+                tm.expected_requests == COLD_SYNC_TOOL_COUNT && tm.expected_bytes > 0u64
+            }
+        } else if tm.name == TRANSFER_METRIC_WARM_REPEAT {
+            if seen_warm_transfer {
+                false
+            } else {
+                seen_warm_transfer = true
+                tm.expected_requests == 0u64 && tm.expected_bytes == 0u64
+            }
+        } else {
+            false
+        }
+        let matches_budget: bool = well_formed
+            && tm.status == "ok"
+            && tm.base_requests == tm.expected_requests
+            && tm.head_requests == tm.expected_requests
+            && tm.base_bytes == tm.expected_bytes
+            && tm.head_bytes == tm.expected_bytes
+            && tm.delta_requests == 0i64
+            && tm.delta_bytes == 0i64
+            && tm.delta_bytes_pct_x100 == 0i64
+        if !matches_budget {
+            invalid_count += 1u64
+            failure_reasons.push(
+                "invalid transfer budget in '${tm.name}': expected ${tm.expected_requests} req / ${tm.expected_bytes} B, base ${tm.base_requests} req / ${tm.base_bytes} B, head ${tm.head_requests} req / ${tm.head_bytes} B (status=${tm.status})",
+            )
+        }
+    }
+    if !transfer_metrics.is_empty() && (!seen_cold_transfer || !seen_warm_transfer) {
+        invalid_count += 1u64
+        failure_reasons.push("incomplete offline transfer metrics (expected both '$TRANSFER_METRIC_COLD_SYNC' and '$TRANSFER_METRIC_WARM_REPEAT')")
+    }
+
     let total_regressions: u64 = latency_regressions + size_regressions
     let status: str = if invalid_count > 0u64 || !verification_ok {
         "invalid"
@@ -546,6 +679,7 @@ pub fn aggregate_report(
         thresholds: cfg.thresholds,
         scenarios: move scenarios,
         size_metrics: move size_metrics,
+        transfer_metrics: move transfer_metrics,
         latency_regressions,
         size_regressions,
         invalid_count,
@@ -696,6 +830,28 @@ pub fn render_report_json(rep: ComparisonReport) -> str {
     }
     w.end_array()
 
+    w.key("transfer_metrics")
+    w.begin_array()
+    for i in 0u64..rep.transfer_metrics.len() {
+        let tm: TransferMetricResult = rep.transfer_metrics[i].clone()
+        w.begin_object()
+        w.field_str("name", tm.name)
+        w.field_str("description", tm.description)
+        w.field_str("status", tm.status)
+        w.field_u64("expected_requests", tm.expected_requests)
+        w.field_u64("expected_bytes", tm.expected_bytes)
+        w.field_u64("base_requests", tm.base_requests)
+        w.field_u64("head_requests", tm.head_requests)
+        w.field_i64("delta_requests", tm.delta_requests)
+        w.field_u64("base_bytes", tm.base_bytes)
+        w.field_u64("head_bytes", tm.head_bytes)
+        w.field_i64("delta_bytes", tm.delta_bytes)
+        w.field_i64("delta_bytes_pct_x100", tm.delta_bytes_pct_x100)
+        w.field_str("delta_bytes_pct", format_signed_pct_x100(tm.delta_bytes_pct_x100))
+        w.end_object()
+    }
+    w.end_array()
+
     w.key("failure_reasons")
     w.begin_array()
     for i in 0u64..rep.failure_reasons.len() {
@@ -773,6 +929,15 @@ pub fn render_report_markdown(rep: ComparisonReport) -> str {
         out.push_str("| `${m.name}` | ${format_bytes(m.base_bytes)} (${m.base_bytes} B) | ${format_bytes(m.head_bytes)} (${m.head_bytes} B) | ${format_signed_bytes(m.delta_bytes)} | ${format_signed_pct_x100(m.delta_pct_x100)}% | ${status_label(m.status)} |\n")
     }
 
+    out.push_str("\n### Transfer Budget (offline controlled fake curl, outside timed samples)\n\n")
+    out.push_str("| Metric | Expected | Base | Head | Delta | Status |\n")
+    out.push_str("| --- | ---: | ---: | ---: | ---: | --- |\n")
+    for i in 0u64..rep.transfer_metrics.len() {
+        let tm: TransferMetricResult = rep.transfer_metrics[i].clone()
+        let st_label: str = if tm.status == "ok" { "ok" } else { "INVALID" }
+        out.push_str("| `${tm.name}` | ${format_transfer_cell(tm.expected_requests, tm.expected_bytes)} | ${format_transfer_cell(tm.base_requests, tm.base_bytes)} | ${format_transfer_cell(tm.head_requests, tm.head_bytes)} | ${format_signed_i64(tm.delta_requests)} req / ${format_signed_bytes(tm.delta_bytes)} (${format_signed_pct_x100(tm.delta_bytes_pct_x100)}%) | $st_label |\n")
+    }
+
     if !rep.failure_reasons.is_empty() {
         out.push_str("\n### Gate Failures\n\n")
         for i in 0u64..rep.failure_reasons.len() {
@@ -787,10 +952,26 @@ pub fn render_report_markdown(rep: ComparisonReport) -> str {
         out.push_str("  - base (${sc.base.count}): `[${format_samples_ms(sc.base.samples_us.view_of())}]`\n")
         out.push_str("  - head (${sc.head.count}): `[${format_samples_ms(sc.head.samples_us.view_of())}]`\n")
     }
-    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline warm/activation fixture, strict Rust 1.98.0 default-profile fixture and separate 8-tool cold-sync fixture (fresh empty store and controlled child-only PATH with fail-closed local fake curl per sample). Every warmup and measured invocation verifies exit code 0 and expected counts/output/materialized artifacts outside the timed window.\n")
+    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline warm/activation fixture, strict Rust 1.98.0 default-profile fixture and separate 8-tool cold-sync fixture (fresh empty store and controlled child-only PATH with fail-closed local fake curl per sample). Controlled offline transfer budgets (exact 1 payload per expected package on cold sync, 0 requests / 0 bytes on warm online repeat against the existing store) are measured via fail-closed fake curl outside timed samples. Every warmup and measured invocation verifies exit code 0 and expected counts/output/materialized artifacts outside the timed window.\n")
     out.push_str("\n</details>\n")
 
     out.to_str() ?? ""
+}
+
+priv fn format_transfer_cell(requests: u64, bytes: u64) -> str {
+    if bytes >= 1024u64 {
+        "$requests req / ${format_bytes(bytes)} ($bytes B)"
+    } else {
+        "$requests req / $bytes B"
+    }
+}
+
+priv fn format_signed_i64(v: i64) -> str {
+    if v > 0i64 {
+        "+$v"
+    } else {
+        "$v"
+    }
 }
 
 priv fn status_label(s: GateStatus) -> str {
@@ -1198,9 +1379,10 @@ priv fn run_comparison_in_workdir(
         scenarios.push(move sc)
     }
 
-    // 5. Seventh independent cold-sync comparison on its own exclusively owned 8-pinned-tools fixture.
-    let cold_sc: ScenarioResult = run_cold_sync_in_workdir(cfg, rt)?
-    scenarios.push(move cold_sc)
+    // 5. Seventh independent cold-sync comparison on its own exclusively owned 8-pinned-tools fixture,
+    //    plus untimed offline transfer budget verification (cold + warm online repeat) on the same fixture.
+    let cold_out: ColdSyncRunOutput = run_cold_sync_in_workdir(cfg, rt)?
+    scenarios.push(cold_out.scenario)
     scenarios.push(run_warm_rust(cfg, rt, base_side, head_side)?)
 
     let resolved_cfg: BenchConfig = cfg.clone()
@@ -1213,6 +1395,7 @@ priv fn run_comparison_in_workdir(
         true,
         move scenarios,
         move size_metrics,
+        cold_out.transfer_metrics,
         Vec.new<str>(),
     )
 

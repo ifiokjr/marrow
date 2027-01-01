@@ -11,6 +11,10 @@ pub const FAKE_CURL_ROUTES_ENV: str = "MARROW_PERF_FAKE_CURL_ROUTES"
 pub const FAKE_CURL_DELAY_MS_ENV: str = "MARROW_PERF_FAKE_CURL_DELAY_MS"
 pub const FAKE_CURL_DEST_PREFIX_ENV: str = "MARROW_PERF_FAKE_CURL_DEST_PREFIX"
 pub const FAKE_CURL_TRACE_DIR_ENV: str = "MARROW_PERF_FAKE_CURL_TRACE_DIR"
+pub const FAKE_CURL_TRANSFER_DIR_ENV: str = "MARROW_PERF_FAKE_CURL_TRANSFER_DIR"
+
+pub const TRANSFER_METRIC_COLD_SYNC: str = "cold_sync"
+pub const TRANSFER_METRIC_WARM_REPEAT: str = "warm_sync_online_repeat"
 
 @derive(Eq, Show)
 pub struct ColdToolSpec {
@@ -19,6 +23,7 @@ pub struct ColdToolSpec {
     pub asset_path: str,
     pub sha256: str,
     pub payload: str,
+    pub payload_bytes: u64,
 }
 
 @derive(Eq, Show)
@@ -49,6 +54,18 @@ pub struct ColdSamplePaths {
 }
 
 @derive(Eq, Show)
+pub struct ColdSyncRunOutput {
+    pub scenario: ScenarioResult,
+    pub transfer_metrics: Vec<TransferMetricResult>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SideTransferSummary {
+    pub cold: TransferCounts,
+    pub warm: TransferCounts,
+}
+
+@derive(Eq, Show)
 priv struct FakeCurlRoute {
     pub tool_name: str,
     pub url: str,
@@ -67,7 +84,17 @@ priv struct FakeCurlEnvConfig {
     pub routes_file: str,
     pub dest_prefix: str,
     pub trace_dir: str,
+    pub transfer_dir: Option<str>,
     pub delay_ms: u64,
+}
+
+@derive(Eq, Show)
+priv struct TransferRecord {
+    pub status: str,
+    pub tool_name: str,
+    pub url: str,
+    pub sha256: str,
+    pub bytes: u64,
 }
 
 pub fn is_fake_curl_mode() -> bool needs { std.sys.Env } {
@@ -114,7 +141,7 @@ pub fn wait_event_timer_ms(delay_ms: u64) needs { std.sys.Poll } fails { PerfErr
     }
 }
 
-pub fn dispatch_fake_curl(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll } {
+pub fn dispatch_fake_curl(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Process } {
     let res: Result<(), PerfError> = try {
         run_fake_curl(args.view_of())?
     }
@@ -127,28 +154,76 @@ pub fn dispatch_fake_curl(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env,
     }
 }
 
-pub fn run_fake_curl(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Poll } fails { PerfError } {
+pub fn run_fake_curl(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Process } fails { PerfError } {
     let env_cfg: FakeCurlEnvConfig = read_fake_curl_env()?
-    let parsed: ParsedCurlArgs = parse_fake_curl_args(args)?
-    validate_dest_within_prefix(parsed.dest_path, env_cfg.dest_prefix)?
+    let parsed_res: Result<ParsedCurlArgs, PerfError> = try {
+        parse_fake_curl_args(args)?
+    }
+    let parsed: ParsedCurlArgs = match parsed_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            record_unexpected_if_enabled(env_cfg.transfer_dir, "invalid-args")?
+            fail e
+        },
+    }
+    let dest_res: Result<(), PerfError> = try {
+        validate_dest_within_prefix(parsed.dest_path, env_cfg.dest_prefix)?
+    }
+    if dest_res is .Err(e) {
+        record_unexpected_if_enabled(env_cfg.transfer_dir, parsed.url)?
+        fail e
+    }
 
     let routes: Vec<FakeCurlRoute> = load_fake_curl_routes(env_cfg.routes_file)?
     let matched: Option<FakeCurlRoute> = find_exact_route(routes.view_of(), parsed.url)
     let .Some(route) = matched else {
+        record_unexpected_if_enabled(env_cfg.transfer_dir, parsed.url)?
         fail PerfError.VerificationFailed { detail: "blocked unallowlisted URL '${parsed.url}'" }
     }
 
     wait_event_timer_ms(env_cfg.delay_ms)?
 
     let payload: Vec<u8> = read_bytes_file(route.asset_path)?
+    let payload_len: u64 = payload.len()
     write_bytes_direct(parsed.dest_path, payload.view_of())?
 
     let marker_path: str = std.path.join(env_cfg.trace_dir, "${route.tool_name}.fetched")
     let marker_bytes: Vec<u8> = std.bytes.of_str("${route.url}\n${route.sha256}\n")
     write_bytes_direct(marker_path, marker_bytes.view_of())?
+
+    if env_cfg.transfer_dir is .Some(tdir) {
+        record_fake_curl_transfer(
+            tdir,
+            TransferRecord {
+                status: "ok",
+                tool_name: route.tool_name,
+                url: route.url,
+                sha256: route.sha256,
+                bytes: payload_len,
+            },
+        )?
+    }
 }
 
-priv fn read_fake_curl_env() -> FakeCurlEnvConfig needs { std.sys.Env } fails { PerfError } {
+priv fn record_unexpected_if_enabled(
+    transfer_dir: Option<str>,
+    url: str,
+) needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    if transfer_dir is .Some(tdir) {
+        record_fake_curl_transfer(
+            tdir,
+            TransferRecord {
+                status: "unexpected",
+                tool_name: "-",
+                url: url.clone(),
+                sha256: "-",
+                bytes: 0u64,
+            },
+        )?
+    }
+}
+
+priv fn read_fake_curl_env() -> FakeCurlEnvConfig needs { std.sys.Fs, std.sys.Env } fails { PerfError } {
     if std.sys.Env.var("GITHUB_TOKEN") is .Some(tok) {
         if !tok.trim().is_empty() {
             fail PerfError.VerificationFailed { detail: "GITHUB_TOKEN must not be set in offline cold-sync benchmark" }
@@ -157,6 +232,27 @@ priv fn read_fake_curl_env() -> FakeCurlEnvConfig needs { std.sys.Env } fails { 
     let routes_file: str = require_env_non_empty(FAKE_CURL_ROUTES_ENV)?
     let dest_prefix: str = require_env_non_empty(FAKE_CURL_DEST_PREFIX_ENV)?
     let trace_dir: str = require_env_non_empty(FAKE_CURL_TRACE_DIR_ENV)?
+    let transfer_dir: Option<str> = match std.sys.Env.var(FAKE_CURL_TRANSFER_DIR_ENV) {
+        .None => .None,
+        .Some(raw) => {
+            let trimmed: str = raw.trim()
+            if trimmed.is_empty() {
+                fail PerfError.VerificationFailed { detail: "environment variable '$FAKE_CURL_TRANSFER_DIR_ENV' is empty" }
+            }
+            if !trimmed.starts_with("/") || has_control_or_traversal(trimmed) {
+                fail PerfError.VerificationFailed { detail: "transfer dir '$trimmed' must be a clean absolute path" }
+            }
+            let resolved: str = resolve_existing_path(trimmed)?
+            if resolved == "/" {
+                fail PerfError.VerificationFailed { detail: "transfer dir must not be root '/'" }
+            }
+            let st: std.sys.Stat = lstat_checked(resolved)?
+            if st.kind != std.sys.FileKind.Dir {
+                fail PerfError.VerificationFailed { detail: "transfer dir '$resolved' is not a directory" }
+            }
+            .Some(resolved)
+        },
+    }
     let delay_raw: str = require_env_non_empty(FAKE_CURL_DELAY_MS_ENV)?
     let delay_ms: u64 = parse_u64_strict(delay_raw)?
     if delay_ms > COLD_SYNC_MAX_DELAY_MS {
@@ -166,8 +262,67 @@ priv fn read_fake_curl_env() -> FakeCurlEnvConfig needs { std.sys.Env } fails { 
         routes_file,
         dest_prefix,
         trace_dir,
+        transfer_dir,
         delay_ms,
     }
+}
+
+priv fn sanitize_tsv_field(raw: str) -> str {
+    if raw.is_empty() {
+        return "-"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let ch: u8 = raw.byte(i)
+        if ch < 32u8 || ch == 127u8 {
+            out.push_byte('_')
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? "-"
+}
+
+priv fn record_fake_curl_transfer(
+    transfer_dir: str,
+    rec: TransferRecord,
+) needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let safe_status: str = sanitize_tsv_field(rec.status)
+    let safe_tool: str = sanitize_tsv_field(rec.tool_name)
+    let safe_url: str = sanitize_tsv_field(rec.url)
+    let safe_sha: str = sanitize_tsv_field(rec.sha256)
+    let line: str = "$safe_status\t$safe_tool\t$safe_url\t$safe_sha\t${rec.bytes}\n"
+    let data: Vec<u8> = std.bytes.of_str(line)
+
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let ts: u64 = std.perf.now_ns()
+    for attempt in 0u64..1024u64 {
+        let path: str = std.path.join(transfer_dir, "req-$pid-$ts-$attempt.tsv")
+        let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+            std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.CreateNew, 384u32)?
+        }
+        match open_res {
+            .Ok(fd) => {
+                let write_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, data.view_of())?
+                }
+                let close_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.close(move fd)?
+                }
+                if write_res is .Err(e) {
+                    fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
+                }
+                if close_res is .Err(e) {
+                    fail PerfError.Io { path: path.clone(), detail: e.kind.message() }
+                }
+                return
+            },
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => continue,
+            .Err(e) => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+        }
+    }
+    fail PerfError.Io { path: transfer_dir.clone(), detail: "exhausted unique transfer record filenames" }
 }
 
 priv fn require_env_non_empty(key: str) -> str needs { std.sys.Env } fails { PerfError } {
@@ -533,6 +688,10 @@ priv fn populate_cold_sync_fixture_root(
         let name: str = tool_names[i]
         let payload: str = cold_tool_payload(name, i + 1u64)
         let payload_bytes: Vec<u8> = std.bytes.of_str(payload)
+        let payload_len: u64 = payload_bytes.len()
+        if payload_len == 0u64 {
+            fail PerfError.InvalidData { detail: "cold-sync fixture payload for '$name' is empty" }
+        }
         let digest: [u8; 32] = std.crypto.sha256(payload_bytes.view_of())
         let sha_hex: str = std.enc.hex_32(digest)
 
@@ -584,6 +743,7 @@ windows-x86_64 = "$sha_hex"
             asset_path,
             sha256: sha_hex,
             payload,
+            payload_bytes: payload_len,
         })
     }
 
@@ -666,6 +826,34 @@ pub fn cold_sync_child_env(fixture: ColdSyncFixture, sample: ColdSamplePaths) ->
     env.push("$FAKE_CURL_DEST_PREFIX_ENV=${sample.home_dir}")
     env.push("$FAKE_CURL_TRACE_DIR_ENV=${sample.trace_dir}")
     env
+}
+
+pub fn cold_sync_transfer_child_env(
+    fixture: ColdSyncFixture,
+    sample: ColdSamplePaths,
+    transfer_dir: str,
+) -> Vec<str> {
+    let env: Vec<str> = cold_sync_child_env(fixture, sample)
+    env.push("$FAKE_CURL_TRANSFER_DIR_ENV=$transfer_dir")
+    env
+}
+
+pub fn expected_cold_transfer_bytes(fixture: ColdSyncFixture) -> u64 fails { PerfError } {
+    if fixture.tools.len() != COLD_SYNC_TOOL_COUNT {
+        fail PerfError.InvalidData { detail: "cold-sync fixture expected $COLD_SYNC_TOOL_COUNT tools, found ${fixture.tools.len()}" }
+    }
+    let total: u64 = 0u64
+    for i in 0u64..fixture.tools.len() {
+        let len: u64 = fixture.tools[i].payload_bytes
+        if len == 0u64 {
+            fail PerfError.InvalidData { detail: "cold-sync tool '${fixture.tools[i].name}' has zero payload bytes" }
+        }
+        if total > (std.u64.MAX - len) {
+            fail PerfError.InvalidData { detail: "cold-sync expected transfer bytes overflow" }
+        }
+        total += len
+    }
+    total
 }
 
 pub fn cold_lock_offline_env(fixture: ColdSyncFixture, lock_home: str) -> Vec<str> {
@@ -924,14 +1112,14 @@ pub fn verify_cold_sync_store_state(
 pub fn run_cold_sync_in_workdir(
     cfg: BenchConfig,
     rt: ComparisonRuntime,
-) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+) -> ColdSyncRunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
     let (cold_fixture_td, cold_fixture) = create_cold_sync_fixture_in(
         rt.work_root,
         "cold-fixture-",
         rt.fake_curl_bin,
         rt.cold_delay_ms,
     )?
-    let cold_res: Result<ScenarioResult, PerfError> = try {
+    let cold_res: Result<ColdSyncRunOutput, PerfError> = try {
         run_cold_sync_phase(cold_fixture, cfg, rt)?
     }
     if cfg.keep_workdir {
@@ -940,7 +1128,7 @@ pub fn run_cold_sync_in_workdir(
         std.r#test.TempDir.close_quiet(move cold_fixture_td)
     }
     match cold_res {
-        .Ok(sc) => sc,
+        .Ok(out) => out,
         .Err(e) => fail e,
     }
 }
@@ -949,7 +1137,7 @@ priv fn run_cold_sync_phase(
     cold_fixture: ColdSyncFixture,
     cfg: BenchConfig,
     rt: ComparisonRuntime,
-) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
+) -> ColdSyncRunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
     let lock_base_td: std.r#test.TempDir = try {
         std.r#test.TempDir.new_in(cold_fixture.runs_dir, "lock-base-")?
     } catch {
@@ -993,13 +1181,314 @@ priv fn run_cold_sync_phase(
         fail PerfError.VerificationFailed { detail: "cold-sync env_key mismatch between base ('${cold_base_side.env_key}') and head ('${cold_head_side.env_key}')" }
     }
 
-    run_cold_sync_scenario(
+    let transfer_metrics: Vec<TransferMetricResult> = measure_transfer_metrics(
+        cold_fixture,
+        cold_base_side,
+        cold_head_side,
+        rt.timeout_ns,
+    )?
+
+    let scenario: ScenarioResult = run_cold_sync_scenario(
         cold_fixture,
         cold_base_side,
         cold_head_side,
         cfg,
         rt.timeout_ns,
     )?
+
+    ColdSyncRunOutput {
+        scenario: move scenario,
+        transfer_metrics: move transfer_metrics,
+    }
+}
+
+pub fn measure_transfer_metrics(
+    fixture: ColdSyncFixture,
+    base_side: ColdVerifiedSide,
+    head_side: ColdVerifiedSide,
+    timeout_ns: u64,
+) -> Vec<TransferMetricResult> needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let expected_cold_bytes: u64 = expected_cold_transfer_bytes(fixture)?
+    let base_summary: SideTransferSummary = measure_side_transfer_budget(fixture, base_side, "base", timeout_ns)?
+    let head_summary: SideTransferSummary = measure_side_transfer_budget(fixture, head_side, "head", timeout_ns)?
+
+    let cold_metric: TransferMetricResult = evaluate_transfer_metric(
+        TRANSFER_METRIC_COLD_SYNC,
+        "offline 8-package cold `marrow sync` transfer budget via fail-closed fake curl (outside timed samples)",
+        TransferCounts { requests: COLD_SYNC_TOOL_COUNT, bytes: expected_cold_bytes },
+        base_summary.cold,
+        head_summary.cold,
+    )
+    let warm_metric: TransferMetricResult = evaluate_transfer_metric(
+        TRANSFER_METRIC_WARM_REPEAT,
+        "warm online repeat `marrow sync` against existing store via fail-closed fake curl (outside timed samples)",
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        base_summary.warm,
+        head_summary.warm,
+    )
+    if cold_metric.status != "ok" {
+        fail PerfError.VerificationFailed { detail: "cold transfer budget check failed (expected ${cold_metric.expected_requests} req / ${cold_metric.expected_bytes} B, base ${cold_metric.base_requests} req / ${cold_metric.base_bytes} B, head ${cold_metric.head_requests} req / ${cold_metric.head_bytes} B)" }
+    }
+    if warm_metric.status != "ok" {
+        fail PerfError.VerificationFailed { detail: "warm online repeat transfer budget check failed (expected 0 req / 0 B, base ${warm_metric.base_requests} req / ${warm_metric.base_bytes} B, head ${warm_metric.head_requests} req / ${warm_metric.head_bytes} B)" }
+    }
+
+    let metrics: Vec<TransferMetricResult> = Vec.with_capacity<TransferMetricResult>(2u64)
+    metrics.push(move cold_metric)
+    metrics.push(move warm_metric)
+    metrics
+}
+
+pub fn measure_side_transfer_budget(
+    fixture: ColdSyncFixture,
+    side: ColdVerifiedSide,
+    side_tag: str,
+    timeout_ns: u64,
+) -> SideTransferSummary needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
+    let sample_td: std.r#test.TempDir = try {
+        std.r#test.TempDir.new_in(fixture.runs_dir, "transfer-$side_tag-")?
+    } catch {
+        e => fail PerfError.Io { path: fixture.runs_dir.clone(), detail: e.kind.message() },
+    }
+    defer std.r#test.TempDir.close_quiet(move sample_td)
+
+    let sample_root: str = sample_td.path()
+    let home_dir: str = std.path.join(sample_root, "marrow-home")
+    let cold_trace_dir: str = std.path.join(sample_root, "cold-trace")
+    let cold_transfer_dir: str = std.path.join(sample_root, "cold-transfer")
+    let warm_trace_dir: str = std.path.join(sample_root, "warm-trace")
+    let warm_transfer_dir: str = std.path.join(sample_root, "warm-transfer")
+
+    create_dir_exclusive(home_dir)?
+    create_dir_exclusive(cold_trace_dir)?
+    create_dir_exclusive(cold_transfer_dir)?
+    create_dir_exclusive(warm_trace_dir)?
+    create_dir_exclusive(warm_transfer_dir)?
+
+    let cold_sample: ColdSamplePaths = ColdSamplePaths {
+        home_dir: home_dir.clone(),
+        trace_dir: cold_trace_dir.clone(),
+        home_parent: sample_root.clone(),
+    }
+    assert_fresh_cold_store(cold_sample)?
+    assert_empty_dir(cold_transfer_dir, "cold transfer dir")?
+    assert_empty_dir(warm_trace_dir, "warm trace dir")?
+    assert_empty_dir(warm_transfer_dir, "warm transfer dir")?
+
+    // 1. Cold sync from empty store: must download exactly one payload per expected package.
+    let cold_out: std.sys.Output = run_checked(ChildSpec {
+        program: side.bin_path.clone(),
+        args: vec1("sync"),
+        cwd: fixture.project_dir.clone(),
+        env: cold_sync_transfer_child_env(fixture, cold_sample, cold_transfer_dir),
+        timeout_ns,
+    })?
+    if !cold_out.stdout.contains("synced 8 package(s) (downloaded: 8, cached: 0, source: 0)")
+        || !cold_out.stdout.contains("env ready: ${side.env_key} (8 bins, 1 scripts)")
+    {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] cold transfer probe sync output mismatch: got '${cold_out.stdout.trim()}'" }
+    }
+    verify_cold_sync_store_state(fixture, cold_sample, side.env_key, side.label)?
+    let cold_counts: TransferCounts = audit_cold_transfer_dir(fixture, cold_transfer_dir, side.label)?
+
+    // 2. Warm online repeat against the existing populated store (no --offline): must make 0 requests and transfer 0 bytes.
+    assert_empty_dir(warm_trace_dir, "warm trace dir")?
+    assert_empty_dir(warm_transfer_dir, "warm transfer dir")?
+    let warm_sample: ColdSamplePaths = ColdSamplePaths {
+        home_dir: home_dir.clone(),
+        trace_dir: warm_trace_dir.clone(),
+        home_parent: sample_root,
+    }
+    let warm_out: std.sys.Output = run_checked(ChildSpec {
+        program: side.bin_path.clone(),
+        args: vec1("sync"),
+        cwd: fixture.project_dir.clone(),
+        env: cold_sync_transfer_child_env(fixture, warm_sample, warm_transfer_dir),
+        timeout_ns,
+    })?
+    if !warm_out.stdout.contains("synced 8 package(s) (downloaded: 0, cached: 8, source: 0)")
+        || !warm_out.stdout.contains("env ready: ${side.env_key} (8 bins, 1 scripts)")
+    {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] warm online repeat sync output mismatch: got '${warm_out.stdout.trim()}'" }
+    }
+    let warm_counts: TransferCounts = audit_warm_transfer_dir(warm_transfer_dir, warm_trace_dir, side.label)?
+    verify_cold_sync_store_state(fixture, cold_sample, side.env_key, side.label)?
+
+    SideTransferSummary {
+        cold: cold_counts,
+        warm: warm_counts,
+    }
+}
+
+pub fn audit_cold_transfer_dir(
+    fixture: ColdSyncFixture,
+    transfer_dir: str,
+    label: str,
+) -> TransferCounts needs { std.sys.Fs } fails { PerfError } {
+    let expected_bytes: u64 = expected_cold_transfer_bytes(fixture)?
+    let entries: Vec<std.sys.DirEntry> = list_dir_checked(transfer_dir)?
+    let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+    for i in 0u64..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+
+    let seen: Vec<u64> = Vec.with_capacity<u64>(fixture.tools.len())
+    for _i in 0u64..fixture.tools.len() {
+        seen.push(0u64)
+    }
+
+    let total_requests: u64 = 0u64
+    let total_bytes: u64 = 0u64
+
+    for i in 0u64..names.len() {
+        let path: str = std.path.join(transfer_dir, names[i])
+        let rec: TransferRecord = parse_transfer_record(path, label)?
+        if rec.status != "ok" {
+            fail PerfError.VerificationFailed { detail: "[$label] unexpected transfer attempt in cold sync (status='${rec.status}', url='${rec.url}')" }
+        }
+        let tool_idx_opt: Option<u64> = find_cold_tool_index(fixture.tools.view_of(), rec.tool_name)
+        let .Some(idx) = tool_idx_opt else {
+            fail PerfError.VerificationFailed { detail: "[$label] unexpected transfer for unknown package '${rec.tool_name}' (url='${rec.url}')" }
+        }
+        let tool: ColdToolSpec = fixture.tools[idx].clone()
+        if rec.url != tool.url {
+            fail PerfError.VerificationFailed { detail: "[$label] unexpected transfer URL for '${tool.name}': got '${rec.url}', want '${tool.url}'" }
+        }
+        if rec.sha256 != tool.sha256 {
+            fail PerfError.VerificationFailed { detail: "[$label] unexpected transfer digest for '${tool.name}': got '${rec.sha256}', want '${tool.sha256}'" }
+        }
+        if rec.bytes == 0u64 || rec.bytes != tool.payload_bytes {
+            fail PerfError.InvalidData { detail: "[$label] unexpected payload byte count for '${tool.name}': got ${rec.bytes}, want ${tool.payload_bytes}" }
+        }
+        if seen[idx] > 0u64 {
+            fail PerfError.VerificationFailed { detail: "[$label] duplicate transfer for expected package '${tool.name}'" }
+        }
+        seen[idx] = 1u64
+        total_requests += 1u64
+        if total_bytes > (std.u64.MAX - rec.bytes) {
+            fail PerfError.InvalidData { detail: "[$label] cold transfer byte count overflow" }
+        }
+        total_bytes += rec.bytes
+    }
+
+    for i in 0u64..fixture.tools.len() {
+        if seen[i] == 0u64 {
+            fail PerfError.VerificationFailed { detail: "[$label] missing transfer for expected package '${fixture.tools[i].name}'" }
+        }
+    }
+
+    if total_requests != fixture.tools.len() || total_bytes != expected_bytes {
+        fail PerfError.InvalidData { detail: "[$label] cold transfer totals mismatch: got $total_requests req / $total_bytes B, want ${fixture.tools.len()} req / $expected_bytes B" }
+    }
+
+    TransferCounts {
+        requests: total_requests,
+        bytes: total_bytes,
+    }
+}
+
+pub fn audit_warm_transfer_dir(
+    transfer_dir: str,
+    trace_dir: str,
+    label: str,
+) -> TransferCounts needs { std.sys.Fs } fails { PerfError } {
+    let entries: Vec<std.sys.DirEntry> = list_dir_checked(transfer_dir)?
+    if !entries.is_empty() {
+        let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+        for i in 0u64..entries.len() {
+            names.push(entries[i].name.clone())
+        }
+        names.sort()
+        let first_path: str = std.path.join(transfer_dir, names[0])
+        let rec: TransferRecord = parse_transfer_record(first_path, label)?
+        fail PerfError.VerificationFailed { detail: "[$label] unexpected transfer during warm online repeat: ${entries.len()} request(s) (first: status='${rec.status}', tool='${rec.tool_name}', url='${rec.url}', bytes=${rec.bytes})" }
+    }
+
+    let trace_entries: Vec<std.sys.DirEntry> = list_dir_checked(trace_dir)?
+    if !trace_entries.is_empty() {
+        fail PerfError.VerificationFailed { detail: "[$label] unexpected fake-curl trace marker(s) during warm online repeat (${trace_entries.len()} file(s))" }
+    }
+
+    TransferCounts {
+        requests: 0u64,
+        bytes: 0u64,
+    }
+}
+
+priv fn assert_empty_dir(path: str, kind_label: str) needs { std.sys.Fs } fails { PerfError } {
+    let entries: Vec<std.sys.DirEntry> = list_dir_checked(path)?
+    if !entries.is_empty() {
+        fail PerfError.VerificationFailed { detail: "$kind_label '$path' is not empty before measurement (${entries.len()} entries)" }
+    }
+}
+
+priv fn find_cold_tool_index(tools: [ColdToolSpec], name: str) -> Option<u64> {
+    for i in 0u64..tools.len {
+        if tools[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_transfer_record(path: str, label: str) -> TransferRecord needs { std.sys.Fs } fails { PerfError } {
+    let st: std.sys.Stat = lstat_checked(path)?
+    if st.kind != std.sys.FileKind.File {
+        fail PerfError.InvalidData { detail: "[$label] malformed transfer record '$path': not a regular file" }
+    }
+    let text: str = read_text_checked(path)?
+    if text.is_empty() {
+        fail PerfError.InvalidData { detail: "[$label] malformed transfer record '$path': empty file" }
+    }
+    let line: str = if text.ends_with("\n") {
+        text[0..(text.len() - 1u64)].clone()
+    } else {
+        text.clone()
+    }
+    if line.is_empty() || line.contains("\n") || line.contains("\r") {
+        fail PerfError.InvalidData { detail: "[$label] malformed transfer record '$path': expected a single line" }
+    }
+    let cols: Vec<str> = std.text.split(line, "\t")
+    if cols.len() != 5u64 {
+        fail PerfError.InvalidData { detail: "[$label] malformed transfer record '$path': expected 5 columns, found ${cols.len()}" }
+    }
+    let status: str = cols[0].clone()
+    let tool_name: str = cols[1].clone()
+    let url: str = cols[2].clone()
+    let sha256: str = cols[3].clone()
+    let bytes_raw: str = cols[4].clone()
+    if status != "ok" && status != "unexpected" {
+        fail PerfError.InvalidData { detail: "[$label] malformed transfer record '$path': unknown status '$status'" }
+    }
+    if tool_name.is_empty() || url.is_empty() || sha256.is_empty() {
+        fail PerfError.InvalidData { detail: "[$label] malformed transfer record '$path': empty required field" }
+    }
+    let bytes: u64 = parse_transfer_count_strict(bytes_raw, path, label)?
+    TransferRecord {
+        status,
+        tool_name,
+        url,
+        sha256,
+        bytes,
+    }
+}
+
+priv fn parse_transfer_count_strict(raw: str, path: str, label: str) -> u64 fails { PerfError } {
+    if raw.is_empty() {
+        fail PerfError.InvalidData { detail: "[$label] malformed transfer byte count (empty) in '$path'" }
+    }
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < '0' || b > '9' {
+            fail PerfError.InvalidData { detail: "[$label] malformed transfer byte count '$raw' in '$path'" }
+        }
+    }
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow => fail PerfError.InvalidData { detail: "[$label] malformed transfer byte count '$raw' in '$path'" },
+    }
 }
 
 priv fn verify_head_cold_lock_parity(
