@@ -391,6 +391,10 @@ Top-level `enterShell` bindings (including `config.enterShell` and `config = { e
 
 Unsupported dynamic tails, unrecognized predicates, unescaped `${...}` Nix interpolations, duplicate top-level `enterShell` bindings, unrepresentable control characters, or invalid syntax omit the partial hint so full capture is never implied, emit a static line-numbered `# UNRESOLVED: enterShell-...:<line>` item without exposing private expressions, and exit `1` while preserving valid following statements. Profile-scoped `profiles.<name>.module.enterShell` declarations remain excluded as described above.
 
+### Project processes
+
+`marrow migrate devenv` converts a static binding such as `processes.web.exec = "pnpm dev";` to a `[processes.web]` table with `cmd = "pnpm dev"`. Dynamic expressions and grouped process definitions require manual translation. Review the command for `/bin/sh` compatibility and add any `cwd`, `env` or `depends_on` options before running `marrow sync` and `marrow up web`.
+
 ### Supported `scripts` Forms
 
 - **Grouped attrsets**: `scripts = { "lint:code" = { exec = ''...''; description = "..."; binary = "bash"; }; };` (quoted or unquoted names, nested shell braces, Nix `#` / `/* ... */` comments, quoted `exec`, and dotted entries such as `"test:unit".exec = "...";`).
