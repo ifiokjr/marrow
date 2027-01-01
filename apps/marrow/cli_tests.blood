@@ -208,7 +208,9 @@ version = "1.8.2"
         assert !out_ok.contains("UNRESOLVED:")
         assert !out_ok.contains("latest")
         let err_ok: str = std.sys.Stdio.Capture.stderr_text()?
-        assert err_ok.is_empty()
+        // A complete migration still prints its report: both packages took the catalog version.
+        assert err_ok.contains("migration report: 2 construct(s) found: 0 translated, 2 translated with a change, 0 not translated")
+        assert !err_ok.contains("warning:")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_partial: Vec<str> = Vec.new<str>()
@@ -273,7 +275,9 @@ version = "0.1.0"
         assert repro_manifest.packages.len() == 3u64
         let .Some(s_check) = repro_manifest.find_script("check") else { assert false; return }
         assert s_check.cmd == "echo [ not-a-dependency ]"
-        assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+        let err_repro: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_repro.contains("migration report: 4 construct(s) found: 1 translated, 3 translated with a change, 0 not translated")
+        assert !err_repro.contains("warning:")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_unsup: Vec<str> = Vec.new<str>()
@@ -384,7 +388,9 @@ test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
             assert !out_with.contains("\nnode = ")
             assert !out_with.contains("26.15.1")
             assert !out_with.contains("UNRESOLVED:")
-            assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+            let err_with: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err_with.contains("migration report: 1 construct(s) found: 0 translated, 1 translated with a change, 0 not translated")
+            assert !err_with.contains("warning:")
             let m_with: marrow.core.Manifest = marrow.core.parse_manifest(out_with)?
             assert m_with.packages.len() == 1u64
             assert m_with.packages[0].name == "nodejs_24"
@@ -401,7 +407,7 @@ test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
             assert !out_qual.contains("\nnode = ")
             assert !out_qual.contains("26.15.1")
             assert !out_qual.contains("UNRESOLVED:")
-            assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+            assert !(std.sys.Stdio.Capture.stderr_text()?).contains("warning:")
             let m_qual: marrow.core.Manifest = marrow.core.parse_manifest(out_qual)?
             assert m_qual.packages.len() == 1u64
             assert m_qual.packages[0].name == "nodejs_24"

@@ -7,6 +7,20 @@ priv struct MigratedScript {
     description: str,
     has_exec: bool,
     blocked_reason: str,
+    /// Source offset of the script's first declaration.
+    offset: u64 = 0u64,
+    /// Source span of the `exec` value, both zero until one is read.
+    exec_start: u64 = 0u64,
+    exec_end: u64 = 0u64,
+}
+
+/// A note about the `scripts` block. It becomes a TOML comment and, when
+/// `kind` is set, a construct of that kind in the completeness report.
+priv struct ScriptDiag {
+    text: str,
+    offset: u64 = 0u64,
+    kind: str = "",
+    name: str = "",
 }
 
 @derive(Copy, Eq)
@@ -37,11 +51,11 @@ priv fn cat3(a: str, b: str, c: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn push_paren_diag(mut diagnostics: Vec<str>, prefix: str, detail: str, suffix: str) {
+priv fn push_paren_diag(mut diagnostics: Vec<ScriptDiag>, offset: u64, prefix: str, detail: str, suffix: str) {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     push3(mut out, prefix, " (", detail)
     push3(mut out, ")", suffix, "")
-    diagnostics.push(out.to_str() ?? "")
+    diagnostics.push(ScriptDiag { text: out.to_str() ?? "", offset, kind: "script" })
 }
 
 priv fn push_cond_summary(mut out: std.bytes.Bytes, conds: CondSummary, target: Option<Target>) {
@@ -62,11 +76,13 @@ priv fn push_cond_summary(mut out: std.bytes.Bytes, conds: CondSummary, target: 
     }
 }
 
-priv fn push_script_note(mut diagnostics: Vec<str>, sname: str, body: str) {
+priv const SCRIPT_NOTE_LEAD: str = "Note: script '"
+
+priv fn push_script_note(mut diagnostics: Vec<ScriptDiag>, offset: u64, kind: str, sname: str, body: str) {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    push3(mut out, "Note: script '", sname, "' ")
+    push3(mut out, SCRIPT_NOTE_LEAD, sname, "' ")
     buf_push_str(mut out, body)
-    diagnostics.push(out.to_str() ?? "")
+    diagnostics.push(ScriptDiag { text: out.to_str() ?? "", offset, kind: kind.clone(), name: sname.clone() })
 }
 
 priv struct EnvSlot {
@@ -193,6 +209,8 @@ priv struct EnterShellState {
     emit_hint: bool,
     conds: CondSummary,
     text: str,
+    /// Source offset of the first `enterShell` binding.
+    offset: u64,
 }
 
 priv fn EnterShellState.new() -> EnterShellState {
@@ -201,6 +219,7 @@ priv fn EnterShellState.new() -> EnterShellState {
         emit_hint: false,
         conds: CondSummary.empty(),
         text: "",
+        offset: 0u64,
     }
 }
 
@@ -281,6 +300,17 @@ priv fn EcoScope.step(scope: EcoScope, seg: AttrSeg) -> EcoStep {
             .Static(_) => .Ignore,
         },
         .Ignored => .Ignore,
+    }
+}
+
+priv fn EcoScope.path(scope: EcoScope) -> str {
+    match scope {
+        .Rust => "languages.rust",
+        .Deno => "languages.deno",
+        .JavaScript => "languages.javascript",
+        .Pnpm => "languages.javascript.pnpm",
+        .Npm => "languages.javascript.npm",
+        .Root | .Ignored => "languages",
     }
 }
 
@@ -479,6 +509,9 @@ pub struct MigrationResult {
     pub manifest: str,
     pub resolved: Vec<PackagePin>,
     pub unresolved: Vec<MigrationIssue>,
+    /// Every construct found in the project files and what happened to it:
+    /// `devenv.yaml` entries first, then `devenv.nix` entries by line.
+    pub constructs: Vec<Construct>,
 }
 
 @derive(Copy, Eq)
@@ -486,6 +519,36 @@ priv enum ExtractedPkgKind {
     Valid,
     InvalidToken,
     UnsupportedBinding,
+    /// A source occurrence kept only for the completeness report; see `MarkKind`.
+    Mark,
+}
+
+/// What a `Mark` entry records. `raw` holds the name and `mapped` a
+/// kind-specific value (hook stages or a literal option value).
+@derive(Copy, Eq)
+priv enum MarkKind {
+    None,
+    /// A package token in an active branch; `raw` is the token.
+    PkgSeen,
+    /// A package token in a branch for another platform.
+    PkgSkipped,
+    /// An expression in `packages` that was not evaluated.
+    PkgExpr,
+    /// A literal env entry in an active branch; `raw` is the key.
+    EnvSet,
+    /// A literal env entry in a branch for another platform.
+    EnvSkipped,
+    /// A tracked `languages.*.enable` flag; `raw` is the path, `mapped` its value.
+    LanguageFlag,
+    /// Any other `languages.*` binding; `raw` is the path.
+    Language,
+    Profile,
+    Hook,
+    Task,
+    Service,
+    Process,
+    /// Any other top-level option; `raw` is the dotted path.
+    Option,
 }
 
 @derive(Copy, Eq)
@@ -564,6 +627,11 @@ priv struct ExtractedPkgToken {
     mapped: str,
     kind: ExtractedPkgKind,
     cond: PkgCond,
+    /// Source offset, set for marks.
+    offset: u64 = 0u64,
+    mark: MarkKind = .None,
+    /// `WAITS_*` bits for the Nix interpolation that blocked this entry.
+    waits: u8 = 0u8,
 }
 
 pub fn migrate_devenv(nix_text: str) -> str {
@@ -572,7 +640,7 @@ pub fn migrate_devenv(nix_text: str) -> str {
 }
 
 pub fn migrate_devenv_with_pins(nix_text: str, available_pins: [PackagePin]) -> MigrationResult {
-    migrate_devenv_with_pins_opt(nix_text, available_pins, .None)
+    migrate_devenv_with_pins_opt(nix_text, "", "", available_pins, .None)
 }
 
 pub fn migrate_devenv_with_pins_for_target(
@@ -580,11 +648,27 @@ pub fn migrate_devenv_with_pins_for_target(
     available_pins: [PackagePin],
     target: Target,
 ) -> MigrationResult {
-    migrate_devenv_with_pins_opt(nix_text, available_pins, .Some(target))
+    migrate_devenv_with_pins_opt(nix_text, "", "", available_pins, .Some(target))
+}
+
+/// Migrates a DevEnv project from the text of its three files. Pass an empty
+/// `yaml_text` or `lock_text` when the project has no such file. Nothing is
+/// evaluated: `devenv.lock` is read only for the revision of an input that
+/// `devenv.yaml` does not pin to a commit.
+pub fn migrate_devenv_project(
+    nix_text: str,
+    yaml_text: str,
+    lock_text: str,
+    available_pins: [PackagePin],
+    target: Target,
+) -> MigrationResult {
+    migrate_devenv_with_pins_opt(nix_text, yaml_text, lock_text, available_pins, .Some(target))
 }
 
 priv fn migrate_devenv_with_pins_opt(
     nix_text: str,
+    yaml_text: str,
+    lock_text: str,
     available_pins: [PackagePin],
     target: Option<Target>,
 ) -> MigrationResult {
@@ -592,19 +676,28 @@ priv fn migrate_devenv_with_pins_opt(
     let env_conds: CondSummary = CondSummary.empty()
     let pkg_tokens: Vec<ExtractedPkgToken> = Vec.new<ExtractedPkgToken>()
     let scripts: Vec<MigratedScript> = Vec.new<MigratedScript>()
-    let diagnostics: Vec<str> = Vec.new<str>()
+    let diagnostics: Vec<ScriptDiag> = Vec.new<ScriptDiag>()
     let envs: Vec<EnvSlot> = Vec.new<EnvSlot>()
     let enter_shell: EnterShellState = EnterShellState.new()
     let eco: EcosystemState = EcosystemState.new()
-    scan_nix_module(nix_text, target, mut conds, mut env_conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell, mut eco)
+    let aliases: Vec<InputAlias> = Vec.new<InputAlias>()
+    scan_nix_module(nix_text, target, mut conds, mut env_conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell, mut eco, mut aliases)
     let resolved: Vec<PackagePin> = Vec.new<PackagePin>()
     let resolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
+    let resolved_input: Vec<str> = Vec.new<str>()
     let unresolved: Vec<MigrationIssue> = Vec.new<MigrationIssue>()
     let unresolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
+
+    let yaml_report: Vec<Construct> = Vec.new<Construct>()
+    let inputs: Vec<InputPin> = Vec.new<InputPin>()
+    read_devenv_yaml(yaml_text, lock_text, mut inputs, mut yaml_report)
+    let report: Vec<Construct> = Vec.new<Construct>()
+    let lines: LineCursor = LineCursor.new()
 
     for i in 0u64..pkg_tokens.len() {
         let tok: ExtractedPkgToken = pkg_tokens[i].clone()
         match tok.kind {
+            .Mark => {},
             .InvalidToken => {
                 unresolved.push(MigrationIssue {
                     raw: tok.raw,
@@ -614,6 +707,9 @@ priv fn migrate_devenv_with_pins_opt(
                 unresolved_cond.push(tok.cond)
             },
             .UnsupportedBinding => {
+                if issue_construct(tok) is .Some(c) {
+                    report.push(move c)
+                }
                 unresolved.push(MigrationIssue {
                     raw: tok.raw,
                     mapped: "",
@@ -622,24 +718,127 @@ priv fn migrate_devenv_with_pins_opt(
                 unresolved_cond.push(.Always)
             },
             .Valid => {
-                match lookup_pin_version(available_pins, tok.mapped) {
+                let (recipe, input) = resolve_pkg_source(tok.mapped, aliases.view_of())
+                match lookup_pin_version(available_pins, recipe) {
                     .Some(ver) => {
-                        resolved.push(PackagePin {
-                            name: tok.mapped,
-                            version: ver,
-                        })
-                        resolved_cond.push(tok.cond)
+                        let listed: bool = for j in 0u64..resolved.len() {
+                            if resolved[j].name == recipe {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !listed {
+                            resolved.push(PackagePin {
+                                name: recipe,
+                                version: ver,
+                            })
+                            resolved_cond.push(tok.cond)
+                            resolved_input.push(if input == "nixpkgs" { "" } else { input })
+                        }
                     },
                     .None => {
                         unresolved.push(MigrationIssue {
                             raw: tok.raw,
-                            mapped: tok.mapped,
+                            mapped: recipe,
                             kind: .Unavailable,
                         })
                         unresolved_cond.push(tok.cond)
                     },
                 }
             },
+        }
+    }
+
+    let input_use: Vec<InputUse> = Vec.filled<InputUse>(inputs.len(), InputUse { resolved: 0u64, missing: 0u64 })
+    report_marks(nix_text, pkg_tokens.view_of(), aliases.view_of(), inputs.view_of(), available_pins, target, envs.view_of(), eco, mut lines, mut input_use, mut report)
+
+    // Decide which scripts run, and rewrite their runtime references, before
+    // anything is written: the header counts what the report found.
+    let runnable: Vec<MigratedScript> = Vec.new<MigratedScript>()
+    for i in 0u64..scripts.len() {
+        let s: MigratedScript = scripts[i].clone()
+        let skip_reason: str = if !s.blocked_reason.is_empty() {
+            s.blocked_reason.clone()
+        } else if s.name.is_empty() || s.name.contains("/") || s.name.contains("..") {
+            "invalid marrow script name (must be non-empty and not contain '/' or '..')"
+        } else if !s.has_exec {
+            "missing 'exec' attribute"
+        } else if s.cmd.is_empty() {
+            "empty 'exec' command"
+        } else {
+            ""
+        }
+        let script_line: u64 = lines.line_at(nix_text, s.offset)
+        if !skip_reason.is_empty() {
+            diagnostics.push(ScriptDiag { text: cat3("Skipped script '", s.name, cat3("': ", skip_reason, "")) })
+            let c: Construct = nix_construct("script", s.name, script_line, .NotTranslated, skip_reason, "translate the script by hand")
+            c.waits_on = waits_label(classify_interps(nix_text, s.exec_start, s.exec_end))
+            report.push(move c)
+            // References in a script that was not copied still have to be
+            // replaced when it is translated by hand.
+            if s.exec_end > s.exec_start {
+                let found: Vec<ScriptRef> = Vec.new<ScriptRef>()
+                let _ = rewrite_devenv_refs(nix_text[s.exec_start..s.exec_end].clone(), mut found)
+                let first_line: u64 = lines.line_at(nix_text, s.exec_start)
+                for r in found {
+                    report.push(ref_construct(s.name, first_line + r.line, r, false))
+                }
+            }
+            continue
+        }
+        let refs: Vec<ScriptRef> = Vec.new<ScriptRef>()
+        s.cmd = rewrite_devenv_refs(s.cmd, mut refs)
+        let body_line: u64 = lines.line_at(nix_text, script_body_offset(nix_text, s.exec_start))
+        let rewritten: bool = false
+        let left: Vec<str> = Vec.new<str>()
+        for r in refs {
+            if r.class is .Rewritten {
+                rewritten = true
+            } else if !left.contains(r.token) {
+                left.push(r.token.clone())
+            }
+            report.push(ref_construct(s.name, body_line + r.line, r, true))
+        }
+        let copied: Construct = nix_construct("script", s.name, script_line, .Translated, "", "")
+        if rewritten {
+            copied.status = .Changed
+            copied.reason = "copied with its DEVENV_ROOT expansions rewritten to MARROW_PROJECT_ROOT"
+        }
+        if !left.is_empty() {
+            push_script_note(mut diagnostics, s.offset, "", s.name, cat3("still refers to DevEnv at run time (", std.text.join(left, ", "), "); see the migration report"))
+            copied.reason = if rewritten {
+                cat3(copied.reason, "; other DevEnv references in it are listed on their own lines", "")
+            } else {
+                "copied unchanged; the DevEnv references in it are listed on their own lines"
+            }
+        }
+        report.push(move copied)
+        runnable.push(move s)
+    }
+    for d in diagnostics {
+        if !d.kind.is_empty() {
+            // The manifest comment names the script; the report has it in `name`.
+            let lead: u64 = SCRIPT_NOTE_LEAD.len() + d.name.len() + 2u64
+            let reason: str = if d.text.starts_with(SCRIPT_NOTE_LEAD) && lead < d.text.len() { d.text[lead..d.text.len()].clone() } else { d.text.clone() }
+            let action: str = if d.kind == "script-packages" { "add the packages the script needs to [packages]: Marrow has no script-local packages" } else { "translate it by hand" }
+            report.push(nix_construct(d.kind, d.name, lines.line_at(nix_text, d.offset), .NotTranslated, reason, action))
+        }
+    }
+    if enter_shell.emit_hint {
+        report.push(nix_construct("enter-shell", "", lines.line_at(nix_text, enter_shell.offset), .NotTranslated, "kept only as a comment: Marrow runs nothing when a shell enters the project", "move the commands into a [scripts] entry or static values into [env]"))
+    }
+    if report.is_empty() && !nix_text.trim().is_empty() {
+        report.push(nix_construct("module", "", 1u64, .NotTranslated, "no top-level option was recognized; the module may be built by a function call or an import", "translate the module by hand"))
+    }
+    for i in 0u64..inputs.len() {
+        yaml_report.push(input_construct(inputs[i], input_use[i]))
+    }
+    let constructs: Vec<Construct> = sorted_constructs(move yaml_report, move report)
+    let not_translated: u64 = 0u64
+    for c in constructs {
+        if c.status is .NotTranslated {
+            not_translated += 1u64
         }
     }
 
@@ -675,6 +874,11 @@ priv fn migrate_devenv_with_pins_opt(
         out.push_u64(unresolved.len())
         buf_push_str(mut out, " unresolved item(s) require manual resolution.\n")
     }
+    if not_translated > 0u64 {
+        buf_push_str(mut out, "# NOTE: ")
+        out.push_u64(not_translated)
+        buf_push_str(mut out, " construct(s) of the DevEnv project were not translated; `marrow migrate devenv --check` lists each one.\n")
+    }
     buf_push_str(mut out, "[project]\nname = \"migrated-project\"\ndescription = \"Migrated from devenv.nix\"\n\n[isolation]\nmode = \"overlay\"\nrestore = true\n\n[registries]\ndefault = \"packages\"\nmirrors = []\n\n[packages]\n")
     if has_cond {
         push_cond_summary(mut out, conds, target)
@@ -687,10 +891,18 @@ priv fn migrate_devenv_with_pins_opt(
             push3(mut out, toml_format_key(pin.name), " = \"", toml_escape_str(pin.version))
             let clabel: str = resolved_cond[i].label()
             if !clabel.is_empty() {
-                push3(mut out, "\" # from ", clabel, "\n")
+                push3(mut out, "\" # from ", clabel, "")
             } else {
-                buf_push_str(mut out, "\"\n")
+                buf_push_str(mut out, "\"")
             }
+            if !resolved_input[i].is_empty() {
+                // The catalog version stands in for a version the project pinned elsewhere.
+                push3(mut out, " # catalog version; DevEnv pinned it through input ", resolved_input[i], "")
+                if find_input(inputs.view_of(), resolved_input[i]) is .Some(at) {
+                    push3(mut out, ": ", describe_pin(inputs[at]), "")
+                }
+            }
+            buf_push_str(mut out, "\n")
         }
         for i in 0u64..unresolved.len() {
             let issue: MigrationIssue = unresolved[i].clone()
@@ -742,27 +954,6 @@ priv fn migrate_devenv_with_pins_opt(
         buf_push_str(mut out, "\n")
     }
 
-    let runnable: Vec<MigratedScript> = Vec.new<MigratedScript>()
-    for i in 0u64..scripts.len() {
-        let s: MigratedScript = scripts[i].clone()
-        let skip_reason: str = if !s.blocked_reason.is_empty() {
-            s.blocked_reason.clone()
-        } else if s.name.is_empty() || s.name.contains("/") || s.name.contains("..") {
-            "invalid marrow script name (must be non-empty and not contain '/' or '..')"
-        } else if !s.has_exec {
-            "missing 'exec' attribute"
-        } else if s.cmd.is_empty() {
-            "empty 'exec' command"
-        } else {
-            ""
-        }
-        if !skip_reason.is_empty() {
-            diagnostics.push(cat3("Skipped script '", s.name, cat3("': ", skip_reason, "")))
-        } else {
-            runnable.push(move s)
-        }
-    }
-
     if !runnable.is_empty() || !diagnostics.is_empty() {
         buf_push_str(mut out, "[scripts]\n")
         for i in 0u64..runnable.len() {
@@ -790,7 +981,7 @@ priv fn migrate_devenv_with_pins_opt(
             }
         }
         for i in 0u64..diagnostics.len() {
-            push3(mut out, "# ", sanitize_single_line_text(diagnostics[i]), "\n")
+            push3(mut out, "# ", sanitize_single_line_text(diagnostics[i].text), "\n")
         }
         buf_push_str(mut out, "\n")
     }
@@ -807,6 +998,209 @@ priv fn migrate_devenv_with_pins_opt(
         manifest: out.to_str() ?? "",
         resolved: move resolved,
         unresolved: move unresolved,
+        constructs: move constructs,
+    }
+}
+
+/// Joins the two reports, each ordered by line. Insertion keeps entries of one
+/// line in the order they were found and avoids a generic sort in the binary.
+priv fn sorted_constructs(move yaml: Vec<Construct>, move nix: Vec<Construct>) -> Vec<Construct> {
+    let out: Vec<Construct> = Vec.with_capacity<Construct>(yaml.len() + nix.len())
+    append_by_line(mut out, move yaml)
+    append_by_line(mut out, move nix)
+    out
+}
+
+priv fn append_by_line(mut out: Vec<Construct>, move items: Vec<Construct>) {
+    let order: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for i in 0u64..items.len() {
+        order.push(i)
+        let j: u64 = i
+        while j > 0u64 && items[order[j - 1u64]].line > items[order[j]].line {
+            let tmp: u64 = order[j]
+            order[j] = order[j - 1u64]
+            order[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+    for i in order {
+        out.push(items[i].clone())
+    }
+}
+
+/// The report entry for a line-numbered issue such as `env-value:78`.
+priv fn issue_construct(tok: ExtractedPkgToken) -> Option<Construct> {
+    let n: u64 = tok.raw.len()
+    let colon: u64 = n
+    for i in 0u64..n {
+        if tok.raw.byte(i) == ':' {
+            colon = i
+            break
+        }
+    }
+    if colon == n {
+        // `packages` and `packages-expr` are reported from their marks.
+        return .None
+    }
+    let line: u64 = try { std.num.parse_u64(tok.raw[colon + 1u64..n])? } catch {
+        _ => 0u64,
+    }
+    let head: str = tok.raw[0u64..colon].clone()
+    let kind: str = if head.starts_with("env-") {
+        "env"
+    } else if head.starts_with("enterShell-") {
+        "enter-shell"
+    } else if head.starts_with("ecosystem-") {
+        "language"
+    } else {
+        "profile"
+    }
+    let issue: MigrationIssue = MigrationIssue { raw: tok.raw.clone(), mapped: "", kind: .UnsupportedBinding }
+    let c: Construct = nix_construct(kind, tok.mapped, line, .NotTranslated, issue.message(), "translate it by hand")
+    if kind == "profile" {
+        c.reason = "profiles are not translated: Marrow has one environment per project"
+        c.action = "merge what the profile adds into the manifest, or keep a second marrow.toml for it"
+    }
+    c.waits_on = waits_label(tok.waits)
+    .Some(move c)
+}
+
+priv fn push_mark(mut out: Vec<ExtractedPkgToken>, mark: MarkKind, raw: str, mapped: str, offset: u64, cond: PkgCond) {
+    out.push(ExtractedPkgToken { raw: raw.clone(), mapped: mapped.clone(), kind: .Mark, cond, offset, mark })
+}
+
+priv fn pin_note(input: str, inputs: [InputPin]) -> str {
+    match find_input(inputs, input) {
+        .Some(at) => "DevEnv took it from input '$input' at ${describe_pin(inputs[at])}",
+        .None => "DevEnv took it from input '$input'",
+    }
+}
+
+/// Turns the marks collected while scanning into report entries.
+priv fn report_marks(
+    nix_text: str,
+    tokens: [ExtractedPkgToken],
+    aliases: [InputAlias],
+    inputs: [InputPin],
+    available_pins: [PackagePin],
+    target: Option<Target>,
+    envs: [EnvSlot],
+    eco: EcosystemState,
+    mut lines: LineCursor,
+    mut input_use: Vec<InputUse>,
+    mut report: Vec<Construct>,
+) {
+    let target_name: str = match target {
+        .Some(t) => t.as_str(),
+        .None => "this platform",
+    }
+    for i in 0u64..tokens.len {
+        let tok: ExtractedPkgToken = tokens[i].clone()
+        if !(tok.kind is .Mark) {
+            continue
+        }
+        let line: u64 = lines.line_at(nix_text, tok.offset)
+        match tok.mark {
+            .None => {},
+            .PkgSeen => {
+                let (recipe, input) = resolve_pkg_source(tok.raw, aliases)
+                let pin: str = pin_note(input, inputs)
+                let at: Option<u64> = find_input(inputs, input)
+                let c: Construct = match lookup_pin_version(available_pins, recipe) {
+                    .Some(ver) => {
+                        if at is .Some(k) {
+                            input_use[k] = InputUse { resolved: input_use[k].resolved + 1u64, missing: input_use[k].missing }
+                        }
+                        let made: Construct = nix_construct("package", tok.raw, line, .Changed, "pinned to the Marrow catalog version $ver; $pin, and the project files do not record which version that was", "compare it with the version you had and change the pin if it must match")
+                        made.detail = "$recipe@$ver"
+                        made
+                    },
+                    .None => {
+                        if at is .Some(k) {
+                            input_use[k] = InputUse { resolved: input_use[k].resolved, missing: input_use[k].missing + 1u64 }
+                        }
+                        nix_construct("package", tok.raw, line, .NotTranslated, "no Marrow recipe named '$recipe'; $pin", "add a recipe for it or install it outside Marrow")
+                    },
+                }
+                let clabel: str = tok.cond.label()
+                if !clabel.is_empty() {
+                    c.reason = "${c.reason} (listed under $clabel)"
+                }
+                report.push(move c)
+            },
+            .PkgSkipped => {
+                report.push(nix_construct("package", tok.raw, line, .Changed, "left out: it is listed under ${tok.cond.label()} and the target is $target_name", "migrate again with --target for that platform to include it"))
+            },
+            .PkgExpr => {
+                report.push(if tok.raw.is_empty() {
+                    nix_construct("package", "(expression)", line, .NotTranslated, "a Nix expression in packages was not evaluated", "add the packages it produces to [packages] by hand")
+                } else {
+                    nix_construct("package", tok.raw, line, .NotTranslated, "not a package name the migrator can read", "add the package it stands for to [packages] by hand")
+                })
+            },
+            .EnvSet => {
+                let kept: bool = for j in 0u64..envs.len {
+                    if envs[j].key == tok.raw {
+                        break envs[j].valid
+                    }
+                } else {
+                    false
+                }
+                report.push(if kept {
+                    nix_construct("env", tok.raw, line, .Translated, "", "")
+                } else {
+                    nix_construct("env", tok.raw, line, .NotTranslated, "another declaration of this key conflicts with it, so neither was imported", "keep one value and add it to [env]")
+                })
+            },
+            .EnvSkipped => {
+                report.push(nix_construct("env", "", line, .Changed, "left out: it is set only for another platform and the target is $target_name", "migrate again with --target for that platform to include it"))
+            },
+            .LanguageFlag => {
+                let kind: EcoKind = if tok.raw.contains(".rust.") {
+                    .Rust
+                } else if tok.raw.contains(".deno.") {
+                    .Deno
+                } else if tok.raw.contains(".pnpm.") {
+                    .Pnpm
+                } else {
+                    .Npm
+                }
+                // An invalid flag is reported from its ecosystem issue.
+                if eco.get(kind) is .Enabled && tok.mapped == "true" {
+                    report.push(nix_construct("language", tok.raw, line, .Changed, "enabled as a Marrow ecosystem, which exposes project binaries but does not install the toolchain DevEnv provided", "add the toolchain to [packages] or install it on the host"))
+                } else if !(eco.get(kind) is .Invalid) {
+                    report.push(nix_construct("language", tok.raw, line, .Translated, "", ""))
+                }
+            },
+            .Language => {
+                report.push(nix_construct("language", tok.raw, line, .NotTranslated, "this language option has no Marrow equivalent", "add the toolchain to [packages] or install it on the host, and set its options there"))
+            },
+            .Profile => {
+                report.push(nix_construct("profile", "", line, .NotTranslated, "profiles are not translated: Marrow has one environment per project", "merge what the profile adds into the manifest, or keep a second marrow.toml for it"))
+            },
+            .Hook => {
+                let c: Construct = nix_construct("git-hook", tok.raw, line, .NotTranslated, "git hooks are not translated: Marrow runs one [scripts] entry per hook stage", "add `\"<stage>\" = \"<script>\"` under [hooks] and run `marrow hooks install`")
+                c.detail = tok.mapped.clone()
+                c.waits_on = waits_label(tok.waits)
+                report.push(move c)
+            },
+            .Task => {
+                let c: Construct = nix_construct("task", tok.raw, line, .NotTranslated, "DevEnv tasks have no Marrow equivalent", "run the command from a [scripts] entry")
+                c.waits_on = waits_label(tok.waits)
+                report.push(move c)
+            },
+            .Service => {
+                report.push(nix_construct("service", tok.raw, line, .NotTranslated, "Marrow does not manage services", "run it outside Marrow, for example in a container"))
+            },
+            .Process => {
+                let c: Construct = nix_construct("process", tok.raw, line, .NotTranslated, "this process was not translated", "start it from a [scripts] entry")
+                c.waits_on = waits_label(tok.waits)
+                report.push(move c)
+            },
+            .Option => {
+                report.push(option_construct(tok.raw, tok.mapped, line))
+            },
+        }
     }
 }
 
@@ -866,10 +1260,11 @@ priv fn scan_nix_module(
     mut env_conds: CondSummary,
     mut out: Vec<ExtractedPkgToken>,
     mut scripts: Vec<MigratedScript>,
-    mut diagnostics: Vec<str>,
+    mut diagnostics: Vec<ScriptDiag>,
     mut envs: Vec<EnvSlot>,
     mut enter_shell: EnterShellState,
     mut eco: EcosystemState,
+    mut aliases: Vec<InputAlias>,
 ) {
     let n: u64 = nix_text.len()
     let pos: u64 = 0u64
@@ -881,6 +1276,8 @@ priv fn scan_nix_module(
     let bracket_depth: u64 = 0u64
     let let_depth: u64 = 0u64
     let line_cursor: LineCursor = LineCursor.new()
+    // True where a binding of the outermost `let` can start.
+    let let_binding_start: bool = false
 
     while pos < n {
         skip_nix_ws_and_comments(nix_text, mut pos)
@@ -889,9 +1286,17 @@ priv fn scan_nix_module(
         }
         let b: u8 = nix_text.byte(pos)
         if is_nix_string_start(nix_text, pos) {
-            let _ = parse_nix_string(nix_text, mut pos, false)
+            let str_start: u64 = pos
+            let quoted: NixRhsString = parse_nix_string(nix_text, mut pos, false)
+            let at_binding: bool = (prev_sig == 0u8 || prev_sig == '{' || prev_sig == ';') && let_depth == 0u64 && paren_depth == 0u64 && bracket_depth == 0u64
+                && (brace_depth <= 1u64 || (config_scope_depth > 0u64 && brace_depth == config_scope_depth))
             prev_sig = '"'
+            // A quoted first segment, as in `"git-hooks".hooks = ...`, is an option too.
+            if at_binding && quoted is .Literal(name) && scan_top_level_option(nix_text, mut pos, name, str_start, mut out) {
+                prev_sig = ';'
+            }
             config_prefix = false
+            let_binding_start = false
         } else if is_nix_ident_start(b) {
             let ident_start: u64 = pos
             let ident: str = read_nix_ident(nix_text, mut pos)
@@ -899,6 +1304,15 @@ priv fn scan_nix_module(
             let is_profile_top_level: bool = let_depth == 0u64 && paren_depth == 0u64 && bracket_depth == 0u64 && (brace_depth <= 1u64 || (config_scope_depth > 0u64 && brace_depth == config_scope_depth))
             let can_be_binding: bool = prev_sig == 0u8 || prev_sig == '{' || prev_sig == ';' || (prev_sig == '.' && config_prefix)
             let next_config_prefix: bool = ident == "config" && (prev_sig == 0u8 || prev_sig == '{' || prev_sig == ';') && is_module_top_level
+
+            if let_binding_start && let_depth == 1u64 && brace_depth == 0u64 && paren_depth == 0u64 && bracket_depth == 0u64 {
+                let after_name: u64 = pos
+                if consume_nix_assign(nix_text, mut pos) {
+                    record_input_alias(nix_text, pos, ident, mut aliases)
+                }
+                pos = after_name
+            }
+            let_binding_start = false
 
             if ident == "config" && (prev_sig == 0u8 || prev_sig == '{' || prev_sig == ';') && is_module_top_level && config_scope_depth == 0u64 {
                 let after_config: u64 = pos
@@ -937,20 +1351,27 @@ priv fn scan_nix_module(
 
             if ident == "profiles" && can_be_binding && is_profile_top_level {
                 let after_ident: u64 = pos
-                if consume_nix_assign(nix_text, mut pos) {
+                let issues_before: u64 = out.len()
+                let parsed: bool = if consume_nix_assign(nix_text, mut pos) {
                     parse_profile_rhs(nix_text, mut pos, true, .None, 0u64, ident_start, mut line_cursor, mut out)
+                    true
+                } else {
+                    skip_nix_ws_and_comments(nix_text, mut pos)
+                    if pos < n && nix_text.byte(pos) == '.' {
+                        pos += 1u64
+                        parse_profile_stmt(nix_text, mut pos, 0u64, mut line_cursor, mut out)
+                    } else {
+                        false
+                    }
+                }
+                if parsed {
+                    // A profile that sets none of the attributes reported above is still a profile.
+                    if out.len() == issues_before {
+                        push_mark(mut out, .Profile, "", "", ident_start, .Always)
+                    }
                     prev_sig = ';'
                     config_prefix = false
                     continue
-                }
-                skip_nix_ws_and_comments(nix_text, mut pos)
-                if pos < n && nix_text.byte(pos) == '.' {
-                    pos += 1u64
-                    if parse_profile_stmt(nix_text, mut pos, 0u64, mut line_cursor, mut out) {
-                        prev_sig = ';'
-                        config_prefix = false
-                        continue
-                    }
                 }
                 pos = after_ident
             }
@@ -958,7 +1379,7 @@ priv fn scan_nix_module(
             if ident == "scripts" && can_be_binding && is_profile_top_level {
                 let after_ident: u64 = pos
                 if consume_nix_assign(nix_text, mut pos) {
-                    parse_nix_attrset_value(nix_text, mut pos, false, "", mut scripts, mut diagnostics)
+                    parse_nix_attrset_value(nix_text, mut pos, ident_start, false, "", mut scripts, mut diagnostics)
                     prev_sig = ';'
                     config_prefix = false
                     continue
@@ -968,7 +1389,7 @@ priv fn scan_nix_module(
                     pos += 1u64
                     let (segs, dyn_hint) = parse_nix_attr_path(nix_text, mut pos)
                     if (!segs.is_empty() || dyn_hint is .Some(_)) && consume_nix_assign(nix_text, mut pos) {
-                        dispatch_scripts_binding(nix_text, mut pos, segs, dyn_hint, true, mut scripts, mut diagnostics)
+                        dispatch_scripts_binding(nix_text, mut pos, ident_start, segs, dyn_hint, true, mut scripts, mut diagnostics)
                         prev_sig = ';'
                         config_prefix = false
                         continue
@@ -1004,9 +1425,21 @@ priv fn scan_nix_module(
                 pos = after_ident
             }
 
+            // Every other top-level binding is an option the migrator does not translate.
+            if is_profile_top_level && can_be_binding && !(next_config_prefix && next_nix_byte(nix_text, pos) == '.') {
+                if ident == "inherit" {
+                    push_mark(mut out, .Option, "inherit", "", ident_start, .Always)
+                } else if scan_top_level_option(nix_text, mut pos, ident, ident_start, mut out) {
+                    prev_sig = ';'
+                    config_prefix = false
+                    continue
+                }
+            }
+
             if prev_sig != '.' {
                 if ident == "let" {
                     let_depth += 1u64
+                    let_binding_start = let_depth == 1u64
                 } else if ident == "in" && let_depth > 0u64 {
                     let_depth -= 1u64
                 }
@@ -1014,6 +1447,7 @@ priv fn scan_nix_module(
             prev_sig = 'a'
             config_prefix = next_config_prefix
         } else {
+            let_binding_start = b == ';' && let_depth == 1u64
             if b == '{' {
                 brace_depth += 1u64
             } else if b == '}' && brace_depth > 0u64 {
@@ -1037,6 +1471,216 @@ priv fn scan_nix_module(
             pos += 1u64
         }
     }
+}
+
+priv fn next_nix_byte(s: str, pos: u64) -> u8 {
+    let p: u64 = pos
+    skip_nix_ws_and_comments(s, mut p)
+    if p < s.len() { s.byte(p) } else { 0u8 }
+}
+
+/// Reads the rest of a top-level attribute path after its first segment and,
+/// when it is a binding, records what it declares for the completeness report.
+/// Returns false and leaves `pos` alone when no `=` follows.
+priv fn scan_top_level_option(s: str, mut pos: u64, first: str, offset: u64, mut out: Vec<ExtractedPkgToken>) -> bool {
+    let saved: u64 = pos
+    let path: Vec<str> = Vec.new<str>()
+    path.push(first.clone())
+    let dynamic: bool = false
+    if next_nix_byte(s, pos) == '.' {
+        skip_nix_ws_and_comments(s, mut pos)
+        pos += 1u64
+        let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
+        dynamic = dyn_hint is .Some(_) || segs.is_empty()
+        for seg in segs {
+            path.push(seg.clone())
+        }
+    }
+    if !consume_nix_assign(s, mut pos) {
+        pos = saved
+        return false
+    }
+    if dynamic {
+        skip_nix_binding_rhs(s, mut pos)
+        push_mark(mut out, .Option, cat3(std.text.join(path, "."), " (dynamic attribute)", ""), "", offset, .Always)
+    } else {
+        scan_option(s, mut pos, path, offset, 0u64, mut out)
+    }
+    true
+}
+
+/// Which constructs an untranslated option holds: the mark kind and how many
+/// path segments name one of them (0 when the binding as written is the construct).
+priv fn option_shape(path: [str]) -> (MarkKind, u64) {
+    match path[0] {
+        "git-hooks" | "pre-commit" => {
+            if path.len >= 2u64 && path[1] != "hooks" { (.Option, 0u64) } else { (.Hook, 3u64) }
+        },
+        "tasks" => (.Task, 2u64),
+        "services" => (.Service, 2u64),
+        "processes" => (.Process, 2u64),
+        _ => (.Option, 0u64),
+    }
+}
+
+/// Records the binding `path = <value at pos>`: one mark per hook, task,
+/// service or process it declares, or one mark for any other option.
+priv fn scan_option(s: str, mut pos: u64, path: Vec<str>, offset: u64, depth: u64, mut out: Vec<ExtractedPkgToken>) {
+    let (mark, want) = option_shape(path.view_of())
+    if want == 0u64 || depth > 8u64 {
+        skip_nix_ws_and_comments(s, mut pos)
+        let value_start: u64 = pos
+        skip_nix_binding_rhs(s, mut pos)
+        let value: str = s[value_start..pos].trim()
+        let literal: str = if value == "null;" || value == "true;" || value == "false;" { value[0u64..value.len() - 1u64].clone() } else { "" }
+        push_mark(mut out, .Option, std.text.join(path, "."), literal, offset, .Always)
+        return
+    }
+    if path.len() < want {
+        if !scan_option_attrset(s, mut pos, path, depth, mut out) {
+            skip_nix_binding_rhs(s, mut pos)
+            push_mark(mut out, .Option, std.text.join(path, "."), "", offset, .Always)
+        }
+        return
+    }
+    let name: str = path[want - 1u64].clone()
+    if !contains_mark(out.view_of(), mark, name) {
+        push_mark(mut out, mark, name, "", offset, .Always)
+    }
+    if path.len() == want && scan_option_attrset(s, mut pos, path, depth, mut out) {
+        return
+    }
+    let value_start: u64 = pos
+    let field: str = if path.len() == want + 1u64 { path[want].clone() } else { "" }
+    let stages: str = if field == "stages" { peek_string_list(s, pos) } else { "" }
+    skip_nix_binding_rhs(s, mut pos)
+    let waits: u8 = if field == "entry" || field == "exec" || path.len() == want {
+        classify_interps(s, value_start, pos)
+    } else {
+        0u8
+    }
+    for tok in mut out {
+        if tok.kind is .Mark && tok.mark == mark && tok.raw == name {
+            if !stages.is_empty() {
+                tok.mapped = stages.clone()
+            }
+            tok.waits = tok.waits | waits
+        }
+    }
+}
+
+/// Walks `{ a = ...; b.c = ...; }` at `pos` as bindings below `path`.
+/// Returns false, leaving `pos` alone, when the value is not an attribute set.
+priv fn scan_option_attrset(s: str, mut pos: u64, path: Vec<str>, depth: u64, mut out: Vec<ExtractedPkgToken>) -> bool {
+    let n: u64 = s.len()
+    let saved: u64 = pos
+    skip_nix_ws_and_comments(s, mut pos)
+    if is_keyword_at(s, pos, "rec") {
+        pos += 3u64
+        skip_nix_ws_and_comments(s, mut pos)
+    }
+    // `lib.mkIf cond { ... }` and `lib.mkForce { ... }` wrap the same bindings.
+    if bytes_eq_at(s, pos, "lib.mk") {
+        while pos < n && (is_ascii_ident_char(s.byte(pos)) || s.byte(pos) == '.') {
+            pos += 1u64
+        }
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos < n && s.byte(pos) == '(' {
+            pos += 1u64
+            skip_nix_balanced_delim(s, mut pos, '(', ')')
+        } else {
+            while pos < n && (is_ascii_ident_char(s.byte(pos)) || s.byte(pos) == '.' || s.byte(pos) == '!') {
+                pos += 1u64
+            }
+        }
+        skip_nix_ws_and_comments(s, mut pos)
+    }
+    if pos >= n || s.byte(pos) != '{' {
+        pos = saved
+        return false
+    }
+    pos += 1u64
+    let prefix: str = std.text.join(path, ".")
+    while pos < n {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n {
+            break
+        }
+        let b: u8 = s.byte(pos)
+        if b == '}' {
+            pos += 1u64
+            break
+        }
+        if b == ';' {
+            pos += 1u64
+            continue
+        }
+        let stmt: u64 = pos
+        let segs: Vec<str> = Vec.new<str>()
+        let unreadable: bool = is_keyword_at(s, pos, "inherit")
+        if !unreadable {
+            let (parsed, dyn_hint) = parse_nix_attr_path(s, mut pos)
+            unreadable = parsed.is_empty() || dyn_hint is .Some(_) || !consume_nix_assign(s, mut pos)
+            segs = move parsed
+        }
+        if unreadable {
+            skip_nix_binding_rhs(s, mut pos)
+            if pos == stmt && pos < n {
+                pos += 1u64
+                while pos < n && is_utf8_cont(s.byte(pos)) {
+                    pos += 1u64
+                }
+            }
+            push_mark(mut out, .Option, cat3(prefix, " (inherited, dynamic or malformed entry)", ""), "", stmt, .Always)
+            continue
+        }
+        let child: Vec<str> = path.clone()
+        for seg in segs {
+            child.push(seg.clone())
+        }
+        scan_option(s, mut pos, child, stmt, depth + 1u64, mut out)
+    }
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos < n && s.byte(pos) == ';' {
+        pos += 1u64
+    } else if pos < n && s.byte(pos) != '}' {
+        let rest: u64 = pos
+        skip_nix_binding_rhs(s, mut pos)
+        push_mark(mut out, .Option, cat3(prefix, " (expression merged after the attribute set)", ""), "", rest, .Always)
+    }
+    true
+}
+
+priv fn contains_mark(items: [ExtractedPkgToken], mark: MarkKind, name: str) -> bool {
+    for i in 0u64..items.len {
+        if items[i].kind is .Mark && items[i].mark == mark && items[i].raw == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads `[ "a" "b" ]` at `pos` as `a b` without moving; empty when it is anything else.
+priv fn peek_string_list(s: str, start: u64) -> str {
+    let pos: u64 = start
+    let n: u64 = s.len()
+    skip_nix_ws_and_comments(s, mut pos)
+    if pos >= n || s.byte(pos) != '[' {
+        return ""
+    }
+    pos += 1u64
+    let items: Vec<str> = Vec.new<str>()
+    while pos < n {
+        skip_nix_ws_and_comments(s, mut pos)
+        if pos >= n || !is_nix_string_start(s, pos) {
+            break
+        }
+        match parse_nix_string(s, mut pos, false) {
+            .Literal(v) => items.push(move v),
+            _ => return "",
+        }
+    }
+    if pos < n && s.byte(pos) == ']' { std.text.join(items, " ") } else { "" }
 }
 
 priv enum AttrSeg {
@@ -1668,6 +2312,12 @@ priv fn parse_env_attrset_body(
     false
 }
 
+priv fn push_env_key_issue(mut out: Vec<ExtractedPkgToken>, kind: EnvIssueKind, line: u64, key: str, waits: u8) {
+    let pfx: str = kind.raw_prefix()
+    // `mapped` carries the key to the completeness report only; legacy messages never read it.
+    out.push(ExtractedPkgToken { raw: "${pfx}${line}", mapped: key.clone(), kind: .UnsupportedBinding, cond: .Always, waits })
+}
+
 priv fn apply_env_binding(
     s: str,
     mut pos: u64,
@@ -1691,7 +2341,10 @@ priv fn apply_env_binding(
         skip_nix_binding_rhs(s, mut pos)
         return
     }
+    // Keys of entries for another platform stay out of the report, as they stay out of the manifest.
+    let shown: str = if active { key.clone() } else { "" }
     skip_nix_ws_and_comments(s, mut pos)
+    let value_start: u64 = pos
     if !is_nix_string_start(s, pos) {
         if active {
             if in_cond {
@@ -1700,7 +2353,7 @@ priv fn apply_env_binding(
                 poison_env_slot(mut envs, key)
             }
         }
-        push_env_issue(mut out, .Value, entry_line)
+        push_env_key_issue(mut out, .Value, entry_line, shown, 0u8)
         skip_nix_binding_rhs(s, mut pos)
         return
     }
@@ -1714,16 +2367,18 @@ priv fn apply_env_binding(
                         poison_env_slot(mut envs, key)
                     }
                 }
-                push_env_issue(mut out, .Value, entry_line)
+                push_env_key_issue(mut out, .Value, entry_line, shown, 0u8)
                 return
             }
             if !active {
+                push_mark(mut out, .EnvSkipped, "", "", value_start, .Always)
                 return
             }
+            push_mark(mut out, .EnvSet, key, "", value_start, .Always)
             if in_cond {
                 staged.push(StagedEnvOp { key, value: val, line: entry_line, is_poison: false })
             } else if !insert_env_slot(mut envs, key, val) {
-                push_env_issue(mut out, .Duplicate, entry_line)
+                push_env_key_issue(mut out, .Duplicate, entry_line, shown, 0u8)
             }
         },
         .Interpolated(_) => {
@@ -1734,7 +2389,7 @@ priv fn apply_env_binding(
                     poison_env_slot(mut envs, key)
                 }
             }
-            push_env_issue(mut out, .Interpolation, entry_line)
+            push_env_key_issue(mut out, .Interpolation, entry_line, shown, classify_interps(s, value_start, pos))
         },
         .Expr(_) => {
             if active {
@@ -1744,7 +2399,7 @@ priv fn apply_env_binding(
                     poison_env_slot(mut envs, key)
                 }
             }
-            push_env_issue(mut out, .Value, entry_line)
+            push_env_key_issue(mut out, .Value, entry_line, shown, 0u8)
         },
     }
 }
@@ -1934,6 +2589,7 @@ priv fn parse_eco_stmt(
     let leaf: Option<EcoKind> = .None
     let is_dynamic: bool = false
     let issue_offset: u64 = pos
+    let path_start: u64 = pos
     let first: bool = true
 
     while pos < n {
@@ -1956,6 +2612,7 @@ priv fn parse_eco_stmt(
         }
         if first {
             issue_offset = seg_offset
+            path_start = seg_offset
         }
         if leaf is .Some(_) {
             is_dynamic = true
@@ -1980,10 +2637,12 @@ priv fn parse_eco_stmt(
         first = false
     }
 
+    let path_end: u64 = pos
     if first || !consume_nix_assign(s, mut pos) {
         return false
     }
 
+    let name: str = cat3(start_scope.path(), ".", sanitize_single_line_text(s[path_start..path_end]).replace("\"", ""))
     let line: u64 = line_cursor.line_at(s, issue_offset)
     if is_dynamic {
         if leaf is .Some(k) {
@@ -2001,10 +2660,12 @@ priv fn parse_eco_stmt(
     if leaf is .Some(k) {
         let state: EcoFlagState = parse_eco_bool_rhs(s, mut pos)
         eco.apply(k, state, line, mut out)
+        push_mark(mut out, .LanguageFlag, name, if state is .Enabled { "true" } else { "false" }, path_start, .Always)
         return true
     }
     if scope is .Ignored {
         skip_nix_binding_rhs(s, mut pos)
+        push_mark(mut out, .Language, name, "", path_start, .Always)
         return true
     }
     parse_eco_grouped(s, mut pos, scope, line, mut line_cursor, mut eco, mut out)
@@ -2108,6 +2769,7 @@ priv fn parse_nix_enter_shell(
         return
     }
     enter_shell.seen = true
+    enter_shell.offset = ident_start
 
     let conds: CondSummary = CondSummary.empty()
     let joined: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -2270,6 +2932,7 @@ priv fn parse_packages_binding_rhs(
     skip_nix_ws_and_comments(s, mut pos)
 
     if !parse_packages_concat_expr(s, mut pos, mut out, target, true, .Always, 0u64, mut conds) {
+        push_mark(mut out, .PkgExpr, "", "", pos, .Always)
         let _ = skip_nix_span(s, mut pos, false)
         push_unsupported_pkg_binding(mut out, "packages")
         return
@@ -2283,6 +2946,7 @@ priv fn parse_packages_binding_rhs(
         pos += 1u64
         return
     }
+    push_mark(mut out, .PkgExpr, "", "", pos, .Always)
     let _ = skip_nix_span(s, mut pos, false)
     push_unsupported_pkg_binding(mut out, "packages")
 }
@@ -2476,6 +3140,12 @@ priv fn try_skip_with_pkgs(s: str, mut pos: u64) -> bool {
     false
 }
 
+/// Records an unevaluated expression at `offset` inside a packages list.
+priv fn push_pkg_expr(mut out: Vec<ExtractedPkgToken>, offset: u64) {
+    push_mark(mut out, .PkgExpr, "", "", offset, .Always)
+    push_unsupported_pkg_binding(mut out, "packages-expr")
+}
+
 priv fn parse_packages_list_body(
     s: str,
     mut pos: u64,
@@ -2490,41 +3160,41 @@ priv fn parse_packages_list_body(
             return false
         }
         let b: u8 = s.byte(pos)
+        let start: u64 = pos
         if b == ']' {
             pos += 1u64
             return true
         }
         if is_nix_string_start(s, pos) {
             let _ = parse_nix_string(s, mut pos, false)
-            push_unsupported_pkg_binding(mut out, "packages-expr")
+            push_pkg_expr(mut out, start)
             continue
         }
         if b == '(' || b == '{' || b == '[' {
             let close_b: u8 = if b == '(' { ')' } else if b == '{' { '}' } else { ']' }
             pos += 1u64
             skip_nix_balanced_delim(s, mut pos, b, close_b)
-            push_unsupported_pkg_binding(mut out, "packages-expr")
+            push_pkg_expr(mut out, start)
             continue
         }
         if b == '$' && pos + 1u64 < n && s.byte(pos + 1u64) == '{' {
-            let start: u64 = pos
             pos += 2u64
             skip_nix_balanced_delim(s, mut pos, '{', '}')
             let raw: str = s[start..pos].clone()
             if active && is_simple_interp_token(raw) {
+                push_mark(mut out, .PkgExpr, "", "", start, .Always)
                 push_invalid_pkg_token(mut out, raw, cond)
             } else {
-                push_unsupported_pkg_binding(mut out, "packages-expr")
+                push_pkg_expr(mut out, start)
             }
             continue
         }
         if b == ')' || b == '}' || b == ';' {
             pos += 1u64
-            push_unsupported_pkg_binding(mut out, "packages-expr")
+            push_pkg_expr(mut out, start)
             continue
         }
 
-        let start: u64 = pos
         while pos < n {
             let c: u8 = s.byte(pos)
             if c == ' ' || c == '\t' || c == '\r' || c == '\n'
@@ -2551,20 +3221,24 @@ priv fn parse_packages_list_body(
         }
         if !is_plausible_nix_pkg_token(tok) {
             if active {
+                push_mark(mut out, .PkgExpr, tok, "", start, .Always)
                 push_invalid_pkg_token(mut out, tok, cond)
             } else {
-                push_unsupported_pkg_binding(mut out, "packages-expr")
+                push_pkg_expr(mut out, start)
             }
             continue
         }
         if !active {
+            push_mark(mut out, .PkgSkipped, tok, "", start, cond)
             continue
         }
         let mapped: str = map_nix_pkg_name(tok)
         if mapped.is_empty() {
+            push_mark(mut out, .PkgExpr, tok, "", start, .Always)
             push_invalid_pkg_token(mut out, tok, cond)
             continue
         }
+        push_mark(mut out, .PkgSeen, tok, "", start, cond)
         upsert_valid_pkg_token(mut out, tok, mapped, cond)
     }
     false
@@ -2621,13 +3295,15 @@ priv fn upsert_valid_pkg_token(mut out: Vec<ExtractedPkgToken>, raw: str, mapped
     out.push(ExtractedPkgToken { raw: raw.clone(), mapped: mapped.clone(), kind: .Valid, cond })
 }
 
+/// Parses the value of `scripts` or of one script. `offset` is where the binding starts.
 priv fn parse_nix_attrset_value(
     s: str,
     mut pos: u64,
+    offset: u64,
     in_script: bool,
     sname: str,
     mut scripts: Vec<MigratedScript>,
-    mut diagnostics: Vec<str>,
+    mut diagnostics: Vec<ScriptDiag>,
 ) {
     let n: u64 = s.len()
     skip_nix_ws_and_comments(s, mut pos)
@@ -2639,22 +3315,23 @@ priv fn parse_nix_attrset_value(
             pos = saved
         }
     }
+    if in_script {
+        touch_script(mut scripts, sname, offset)
+    }
     if pos < n && s.byte(pos) == '{' {
         pos += 1u64
-        if in_script {
-            let _ = find_or_insert_script(mut scripts, sname)
-        }
         parse_nix_attrset_body(s, mut pos, in_script, sname, mut scripts, mut diagnostics)
         skip_nix_ws_and_comments(s, mut pos)
         if pos < n && s.byte(pos) == ';' {
             pos += 1u64
         } else if pos < n && s.byte(pos) != '}' {
+            let tail: u64 = pos
             let snip: str = skip_nix_expr_snippet(s, mut pos, 64u64)
             if !snip.is_empty() {
                 if in_script {
                     update_script(mut scripts, sname, .Blocked, cat3("unsupported trailing Nix expression (", snip, ")"))
                 } else {
-                    push_paren_diag(mut diagnostics, "Unsupported trailing Nix expression after scripts block", snip, " was not evaluated")
+                    push_paren_diag(mut diagnostics, tail, "Unsupported trailing Nix expression after scripts block", snip, " was not evaluated")
                 }
             }
         }
@@ -2663,7 +3340,7 @@ priv fn parse_nix_attrset_value(
         if in_script {
             update_script(mut scripts, sname, .Blocked, cat3("unsupported Nix expression (", snip, ")"))
         } else {
-            push_paren_diag(mut diagnostics, "Skipped unsupported Nix expression for scripts", snip, "")
+            push_paren_diag(mut diagnostics, offset, "Skipped unsupported Nix expression for scripts", snip, "")
         }
     }
 }
@@ -2674,7 +3351,7 @@ priv fn parse_nix_attrset_body(
     in_script: bool,
     sname: str,
     mut scripts: Vec<MigratedScript>,
-    mut diagnostics: Vec<str>,
+    mut diagnostics: Vec<ScriptDiag>,
 ) {
     let n: u64 = s.len()
     while pos < n {
@@ -2691,20 +3368,20 @@ priv fn parse_nix_attrset_body(
             pos += 1u64
             continue
         }
+        let before: u64 = pos
         if is_keyword_at(s, pos, "inherit") {
             let raw: str = skip_nix_span(s, mut pos, false)
             let snip: str = compact_snippet(raw, 64u64)
             if !in_script {
-                push_paren_diag(mut diagnostics, "Skipped unsupported Nix 'inherit' inside scripts", snip, "")
+                push_paren_diag(mut diagnostics, before, "Skipped unsupported Nix 'inherit' inside scripts", snip, "")
             } else if raw.contains("exec") || raw.contains("binary") {
                 update_script(mut scripts, sname, .Blocked, cat3("uses unsupported Nix 'inherit' (", snip, ")"))
             } else {
-                push_script_note(mut diagnostics, sname, cat3("contains Nix 'inherit' (", snip, ") that was not evaluated"))
+                push_script_note(mut diagnostics, before, "script-attribute", sname, cat3("contains Nix 'inherit' (", snip, ") that was not evaluated"))
             }
             continue
         }
 
-        let before: u64 = pos
         let (segs, dyn_hint) = parse_nix_attr_path(s, mut pos)
         let bad_kind: str = ""
         if segs.is_empty() && dyn_hint is .None {
@@ -2720,20 +3397,24 @@ priv fn parse_nix_attrset_body(
                     pos += 1u64
                 }
             }
-            if !in_script && !snip.is_empty() {
-                push_paren_diag(mut diagnostics, cat3("Skipped ", bad_kind, " entry in scripts block"), snip, "")
+            if !snip.is_empty() {
+                if in_script {
+                    push_script_note(mut diagnostics, before, "script-attribute", sname, cat3(cat3("has a ", bad_kind, " entry ("), snip, ") that was skipped"))
+                } else {
+                    push_paren_diag(mut diagnostics, before, cat3("Skipped ", bad_kind, " entry in scripts block"), snip, "")
+                }
             }
             continue
         }
 
         if !in_script {
-            dispatch_scripts_binding(s, mut pos, segs, dyn_hint, false, mut scripts, mut diagnostics)
+            dispatch_scripts_binding(s, mut pos, before, segs, dyn_hint, false, mut scripts, mut diagnostics)
         } else if dyn_hint is .Some(dh) {
             let _ = skip_nix_span(s, mut pos, false)
-            push_script_note(mut diagnostics, sname, cat3("has dynamic Nix attribute (", dh, "); skipped attribute"))
+            push_script_note(mut diagnostics, before, "script-attribute", sname, cat3("has dynamic Nix attribute (", dh, "); skipped attribute"))
         } else {
             let field: str = if segs.len() == 1u64 { segs[0].clone() } else { std.text.join(segs, ".") }
-            apply_script_field(s, mut pos, sname, field, mut scripts, mut diagnostics)
+            apply_script_field(s, mut pos, before, sname, field, mut scripts, mut diagnostics)
         }
     }
 }
@@ -2741,41 +3422,55 @@ priv fn parse_nix_attrset_body(
 priv fn dispatch_scripts_binding(
     s: str,
     mut pos: u64,
+    offset: u64,
     segs: Vec<str>,
     dyn_hint: Option<str>,
     top_level: bool,
     mut scripts: Vec<MigratedScript>,
-    mut diagnostics: Vec<str>,
+    mut diagnostics: Vec<ScriptDiag>,
 ) {
     if dyn_hint is .Some(dh) {
         let _ = skip_nix_span(s, mut pos, false)
-        push_paren_diag(mut diagnostics, "Skipped script with dynamic Nix attribute name", dh, "")
+        push_paren_diag(mut diagnostics, offset, "Skipped script with dynamic Nix attribute name", dh, "")
     } else if segs.len() == 1u64 {
-        parse_nix_attrset_value(s, mut pos, true, segs[0], mut scripts, mut diagnostics)
+        parse_nix_attrset_value(s, mut pos, offset, true, segs[0], mut scripts, mut diagnostics)
     } else if segs.len() == 2u64 {
-        apply_script_field(s, mut pos, segs[0], segs[1], mut scripts, mut diagnostics)
+        apply_script_field(s, mut pos, offset, segs[0], segs[1], mut scripts, mut diagnostics)
     } else {
         let snip: str = skip_nix_expr_snippet(s, mut pos, 48u64)
         let pfx: str = if top_level { "Skipped unsupported nested script attribute 'scripts." } else { "Skipped unsupported nested script attribute '" }
-        push_paren_diag(mut diagnostics, cat3(pfx, std.text.join(segs, "."), "'"), snip, "")
+        push_paren_diag(mut diagnostics, offset, cat3(pfx, std.text.join(segs, "."), "'"), snip, "")
     }
 }
 
 priv fn apply_script_field(
     s: str,
     mut pos: u64,
+    offset: u64,
     sname: str,
     field: str,
     mut scripts: Vec<MigratedScript>,
-    mut diagnostics: Vec<str>,
+    mut diagnostics: Vec<ScriptDiag>,
 ) {
+    touch_script(mut scripts, sname, offset)
     if field != "exec" && field != "description" && field != "binary" {
-        let _ = find_or_insert_script(mut scripts, sname)
         let snip: str = skip_nix_expr_snippet(s, mut pos, 48u64)
-        push_script_note(mut diagnostics, sname, cat3("attribute '", field, cat3("' (", snip, ") is Nix-specific and not translated")))
+        // Script-local packages are a construct of their own: the script runs without them.
+        let kind: str = if field == "packages" { "script-packages" } else { "script-attribute" }
+        push_script_note(mut diagnostics, offset, kind, sname, cat3("attribute '", field, cat3("' (", snip, ") is Nix-specific and not translated")))
         return
     }
+    skip_nix_ws_and_comments(s, mut pos)
+    let value_start: u64 = pos
     let parsed: NixRhsString = parse_nix_string_stmt(s, mut pos)
+    if field == "exec" {
+        for sc in mut scripts {
+            if sc.name == sname {
+                sc.exec_start = value_start
+                sc.exec_end = pos
+            }
+        }
+    }
     let is_interp: bool = false
     let err_detail: str = ""
     match parsed {
@@ -2809,11 +3504,20 @@ priv fn apply_script_field(
     }
     let tail: str = cat3(if is_interp { "interpolation (" } else { "expression (" }, err_detail, ")")
     if field == "description" {
-        let _ = find_or_insert_script(mut scripts, sname)
-        push_script_note(mut diagnostics, sname, cat3("description uses unsupported Nix ", tail, "; omitted description"))
+        push_script_note(mut diagnostics, offset, "script-attribute", sname, cat3("description uses unsupported Nix ", tail, "; omitted description"))
     } else {
         let verb: str = if is_interp { " contains unsupported Nix " } else { " uses unsupported Nix " }
         update_script(mut scripts, sname, .Blocked, cat3(field, verb, tail))
+    }
+}
+
+/// Makes sure the script exists and remembers where it was first declared.
+priv fn touch_script(mut scripts: Vec<MigratedScript>, name: str, offset: u64) {
+    let _ = find_or_insert_script(mut scripts, name)
+    for sc in mut scripts {
+        if sc.name == name && sc.offset == 0u64 {
+            sc.offset = offset
+        }
     }
 }
 
