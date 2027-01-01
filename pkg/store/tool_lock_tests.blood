@@ -144,6 +144,8 @@ LOCK
             std.sys.write_text("$root/marrow.toml", manifest)?
             for offline in [false, true] {
                 assert lock_project(root, offline, target)? == mixed
+                let sync = if offline { try sync_project_offline(root, target) } else { try sync_project(root, false, target) }
+                assert sync is .Err(.Core { detail }) && detail.contains("[tools.npm]")
                 assert std.sys.Fs.read_text("$root/marrow.lock")? == text && !std.sys.Fs.exists(store)?
             }
             std.sys.write_text("$root/marrow.toml", manifest.replace("1.6.0", "1.6.1"))?
