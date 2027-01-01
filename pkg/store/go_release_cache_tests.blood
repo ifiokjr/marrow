@@ -52,14 +52,16 @@ test "go_release_cache_live_task_across_two_projects" {
     }
 }
 
-priv fn go_cache_fixture(target: marrow.core.Target) -> (marrow.core.GoReleasePin, std.bytes.Bytes) fails { marrow.core.CoreError } {
+priv fn go_cache_fixture(
+    target: marrow.core.Target, deflated: bool,
+) -> (marrow.core.GoReleasePin, std.bytes.Bytes) fails { marrow.core.CoreError } {
     let binary = go_fixture_binary(target, false)
     let records = go_fixture_records(target)
     let offset = std.bytes.find(binary.view_of(), 0, binary.len(), records)
     let changed = records.replace("example.org/app", "github.com/aa/b")
     assert offset < binary.len() && changed.len() == records.len()
     binary.copy_from_slice(offset, changed, 0, changed.len())
-    let zip = fixture_go_zip(binary.view_of(), true)
+    let zip = fixture_go_zip(binary.view_of(), deflated)
     let spec = marrow.core.ToolSpec { provider: .Go, name: "github.com/aa/b/cmd/run", version: "v1.2.3" }
     let name = "run_${target.os()}_${target.arch()}.zip"
     (marrow.core.GoReleasePin.from_archive(spec, target, name, marrow.core.sha256_bytes(zip.view_of()))?, move zip)
@@ -73,8 +75,8 @@ test "go_release_cache_keys_full_pin_rejects_wrong_targets_and_cleans_failed_sta
         let store = "$root/store"
         let target = marrow.core.Target.detect()
         let other = if target == .LinuxArm64 { marrow.core.Target.DarwinArm64 } else { marrow.core.Target.LinuxArm64 }
-        let (pin, zip) = go_cache_fixture(target)?
-        let (foreign, _) = go_cache_fixture(other)?
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let (foreign, _) = go_cache_fixture(other, true)?
         let spec = pin.request().spec
         let asset = pin.asset_name().to_owned()
         let digest = pin.sha256().to_owned()
@@ -126,7 +128,7 @@ test "go_release_cache_rejects_changed_linked_incomplete_and_substituted_entries
         defer std.r#test.TempDir.close(move tmp)?
         let root = std.sys.Fs.resolve(tmp.path())?
         let target = marrow.core.Target.detect()
-        let (pin, zip) = go_cache_fixture(target)?
+        let (pin, zip) = go_cache_fixture(target, true)?
         for i in 0u64..16u64 {
             let store = "$root/$i"
             std.sys.Fs.make_dir_all(blobs_dir(store))?
@@ -191,6 +193,91 @@ test "go_release_cache_rejects_changed_linked_incomplete_and_substituted_entries
     }
 }
 
+test "go_release_cache_lock_is_private_stable_and_unused_on_hits" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("go-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let locks = "$store/go-release-locks"
+        let dir = "$locks/${go_release_key(pin)}"
+        assert (try prepare_go_release(store, pin, target, true)) is .Err(.Core { .. })
+        let original = std.sys.Fs.lstat(dir)?
+        assert original.kind == .Dir && (original.mode & 0x0fffu16) == 448u16
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.Fs.write_atomic(blob_path(store, pin.sha256().to_owned()), zip.view_of())?
+        for entry in [locks.clone(), dir.clone()] {
+            std.sys.Fs.rename(entry, "$root/saved")?
+            std.sys.Fs.symlink("$root/saved", entry)?
+            assert (try prepare_go_release(store, pin, target, true)) is .Err(.Core { .. })
+            std.sys.Fs.remove(entry)?
+            std.sys.Fs.rename("$root/saved", entry)?
+            test_set_path_mode(entry, 493u32)?
+            assert (try prepare_go_release(store, pin, target, true)) is .Err(.Core { .. })
+            test_set_path_mode(entry, 448u32)?
+        }
+        let tool = prepare_go_release(store, pin, target, true)?
+        assert original.file_id().is_some() && std.sys.Fs.lstat(dir)?.file_id() == original.file_id()
+        std.sys.Fs.rename(locks, "$root/saved")?
+        assert prepare_go_release(store, pin, target, false)? == tool && !std.sys.Fs.exists(locks)?
+    }
+}
+
+priv fn paused_go_curl(root: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let curl = "$root/curl"
+    write_executable_file(curl, """
+#!/usr/bin/env bash
+set -euo pipefail
+while [[ $$1 != -o ]]; do shift; done
+echo started > "$root/started"
+read -r -t 10 _ < "$root/ready"
+cat "$root/archive" > "$$2"
+""")?
+    curl
+}
+
+test "go_release_cache_independent_pin_publishes_during_paused_download" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("go-overlap-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (slow, archive) = go_cache_fixture(target, true)?
+        let (other, seeded) = go_cache_fixture(target, false)?
+        assert slow.sha256() != other.sha256()
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.Fs.write_atomic(blob_path(store, other.sha256().to_owned()), seeded.view_of())?
+        std.sys.Fs.write_atomic("$root/archive", archive.view_of())?
+        let started = dl_test_open_fifo("$root/started")?
+        defer std.sys.Fs.close_quiet(move started)
+        let ready = dl_test_open_fifo("$root/ready")?
+        defer std.sys.Fs.close_quiet(move ready)
+        let curl = paused_go_curl(root)?
+        scope {
+            let first = fork {
+                provide { FakeCurlBatchRunner(curl) } { prepare_native_go_release(store, slow, false)? }
+            }
+            let paused = try dl_test_fifo_wait("$root/started", 10u64)
+            // The first download cannot finish until the second command is published.
+            let second = provide { CommandRunner.Noop } {
+                try prepare_go_release(store, other, target, true)
+            }
+            let published = try std.sys.Fs.exists("$store/go-releases/${go_release_key(other)}/run")
+            let premature = try std.sys.Fs.exists("$store/go-releases/${go_release_key(slow)}")
+            let resumed = try dl_test_fifo_send_path("$root/ready")
+            let result = std.tasks.Task.join(move first)
+            let _ = paused?
+            let _ = resumed?
+            assert published? && !premature?
+            assert second?.path != result?.path
+        }
+        assert std.sys.Fs.list("$store/go-releases")?.len() == 2u64
+    }
+}
+
 // Hold the first writer in its download while a peer starts with no
 // downloader and no blob. It must see either a miss or the complete tree.
 test "go_release_cache_concurrent_writers_publish_one_complete_entry" {
@@ -200,22 +287,14 @@ test "go_release_cache_concurrent_writers_publish_one_complete_entry" {
         let root = std.sys.Fs.resolve(tmp.path())?
         let store = "$root/store"
         let target = marrow.core.Target.detect()
-        let (pin, zip) = go_cache_fixture(target)?
+        let (pin, zip) = go_cache_fixture(target, true)?
         let dest = "$store/go-releases/${go_release_key(pin)}"
         std.sys.Fs.write_atomic("$root/archive", zip.view_of())?
         let started = dl_test_open_fifo("$root/started")?
         defer std.sys.Fs.close_quiet(move started)
         let ready = dl_test_open_fifo("$root/ready")?
         defer std.sys.Fs.close_quiet(move ready)
-        let curl = "$root/curl"
-        write_executable_file(curl, """
-#!/usr/bin/env bash
-set -euo pipefail
-while [[ $$1 != -o ]]; do shift; done
-echo started > "$root/started"
-read -r -t 10 _ < "$root/ready"
-cat "$root/archive" > "$$2"
-""")?
+        let curl = paused_go_curl(root)?
         scope {
             let first = fork {
                 provide { FakeCurlBatchRunner(curl) } { prepare_native_go_release(store, pin, false)? }

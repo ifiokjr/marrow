@@ -31,6 +31,12 @@ priv fn check_go_release_dir(dir: str) needs { std.sys.Fs } fails { StoreError, 
     }
 }
 
+priv fn ensure_go_release_dir(dir: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let created = try std.sys.Fs.create_dir_mode(dir, 448u32)
+    if created is .Err(e) && e.kind != .Exists { fail e }
+    check_go_release_dir(dir)?
+}
+
 priv fn cached_go_release(
     dir: str, key: str, request: marrow.core.GoReleaseRequest,
 ) -> GoReleaseCommand needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
@@ -86,16 +92,21 @@ priv fn prepare_native_go_release(
     let dest = "$parent/$key"
     let name = request.executable
     try {
-        if !check_store_pkg_dir_hit(parent, name)? {
+        if check_store_pkg_dir_hit(parent, name)? {
+            check_go_release_dir(parent)?
+        } else {
             ensure_dir(store_root)?
-            let created = try std.sys.Fs.create_dir_mode(parent, 448u32)
-            if created is .Err(e) && e.kind != .Exists { fail e }
+            ensure_go_release_dir(parent)?
         }
-        check_go_release_dir(parent)?
         if check_store_pkg_dir_hit(dest, name)? { return cached_go_release(dest, key, request)? }
 
-        // Only cold writers contend. A waiter must validate the winner.
-        let lock = lock_rust_stages(parent, .Exclusive)?
+        // Keep each lock directory permanently so all waiters lock the same
+        // inode, independent of archive transfers and publication renames.
+        let locks = "$store_root/go-release-locks"
+        let lock_dir = "$locks/$key"
+        ensure_go_release_dir(locks)?
+        ensure_go_release_dir(lock_dir)?
+        let lock = lock_rust_stages(lock_dir, .Exclusive)?
         defer std.sys.Fs.close_quiet(move lock)
         if check_store_pkg_dir_hit(dest, name)? { return cached_go_release(dest, key, request)? }
         let release = GoRelease {
