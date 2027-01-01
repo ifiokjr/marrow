@@ -641,18 +641,21 @@ esac
             let b1_lines: Vec<str> = log_b1.lines()
             assert !b1_lines[2].contains(tok)
 
-            // Redaction check on batch failure with secret userinfo + signed query + token:
+            // Redaction check on batch failure with secret userinfo + signed query + token
+            // (use fresh uncached digests so the batch exercises real failed curl transfers):
             let secret_pass: str = "SUPER_SECRET_BATCH_PASS"
             let secret_sig: str = "SUPER_SECRET_BATCH_SIG"
+            let fail_sha_1: str = marrow.core.sha256_str("uncached-redaction-fail-one")
+            let fail_sha_2: str = marrow.core.sha256_str("uncached-redaction-fail-two")
             let bdir: str = blobs_dir(cache_dir)
             let fail_tasks: Vec<BlobDownloadTask> = Vec.new<BlobDownloadTask>()
             let u1: Vec<str> = Vec.new<str>()
             u1.push("https://user:$secret_pass@mirror.example.invalid:443/fail/one?X-Amz-Signature=$secret_sig#frag")
             fail_tasks.push(BlobDownloadTask {
                 pkg_name: "fail-one",
-                expected_sha256: sha_a.clone(),
-                expected_lower: sha_a.clone(),
-                dest_blob: blob_path(cache_dir, sha_a),
+                expected_sha256: fail_sha_1.clone(),
+                expected_lower: fail_sha_1.clone(),
+                dest_blob: blob_path(cache_dir, fail_sha_1),
                 tmp_file: std.path.join(bdir, ".tmp-dl-fail-1"),
                 urls: move u1,
             })
@@ -660,9 +663,9 @@ esac
             u2.push("https://mirror.example.invalid/fail/two?token=$secret_sig")
             fail_tasks.push(BlobDownloadTask {
                 pkg_name: "fail-two",
-                expected_sha256: sha_b.clone(),
-                expected_lower: sha_b.clone(),
-                dest_blob: blob_path(cache_dir, sha_b),
+                expected_sha256: fail_sha_2.clone(),
+                expected_lower: fail_sha_2.clone(),
+                dest_blob: blob_path(cache_dir, fail_sha_2),
                 tmp_file: std.path.join(bdir, ".tmp-dl-fail-2"),
                 urls: move u2,
             })
@@ -1548,5 +1551,704 @@ default = "packages"
             assert dl_test_count_owned_temps(bdir) == 0u64
             assert std.sys.Fs.read_text(exact_old_single)? == "keep-old-single-collision"
         }
+    }
+}
+
+priv struct DlTestLockPeer {
+    dest_blob: str,
+    expected_lower: str,
+    log_path: str,
+    shell_script: str,
+}
+
+// Spawn a real OS child process that exclusively holds the per-SHA-256 flock
+// for `dest_blob` (parent closes its copy immediately so only the child owns the lock).
+priv fn dl_test_spawn_lock_holder(
+    peer: DlTestLockPeer,
+) -> i32 needs { std.sys.Fs, std.sys.ProcSys } fails { StoreError, std.sys.IoError, std.os.Errno } {
+    let attempt: BlobLockAttempt = try_acquire_blob_lock(peer.dest_blob, peer.expected_lower)?
+    let BlobLockAttempt { fd: lock_opt, contended } = move attempt
+    assert !contended
+    let .Some(lock_fd) = move lock_opt else {
+        fail StoreError.Core { detail: "expected acquired lock fd for test peer" }
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+
+    let log_fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(peer.log_path),
+        std.sys.OpenHow.ReadWriteCreateNew,
+        384u32,
+    )?
+    defer std.sys.Fs.close_quiet(move log_fd)
+
+    let args: Vec<str> = ["-c", peer.shell_script.clone()]
+    spawn_rust_tar_program("/bin/sh", args, lock_fd, log_fd)?
+}
+
+priv layer InjectSignalOnWait(
+    injected_flag: str,
+    sig: std.sys.Signal,
+): std.sys.Signals needs { std.sys.Fs, std.sys.Signals, std.sys.Signals.TestControl } {
+    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        std.sys.Signals.open(signals)?
+    }
+
+    fn poll_fd(w: view std.sys.SignalWatcher) -> std.Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+
+    fn try_recv(w: std.sys.SignalWatcher) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.try_recv(w)?
+    }
+
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        let already: bool = try {
+            std.sys.Fs.exists(injected_flag)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !already {
+            let _ = try {
+                std.sys.write_text(injected_flag, "1")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            std.sys.Signals.Test.inject(sig)
+        }
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+test "cross_process_batch_dedup_defers_contended_and_overlaps_unique" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-xproc-dedup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let state_dir: str = tmp.join("state")?
+        let calls_dir: str = std.path.join(state_dir, "calls")
+        let release_fifo1: str = std.path.join(state_dir, "release1.fifo")
+        let release_fifo2: str = std.path.join(state_dir, "release2.fifo")
+        let bdir: str = blobs_dir(cache_dir)
+
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(calls_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+        dl_test_make_fifo(release_fifo1)?
+        dl_test_make_fifo(release_fifo2)?
+
+        let body_s1: str = "#!/bin/sh\necho shared-1\n"
+        let sha_s1: str = marrow.core.sha256_str(body_s1)
+        let body_s2: str = "#!/bin/sh\necho shared-2\n"
+        let sha_s2: str = marrow.core.sha256_str(body_s2)
+        let body_u1: str = "#!/bin/sh\necho unique-1\n"
+        let sha_u1: str = marrow.core.sha256_str(body_u1)
+        let body_u2: str = "#!/bin/sh\necho unique-2\n"
+        let sha_u2: str = marrow.core.sha256_str(body_u2)
+
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "shared-1", asset: "shared-1.bin", sha: sha_s1.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "shared-2", asset: "shared-2.bin", sha: sha_s2.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "unique-1", asset: "unique-1.bin", sha: sha_u1.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "unique-2", asset: "unique-2.bin", sha: sha_u2.clone(), mirrors_line: "" })?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "xproc-dedup"
+
+[registries]
+default = "packages"
+
+[packages]
+"shared-1" = "1.0.0"
+"shared-2" = "1.0.0"
+"unique-1" = "1.0.0"
+"unique-2" = "1.0.0"
+""")?
+
+        let blob_s1: str = blob_path(cache_dir, sha_s1)
+        let blob_s2: str = blob_path(cache_dir, sha_s2)
+
+        // Two real peer processes hold locks for shared-1 and shared-2 until unique-1 and unique-2
+        // start downloading; then each peer atomically publishes the verified blob and exits.
+        let peer1_script: str = """
+exec 7<>"$release_fifo1"
+read -t 10 _ <&7 || exit 91
+tmp="$blob_s1.peer-$$$$"
+printf '#!/bin/sh\necho shared-1\n' > "$$tmp"
+mv "$$tmp" "$blob_s1"
+"""
+        let peer2_script: str = """
+exec 7<>"$release_fifo2"
+read -t 10 _ <&7 || exit 92
+tmp="$blob_s2.peer-$$$$"
+printf '#!/bin/sh\necho shared-2\n' > "$$tmp"
+mv "$$tmp" "$blob_s2"
+"""
+        let peer1: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
+            dest_blob: blob_s1,
+            expected_lower: sha_s1.clone(),
+            log_path: std.path.join(state_dir, "peer1.log"),
+            shell_script: peer1_script,
+        })?
+        let peer2: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
+            dest_blob: blob_s2,
+            expected_lower: sha_s2,
+            log_path: std.path.join(state_dir, "peer2.log"),
+            shell_script: peer2_script,
+        })?
+
+        // fake-curl only serves unique-1 and unique-2 (fails if shared-1/shared-2 are ever fetched!)
+        // and releases peer1/peer2 once unique downloads execute, proving uncontested tasks overlap
+        // immediately instead of stalling behind peer-held locks.
+        let fake_curl: str = tmp.join("fake-curl-xproc.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+CALLS="$calls_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+name="$${asset%.bin}"
+: > "$$CALLS/$$name-$$$$"
+case "$$name" in
+  unique-1)
+    exec 7<>"$release_fifo1"
+    printf 'go\n' >&7
+    printf '#!/bin/sh\necho unique-1\n' > "$$dest"
+    ;;
+  unique-2)
+    exec 7<>"$release_fifo2"
+    printf 'go\n' >&7
+    printf '#!/bin/sh\necho unique-2\n' > "$$dest"
+    ;;
+  *)
+    exit 99
+    ;;
+esac
+"""
+        write_executable_file(fake_curl, script)?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep.total_packages == 4u64
+            assert rep.downloaded == 2u64
+            assert rep.cache_hits == 2u64
+            assert rep.linked_bins == 4u64
+
+            // Only unique-1 and unique-2 invoked curl; shared-1 and shared-2 made zero requests.
+            let calls: Vec<std.sys.DirEntry> = std.sys.Fs.list(calls_dir)?
+            assert calls.len() == 2u64
+
+            // Lock directory is a 0700 sibling of blobs/sha256 with 0600 regular lock files.
+            let locks_dir: str = std.path.join(std.path.join(cache_dir, "blobs"), ".locks")
+            let dir_st: std.sys.Stat = std.sys.Fs.lstat(locks_dir)?
+            assert dir_st.kind == std.sys.FileKind.Dir
+            assert (dir_st.mode & 511u16) == 448u16
+            let lock_st: std.sys.Stat = std.sys.Fs.lstat(std.path.join(locks_dir, "$sha_s1.lock"))?
+            assert lock_st.kind == std.sys.FileKind.File
+            assert (lock_st.mode & 511u16) == 384u16
+
+            // blobs/sha256 contains only the 4 verified blobs (no locks, stage dirs, or hit markers).
+            assert std.sys.Fs.list(bdir)?.len() == 4u64
+            assert dl_test_count_owned_temps(bdir) == 0u64
+        }
+
+        assert wait_rust_tar(peer1)? == 0u8
+        assert wait_rust_tar(peer2)? == 0u8
+    }
+}
+
+test "cross_process_peer_sigkill_recovers_and_stuck_owner_is_bounded" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-xproc-recover-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let state_dir: str = tmp.join("state")?
+        let calls_dir: str = std.path.join(state_dir, "calls")
+        let hold_fifo: str = std.path.join(state_dir, "hold.fifo")
+        let bdir: str = blobs_dir(cache_dir)
+
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(calls_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+        dl_test_make_fifo(hold_fifo)?
+
+        let body_dead: str = "#!/bin/sh\necho recovered-after-sigkill\n"
+        let sha_dead: str = marrow.core.sha256_str(body_dead)
+        let body_ok: str = "#!/bin/sh\necho sibling-ok\n"
+        let sha_ok: str = marrow.core.sha256_str(body_ok)
+        let body_stuck: str = "#!/bin/sh\necho stuck-fallback\n"
+        let sha_stuck: str = marrow.core.sha256_str(body_stuck)
+
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "dead-peer", asset: "dead-peer.bin", sha: sha_dead.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "sib-ok", asset: "sib-ok.bin", sha: sha_ok.clone(), mirrors_line: "" })?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "sigkill-recover"
+
+[registries]
+default = "packages"
+
+[packages]
+"dead-peer" = "1.0.0"
+"sib-ok" = "1.0.0"
+""")?
+
+        // 1. Peer holds dead-peer's lock indefinitely; sibling download SIGKILLs the peer
+        //    without publishing, kernel releases flock immediately, and batch downloads dead-peer.
+        let hold_script: str = "exec 7<>\"$hold_fifo\"; read -t 30 _ <&7 || true"
+        let dead_pid: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
+            dest_blob: blob_path(cache_dir, sha_dead),
+            expected_lower: sha_dead.clone(),
+            log_path: std.path.join(state_dir, "dead.log"),
+            shell_script: hold_script.clone(),
+        })?
+
+        let fake_curl: str = tmp.join("fake-curl-recover.sh")?
+        let script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+CALLS="$calls_dir"
+dest=""
+url=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    --url) url="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+asset="$${url##*/}"
+name="$${asset%.bin}"
+: > "$$CALLS/$$name-$$$$"
+case "$$name" in
+  sib-ok)
+    kill -9 $dead_pid 2>/dev/null || true
+    printf '#!/bin/sh\necho sibling-ok\n' > "$$dest"
+    ;;
+  dead-peer)
+    printf '#!/bin/sh\necho recovered-after-sigkill\n' > "$$dest"
+    ;;
+  stuck)
+    printf '#!/bin/sh\necho stuck-fallback\n' > "$$dest"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+"""
+        write_executable_file(fake_curl, script)?
+
+        provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let rep: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep.total_packages == 2u64
+            assert rep.downloaded == 2u64
+            assert rep.cache_hits == 0u64
+            assert std.sys.Fs.read_text(blob_path(cache_dir, sha_dead))? == body_dead
+        }
+        let dead_exit: u8 = wait_rust_tar(dead_pid)?
+        assert dead_exit == 137u8
+
+        // 2. Stuck owner holding lock forever: batch, single-blob, and fetch_and_verify_blob
+        //    must all respect the bounded timeout and fall back to verified download (no hang).
+        let stuck_blob: str = blob_path(cache_dir, sha_stuck)
+        let stuck_pid: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
+            dest_blob: stuck_blob.clone(),
+            expected_lower: sha_stuck.clone(),
+            log_path: std.path.join(state_dir, "stuck.log"),
+            shell_script: hold_script,
+        })?
+        defer {
+            let _ = std.sys.ProcSys.kill(stuck_pid, 9)
+            let _ = try wait_rust_tar(stuck_pid)
+        }
+
+        let short_timeout_ns: u64 = 40_000_000u64
+        let stage: str = create_exclusive_download_dir(bdir)?
+        defer cleanup_exclusive_download_dir(stage)
+
+        // 2a. Batch path bounded wait
+        let batch_tasks: Vec<BlobDownloadTask> = Vec.new<BlobDownloadTask>()
+        let u_stuck: Vec<str> = ["https://example.invalid/stuck.bin"]
+        batch_tasks.push(BlobDownloadTask {
+            pkg_name: "stuck",
+            expected_sha256: sha_stuck.clone(),
+            expected_lower: sha_stuck.clone(),
+            dest_blob: stuck_blob.clone(),
+            tmp_file: std.path.join(stage, "batch-stuck"),
+            urls: u_stuck.clone(),
+        })
+        let t0: u64 = std.perf.now_ns()
+        run_live_blob_download_batch_with_timeout(fake_curl, batch_tasks, .None, 4u64, short_timeout_ns)?
+        let elapsed_batch: u64 = std.perf.now_ns() - t0
+        assert elapsed_batch >= short_timeout_ns
+        assert !was_blob_cache_hit(std.path.join(stage, "batch-stuck"))
+        assert std.sys.Fs.read_text(stuck_blob)? == body_stuck
+
+        // 2b. Single-blob task path bounded wait
+        remove_file_if_exists(stuck_blob)
+        provide { FakeCurlBatchRunner(fake_curl) } {
+            let single_task: BlobDownloadTask = BlobDownloadTask {
+                pkg_name: "stuck",
+                expected_sha256: sha_stuck.clone(),
+                expected_lower: sha_stuck.clone(),
+                dest_blob: stuck_blob.clone(),
+                tmp_file: std.path.join(stage, "single-stuck"),
+                urls: u_stuck.clone(),
+            }
+            let t1: u64 = std.perf.now_ns()
+            download_single_blob_task_with_timeout(single_task, .None, short_timeout_ns)?
+            let elapsed_single: u64 = std.perf.now_ns() - t1
+            assert elapsed_single >= short_timeout_ns
+            assert !was_blob_cache_hit(std.path.join(stage, "single-stuck"))
+            assert std.sys.Fs.read_text(stuck_blob)? == body_stuck
+
+            // 2c. Profile / fetch_and_verify_blob path bounded wait
+            remove_file_if_exists(stuck_blob)
+            let t2: u64 = std.perf.now_ns()
+            let (got_path, was_hit) = fetch_and_verify_blob_with_timeout(
+                cache_dir,
+                "stuck",
+                u_stuck.view_of(),
+                sha_stuck,
+                .None,
+                short_timeout_ns,
+            )?
+            let elapsed_fetch: u64 = std.perf.now_ns() - t2
+            assert elapsed_fetch >= short_timeout_ns
+            assert !was_hit
+            assert got_path == stuck_blob
+            assert std.sys.Fs.read_text(stuck_blob)? == body_stuck
+        }
+    }
+}
+
+test "cross_process_contended_batch_signal_interrupt_and_single_profile_hits" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-xproc-sig-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.path()
+        let cache_dir: str = tmp.join("store")?
+        let reg_dir: str = std.path.join(root, "packages")
+        let state_dir: str = tmp.join("state")?
+        let hold_fifo: str = std.path.join(state_dir, "hold.fifo")
+        let bdir: str = blobs_dir(cache_dir)
+
+        std.sys.Fs.make_dir_all(reg_dir)?
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(bdir)?
+        dl_test_make_fifo(hold_fifo)?
+
+        let body1: str = "#!/bin/sh\necho contended-1\n"
+        let sha1: str = marrow.core.sha256_str(body1)
+        let body2: str = "#!/bin/sh\necho contended-2\n"
+        let sha2: str = marrow.core.sha256_str(body2)
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "c-one", asset: "c-one.bin", sha: sha1.clone(), mirrors_line: "" })?
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "c-two", asset: "c-two.bin", sha: sha2.clone(), mirrors_line: "" })?
+
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "contended-sig"
+
+[registries]
+default = "packages"
+
+[packages]
+"c-one" = "1.0.0"
+"c-two" = "1.0.0"
+""")?
+
+        let hold_script: str = "exec 7<>\"$hold_fifo\"; read -t 30 _ <&7 || true"
+        let p1: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
+            dest_blob: blob_path(cache_dir, sha1),
+            expected_lower: sha1,
+            log_path: std.path.join(state_dir, "p1.log"),
+            shell_script: hold_script.clone(),
+        })?
+        let p2: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
+            dest_blob: blob_path(cache_dir, sha2),
+            expected_lower: sha2,
+            log_path: std.path.join(state_dir, "p2.log"),
+            shell_script: hold_script,
+        })?
+        defer {
+            let _ = std.sys.ProcSys.kill(p1, 9)
+            let _ = std.sys.ProcSys.kill(p2, 9)
+            let _ = try wait_rust_tar(p1)
+            let _ = try wait_rust_tar(p2)
+        }
+
+        // 1. All batch tasks contended -> SIGTERM interrupts wait_download_slice cleanly.
+        let sig_flag: str = std.path.join(state_dir, "sig-injected")
+        provide {
+            std.sys.Env.Test,
+            std.sys.Signals.Test,
+            InjectSignalOnWait(sig_flag, std.sys.Signal.Term),
+            FakeCurlBatchRunner("/nonexistent/must-not-spawn"),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let res: Result<SyncReport, StoreError> = try {
+                sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            }
+            assert res.is_err()
+            if res is .Err(e) {
+                assert e.message().contains("SIGTERM")
+            }
+            assert std.sys.Signals.Test.open_count() == 0u64
+            assert dl_test_count_owned_temps(bdir) == 0u64
+            assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
+            assert !project_status(root, marrow.core.Target.DarwinArm64)?.env_ready
+        }
+
+        // 2. Single-blob sync path (`download_single_blob_task`) waits on peer, then gets
+        //    verified cache hit with zero curl invocations and accurate SyncReport counts.
+        let body_single: str = "#!/bin/sh\necho single-peer-hit\n"
+        let sha_single: str = marrow.core.sha256_str(body_single)
+        let blob_single: str = blob_path(cache_dir, sha_single)
+        dl_test_write_raw_recipe(DlTestRecipe { reg_dir: reg_dir.clone(), name: "single-hit", asset: "single-hit.bin", sha: sha_single.clone(), mirrors_line: "" })?
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "single-peer"
+
+[registries]
+default = "packages"
+
+[packages]
+"single-hit" = "1.0.0"
+""")?
+
+        // Peer waits until run_blob_download_tasks creates its stage dir (after sync_project's
+        // pre-download verify_cached_blob returned None), then publishes verified blob and exits.
+        let parent_pid: u32 = std.sys.Process.pid()
+        let single_peer_script: str = """
+while kill -0 $parent_pid 2>/dev/null; do
+  set -- "$bdir"/.marrow-dl.blood-tmp-*
+  if [ -d "$$1" ]; then
+    break
+  fi
+done
+tmp="$blob_single.peer-$$$$"
+printf '#!/bin/sh\necho single-peer-hit\n' > "$$tmp"
+mv "$$tmp" "$blob_single"
+"""
+        let sp: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
+            dest_blob: blob_single,
+            expected_lower: sha_single,
+            log_path: std.path.join(state_dir, "sp.log"),
+            shell_script: single_peer_script,
+        })?
+
+        provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            // CommandRunner.Noop fails on any curl invocation, proving zero network transfer!
+            let rep_single: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert rep_single.total_packages == 1u64
+            assert rep_single.downloaded == 0u64
+            assert rep_single.cache_hits == 1u64
+            assert rep_single.linked_bins == 1u64
+            assert dl_test_count_owned_temps(bdir) == 0u64
+        }
+        assert wait_rust_tar(sp)? == 0u8
+
+        // 3. Profile / `fetch_and_verify_blob` path acquires lock, sees peer-published blob,
+        //    and returns `(dest, true)` with zero network transfer.
+        let body_prof: str = "#!/bin/sh\necho prof-peer-hit\n"
+        let sha_prof: str = marrow.core.sha256_str(body_prof)
+        let blob_prof: str = blob_path(cache_dir, sha_prof)
+        let prof_urls: [str; 1] = ["https://example.invalid/prof.bin"]
+
+        // First confirm fetch_and_verify_blob waits for a concurrent peer under PoolTasks:
+        let prof_started_fifo: str = std.path.join(state_dir, "prof-started.fifo")
+        let prof_go_fifo: str = std.path.join(state_dir, "prof-go.fifo")
+        dl_test_make_fifo(prof_started_fifo)?
+        dl_test_make_fifo(prof_go_fifo)?
+        let prof_curl: str = tmp.join("fake-curl-prof.sh")?
+        let prof_curl_script: str = """
+#!/usr/bin/env bash
+set -euo pipefail
+dest=""
+while [[ $$# -gt 0 ]]; do
+  case "$$1" in
+    -o) dest="$$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+exec 7<>"$prof_started_fifo"
+exec 8<>"$prof_go_fifo"
+printf 'started\n' >&7
+read -t 10 _ <&8 || exit 93
+printf '#!/bin/sh\necho prof-peer-hit\n' > "$$dest"
+"""
+        write_executable_file(prof_curl, prof_curl_script)?
+
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let first = fork {
+                    provide { FakeCurlBatchRunner(prof_curl) } {
+                        fetch_and_verify_blob(cache_dir, "prof", prof_urls, sha_prof, .None)?
+                    }
+                }
+                // Wait deterministically until `first` holds the lock and is inside curl.
+                let wait_cmd: std.sys.Command = std.sys.command("/bin/sh")
+                std.sys.arg(mut wait_cmd, "-c")
+                std.sys.arg(mut wait_cmd, "exec 7<>\"$prof_started_fifo\"; read -t 10 _ <&7")
+                let wait_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(wait_cmd)
+
+                // Start `second` with CommandRunner.Noop (any curl attempt would fail!)
+                let second = fork {
+                    provide { CommandRunner.Noop } {
+                        fetch_and_verify_blob(cache_dir, "prof", prof_urls, sha_prof, .None)?
+                    }
+                }
+
+                // Release `first` so it publishes the verified blob and releases the lock.
+                let go_cmd: std.sys.Command = std.sys.command("/bin/sh")
+                std.sys.arg(mut go_cmd, "-c")
+                std.sys.arg(mut go_cmd, "exec 8<>\"$prof_go_fifo\"; printf 'go\\n' >&8")
+                let go_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(go_cmd)
+
+                let first_res = std.tasks.Task.join(move first)
+                let second_res = std.tasks.Task.join(move second)
+                let _ = wait_res?
+                let _ = go_res?
+                let (p_first, hit_first) = first_res?
+                let (p_second, hit_second) = second_res?
+                assert p_first == blob_prof
+                assert !hit_first
+                assert p_second == blob_prof
+                assert hit_second
+            }
+        }
+    }
+}
+
+priv fn dl_test_assert_lock_rejected(dest_blob: str, expected_lower: str) needs { std.sys.Fs } {
+    let res: Result<BlobLockAttempt, StoreError> = try try_acquire_blob_lock(dest_blob, expected_lower)
+    match move res {
+        .Ok(attempt) => {
+            let BlobLockAttempt { fd, contended: _ } = move attempt
+            close_blob_lock(move fd)
+            assert false
+        },
+        .Err(_) => {},
+    }
+}
+
+test "cross_process_blob_lock_rejects_unsafe_paths_corrupt_peer_and_classifies_errnos" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-xproc-sec-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let sha: str = marrow.core.sha256_str("valid-content")
+        let victim: str = tmp.join("victim")?
+        std.sys.write_text(victim, "keep-victim-intact")?
+
+        // 1. Symlink planted at `<store>/blobs/.locks` is rejected.
+        let s1: str = tmp.join("s1")?
+        std.sys.Fs.make_dir_all(blobs_dir(s1))?
+        let locks1: str = std.path.join(std.path.join(s1, "blobs"), ".locks")
+        std.sys.Fs.symlink(tmp.path(), locks1)?
+        dl_test_assert_lock_rejected(blob_path(s1, sha), sha)
+
+        // 2. Regular file planted at `<store>/blobs/.locks` is rejected.
+        let s2: str = tmp.join("s2")?
+        std.sys.Fs.make_dir_all(blobs_dir(s2))?
+        let locks2: str = std.path.join(std.path.join(s2, "blobs"), ".locks")
+        std.sys.write_text(locks2, "not-a-dir")?
+        dl_test_assert_lock_rejected(blob_path(s2, sha), sha)
+
+        // 3. Valid symlink, dangling symlink, hardlink, and FIFO at `<sha>.lock` are all rejected.
+        let s3: str = tmp.join("s3")?
+        std.sys.Fs.make_dir_all(blobs_dir(s3))?
+        let locks3: str = std.path.join(std.path.join(s3, "blobs"), ".locks")
+        std.sys.Fs.create_dir_mode(locks3, 448u32)?
+        let lock3: str = std.path.join(locks3, "$sha.lock")
+
+        // 3a. Valid symlink
+        std.sys.Fs.symlink(victim, lock3)?
+        dl_test_assert_lock_rejected(blob_path(s3, sha), sha)
+        assert std.sys.Fs.read_text(victim)? == "keep-victim-intact"
+        std.sys.Fs.remove(lock3)?
+
+        // 3b. Dangling symlink
+        std.sys.Fs.symlink(tmp.join("nonexistent-target")?, lock3)?
+        dl_test_assert_lock_rejected(blob_path(s3, sha), sha)
+        assert !std.sys.Fs.exists(tmp.join("nonexistent-target")?)?
+        std.sys.Fs.remove(lock3)?
+
+        // 3c. Hardlink (nlink > 1)
+        std.sys.Fs.link_os(std.path.OsPath.from_str(victim), std.path.OsPath.from_str(lock3))?
+        dl_test_assert_lock_rejected(blob_path(s3, sha), sha)
+        assert std.sys.Fs.read_text(victim)? == "keep-victim-intact"
+        std.sys.Fs.remove(lock3)?
+
+        // 3d. FIFO (non-regular file, must reject without hanging)
+        dl_test_make_fifo(lock3)?
+        dl_test_assert_lock_rejected(blob_path(s3, sha), sha)
+        std.sys.Fs.remove(lock3)?
+
+        // 4. Corrupt blob placed in cache before lock acquisition fails verification loudly (0 curls).
+        let s4: str = tmp.join("s4")?
+        let bdir4: str = blobs_dir(s4)
+        std.sys.Fs.make_dir_all(bdir4)?
+        std.sys.write_text(blob_path(s4, sha), "CORRUPTED-BY-ROGUE-PEER")?
+        let stage4: str = create_exclusive_download_dir(bdir4)?
+        defer cleanup_exclusive_download_dir(stage4)
+        let bad_tasks: Vec<BlobDownloadTask> = [
+            BlobDownloadTask {
+                pkg_name: "corrupt-pkg",
+                expected_sha256: sha.clone(),
+                expected_lower: sha.clone(),
+                dest_blob: blob_path(s4, sha),
+                tmp_file: std.path.join(stage4, "corrupt-0"),
+                urls: ["https://example.invalid/corrupt.bin"],
+            },
+        ]
+        let r_corrupt: Result<(), StoreError> = try {
+            run_live_blob_download_batch_with_program("/nonexistent/must-not-spawn", bad_tasks, .None, 4u64)?
+        }
+        assert r_corrupt.is_err()
+        if r_corrupt is .Err(e) {
+            assert e.message().contains("SHA-256 mismatch")
+        }
+
+        // 5. Errno classification for graceful ENOSYS/ENOTSUP fallback & contention.
+        assert is_blob_lock_unsupported(std.sys.io_of(std.os.ENOSYS, "lock"))
+        assert is_blob_lock_unsupported(std.sys.io_of(std.os.ENOTSUP, "lock"))
+        assert !is_blob_lock_unsupported(std.sys.io(.Denied, "lock"))
+        assert is_blob_lock_contended(std.sys.io(.WouldBlock, "lock"))
+        assert is_blob_lock_contended(std.sys.io_of(std.os.EAGAIN, "lock"))
+        assert is_blob_lock_contended(std.sys.io_of(std.os.EINTR, "lock"))
+        assert !is_blob_lock_contended(std.sys.io(.Denied, "lock"))
+        assert blob_lock_dirs_for_dest("/a").is_none()
     }
 }
