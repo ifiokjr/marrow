@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -19,6 +19,14 @@ function samples(us) {
   return {
     count: 21, min_us: us, median_us: us, p95_us: us + 100,
     samples_us: [...Array(19).fill(us), us + 100, us + 200],
+  };
+}
+
+function metric(name, requests, bytes) {
+  return {
+    name, status: 'ok', description: hostile, delta_bytes_pct: hostile,
+    expected_requests: requests, base_requests: requests, head_requests: requests, delta_requests: 0,
+    expected_bytes: bytes, base_bytes: bytes, head_bytes: bytes, delta_bytes: 0, delta_bytes_pct_x100: 0,
   };
 }
 
@@ -41,6 +49,7 @@ function comparisonV1() {
     size_metrics: ['binary_bytes', 'binary_gzip_bytes'].map(name => ({
       name, status: 'neutral', base_bytes: 100000, head_bytes: 99000, delta_bytes: -1000,
     })),
+    transfer_metrics: [metric('cold_sync', 8, 5712), metric('warm_sync_online_repeat', 0, 0)],
   };
 }
 
@@ -115,7 +124,9 @@ test('fork without associations publishes one safe comment before success and up
   f.comments.push(fake);
   await f.publish();
   const body = f.comments[1].body;
-  assert.match(body, /Fixture transfers unavailable/);
+  assert.match(body, /outside timed samples/);
+  assert.match(body, /cold_sync.*5712 → 5712.*8 → 8/);
+  assert.match(body, /warm_sync_online_repeat.*0 → 0.*0 → 0/);
   for (const name of names) assert.ok(body.includes(`\`${name}\` | 1.000 | 1.200 | +0.200 | 1.100 | 1.300 | +0.200`));
   for (const name of ['binary_bytes', 'binary_gzip_bytes']) assert.ok(body.includes(`\`${name}\` | 100000 | 99000 | -1000`));
   for (const text of ['PASS', head, base, '/runs/40/attempts/2', '15%', '1.5 ms', '5%', '16,384']) assert.ok(body.includes(text));
@@ -133,36 +144,48 @@ test('fork without associations publishes one safe comment before success and up
   assert.equal(fake.body, '<!-- marrow-performance-v1 -->\nfake');
 });
 
-test('transfer budgets use fixture bytes and require both exact request counts and payloads', async () => {
-  const f = fixture();
-  const metric = (name, requests, bytes) => ({
-    name, status: 'ok', description: hostile, delta_bytes_pct: hostile,
-    expected_requests: requests, base_requests: requests, head_requests: requests, delta_requests: 0,
-    expected_bytes: bytes, base_bytes: bytes, head_bytes: bytes, delta_bytes: 0, delta_bytes_pct_x100: 0,
-  });
-  const cold = metric('cold_sync', 8, 5712);
-  const warm = metric('warm_sync_online_repeat', 0, 0);
-  f.report.transfer_metrics = [cold, warm];
-  await f.publish();
-  assert.match(f.comments[0].body, /outside timed samples/);
-  assert.match(f.comments[0].body, /cold_sync.*5712 → 5712.*8 → 8/);
-  assert.match(f.comments[0].body, /warm_sync_online_repeat.*0 → 0.*0 → 0/);
-  assert.ok(!f.comments[0].body.includes(hostile));
+test('the workflow and publisher require both exact transfer budgets', () => {
+  const workflow = readFileSync(new URL('../workflows/benchmark.yml', import.meta.url), 'utf8');
+  const [, filter] = workflow.match(/jq -e '([^']+)' benchmark-results\/compare\.json/);
+  const report = comparisonV1();
+  const [cold, warm] = report.transfer_metrics;
+  function verify(rows, passed) {
+    report.transfer_metrics = rows;
+    const input = JSON.stringify(report);
+    const result = spawnSync('jq', ['-e', filter], { input, encoding: 'utf8', timeout: 5000 });
+    const message = JSON.stringify(rows) ?? 'missing transfer_metrics';
+    assert.equal(result.status, passed ? 0 : 1, result.stderr || message);
+    assert.equal(render(report, base, head).passed, passed, message);
+  }
+  verify([cold, warm], true);
+  verify([warm, metric('cold_sync', 8, 1234)], true);
   for (const rows of [
-    null, [], [cold], [cold, cold], [cold, warm, warm], [cold, { ...warm, name: hostile }],
+    undefined, null, {}, [], [cold], [cold, null], [cold, cold], [warm, warm],
+    [cold, warm, warm], [cold, { ...warm, name: hostile }],
     [metric('cold_sync', 9, 5712), warm], [metric('cold_sync', 8, -1), warm],
+    [metric('cold_sync', 8, 0), warm], [metric('cold_sync', 8, Number.MAX_SAFE_INTEGER + 1), warm],
     [metric('cold_sync', 8, 0.5), warm], [cold, metric('warm_sync_online_repeat', 0, 5)],
     [{ ...cold, head_bytes: 5713 }, warm], [{ ...cold, base_requests: '8' }, warm],
+    [{ ...cold, base_bytes: 5711 }, warm], [{ ...cold, head_requests: 7 }, warm],
+    [{ ...cold, expected_bytes: undefined }, warm], [cold, { ...warm, head_requests: 1 }],
+    [cold, { ...warm, base_bytes: 1 }], [cold, { ...warm, base_requests: 1 }],
+    [{ ...cold, delta_requests: 1 }, warm], [cold, { ...warm, delta_bytes: 1 }],
     [{ ...cold, delta_bytes_pct_x100: 1 }, warm], [cold, { ...warm, status: 'invalid' }],
+  ]) verify(rows, false);
+});
+
+test('missing transfers and unexpected warm requests visibly fail an otherwise successful run', async () => {
+  for (const mutate of [
+    report => { delete report.transfer_metrics; },
+    report => { report.transfer_metrics[1].head_requests = 1; },
   ]) {
-    f.report.transfer_metrics = rows;
-    assert.equal(render(f.report, base, head).passed, false);
+    const f = fixture();
+    mutate(f.report);
+    await assert.rejects(f.publish(), /Performance report failed/);
+    assert.match(f.comments[0].body, /Fixture transfers failed/);
+    assert.match(f.comments[0].body, /warm_env_zsh/);
+    assert.equal(f.writes.at(-1).state, 'failure');
   }
-  warm.head_requests = 1;
-  f.report.transfer_metrics = [cold, warm];
-  await assert.rejects(f.publish(), /Performance report failed/);
-  assert.match(f.comments[0].body, /Fixture transfers failed/);
-  assert.equal(f.writes.at(-1).state, 'failure');
 });
 
 test('associated PR with verified regression gets metrics and failure, never raw reasons', async () => {
