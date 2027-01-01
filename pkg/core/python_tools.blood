@@ -22,18 +22,46 @@ pub struct PythonWheel {
     pub sha256: str,
 }
 
+priv fn valid_python_tool_root(root: ToolSpec) -> bool {
+    root.provider == .Python && !root.from_source && !root.name.is_empty()
+        && (tool_name(.Python, root.name) ?? "") == root.name
+        && exact_python_version(std.text.ascii_lower_str(root.version))
+}
+
 /// The only input accepted on uv's requirements stream.
 pub fn python_tool_requirement(root: ToolSpec) -> str fails { CoreError } {
-    if root.provider != .Python || root.from_source || root.name.is_empty()
-        || (tool_name(.Python, root.name) ?? "") != root.name
-        || !exact_python_version(std.text.ascii_lower_str(root.version)) {
+    if !valid_python_tool_root(root) {
         fail CoreError.InvalidManifest { message: "expected a canonical Python tool name and exact version" }
     }
     "${root.name}==${root.version}\n"
 }
 
+@inline(never)
+priv fn is_lower_hex(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+@inline(never)
+priv fn join3(a: str, b: str, c: str) -> str {
+    let out = std.bytes.Bytes.new()
+    buf_push_str(mut out, a)
+    buf_push_str(mut out, b)
+    buf_push_str(mut out, c)
+    out.to_str() ?? ""
+}
+
+@cold
+priv fn invalid_python_lock(prefix: str, detail: str, suffix: str) -> CoreError {
+    CoreError.InvalidLockfile { message: join3(prefix, detail, suffix) }
+}
+
 // PEP 440 compares release components numerically with zero padding. Compare
 // validated versions without converting arbitrary-length components to ints.
+@inline(never)
 priv fn python_number(s: str, mut pos: u64) -> str {
     let start = pos
     let _ = take_digits(s, mut pos)
@@ -48,11 +76,13 @@ priv fn python_version_key(version: str) -> str {
     let first = python_number(s, mut pos)
     let epoch: str = "0"
     if take_char(s, mut pos, '!') {
-        epoch = first.clone()
+        epoch = move first
         first = python_number(s, mut pos)
     }
     let key = std.bytes.Bytes.new()
-    key.push_str("$epoch!$first")
+    buf_push_str(mut key, epoch)
+    buf_push_byte(mut key, '!')
+    buf_push_str(mut key, first)
     let zeros = 0u64
     while pos + 1u64 < s.len() && s.byte(pos) == '.' && std.text.is_ascii_digit(s.byte(pos + 1u64)) {
         pos += 1u64
@@ -60,8 +90,9 @@ priv fn python_version_key(version: str) -> str {
         if part == "0" {
             zeros += 1u64
         } else {
-            for _ in 0u64..zeros { key.push_str(".0") }
-            key.push_str(".$part")
+            for _ in 0u64..zeros { buf_push_str(mut key, ".0") }
+            buf_push_byte(mut key, '.')
+            buf_push_str(mut key, part)
             zeros = 0u64
         }
     }
@@ -80,17 +111,20 @@ priv fn python_version_key(version: str) -> str {
             let _ = python_separator(s, mut pos)
         }
         let number = python_number(s, mut pos)
-        key.push_str(".$label$number")
+        buf_push_byte(mut key, '.')
+        buf_push_str(mut key, label)
+        buf_push_str(mut key, number)
     }
     if take_char(s, mut pos, '+') {
-        key.push_str("+")
+        buf_push_byte(mut key, '+')
         loop {
             let start = pos
             while pos < s.len() && std.text.is_ascii_alnum(s.byte(pos)) { pos += 1u64 }
             let next = start
             let digits = python_number(s, mut next)
             let part = if next == pos { digits } else { s[start..pos].clone() }
-            key.push_str(".$part")
+            buf_push_byte(mut key, '.')
+            buf_push_str(mut key, part)
             if !python_separator(s, mut pos) { break }
         }
     }
@@ -107,8 +141,7 @@ priv fn python_wheel_filename(url: str, name: str, version: str) -> Option<str> 
     if path.len() != 4u64 || path[0].len() != 2u64 || path[1].len() != 2u64 || path[2].len() != 60u64 {
         return .None
     }
-    let digest = "${path[0]}${path[1]}${path[2]}"
-    if !is_valid_sha256_hex(digest) || std.text.ascii_lower_str(digest) != digest { return .None }
+    if !is_lower_hex(path[0]) || !is_lower_hex(path[1]) || !is_lower_hex(path[2]) { return .None }
     let file: str = path[3].clone()
     if file.len() > 255u64 || file.contains("..") { return .None }
     let stem = file[0..file.len() - 4u64].clone()
@@ -204,21 +237,98 @@ priv fn canonical_python_graph(root: ToolSpec, move packages: Vec<PythonPackage>
     for pkg in packages {
         if pkg.name.is_empty() || (tool_name(.Python, pkg.name) ?? "") != pkg.name
             || !names.insert(pkg.name.clone()) || !exact_python_version(pkg.version) || pkg.wheels.is_empty() {
-            fail CoreError.InvalidLockfile { message: "invalid or duplicate Python distribution '${pkg.name}'" }
+            fail invalid_python_lock("invalid or duplicate Python distribution '", pkg.name, "'")
         }
         if pkg.name == root.name { found = python_version_key(pkg.version) == python_version_key(root.version) }
         for wheel in pkg.wheels {
             if !files.insert(std.text.ascii_lower_str(wheel.filename)) || !hashes.insert(wheel.sha256.clone()) {
-                fail CoreError.InvalidLockfile { message: "duplicate wheel filename or hash for '${pkg.name}'" }
+                fail invalid_python_lock("duplicate wheel filename or hash for '", pkg.name, "'")
             }
         }
     }
     if !found {
-        fail CoreError.InvalidLockfile { message: "missing or stale Python distribution for ${root.name}==${root.version}" }
+        fail invalid_python_lock("missing or stale Python distribution for ", join3(root.name, "==", root.version), "")
     }
     for pkg in mut packages {
-        pkg.wheels.sort_by { a, b => std.text.cmp(a.filename, b.filename) }
+        sort_python_wheels(mut pkg.wheels)
     }
-    packages.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    if packages.len() > 1u64 {
+        let keys = Vec.with_capacity<str>(packages.len())
+        for i in 0u64..packages.len() { keys.push(packages[i].name.clone()) }
+        if sorted_str_indices(keys.view_of()) is .Some(order) {
+            let mut_order = order
+            permute_by_indices(mut packages, mut mut_order)
+        }
+    }
     PythonToolGraph { root: root.clone(), packages: move packages }
+}
+
+priv fn sort_python_wheels(mut wheels: Vec<PythonWheel>) {
+    if wheels.len() < 2u64 { return }
+    let keys = Vec.with_capacity<str>(wheels.len())
+    for i in 0u64..wheels.len() { keys.push(wheels[i].filename.clone()) }
+    if sorted_str_indices(keys.view_of()) is .Some(order) {
+        let mut_order = order
+        permute_by_indices(mut wheels, mut mut_order)
+    }
+}
+
+// Compute a stable ascending index permutation using std.Vec.sort<str>,
+// returning None when keys are already non-decreasing.
+@inline(never)
+priv fn sorted_str_indices(keys: [str]) -> Option<Vec<u64>> {
+    let n = keys.len
+    if n < 2u64 { return .None }
+    let in_order = for i in 1u64..n {
+        if std.text.cmp(keys[i - 1u64], keys[i]) is .Greater { break false }
+    } else {
+        true
+    }
+    if in_order { return .None }
+    let sorted = Vec.with_capacity<str>(n)
+    for k in keys { sorted.push(k.clone()) }
+    std.Vec.sort(mut sorted)
+    let order = Vec.with_capacity<u64>(n)
+    let placed = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n {
+        order.push(0u64)
+        placed.push(0u64)
+    }
+    let order_s = order.view_of_mut()
+    let placed_s = placed.view_of_mut()
+    for i in 0u64..n {
+        let lo = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if std.text.cmp(sorted[mid], keys[i]) is .Less {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        let slot = lo + placed_s[lo]
+        placed_s[lo] = placed_s[lo] + 1u64
+        order_s[slot] = i
+    }
+    .Some(move order)
+}
+
+priv fn permute_by_indices<T>(mut items: Vec<T>, mut order: Vec<u64>) {
+    let n = items.len()
+    if n < 2u64 || order.len() != n { return }
+    let ord = order.view_of_mut()
+    for i in 0u64..n {
+        let cur = i
+        let next = ord[cur]
+        if next != i {
+            while next != i {
+                items.swap(cur, next)
+                ord[cur] = cur
+                cur = next
+                next = ord[cur]
+            }
+            ord[cur] = cur
+        }
+    }
 }
