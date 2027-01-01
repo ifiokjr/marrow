@@ -91,6 +91,16 @@ priv fn python_object_path(value: str) -> bool {
     true
 }
 
+priv fn validate_python_command_name(owner: str, name: str) fails { StoreError } {
+    validate_bin_name(owner, name)?
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && (i == 0u64 || (b != '-' && b != '.' && b != '+')) {
+            fail StoreError.Core { detail: "invalid Python command '$name'" }
+        }
+    }
+}
+
 priv fn python_console_scripts(text: str, root: str) -> Vec<PythonCommand> fails { StoreError } {
     let claimed = Vec.new<ClaimedBin>()
     let commands = Vec.new<PythonCommand>()
@@ -110,13 +120,7 @@ priv fn python_console_scripts(text: str, root: str) -> Vec<PythonCommand> fails
         let pair = line.split("=")
         if pair.len() != 2u64 { fail StoreError.Core { detail: "malformed console script in '$root'" } }
         let name = pair[0].trim()
-        validate_bin_name(root, name)?
-        for i in 0u64..name.len() {
-            let b = name.byte(i)
-            if !is_ascii_alnum(b) && b != '_' && (i == 0u64 || (b != '-' && b != '.' && b != '+')) {
-                fail StoreError.Core { detail: "invalid Python command '$name'" }
-            }
-        }
+        validate_python_command_name(root, name)?
         let target = std.text.split_views(pair[1], ":")
         if target.len() != 2u64 || !python_object_path(target[0].trim()) || !python_object_path(target[1].trim()) {
             fail StoreError.Core { detail: "invalid Python entry point for '$name'" }

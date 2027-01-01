@@ -1,0 +1,129 @@
+namespace marrow.store
+
+priv fn materialize_python_fixture(venv: str, name: str) -> PythonToolInstallation {
+    PythonToolInstallation {
+        venv: venv.clone(),
+        commands: [PythonCommand { name: name.clone(), launcher: "bin/$name" }],
+    }
+}
+
+test "materialize_python_exposes_only_owned_commands_preserving_argv_and_exit_code" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-py-bin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let project = "$root/project 'quoted'"
+        let store = "$root/store 'quoted'"
+        let venv = "$store/private env"
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.Fs.make_dir_all("$venv/bin")?
+        write_executable_file("$venv/bin/python", "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\nexit 37\n")?
+        for name in ["run", "run-2.0", "dependency"] {
+            write_executable_file("$venv/bin/$name", "#!/bin/sh\nexit 99\n")?
+        }
+        let tool = materialize_python_fixture(venv, "run")
+        tool.commands.push(PythonCommand { name: "run-2.0", launcher: "bin/run-2.0" })
+        let manifest = empty_manifest([marrow.core.ScriptSpec { name: "lint", cmd: "true" }])
+        let lock = marrow.core.Lockfile {}
+        let mat = materialize_prepared_env(store, "key", project, manifest, lock, root, .None, [tool.clone()])?
+        assert mat.linked_bins.is_empty() && std.text.join(mat.script_bins, ",") == "lint,run,run-2.0"
+        assert std.sys.Fs.list(mat.bin_dir)?.len() == 3u64
+        assert mat.bin_dirs.len() == 1u64 && mat.bin_dirs[0] == mat.bin_dir
+        for shell in ["sh", "bash", "zsh", "fish", "nu", "json"] {
+            assert !std.sys.Fs.read_text("${mat.env_dir}/env.$shell")?.contains("private env")
+        }
+        for name in ["run", "run-2.0"] {
+            let out = std.sys.Process.run_status(std.sys.Command {
+                program: "${mat.bin_dir}/$name", args: ["one two", "", "'*'"], cwd: project.clone(),
+                env: .Some(["PATH="]), stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64,
+            })?
+            assert exit_to_u8(out.status) == 37u8
+            assert out.stdout == "<-I>\n<-B>\n<$venv/bin/$name>\n<one two>\n<>\n<'*'>\n"
+        }
+        let plain = materialize_env(store, "key", project, manifest, lock, root)?
+        assert std.sys.Fs.list(plain.bin_dir)?.len() == 1u64 && plain.script_bins[0] == "lint"
+    }
+}
+
+test "materialize_python_rejects_collisions_and_malformed_inputs_before_staging" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-py-invalid-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let manifest = empty_manifest([marrow.core.ScriptSpec { name: "lint", cmd: "true" }])
+        let pkg = test_pkg("package", "https://example.invalid/pkg", ["pkg"], "abcd")
+        let lock = marrow.core.Lockfile { packages: [move pkg] }
+        let rust = PreparedRust { sysroot: "$root/rust", tools: ["cargo"], mbx_dir: .None }
+        let first = materialize_python_fixture("$root/one", "one")
+        for (name, owner) in [
+            ("pkg", "package"), ("Lint", "script"), ("CARGO", "Rust toolchain"),
+            ("one", "Python tool"), ("ONE", "Python tool"),
+        ] {
+            let second = materialize_python_fixture("$root/two", name)
+            let result = try materialize_prepared_env(
+                store, "key", root, manifest, lock, root, .Some(rust.clone()), [first.clone(), move second],
+            )
+            assert result is .Err(.Core { detail }) && detail.contains("conflicts") && detail.contains(owner)
+        }
+        let empty = marrow.core.Lockfile {}
+        let no_commands = PythonToolInstallation { venv: root.clone(), commands: [] }
+        let missing = try materialize_prepared_env(store, "key", root, manifest, empty, root, .None, [move no_commands])
+        assert missing is .Err(.Core { detail }) && detail.contains("no commands")
+        for name in ["", ".", "..", "../escape", "a\\b", "a\nb", "-c", "a b", "a;b", "a:b"] {
+            let bad = materialize_python_fixture(root, name)
+            assert (try materialize_prepared_env(store, "key", root, manifest, empty, root, .None, [move bad])) is .Err(.Core { .. })
+        }
+        for launcher in ["", "bin/other", "/bin/one", "../one", "bin/../one", "bin/one\n"] {
+            let bad = first.clone()
+            bad.commands[0].launcher = launcher.clone()
+            assert (try materialize_prepared_env(store, "key", root, manifest, empty, root, .None, [move bad])) is .Err(.Core { .. })
+        }
+        std.sys.Fs.symlink(root, "$root/redirect")?
+        for dir in ["relative", "/", "$root/../escape", "$root/bad\npath", "$root/./venv", "$root/redirect"] {
+            let bad = materialize_python_fixture(dir, "one")
+            assert (try materialize_prepared_env(store, "key", root, manifest, empty, root, .None, [move bad])) is .Err(.Core { .. })
+        }
+        assert !std.sys.Fs.exists(store)?
+    }
+}
+
+test "materialize_python_reuses_exact_wrappers_repairs_corruption_and_cleans_failed_stages" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-py-reuse-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let manifest = empty_manifest([])
+        let lock = marrow.core.Lockfile {}
+        let tools: Vec<PythonToolInstallation> = [materialize_python_fixture(root, "run")]
+        let mat = materialize_prepared_env(store, "key", root, manifest, lock, root, .None, tools)?
+        let file = "${mat.bin_dir}/run"
+        let expected = std.sys.Fs.read_text(file)?
+        let before = test_file_id(file)?
+        assert materialize_prepared_env(store, "key", root, manifest, lock, root, .None, tools)? == mat
+        assert before.is_some() && test_file_id(file)? == before
+        for fault in ["content", "mode", "symlink"] {
+            if fault == "content" {
+                write_executable_file(file, expected.replace("-I", "-i"))?
+            } else if fault == "mode" {
+                test_set_path_mode(file, 384u32)?
+            } else {
+                std.sys.Fs.rename(file, "$root/original")?
+                std.sys.Fs.symlink("$root/original", file)?
+            }
+            assert materialize_prepared_env(store, "key", root, manifest, lock, root, .None, tools)? == mat
+            assert verify_regular_file_exact(file, expected, .ScriptWrapper).is_some()
+        }
+
+        // A second wrapper that exceeds NAME_MAX fails after staging the first.
+        let id = test_file_id(file)?
+        let long_name = "x"
+        for _ in 0u64..8u64 { long_name = "$long_name$long_name" }
+        tools.push(materialize_python_fixture(root, long_name))
+        let failed = try materialize_prepared_env(store, "key", root, manifest, lock, root, .None, tools)
+        assert failed is .Err(.Io { .. })
+        assert !std.sys.Fs.exists(stage_path_for(store, "key"))?
+        assert test_file_id(file)? == id && std.sys.Fs.read_text(file)? == expected
+    }
+}

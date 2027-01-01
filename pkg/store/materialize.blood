@@ -576,6 +576,8 @@ pub fn materialize_env(
     materialize_prepared_env(store_root, env_key, project_root, manifest, lock, home_dir, .None)?
 }
 
+// Pass only verified prepare_python_tool results. Their command lists are
+// authoritative, including when dependencies install additional launchers.
 priv fn materialize_prepared_env(
     store_root: str,
     env_key: str,
@@ -584,6 +586,7 @@ priv fn materialize_prepared_env(
     lock: marrow.core.Lockfile,
     home_dir: str,
     prepared: Option<PreparedRust>,
+    python_tools: Vec<PythonToolInstallation> = [],
 ) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     // 1. Validate all planned tools, script names, collisions, and render artifacts once before touching disk
     let plan: MaterializePlan = build_materialize_plan(
@@ -594,6 +597,7 @@ priv fn materialize_prepared_env(
         lock,
         home_dir,
         prepared,
+        python_tools,
     )?
 
     if prepared.is_some() {
@@ -638,6 +642,7 @@ priv fn claim_env_bins(
     tools: [str],
     manifest: marrow.core.Manifest,
     lock: marrow.core.Lockfile,
+    python_tools: Vec<PythonToolInstallation> = [],
 ) -> Vec<ClaimedBin> fails { StoreError } {
     let claimed = Vec.new<ClaimedBin>()
     for tool in tools {
@@ -654,6 +659,17 @@ priv fn claim_env_bins(
         validate_script_name(spec.name)?
         claim_bin_name(mut claimed, spec.name, "script '${spec.name}'")?
     }
+    for tool in python_tools {
+        let owner = "Python tool at '${tool.venv}'"
+        if tool.commands.is_empty() { fail StoreError.Core { detail: "no commands for $owner" } }
+        for cmd in tool.commands {
+            validate_python_command_name(owner, cmd.name)?
+            if cmd.launcher != "bin/${cmd.name}" {
+                fail StoreError.Core { detail: "invalid Python launcher '${cmd.launcher}' for '${cmd.name}'" }
+            }
+            claim_bin_name(mut claimed, cmd.name, owner)?
+        }
+    }
     claimed
 }
 
@@ -665,13 +681,14 @@ priv fn build_materialize_plan(
     lock: marrow.core.Lockfile,
     home_dir: str,
     prepared: Option<PreparedRust>,
+    python_tools: Vec<PythonToolInstallation>,
 ) -> MaterializePlan needs { std.sys.Fs } fails { StoreError } {
     let empty = Vec.new<str>()
     let tools = match prepared {
         .Some(rust) => rust.tools.view_of(),
         .None => empty.view_of(),
     }
-    let _ = claim_env_bins(tools, manifest, lock)?
+    let _ = claim_env_bins(tools, manifest, lock, python_tools)?
     let planned_links: Vec<PlannedLink> = Vec.new<PlannedLink>()
     let planned_scripts: Vec<PlannedScript> = Vec.new<PlannedScript>()
 
@@ -725,6 +742,19 @@ priv fn build_materialize_plan(
             name: spec.name.clone(),
             wrapper,
         })
+    }
+
+    for tool in python_tools {
+        let venv = tool.venv
+        check_wheel_path(venv)?
+        let python = sh_single_quote("$venv/bin/python")
+        for cmd in tool.commands {
+            let launcher = sh_single_quote("$venv/${cmd.launcher}")
+            planned_scripts.push(PlannedScript {
+                name: cmd.name.clone(),
+                wrapper: "#!/bin/sh\nexec $python -I -B $launcher \"$@\"\n",
+            })
+        }
     }
 
     let bin_dirs: Vec<str> = compute_bin_dirs(store_root, env_key, project_root, manifest, home_dir)
