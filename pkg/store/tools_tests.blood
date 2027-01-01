@@ -14,14 +14,10 @@ test "standalone_tools_refuse_execution_before_reusing_or_writing_environment" {
             std.sys.Env.Test.set("HOME", root)
             for request in ["[tools.go]\n'example.org/check' = { version = 'v1.0.0', from_source = true }", "[tools.npm]\ncheck = '1.2.3'", "[tools.python]\ncheck = '1.0rc2'"] {
                 std.sys.write_text(manifest, "[isolation]\nmode = 'strict'\n[scripts]\nrun = 'true'\n$request")?
-                let result = try lock_project(root, false, target)
-                assert result.is_err()
-                if result is .Err(e) {
-                    assert e.message().contains("standalone tool execution is not supported")
-                    assert e.message().contains("check")
-                }
                 let sync = try sync_project(root, false, target)
-                assert sync.is_err() && !std.sys.Fs.exists(lock)?
+                let .Err(e) = sync else { assert false; return }
+                assert e.message().contains("standalone tool execution is not supported")
+                assert e.message().contains("check") && !std.sys.Fs.exists(lock)?
                 let manual = try activate_env(root, "bash", target)
                 assert manual.is_err()
                 assert activate_env_synced_only(root, "bash", target)? == ""

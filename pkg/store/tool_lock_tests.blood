@@ -1,0 +1,88 @@
+namespace marrow.store
+
+test "tool_lock_preflights_all_providers_before_reading_lock_or_bootstrapping" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-tool-preflight-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let host = marrow.core.Target.detect()
+        std.sys.write_text("$root/marrow.lock", "invalid lock")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            for other in ["[tools.npm]\ncheck = '1.2.3'", "[tools.go]\n'example.org/check' = { version = 'v1.0.0', from_source = true }"] {
+                std.sys.write_text("$root/marrow.toml", "[tools.python]\ncowsay = '6.1'\n$other")?
+                let result = try lock_project(root, false, host)
+                let .Err(e) = result else { assert false; return }
+                assert e.message().contains("unsupported tool provider") && e.message().contains("check")
+            }
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == "invalid lock"
+            std.sys.Fs.remove("$root/marrow.lock")?
+            std.sys.write_text("$root/marrow.toml", "[tools.python]\ncowsay = '6.1'")?
+            let other: marrow.core.Target = if host == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
+            for target in [other, marrow.core.Target.WindowsX86_64] {
+                let cross = try lock_project(root, false, target)
+                assert cross is .Err(.Core { detail }) && detail.contains("native Linux or macOS")
+            }
+            assert !std.sys.Fs.exists("$root/store")? && !std.sys.Fs.exists("$root/marrow.lock")?
+        }
+    }
+}
+
+test "tool_lock_reuses_exact_catalog_pins_without_runtime_and_preserves_lock_on_failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-tool-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/cache"
+        let target = marrow.core.Target.detect()
+        let manifest = "[tools.python]\nCowsay = '6.1'\n"
+        let tools = marrow.core.parse_manifest(manifest)?.tools
+        let graph = provide { PythonCompileRunner(false, 0u8) } {
+            resolve_python_tool(tools[0], "/verified/uv", "/verified/python 3", "/private work", false)?
+        }
+        provide { std.sys.Env.Test, RuntimeRunner(exe) } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let catalog = tool_runtime_packages(tools[0], target)?
+            let pin = marrow.core.PythonToolLock.from_graph(graph, target, catalog.view_of())?
+            let lock = marrow.core.Lockfile { target: target.as_str(), python_tools: [pin.clone()] }
+            for offline in [true, false] {
+                let pins = resolve_python_locks(tools.view_of(), .Some(lock.clone()), target, store, offline)?
+                assert pins.len() == 1u64 && pins[0] == pin
+            }
+            let missing = try resolve_python_locks(tools.view_of(), .None, target, store, true)
+            assert missing is .Err(.Core { detail }) && detail.contains("offline")
+            let stale = catalog.clone()
+            stale[1].sha256 = marrow.core.sha256_str("other interpreter")
+            let old = marrow.core.PythonToolLock.from_graph(graph, target, stale.view_of())?
+            let previous = marrow.core.Lockfile { target: target.as_str(), python_tools: [move old] }
+            let refused = try resolve_python_locks(tools.view_of(), .Some(move previous), target, store, true)
+            assert refused is .Err(.Core { detail }) && detail.contains("stale")
+            assert !std.sys.Fs.exists(store)?
+
+            let text = marrow.core.serialize_lockfile(lock)
+            std.sys.write_text("$root/marrow.toml", manifest)?
+            std.sys.write_text("$root/marrow.lock", text)?
+            assert lock_project(root, true, target)? == lock
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+            let sync = try sync_project_offline(root, target)
+            assert sync.is_err() && !std.sys.Fs.exists(store)?
+
+            std.sys.write_text("$root/marrow.toml", "${manifest}other = '1.0'\n")?
+            let changed = try lock_project(root, true, target)
+            assert changed is .Err(.Core { detail }) && detail.contains("other")
+            assert !std.sys.Fs.exists(store)?
+            let uv = pkg_store_dir(store, catalog[0])
+            let python = pkg_store_dir(store, catalog[1])
+            std.sys.Fs.make_dir_all(uv)?
+            std.sys.Fs.make_dir_all("$python/bin")?
+            write_executable_file("$uv/uv", "uv")?
+            write_executable_file("$python/bin/python3.13", "python")?
+            std.sys.Fs.symlink("python3.13", "$python/bin/python3")?
+            let failed = try lock_project(root, false, target)
+            assert failed is .Err(.Core { detail }) && detail.contains("with stdin")
+            assert std.sys.Fs.list(store)?.len() == 1u64
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+        }
+    }
+}

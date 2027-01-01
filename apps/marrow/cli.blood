@@ -230,16 +230,16 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             return 1u8
         },
     }
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    marrow.core.buf_push_str(mut b, "locked ")
-    b.push_u64(lock.packages.len())
-    marrow.core.buf_push_str(mut b, " package(s) for ")
-    marrow.core.buf_push_str(mut b, lock.target)
-    marrow.core.buf_push_str(mut b, " -> ")
-    marrow.core.buf_push_str(mut b, std.path.join(project_root, "marrow.lock"))
-    marrow.core.buf_push_byte(mut b, '\n')
-    write_stdout(b.to_str() ?? "")
+    let counts = lock_counts(lock.packages.len(), lock.python_tools.len())
+    let path = std.path.join(project_root, "marrow.lock")
+    write_stdout("locked $counts for ${lock.target} -> $path\n")
     0u8
+}
+
+priv fn lock_counts(packages: u64, tools: u64) -> str {
+    if tools == 0u64 { return "$packages package(s)" }
+    if packages == 0u64 { return "$tools standalone tool(s)" }
+    "$packages package(s) and $tools standalone tool(s)"
 }
 
 priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {

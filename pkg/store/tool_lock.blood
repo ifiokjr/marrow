@@ -1,0 +1,47 @@
+namespace marrow.store
+
+// The manifest preflight admits only Python tools for explicit lock. Reuse
+// each graph independently, even if a sibling changed or was removed.
+priv fn resolve_python_locks(
+    tools: [marrow.core.ToolSpec],
+    existing: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target,
+    store_root: str,
+    offline: bool,
+) -> Vec<marrow.core.PythonToolLock> needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let pins = Vec.new<marrow.core.PythonToolLock>()
+    if tools.len == 0u64 { return pins }
+
+    let catalog = tool_runtime_packages(tools[0], target)?
+    let missing = Vec.new<marrow.core.ToolSpec>()
+    for spec in tools {
+        if existing is .Some(lock) && lock.find_python_tool(spec.name) is .Some(pin)
+            && pin.graph().root == spec && pin.matches_runtime(target, catalog.view_of()) {
+            pins.push(pin.to_owned())
+            continue
+        }
+        if offline {
+            fail StoreError.Core { detail: "offline: missing or stale [tools.python] pin for '${spec.name}' version '${spec.version}' in marrow.lock" }
+        }
+        missing.push(spec.clone())
+    }
+    if missing.is_empty() { return pins }
+
+    // A fresh private uv cache can serve all changed roots in this invocation.
+    let runtime = prepare_tool_runtime(store_root, missing[0], target, offline)?
+    let .Python { uv, python3 } = runtime.executables else {
+        fail StoreError.Core { detail: "expected a Python tool runtime" }
+    }
+    let scratch = create_exclusive_download_dir(store_root)?
+    defer cleanup_exclusive_download_dir(scratch)
+    for spec in missing {
+        let graph = resolve_python_tool(spec, uv, python3, scratch, offline)?
+        let pin = try {
+            marrow.core.PythonToolLock.from_graph(graph, target, runtime.packages.view_of())?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+        pins.push(move pin)
+    }
+    pins
+}
