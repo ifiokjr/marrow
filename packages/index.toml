@@ -60,3 +60,9 @@ schema_version = 1
 "ninja" = { version = "1.13.2", manifest = "ninja.toml" }
 "fvm" = { version = "4.4.1", manifest = "fvm.toml" }
 "protobuf" = { version = "37.1", manifest = "protobuf.toml" }
+"cargo-make" = { version = "0.39.0", manifest = "cargo-make.toml" }
+"trunk" = { version = "0.22.3", manifest = "trunk.toml" }
+"cargo-semver-checks" = { version = "0.52.0", manifest = "cargo-semver-checks.toml" }
+"maturin" = { version = "1.17.3", manifest = "maturin.toml" }
+"tailwindcss_4" = { version = "4.3.5", manifest = "tailwindcss_4.toml" }
+"leptoskit" = { version = "0.5.2", manifest = "leptoskit.toml" }
