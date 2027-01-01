@@ -1,0 +1,9 @@
+---
+marrow: minor
+---
+
+# See everything `marrow migrate devenv` did and did not translate
+
+`marrow migrate devenv` now reads `devenv.yaml` and `devenv.lock` beside `devenv.nix` and ends with a report of every construct it found: translated, translated with a change, or not translated, each with its file, line, reason and what to do.
+`--json` prints the report as data and `--check` exits `1` when anything was not translated.
+Packages taken through an input alias such as `custom.mdt` resolve to their recipe, and `$DEVENV_ROOT` in a copied script or process becomes `$MARROW_PROJECT_ROOT`.
