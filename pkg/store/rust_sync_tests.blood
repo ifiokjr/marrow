@@ -1,6 +1,6 @@
 namespace marrow.store
 
-priv fn assert_rust_sync_unpublished(root: str, expected: str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { std.sys.IoError } {
+priv fn assert_rust_sync_unpublished(root: str, expected: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { std.sys.IoError } {
     let result: Result<SyncReport, StoreError> = try sync_project_offline(root, .DarwinArm64)
     let .Err(err) = result else { assert false; return }
     assert err.message().contains(expected)

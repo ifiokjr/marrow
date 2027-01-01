@@ -85,6 +85,7 @@ pub struct DoctorReport {
 priv enum ProjectUse {
     Environment,
     ExplicitLock,
+    ExplicitSync,
 }
 
 priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Manifest fails { StoreError } {
@@ -95,6 +96,7 @@ priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Mani
     }
     for tool in manifest.tools {
         if tool.provider == .Python { continue }
+        if usage is .ExplicitSync && tool.provider == .Npm { continue }
         if usage is .ExplicitLock {
             if tool.provider == .Npm { continue }
             fail StoreError.Core { detail: "[tools.${tool.provider.as_str()}] '${tool.name}' cannot be locked: unsupported tool provider" }
@@ -866,7 +868,7 @@ pub fn sync_project(
     project_root: str,
     from_source: bool,
     target: marrow.core.Target,
-) -> SyncReport needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+) -> SyncReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
     let mode: SyncMode = if from_source { .OnlineFromSource } else { .Online }
     sync_project_with_mode(project_root, mode, target)?
 }
@@ -874,7 +876,7 @@ pub fn sync_project(
 pub fn sync_project_offline(
     project_root: str,
     target: marrow.core.Target,
-) -> SyncReport needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+) -> SyncReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
     sync_project_with_mode(project_root, .Offline, target)?
 }
 
@@ -1039,16 +1041,16 @@ priv fn sync_project_with_mode(
     project_root: str,
     mode: SyncMode,
     target: marrow.core.Target,
-) -> SyncReport needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+) -> SyncReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
     let offline: bool = mode == .Offline
     let from_source: bool = mode == .OnlineFromSource
     let store_root: str = resolve_store_root()
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
 
-    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    let (manifest_text, manifest, lock_text, maybe_lock) = read_project_files(project_root, .ExplicitSync)?
     let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
     if !manifest.tools.is_empty() {
-        let _ = checked_python_runtime(manifest, maybe_lock, target, matches, store_root)?
+        let _ = checked_tool_runtimes(maybe_lock, target, matches, store_root)?
     }
     let resolved = resolve_project_rust_lock_and_dist(project_root, manifest, target)?
     if resolved is .Some((pin, _)) {
@@ -1237,18 +1239,22 @@ priv fn sync_project_with_mode(
     for pin in lock.python_tools {
         python_tools.push(prepare_python_tool(store_root, pin, target, offline)?)
     }
+    let npm_tools = Vec.new<NpmToolInstallation>()
+    for pin in lock.npm_tools {
+        npm_tools.push(prepare_npm_tool(store_root, pin, target, offline)?)
+    }
     if need_write_lock {
         write_lockfile_text(project_root, final_lock_text)?
     }
 
     let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
-    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools)?
+    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools, npm_tools)?
 
     SyncReport {
         env_key: mat.env_key,
         env_dir: mat.env_dir,
         total_packages: lock.packages.len(),
-        total_tools: python_tools.len(),
+        total_tools: python_tools.len() + npm_tools.len(),
         downloaded,
         cache_hits,
         source_built,
