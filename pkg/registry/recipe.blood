@@ -13,6 +13,21 @@ pub struct TargetEntry {
 }
 
 @derive(Eq, Show)
+pub struct ChecksumIndex {
+    pub url: str,
+    pub channel: str = "",
+    pub arch_key: str = "arch",
+    pub arch: str = "",
+    pub archive_key: str = "",
+}
+
+@derive(Eq, Show)
+pub struct TargetChecksumIndex {
+    pub target: str,
+    pub index: ChecksumIndex,
+}
+
+@derive(Eq, Show)
 pub struct VersionBins {
     pub version: str,
     pub bins: Vec<str>,
@@ -30,6 +45,7 @@ pub struct Recipe {
     pub source_kind: str,
     pub attestation: str,
     pub checksum_asset: str,
+    pub checksum_index: Vec<TargetChecksumIndex> = Vec.new<TargetChecksumIndex>(),
     pub bins: Vec<str>,
     pub bins_by_version: Vec<VersionBins>,
     pub strip_components: u64,
@@ -51,6 +67,7 @@ pub struct ResolvedArtifact {
     pub asset_name: str,
     pub urls: Vec<str>,
     pub checksum_url: Option<str>,
+    pub checksum_index: Option<ChecksumIndex> = .None,
     pub pinned_sha256: Option<str>,
     pub source_build_kind: str,
     pub source_build_cmd: str,
@@ -70,6 +87,17 @@ pub fn Recipe.asset_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
     for i in 0u64..r.assets.len() {
         if r.assets[i].target == key {
             return .Some(r.assets[i].value.clone())
+        }
+    }
+    .None
+}
+
+@cold
+pub fn Recipe.checksum_index_for(r: Recipe, target: marrow.core.Target) -> Option<ChecksumIndex> {
+    let key: str = target.as_str()
+    for i in 0u64..r.checksum_index.len() {
+        if r.checksum_index[i].target == key {
+            return .Some(r.checksum_index[i].index.clone())
         }
     }
     .None
@@ -175,6 +203,8 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         }
     }
 
+    let checksum_index: Vec<TargetChecksumIndex> = parse_checksum_index_section(doc, name)?
+
     let source_build: Option<SourceBuild> = .None
     if doc.get_section("source_build") is .Some(sec) {
         let sb_entries: [marrow.core.TomlEntry] = sec.entries.view_of()
@@ -196,6 +226,7 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         source_kind,
         attestation,
         checksum_asset,
+        checksum_index: move checksum_index,
         bins: move bins,
         bins_by_version: move bins_by_version,
         strip_components,
@@ -204,6 +235,66 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         sha256: move sha256,
         source_build: move source_build,
     }
+}
+
+@cold
+priv fn parse_checksum_index_section(doc: marrow.core.TomlDoc, name: str) -> Vec<TargetChecksumIndex> fails { RegistryError } {
+    let out: Vec<TargetChecksumIndex> = Vec.new<TargetChecksumIndex>()
+    let .Some(sec) = doc.get_section("checksum_index") else { return out }
+    for i in 0u64..sec.entries.len() {
+        let target_key: str = sec.entries[i].key.clone()
+        match sec.entries[i].value {
+            .Table(tbl) => {
+                let index = parse_checksum_index_entry(name, tbl.view_of())?
+                out.push(TargetChecksumIndex { target: target_key, index })
+            },
+            _ => fail RegistryError.Parse {
+                name: name.clone(),
+                message: "[checksum_index] entries must be inline tables",
+            },
+        }
+    }
+    out
+}
+
+@cold
+priv fn parse_checksum_index_entry(
+    name: str,
+    tbl: [marrow.core.TomlEntry],
+) -> ChecksumIndex fails { RegistryError } {
+    let url: str = ""
+    let channel: str = ""
+    let arch_key: str = "arch"
+    let arch: str = ""
+    let archive_key: str = ""
+    let err: str = ""
+    for i in 0u64..tbl.len {
+        let k: str = tbl[i].key
+        match tbl[i].value {
+            .Str(v) => {
+                if k == "url" { url = v.clone() }
+                else if k == "channel" { channel = v.clone() }
+                else if k == "arch_key" { arch_key = v.clone() }
+                else if k == "arch" { arch = v.clone() }
+                else if k == "archive_key" { archive_key = v.clone() }
+                else { err = "[checksum_index] contains an unknown field"; break }
+            },
+            _ => {
+                err = "[checksum_index] fields must be strings"
+                break
+            },
+        }
+    }
+    if err.is_empty() && url.trim().is_empty() {
+        err = "[checksum_index] requires a non-empty url"
+    }
+    if err.is_empty() && !arch.is_empty() && arch_key.is_empty() {
+        err = "[checksum_index] requires non-empty arch_key when arch is set"
+    }
+    if !err.is_empty() {
+        fail RegistryError.Parse { name: name.clone(), message: err }
+    }
+    ChecksumIndex { url, channel, arch_key, arch, archive_key }
 }
 
 priv fn default_bins(name: str) -> Vec<str> {
@@ -320,7 +411,18 @@ pub fn resolve_artifact(
                 }
             }
 
-            let checksum_url: Option<str> = if !recipe.checksum_asset.is_empty() {
+            let checksum_index: Option<ChecksumIndex> = match recipe.checksum_index_for(target) {
+                .Some(idx) => .Some(ChecksumIndex {
+                    url: substitute_template(idx.url, recipe, target, ver, effective_tag, asset_name),
+                    channel: idx.channel,
+                    arch_key: idx.arch_key,
+                    arch: idx.arch,
+                    archive_key: idx.archive_key,
+                }),
+                .None => .None,
+            }
+
+            let checksum_url: Option<str> = if checksum_index.is_none() && !recipe.checksum_asset.is_empty() {
                 let expanded_cs: str = expand_template(recipe.checksum_asset, recipe, target, ver, asset_name)
                 if expanded_cs.starts_with("http://") || expanded_cs.starts_with("https://") {
                     .Some(expanded_cs)
@@ -344,6 +446,7 @@ pub fn resolve_artifact(
                 asset_name,
                 urls: move urls,
                 checksum_url,
+                checksum_index,
                 pinned_sha256,
                 source_build_kind: "",
                 source_build_cmd: "",
