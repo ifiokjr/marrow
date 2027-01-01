@@ -58,3 +58,62 @@ pub fn go_release_request(spec: ToolSpec, target: Target) -> GoReleaseRequest fa
         executable: parts[index].to_owned(),
     }
 }
+
+/// One literal release path component, without URL escapes or traversal.
+pub fn release_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '+' && b != '~' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn go_asset_prefix(stem: str, token: str) -> bool {
+    if stem.len() <= token.len() || !stem.starts_with(token) { return false }
+    let sep = stem.byte(token.len())
+    sep == '-' || sep == '_' || sep == '.'
+}
+
+priv fn go_asset_pair(pair: str, first: str, second: str) -> bool {
+    go_asset_prefix(pair, first) && pair[first.len() + 1u64..pair.len()] == second
+}
+
+/// Accept command[-version]-os-arch with common separators and either
+/// target order. Matching the entire stem excludes conflicting qualifiers.
+pub fn GoReleaseRequest.matches_archive(request: GoReleaseRequest, name: str) -> bool {
+    let ext = if name.ends_with(".tar.gz") { 7u64 } else if name.ends_with(".zip") { 4u64 } else { return false }
+    if !release_segment(name) || !go_asset_prefix(name, request.executable) { return false }
+    let end = name.len() - ext
+    let start = request.executable.len() + 1u64
+    if start >= end || !request.spec.version.starts_with("v") { return false }
+    let tag = request.spec.version
+    for version in [tag.clone(), tag[1..tag.len()].clone()] {
+        if go_asset_prefix(name[start..end], version) {
+            start += version.len() + 1u64
+            break
+        }
+    }
+    let pair = std.text.ascii_lower_str(name[start..end].clone())
+    let systems: Vec<str> = match request.target {
+        .DarwinArm64 | .DarwinX86_64 => ["darwin", "macos", "osx"],
+        .LinuxArm64 | .LinuxX86_64 => ["linux"],
+        .WindowsX86_64 => return false,
+    }
+    let arches: Vec<str> = if request.target.arch() == "arm64" { ["arm64", "aarch64"] } else { ["amd64", "x86_64", "x86-64", "x64"] }
+    for os in systems {
+        for arch in arches {
+            if go_asset_pair(pair, os, arch) || go_asset_pair(pair, arch, os) { return true }
+        }
+    }
+    false
+}
+
+/// Use only with a matching asset and a request derived by go_release_request.
+pub fn GoReleaseRequest.archive_url(request: GoReleaseRequest, name: str) -> str {
+    "https://github.com/${request.repo}/releases/download/${request.spec.version}/$name"
+}

@@ -110,7 +110,7 @@ priv fn go_tar_member(data: [u8], executable: str) -> (u64, u64) fails { StoreEr
         if name.is_empty() || !go_zero_bytes(h[end..100]) { fail bad_go_archive("ambiguous tar name") }
         let parts = name.split("/")
         for part in parts {
-            if !release_segment(part) { fail bad_go_archive("unsafe tar path") }
+            if !marrow.core.release_segment(part) { fail bad_go_archive("unsafe tar path") }
         }
         let size = go_tar_octal(h[124..136])?
         pos += 512u64
@@ -193,8 +193,8 @@ pub fn stage_go_release(
     let request = try { marrow.core.go_release_request(release.request.spec, release.request.target)? } catch {
         e => fail StoreError.Core { detail: e.message() },
     }
-    if request != release.request || !go_archive_matches(release.asset_name, request)
-        || release.url != "https://github.com/${request.repo}/releases/download/${request.spec.version}/${release.asset_name}"
+    if request != release.request || !request.matches_archive(release.asset_name)
+        || release.url != request.archive_url(release.asset_name)
         || !marrow.core.is_valid_sha256_hex(release.sha256) || std.text.ascii_lower_str(release.sha256) != release.sha256 {
         fail StoreError.Core { detail: "invalid Go release coordinates or SHA-256" }
     }

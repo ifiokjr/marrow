@@ -22,6 +22,7 @@ pub struct Lockfile {
     pub rust: Option<RustLock> = .None,
     pub python_tools: Vec<PythonToolLock> = Vec.new<PythonToolLock>(),
     pub npm_tools: Vec<NpmToolPin> = Vec.new<NpmToolPin>(),
+    pub go_tools: Vec<GoReleasePin> = Vec.new<GoReleasePin>(),
 }
 
 pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
@@ -39,18 +40,26 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
 
     let rust: Option<RustLock> = parse_rust_lock(text, doc)?
     if doc.get_root("tools").is_some() {
-        fail CoreError.InvalidLockfile { message: "expected [tools.python.<name>] or [tools.npm]" }
+        fail CoreError.InvalidLockfile { message: "expected [tools.python.<name>], [tools.npm] or [tools.go]" }
     }
     let python_tools = Vec.new<PythonToolLock>()
     let npm_tools = Vec.new<NpmToolPin>()
+    let go_tools = Vec.new<GoReleasePin>()
     let wheel_tables = 0u64
     let distributions = 0u64
     let pkgs: Vec<LockPackage> = Vec.new<LockPackage>()
     for i in 0u64..doc.sections.len() {
         let sname: str = doc.sections[i].name.clone()
         if sname == "tools.npm" {
-            check_npm_lock_header(text, doc.root.len())?
+            if go_tools.is_empty() && !unique_lock_header(text, doc.root.len())? {
+                fail bad_npm_lock("duplicate lockfile header field")
+            }
             npm_tools = parse_npm_locks(doc.sections[i], lock_target)?
+        } else if sname == "tools.go" {
+            if npm_tools.is_empty() && !unique_lock_header(text, doc.root.len())? {
+                fail CoreError.InvalidLockfile { message: "duplicate lockfile header field" }
+            }
+            go_tools = parse_go_locks(doc.sections[i], lock_target)?
         } else if sname == "tools" || sname.starts_with("tools.") {
             let parts = sname.split(".")
             if parts.len() == 3u64 && parts[1] == "python" {
@@ -142,6 +151,7 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
     Lockfile {
         version: version_i.to_u64(), target: lock_target, packages: move pkgs,
         rust: move rust, python_tools: move python_tools, npm_tools: move npm_tools,
+        go_tools: move go_tools,
     }
 }
 
@@ -179,6 +189,9 @@ pub fn serialize_lockfile(lock: Lockfile) -> str {
     }
     if !lock.npm_tools.is_empty() {
         write_npm_locks(mut out, lock.npm_tools.view_of())
+    }
+    if !lock.go_tools.is_empty() {
+        write_go_locks(mut out, lock.go_tools.view_of())
     }
 
     for p in sorted {
@@ -272,7 +285,8 @@ pub fn lockfile_matches_manifest(
     target: Target,
     cli_from_source: bool,
 ) -> bool {
-    if lock.target != target.as_str() || manifest.tools.len() != lock.python_tools.len() + lock.npm_tools.len() {
+    if lock.target != target.as_str()
+        || manifest.tools.len() != lock.python_tools.len() + lock.npm_tools.len() + lock.go_tools.len() {
         return false
     }
     // Runtime provenance must also be compared with fresh catalog packages
@@ -291,7 +305,10 @@ pub fn lockfile_matches_manifest(
                 let .Some(pin) = lock.find_npm_tool(spec.name) else { return false }
                 if pin.graph().target != target || pin.graph().spec != spec { return false }
             },
-            .Go => return false,
+            .Go => {
+                let .Some(pin) = lock.find_go_tool(spec.name) else { return false }
+                if cli_from_source || !go_pin_matches(pin, spec, target) { return false }
+            },
         }
     }
     // Presence only. The store must compare the full pin against a fresh
@@ -324,4 +341,22 @@ pub fn lockfile_matches_manifest(
         }
     }
     true
+}
+
+// The general TOML reader merges duplicate root keys. For npm and Go pins, check
+// just the header so two targets cannot silently resolve to the last one.
+priv fn unique_lock_header(text: str, expected: u64) -> bool fails { CoreError } {
+    let pos = 0u64
+    let line = 1u64
+    let count = 0u64
+    loop {
+        skip_ws_and_comments(text, mut pos, mut line)
+        if pos == text.len() || text.byte(pos) == '[' { break }
+        let _ = parse_key(text, mut pos, line)?
+        skip_inline_ws(text, mut pos)
+        pos += 1u64
+        let _ = parse_value(text, mut pos, mut line, false)?
+        count += 1u64
+    }
+    count == expected
 }
