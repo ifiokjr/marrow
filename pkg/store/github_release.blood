@@ -1,22 +1,9 @@
 namespace marrow.store
 
-priv fn release_segment(s: str) -> bool {
-    if s.is_empty() || s == "." || s == ".." {
-        return false
-    }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '+' && b != '~' {
-            return false
-        }
-    }
-    true
-}
-
 priv fn valid_release_repo(repo: str) -> bool {
     try {
         let parts = std.text.split_once(repo, "/")?
-        release_segment(parts.before) && release_segment(parts.after)
+        marrow.core.release_segment(parts.before) && marrow.core.release_segment(parts.after)
     } catch {
         NotFound => false,
     }
@@ -34,8 +21,8 @@ priv fn prepare_release_override_tag(
     }
     let pkg_name = recipe.name
     let tag = marrow.registry.expand_template("{tag}", recipe, target, version, "")
-    if !valid_release_repo(recipe.repo) || !release_segment(version)
-        || !release_segment(tag) || !release_segment(resolved.asset_name) {
+    if !valid_release_repo(recipe.repo) || !marrow.core.release_segment(version)
+        || !marrow.core.release_segment(tag) || !marrow.core.release_segment(resolved.asset_name) {
         fail StoreError.Core { detail: "unsafe GitHub release path for '$pkg_name'" }
     }
     if resolved.checksum_url is .Some(cs_url) {
@@ -45,7 +32,7 @@ priv fn prepare_release_override_tag(
         } else {
             false
         }
-        if (!is_absolute_url(checksum) && !release_segment(checksum)) || same_as_asset {
+        if (!is_absolute_url(checksum) && !marrow.core.release_segment(checksum)) || same_as_asset {
             fail StoreError.Core { detail: "unsafe GitHub checksum path for '$pkg_name'" }
         }
     }

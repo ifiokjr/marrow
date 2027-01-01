@@ -1,0 +1,119 @@
+namespace marrow.core
+
+priv const TASK_PATH: str = "github.com/go-task/task/v3/cmd/task"
+priv const TASK_TAG: str = "v3.55.0"
+priv const TASK_ARCHIVE: str = "task_darwin_arm64.tar.gz"
+priv const GO_LOCK_SHA: str = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+
+test "go_lock_orders_full_paths_and_derives_release_coordinates_for_each_target" {
+    let task = release_spec(TASK_PATH, TASK_TAG)
+    let other = release_spec("github.com/acme/widgets/cmd/check", "v1.2.3")
+    let manifest = parse_manifest("[tools.go]\n'$TASK_PATH'='$TASK_TAG'\n'${other.name}'='${other.version}'")?
+    let cases: Vec<(Target, str, str)> = [
+        (.DarwinArm64, TASK_ARCHIVE, "check-v1.2.3-macOS-arm64.zip"),
+        (.DarwinX86_64, "task_darwin_amd64.tar.gz", "check_1.2.3_x86_64_osx.tar.gz"),
+        (.LinuxArm64, "task_linux_arm64.tar.gz", "check-linux-aarch64.zip"),
+        (.LinuxX86_64, "task_linux_amd64.tar.gz", "check.1.2.3.Linux.x86_64.zip"),
+    ]
+    for (target, name, second) in cases {
+        let a = GoReleasePin.from_archive(task, target, name, GO_LOCK_SHA)?
+        let b = GoReleasePin.from_archive(other, target, second, sha256_str(second))?
+        let lock = Lockfile { target: target.as_str(), go_tools: [a.clone(), b.clone()] }
+        let text = serialize_lockfile(lock)
+        assert text.contains("[tools.go]\n\"${other.name}\" = {") && !text.contains("https://")
+        lock.go_tools.swap(0, 1)
+        assert serialize_lockfile(lock) == text
+        let parsed = parse_lockfile(text)?
+        assert parsed == lock && serialize_lockfile(parsed) == text
+        assert lockfile_matches_manifest(parsed, manifest, target, false)
+        assert !lockfile_matches_manifest(parsed, manifest, target, true)
+        let .Some(pin) = parsed.find_go_tool(TASK_PATH) else { assert false; return }
+        assert pin.request().spec == task && pin.request().target == target && pin.request().executable == "task"
+        assert pin.url() == "https://github.com/go-task/task/releases/download/v3.55.0/$name"
+        assert pin.asset_name() == name && pin.sha256() == std.text.ascii_lower_str(GO_LOCK_SHA)
+        assert parsed.find_go_tool("task").is_none()
+        let upper = text.replace(pin.sha256(), GO_LOCK_SHA)
+        assert upper != text && serialize_lockfile(parse_lockfile(upper)?) == text
+    }
+}
+
+test "go_lock_preserves_legacy_bytes_and_requires_exact_prebuilt_manifest_roots" {
+    let lock = Lockfile {
+        target: "darwin-arm64", python_tools: [python_pin_fixture("alpha", "1")?],
+        npm_tools: [npm_pin_fixture("alpha", "alpha")?], packages: [npm_node_fixture()],
+        rust: .Some(rust_lock_fixture(RUST_LOCK_INPUT)?),
+    }
+    let old = serialize_lockfile(lock)
+    assert !old.contains("[tools.go]") && serialize_lockfile(parse_lockfile(old)?) == old
+    let legacy = "${RUST_OPT_IN}[packages]\nnode='26.15.1'\n[tools.python]\nalpha='V2.0-rc.1'\n[tools.npm]\nalpha='1.2.3'\n"
+    let prefix = "${legacy}[tools.go]\n"
+    let exact = parse_manifest("$prefix'$TASK_PATH'='$TASK_TAG'")?
+    assert !lockfile_matches_manifest(lock, exact, .DarwinArm64, false)
+    let spec = release_spec(TASK_PATH, TASK_TAG)
+    lock.go_tools.push(GoReleasePin.from_archive(spec, .DarwinArm64, TASK_ARCHIVE, GO_LOCK_SHA)?)
+    let text = serialize_lockfile(lock)
+    let parsed = parse_lockfile(text)?
+    assert parsed == lock && serialize_lockfile(parsed) == text
+    assert lockfile_matches_manifest(parsed, exact, .DarwinArm64, false)
+    assert !lockfile_matches_manifest(parsed, exact, .LinuxArm64, false)
+    assert !lockfile_matches_manifest(parsed, parse_manifest(legacy)?, .DarwinArm64, false)
+    for suffix in [
+        "'$TASK_PATH'='v3.55.1'", "'github.com/go-task/task/v3/other/task'='$TASK_TAG'",
+        "'github.com/other/task/v3/cmd/task'='$TASK_TAG'", "'$TASK_PATH'={ version='$TASK_TAG', from_source=true }",
+    ] {
+        assert !lockfile_matches_manifest(parsed, parse_manifest("$prefix$suffix")?, .DarwinArm64, false)
+    }
+    lock.go_tools[0] = GoReleasePin.from_archive(spec, .LinuxArm64, "task_linux_arm64.tar.gz", GO_LOCK_SHA)?
+    assert !lockfile_matches_manifest(lock, exact, .DarwinArm64, false)
+    let duplicate = parsed.clone()
+    duplicate.go_tools.push(parsed.go_tools[0].clone())
+    exact.tools.push(spec.clone())
+    assert !lockfile_matches_manifest(duplicate, exact, .DarwinArm64, false)
+    assert (try parse_lockfile(serialize_lockfile(duplicate))).is_err()
+}
+
+test "go_lock_rechecks_in_memory_release_coordinates_before_matching" {
+    let spec = release_spec(TASK_PATH, TASK_TAG)
+    let pin = GoReleasePin.from_archive(spec, .DarwinArm64, TASK_ARCHIVE, GO_LOCK_SHA)?
+    let manifest = parse_manifest("[tools.go]\n'$TASK_PATH'='$TASK_TAG'")?
+    let lock = Lockfile { target: "darwin-arm64", go_tools: [pin.clone()] }
+    lock.go_tools[0].request.repo = "other/task"
+    assert !lockfile_matches_manifest(lock, manifest, .DarwinArm64, false)
+    lock.go_tools[0] = pin.clone()
+    lock.go_tools[0].asset_name = "task_linux_arm64.tar.gz"
+    assert !lockfile_matches_manifest(lock, manifest, .DarwinArm64, false)
+    lock.go_tools[0] = pin.clone()
+    lock.go_tools[0].sha256 = "bad"
+    assert !lockfile_matches_manifest(lock, manifest, .DarwinArm64, false)
+}
+
+test "go_lock_rejects_ambiguous_unsafe_or_stale_archive_records" {
+    let spec = release_spec(TASK_PATH, TASK_TAG)
+    let pin = GoReleasePin.from_archive(spec, .DarwinArm64, TASK_ARCHIVE, GO_LOCK_SHA)?
+    let text = serialize_lockfile(Lockfile { target: "darwin-arm64", go_tools: [pin.clone()] })
+    for name in [
+        "../$TASK_ARCHIVE", "task/arm64.zip", "task_darwin_arm64?x.zip", "task_darwin_arm64.zip.sig",
+        "task_linux_arm64.zip", "task_darwin_amd64.zip", "task_arm64_amd64_darwin.zip", "task_linux_darwin_arm64.zip",
+        "task_v3.55.1_darwin_arm64.zip", "task_3.55.00_darwin_arm64.zip", "task2_darwin_arm64.zip", "",
+    ] {
+        assert (try parse_lockfile(text.replace(TASK_ARCHIVE, name))).is_err()
+    }
+    let root = "[tools.go]"
+    let key = "\"$TASK_PATH\" ="
+    let version = "version = \"$TASK_TAG\""
+    for bad in [
+        "version=2\n$text", "target='linux-arm64'\n$text", "target='darwin-arm64'\n$root", "$text\n$root",
+        text.replace(root, "[$root]"), text.replace(root, "['tools.go']"), text.replace(root, "[tools.go.task]"),
+        text.replace(key, "$key 'bad'\n'$TASK_PATH' ="), text.replace(version, "$version, $version"),
+        text.replace(version, "$version, url = 'https://example.invalid/a'"), text.replace("asset_name", "url"),
+        text.replace("sha256", "unknown"), text.replace(version, "version = true"), text.replace(TASK_TAG, "latest"),
+        text.replace(TASK_TAG, "v2.55.0"), text.replace(TASK_PATH, "example.org/task/v3"),
+        text.replace(", target = \"darwin-arm64\"", ", target = 'linux-arm64'"),
+        text.replace("darwin-arm64", "windows-x86_64"), text.replace("darwin-arm64", "unknown"),
+        text.replace(pin.sha256(), "bad"), text.replace(pin.sha256(), GO_LOCK_SHA.replace("A", "Z")),
+    ] {
+        assert bad != text && (try parse_lockfile(bad)).is_err()
+    }
+    spec.from_source = true
+    assert (try GoReleasePin.from_archive(spec, .DarwinArm64, TASK_ARCHIVE, GO_LOCK_SHA)).is_err()
+}

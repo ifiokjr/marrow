@@ -10,46 +10,6 @@ pub struct GoRelease {
     pub sha256: str,
 }
 
-priv fn go_asset_prefix(stem: str, token: str) -> bool {
-    if stem.len() <= token.len() || !stem.starts_with(token) { return false }
-    let sep = stem.byte(token.len())
-    sep == '-' || sep == '_' || sep == '.'
-}
-
-priv fn go_asset_pair(pair: str, first: str, second: str) -> bool {
-    go_asset_prefix(pair, first) && pair[first.len() + 1u64..pair.len()] == second
-}
-
-// Accept command[-version]-os-arch with common separators and either
-// target order. Matching the entire stem excludes conflicting qualifiers.
-priv fn go_archive_matches(name: str, request: marrow.core.GoReleaseRequest) -> bool {
-    let ext = if name.ends_with(".tar.gz") { 7u64 } else if name.ends_with(".zip") { 4u64 } else { return false }
-    if !release_segment(name) || !go_asset_prefix(name, request.executable) { return false }
-    let end = name.len() - ext
-    let start = request.executable.len() + 1u64
-    if start >= end { return false }
-    let tag = request.spec.version
-    for version in [tag.clone(), tag[1..tag.len()].clone()] {
-        if go_asset_prefix(name[start..end], version) {
-            start += version.len() + 1u64
-            break
-        }
-    }
-    let pair = std.text.ascii_lower_str(name[start..end].clone())
-    let systems: Vec<str> = match request.target {
-        .DarwinArm64 | .DarwinX86_64 => ["darwin", "macos", "osx"],
-        .LinuxArm64 | .LinuxX86_64 => ["linux"],
-        .WindowsX86_64 => return false,
-    }
-    let arches: Vec<str> = if request.target.arch() == "arm64" { ["arm64", "aarch64"] } else { ["amd64", "x86_64", "x86-64", "x64"] }
-    for os in systems {
-        for arch in arches {
-            if go_asset_pair(pair, os, arch) || go_asset_pair(pair, arch, os) { return true }
-        }
-    }
-    false
-}
-
 // Discover names only. Never use state, URL or digest to break a tie.
 // The strict verifier checks the original body, including duplicate keys.
 priv fn select_go_release(body: str, request: marrow.core.GoReleaseRequest) -> Option<GoRelease> {
@@ -59,7 +19,7 @@ priv fn select_go_release(body: str, request: marrow.core.GoReleaseRequest) -> O
         let assets = std.json.Cursor.new(bytes).field("assets")?
         while assets.next_elem()? is .Some(asset) {
             let name = asset.field("name")?.as_str()?
-            if !go_archive_matches(name, request) { continue }
+            if !request.matches_archive(name) { continue }
             if candidate.is_some() { return .None }
             candidate = .Some(move name)
         }
@@ -69,7 +29,7 @@ priv fn select_go_release(body: str, request: marrow.core.GoReleaseRequest) -> O
     let .Some(asset_name) = candidate else { return .None }
     let repo = request.repo
     let tag = request.spec.version
-    let url = "https://github.com/$repo/releases/download/$tag/$asset_name"
+    let url = request.archive_url(asset_name)
     let asset = ReleaseAssetRef { name: asset_name.clone(), url: url.clone() }
     let .Some(sha256) = verified_release_digest(body, repo, tag, asset) else { return .None }
     .Some(GoRelease { request: request.clone(), asset_name, url, sha256 })
