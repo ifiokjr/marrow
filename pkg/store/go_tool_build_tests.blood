@@ -1,0 +1,198 @@
+namespace marrow.store
+
+// The resolver may use the proxy. Every builder subprocess, including module
+// verification and inspection, runs under the macOS network denial profile.
+priv layer OfflineGoRunner: CommandRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals } {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
+        assert program == "/usr/bin/env" && args[0] == "-i"
+        let flags = Set.new<str>()
+        let argv: Vec<str> = ["-p", "(version 1) (allow default) (deny network*)", program.clone()]
+        for arg in args {
+            let _ = flags.insert(arg.clone())
+            argv.push(arg.clone())
+        }
+        for flag in ["PATH=/usr/bin:/bin", "GOPROXY=off", "GOSUMDB=off", "GOVCS=*:off", "GOTOOLCHAIN=local",
+            "GOENV=off", "GOWORK=off", "GOAUTH=off", "CGO_ENABLED=0"] {
+            assert flags.contains(flag)
+        }
+        assert !flags.contains("install") && !flags.contains("get")
+        if flags.contains("build") {
+            assert flags.contains("-mod=readonly") && flags.contains("-trimpath") && flags.contains("-buildvcs=false")
+        }
+        provide { CommandRunner.Live } {
+            CommandRunner.run_capture("/usr/bin/sandbox-exec", argv, cwd)?
+        }
+    }
+    fn run_capture_stdin(_program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected stdin" }
+    }
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected run" }
+    }
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected download" }
+    }
+    fn self_path() -> str { "" }
+    fn pid() -> u32 { 0u32 }
+}
+
+@timeout(ms: 300000)
+test "go_build_live_offline_pinned_commands_and_tampering" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let disabled = go_build_inputs()
+        disabled.spec.from_source = false
+        let refused = try marrow.core.GoToolPin.from_inputs(move disabled)
+        assert refused.is_err()
+
+        let .Some(go) = std.sys.Env.var("MARROW_TEST_GO") else { return }
+        let tmp = std.r#test.TempDir.with_prefix("marrow-build-go-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sdk = go_test_sdk()
+        for item in [
+            ("github.com/mikefarah/yq/v4", "v4.44.3", "yq"),
+            ("golang.org/x/tools/cmd/stringer", "v0.34.0", "stringer"),
+        ] {
+            let (name, version, exe) = item
+            let root = tmp.join("private $exe")?
+            let spec = go_test_spec(name, version)
+            let pin = resolve_go_tool(spec, go, sdk, .DarwinArm64, root)?
+            let built = provide { OfflineGoRunner } {
+                let changed = marrow.core.GoSdk { archive_sha256: marrow.core.sha256_str("different"), ..sdk.clone() }
+                let mismatch = try build_go_tool(go, changed, pin, root)
+                assert mismatch.is_err()
+                let wrong = pin.inputs().to_owned()
+                wrong.sdk.version = "1.27.4"
+                let stale_sdk = marrow.core.GoToolPin.from_inputs(move wrong)?
+                let stale_go = try build_go_tool(go, stale_sdk.inputs().sdk, stale_sdk, root)
+                assert stale_go.is_err()
+                if stale_go is .Err(e) { assert e.message().contains("SDK version or platform") }
+                for file in ["go.mod", "go.sum"] {
+                    let path = "$root/module/$file"
+                    let original = std.sys.Fs.read_text(path)?
+                    std.sys.write_text(path, "$original\n")?
+                    let stale = try build_go_tool(go, sdk, pin, root)
+                    assert stale.is_err() && std.sys.Fs.list("$root/bin")?.is_empty()
+                    std.sys.write_text(path, original)?
+                }
+                let owner = pin.inputs().owner
+                let extra = "$root/modcache/${owner.path}@${owner.version}/tampered.go"
+                std.sys.write_text(extra, "package main\n")?
+                let dirty = try build_go_tool(go, sdk, pin, root)
+                assert dirty.is_err() && std.sys.Fs.list("$root/bin")?.is_empty()
+                if dirty is .Err(e) {
+                    std.sys.Stdio.eprintln("$exe cache rejection: ${e.message()}")
+                    assert e.message().contains("dir has been modified")
+                }
+                std.sys.Fs.remove(extra)?
+                if exe == "stringer" {
+                    let missing = pin.inputs().to_owned()
+                    missing.dependencies.clear()
+                    let stale_pin = marrow.core.GoToolPin.from_inputs(move missing)?
+                    let before = std.sys.Fs.list(root)?.len()
+                    let rejected = try build_go_tool(go, sdk, stale_pin, root)
+                    assert rejected.is_err() && std.sys.Fs.list("$root/bin")?.is_empty()
+                    assert std.sys.Fs.list(root)?.len() == before
+                    if rejected is .Err(e) {
+                        std.sys.Stdio.eprintln("graph rejection: ${e.message()}")
+                        assert e.message().contains("unexpected Go build identity")
+                    }
+                }
+                build_go_tool(go, sdk, pin, root)?
+            }
+            assert built.path == "$root/bin/$exe"
+            let bytes = read_regular_download_nofollow(built.path, name)?
+            assert built.sha256 == marrow.core.sha256_bytes(bytes.view_of())
+            std.sys.Stdio.eprintln("$exe SHA-256 ${built.sha256}")
+            let file = CommandRunner.run_capture("/usr/bin/file", ["-b", built.path.clone()], root)?
+            assert file.exit_code == 0u8 && file.stdout.contains("Mach-O 64-bit executable arm64")
+            std.sys.Stdio.eprintln(file.stdout)
+            if exe == "yq" {
+                assert built.sha256 == "ce304929646e010c040240f9aeb43c280bf623c2c4890bbc7887abbbf60f6a7f"
+                let out = CommandRunner.run_capture(built.path, ["--version"], root)?
+                assert out.exit_code == 0u8 && out.stdout.contains("version v4.44.3")
+                std.sys.Stdio.eprintln(out.stdout)
+            } else {
+                let out = CommandRunner.run_capture(built.path, ["-help"], root)?
+                assert out.exit_code == 0u8 && out.stderr.contains("Usage of stringer:")
+                std.sys.Stdio.eprintln(out.stderr.lines()[0])
+            }
+        }
+    }
+}
+
+priv fn go_build_inputs() -> marrow.core.GoToolInputs {
+    let sum = "h1:3zxHntH67maSHr6ynCjM44htw7LZNINmTzYn3tM2t+I="
+    let dep = "h1:4yWIHXOLEJHQEFd4UjrWDrYeYlV7ncFWJOCBRLOZHQg="
+    marrow.core.GoToolInputs {
+        spec: go_test_spec("example.org/mod/cmd/demo", "v1.0.0"),
+        sdk: go_test_sdk(), target: .DarwinArm64, executable: "demo", go_version: "1.21",
+        owner: marrow.core.GoModule { path: "example.org/mod", version: "v1.0.0", sum: sum.clone() },
+        dependencies: [marrow.core.GoModule { path: "example.org/dep", version: "v1.2.3", sum: dep.clone() }],
+        go_mod: "module example.invalid/bootstrap\n\ngo 1.21\n\nrequire example.org/mod v1.0.0\n",
+        go_sum: "example.org/mod v1.0.0 $sum\nexample.org/dep v1.2.3 $dep\n",
+    }
+}
+
+test "go_build_checks_all_linked_modules_and_native_policy" {
+    let data = go_build_inputs()
+    let dep = "\tdep\texample.org/dep\tv1.2.3\t${data.dependencies[0].sum}\n"
+    let header = "/out/demo: go1.27.5\n\tpath\texample.org/mod/cmd/demo\n\tmod\texample.org/mod\tv1.0.0\t${data.owner.sum}\n"
+    let flags = "\tbuild\t-buildmode=exe\n\tbuild\t-compiler=gc\n\tbuild\t-trimpath=true\n"
+    let info = "$header$dep$flags\tbuild\tCGO_ENABLED=0\n\tbuild\tGOARCH=arm64\n\tbuild\tGOOS=darwin\n\tbuild\tGOARM64=v8.0\n"
+    check_go_build_info(info, "/out/demo", data, "arm64")?
+    for bad in [
+        info.replace("/out/demo", "/else"), info.replace("1.27.5", "1.27.4"),
+        info.replace("cmd/demo", "cmd/other"), info.replace("mod\tv1.0.0", "mod\tv1.0.1"),
+        info.replace(data.owner.sum, data.dependencies[0].sum), info.replace(data.dependencies[0].sum, data.owner.sum),
+        info.replace(dep, ""), "$info$dep", "$info\t=>\t../local\n", "$info\tbuild\tvcs=git\n",
+        info.replace("-trimpath=true", "-trimpath=false"), info.replace("ENABLED=0", "ENABLED=1"),
+        info.replace("darwin", "linux"), info.replace("arm64", "amd64"),
+    ] {
+        let refused = try check_go_build_info(bad, "/out/demo", data, "arm64")
+        assert refused.is_err()
+    }
+}
+
+test "go_build_refuses_missing_opt_in_and_unsafe_scratch" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-go-reject-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("private")?
+        let data = go_build_inputs()
+        data.target = marrow.core.Target.detect()
+        data.spec.from_source = false
+        let invalid = try go_resolver(data.spec, "/sdk/go", data.sdk, data.target, root)
+        assert invalid.is_err()
+        data.spec.from_source = true
+        let pin = marrow.core.GoToolPin.from_inputs(data.clone())?
+        for go in ["go", "/a/../go", "/dir=bad/go"] {
+            let unsafe = try build_go_tool(go, data.sdk, pin, root)
+            assert unsafe.is_err() && !std.sys.Fs.exists(root)?
+        }
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        for dir in ["module", "bin", "modcache"] { std.sys.Fs.create_dir_mode("$root/$dir", 448u32)? }
+        std.sys.write_text("$root/module/go.mod", data.go_mod)?
+        std.sys.write_text("$root/module/go.sum", data.go_sum)?
+        std.sys.Fs.symlink("$root/module/go.sum", "$root/modcache/link")?
+        let linked = try build_go_tool("/sdk/go", data.sdk, pin, root)
+        assert linked.is_err() && std.sys.Fs.list("$root/bin")?.is_empty()
+        if linked is .Err(e) { assert e.message().contains("unsafe Go module cache") }
+        std.sys.Fs.remove("$root/modcache/link")?
+        let disabled = try build_go_tool("/sdk/go", data.sdk, pin, root)
+        assert disabled.is_err() && std.sys.Fs.list(root)?.len() == 3u64
+        if disabled is .Err(e) { assert e.message().contains("disabled in noop runner") }
+        std.sys.write_text("$root/bin/demo", "x")?
+        let no_exec: Option<()> = try check_go_output("$root/bin", "demo")
+        assert no_exec.is_none()
+        std.sys.Fs.remove("$root/bin/demo")?
+        std.sys.Fs.symlink("$root/module/go.mod", "$root/bin/demo")?
+        let symlink: Option<()> = try check_go_output("$root/bin", "demo")
+        assert symlink.is_none()
+        std.sys.Fs.remove("$root/bin/demo")?
+        write_executable_file("$root/bin/demo", "x")?
+        check_go_output("$root/bin", "demo")?
+        std.sys.write_text("$root/bin/other", "x")?
+        let extra: Option<()> = try check_go_output("$root/bin", "demo")
+        assert extra.is_none()
+    }
+}
