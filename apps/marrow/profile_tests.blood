@@ -2481,3 +2481,46 @@ test "profile_rollback_validates_recorded_snapshot_digests" {
         }
     }
 }
+
+test "profile_rejects_schema_v2_recipe_clearly" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-v2-")?
+            defer std.r#test.TempDir.close(move tmp)?
+
+            let reg_dir: str = tmp.join("reg")?
+            let manifest_path: str = tmp.join("marrow.profile.toml")?
+            let store_root: str = tmp.join("marrow-home")?
+            let host: marrow.core.Target = marrow.core.Target.detect()
+
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Fs.make_dir_all(reg_dir)?
+
+            let sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            let v2_recipe: str = """
+schema_version = 2
+name = "wrapped-v2"
+version = "1.0.0"
+repo = "org/wrapped-v2"
+bins = ["wrapped-v2=bin/wrapped-v2"]
+
+[wrap]
+TOOL_DIR = "share"
+
+[target.${host.as_str()}]
+asset = "wrapped-v2.tar.gz"
+sha256 = "$sha"
+"""
+            std.sys.write_text(std.path.join(reg_dir, "wrapped-v2.toml"), v2_recipe)?
+            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nwrapped-v2 = \"1.0.0\"\n")?
+
+            let res: Result<ProfilePlan, str> = build_profile_plan(manifest_path, host)
+            assert res.is_err()
+            if res is .Err(m) {
+                assert m.contains("schema_version 2")
+                assert m.contains("profiles")
+            }
+        }
+    }
+}
+

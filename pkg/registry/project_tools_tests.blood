@@ -29,13 +29,14 @@ test "project_tool_recipes_match_index_and_pin_every_target" {
             marrow.core.Target.LinuxX86_64,
             marrow.core.Target.LinuxArm64,
         ]
-        let names: [str; 22] = [
+        let names: [str; 27] = [
             "cargo-audit", "pina", "sbpf-linker", "swiftlint", "ninja", "fvm", "protobuf",
             "geckodriver", "cargo-make", "trunk", "tailwindcss_4", "cargo-semver-checks",
             "maturin", "osv-scanner", "sops", "lychee", "bazelisk", "doctl", "nats-server",
-            "leptoskit", "cvc5", "z3",
+            "leptoskit", "cvc5", "z3", "cmake", "swiftformat", "git", "lua-language-server",
+            "restic",
         ]
-        for i in 0u64..22u64 {
+        for i in 0u64..27u64 {
             assert_project_tool(names[i], all)?
         }
     }
@@ -50,10 +51,6 @@ test "project_tool_recipes_omit_targets_upstream_or_the_format_cannot_cover" {
         assert_project_tool("surfpool", no_linux_arm64)?
         assert_project_tool("solana-verify", no_linux_arm64)?
         assert_project_tool("wait-for-them", no_linux_arm64)?
-
-        let mac_only: [marrow.core.Target; 1] = [marrow.core.Target.DarwinArm64]
-        assert_project_tool("cmake", mac_only)?
-        assert_project_tool("swiftformat", mac_only)?
     }
 }
 

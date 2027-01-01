@@ -1,0 +1,256 @@
+namespace marrow.store
+
+test "render_package_wrapper_quotes_spaces_and_single_quotes" {
+    let root: str = "/tmp/my 'store' dir/pkg"
+    let target: str = "/tmp/my 'store' dir/pkg/bin/git"
+    let wrap: [str; 2] = [
+        "GIT_EXEC_PATH=libexec/git-core",
+        "GIT_TEMPLATE_DIR=share/git-core/templates",
+    ]
+    let rendered: str = render_package_wrapper(root, target, wrap)
+    let expected: str = """
+#!/bin/sh
+[ "$${GIT_EXEC_PATH+x}" ] || export GIT_EXEC_PATH='/tmp/my '\\''store'\\'' dir/pkg/libexec/git-core'
+[ "$${GIT_TEMPLATE_DIR+x}" ] || export GIT_TEMPLATE_DIR='/tmp/my '\\''store'\\'' dir/pkg/share/git-core/templates'
+exec '/tmp/my '\\''store'\\'' dir/pkg/bin/git' "$$@"
+
+"""
+    assert rendered == expected
+
+    // Empty [wrap] emits a real-path exec launcher with no exports.
+    let empty_wrap: Vec<str> = Vec.new<str>()
+    let bare: str = render_package_wrapper(root, target, empty_wrap.view_of())
+    assert bare == "#!/bin/sh\nexec '/tmp/my '\\''store'\\'' dir/pkg/bin/git' \"$$@\"\n"
+}
+
+test "detect_archive_kind_distinguishes_single_bz2_from_tar_bz2" {
+    assert detect_archive_kind("restic_0.20.0_linux_amd64.bz2") == ArchiveKind.Bzip2
+    assert detect_archive_kind("tool.BZ2") == ArchiveKind.Bzip2
+    assert detect_archive_kind("tool.tar.bz2") == ArchiveKind.TarBz2
+    assert detect_archive_kind("tool.tbz2") == ArchiveKind.TarBz2
+}
+
+test "materialize_rename_link_unwrapped_symlink_and_wrapped_launcher" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-wrap-mat-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("store with 'quote'")?
+        let proj_root: str = tmp.join("project")?
+        std.sys.Fs.make_dir_all(proj_root)?
+
+        // 1. Unwrapped schema 2 package with rename (name=path) -> plain symlink.
+        let sha_ren: str = marrow.core.sha256_str("rename-pkg")
+        let key_ren: str = marrow.core.store_key("renamer", "1.0.0", "linux-x86_64", sha_ren, 2u64)
+        let bins_ren: Vec<str> = Vec.new<str>()
+        bins_ren.push("mycmd=nested/orig_bin")
+        let pkg_ren: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "renamer",
+            version: "1.0.0",
+            target: "linux-x86_64",
+            url: "https://example.invalid/renamer.zip",
+            sha256: sha_ren,
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: move bins_ren,
+            strip_components: 0u64,
+            store_key: key_ren,
+            schema_version: 2u64,
+            has_wrap: false,
+            wrap: Vec.new<str>(),
+        }
+        let ren_pdir: str = pkg_store_dir(store_root, pkg_ren)
+        std.sys.Fs.make_dir_all(std.path.join(ren_pdir, "nested"))?
+        let orig_path: str = std.path.join(ren_pdir, "nested/orig_bin")
+        write_executable_file(orig_path, "#!/bin/sh\necho renamed-ok\n")?
+
+        // 2. Wrapped schema 2 package -> regular executable sh launcher (not symlink).
+        let sha_wrap: str = marrow.core.sha256_str("wrapped-pkg")
+        let key_wrap: str = marrow.core.store_key("wrapped", "1.0.0", "linux-x86_64", sha_wrap, 2u64)
+        let bins_wrap: Vec<str> = Vec.new<str>()
+        bins_wrap.push("wtool=bin/real-wtool")
+        let wrap_vars: Vec<str> = Vec.new<str>()
+        wrap_vars.push("WTOOL_DATA=share/data")
+        let pkg_wrap: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "wrapped",
+            version: "1.0.0",
+            target: "linux-x86_64",
+            url: "https://example.invalid/wrapped.tar.gz",
+            sha256: sha_wrap,
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: move bins_wrap,
+            strip_components: 0u64,
+            store_key: key_wrap,
+            schema_version: 2u64,
+            has_wrap: true,
+            wrap: move wrap_vars,
+        }
+        let wrap_pdir: str = pkg_store_dir(store_root, pkg_wrap)
+        std.sys.Fs.make_dir_all(std.path.join(wrap_pdir, "bin"))?
+        let real_wtool: str = std.path.join(wrap_pdir, "bin/real-wtool")
+        write_executable_file(real_wtool, "#!/bin/sh\nprintf 'VAL=%s|ARG1=%s|ARG2=%s\\n' \"$$WTOOL_DATA\" \"$$1\" \"$$2\"\n")?
+
+        let pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
+        pkgs.push(move pkg_ren)
+        pkgs.push(move pkg_wrap)
+        let lock: marrow.core.Lockfile = marrow.core.Lockfile {
+            version: 1u64,
+            target: "linux-x86_64",
+            packages: move pkgs,
+        }
+        let manifest: marrow.core.Manifest = marrow.core.Manifest {
+            project: marrow.core.ProjectMeta { name: "wrap-test", description: "" },
+            isolation: marrow.core.IsolationConfig { mode: marrow.core.IsolationMode.Overlay, restore: true },
+            registries: marrow.core.RegistriesConfig { default: "packages", mirrors: Vec.new<str>() },
+            packages: Vec.new<marrow.core.PackageSpec>(),
+            ecosystems: Vec.new<marrow.core.EcosystemConfig>(),
+            env: Vec.new<marrow.core.EnvVar>(),
+            scripts: Vec.new<marrow.core.ScriptSpec>(),
+            hooks: Vec.new<marrow.core.HookSpec>(),
+        }
+
+        let mat: MaterializedEnv = materialize_env(store_root, "wrap-env-0001", proj_root, manifest, lock, "/tmp")?
+
+        // Unwrapped renamed command must be a plain symlink to nested/orig_bin.
+        let link_path: str = std.path.join(mat.bin_dir, "mycmd")
+        let link_st: std.sys.Stat = std.sys.Fs.lstat(link_path)?
+        assert link_st.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(link_path)? == orig_path
+
+        // Wrapped command must be a regular executable launcher file (not a symlink).
+        let launcher_path: str = std.path.join(mat.bin_dir, "wtool")
+        let launcher_st: std.sys.Stat = std.sys.Fs.lstat(launcher_path)?
+        assert launcher_st.kind == std.sys.FileKind.File
+
+        // Execute launcher: default env var populated, arguments with spaces/quotes preserved.
+        let run_args: Vec<str> = Vec.new<str>()
+        run_args.push("hello world")
+        run_args.push("it's ok")
+        let out1: RunnerOutput = CommandRunner.run_capture(launcher_path, run_args, "")?
+        assert out1.exit_code == 0u8
+        assert out1.stdout.trim() == "VAL=${std.path.join(wrap_pdir, "share/data")}|ARG1=hello world|ARG2=it's ok"
+
+        // Preset env var (even empty string) must win over launcher default.
+        let env_args: Vec<str> = Vec.new<str>()
+        env_args.push("-c")
+        env_args.push("WTOOL_DATA=custom-val \"$1\" a b; WTOOL_DATA= \"$1\" c d")
+        env_args.push("sh")
+        env_args.push(launcher_path)
+        let out2: RunnerOutput = CommandRunner.run_capture("sh", env_args, "")?
+        assert out2.exit_code == 0u8
+        assert out2.stdout.contains("VAL=custom-val|ARG1=a|ARG2=b")
+        assert out2.stdout.contains("VAL=|ARG1=c|ARG2=d")
+    }
+}
+
+test "extract_single_file_bz2_and_reject_schema_v1_bz2" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-bz2-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("store")?
+        let plain: str = tmp.join("payload")?
+        let body: str = "#!/bin/sh\necho bz2-extracted-ok\n"
+        std.sys.write_text(plain, body)?
+
+        let bz2_blob: str = tmp.join("tool_0.1.0_linux_amd64.bz2")?
+        let comp_args: Vec<str> = Vec.new<str>()
+        comp_args.push("-c")
+        comp_args.push("bzip2 -c \"$1\" > \"$2\"")
+        comp_args.push("mkbz2")
+        comp_args.push(plain)
+        comp_args.push(bz2_blob.clone())
+        let comp: RunnerOutput = CommandRunner.run_capture("sh", comp_args, "")?
+        assert comp.exit_code == 0u8
+
+        // Schema 1 must reject single-file .bz2 extraction.
+        let bins1: Vec<str> = Vec.new<str>()
+        bins1.push("mytool")
+        let sha: str = marrow.core.sha256_str("bz2-test")
+        let pkg_v1: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "mytool",
+            version: "0.1.0",
+            target: "linux-x86_64",
+            url: "https://example.invalid/tool_0.1.0_linux_amd64.bz2",
+            sha256: sha.clone(),
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: move bins1,
+            strip_components: 0u64,
+            store_key: marrow.core.store_key("mytool", "0.1.0", "linux-x86_64", sha, 1u64),
+            schema_version: 1u64,
+        }
+        let r_v1: Result<str, StoreError> = try extract_blob_to_store(bz2_blob, pkg_v1, store_root)
+        assert r_v1 is .Err(e) && e.message().contains("schema_version = 2")
+
+        // Schema 2 extracts single-file .bz2 to executable named after first command.
+        let bins2: Vec<str> = Vec.new<str>()
+        bins2.push("mytool")
+        let pkg_v2: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "mytool",
+            version: "0.1.0",
+            target: "linux-x86_64",
+            url: "https://example.invalid/tool_0.1.0_linux_amd64.bz2",
+            sha256: sha.clone(),
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: move bins2,
+            strip_components: 0u64,
+            store_key: marrow.core.store_key("mytool", "0.1.0", "linux-x86_64", sha, 2u64),
+            schema_version: 2u64,
+        }
+        let pdir: str = extract_blob_to_store(bz2_blob, pkg_v2, store_root)?
+        let dest: str = std.path.join(pdir, "mytool")
+        assert std.sys.Fs.read_text(dest)? == body
+        let run_out: RunnerOutput = CommandRunner.run_capture(dest, Vec.new<str>(), "")?
+        assert run_out.exit_code == 0u8
+        assert run_out.stdout.trim() == "bz2-extracted-ok"
+    }
+}
+
+test "extract_archive_chmods_resolved_name_eq_path_binary" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-chmod-map-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store_root: str = tmp.join("store")?
+        let src_dir: str = tmp.join("src")?
+        std.sys.Fs.make_dir_all(std.path.join(src_dir, "sub"))?
+        let raw_bin: str = std.path.join(src_dir, "sub/inner_tool")
+        std.sys.write_text(raw_bin, "#!/bin/sh\necho chmod-mapped-ok\n")?
+
+        let archive: str = tmp.join("mapped.tar.gz")?
+        let tar_args: Vec<str> = Vec.new<str>()
+        tar_args.push("-c")
+        tar_args.push("chmod 0644 \"$1/sub/inner_tool\" && tar -czf \"$2\" -C \"$1\" sub/inner_tool")
+        tar_args.push("mktar")
+        tar_args.push(src_dir)
+        tar_args.push(archive.clone())
+        let mk: RunnerOutput = CommandRunner.run_capture("sh", tar_args, "")?
+        assert mk.exit_code == 0u8
+
+        let sha: str = marrow.core.sha256_str("chmod-map")
+        let bins: Vec<str> = Vec.new<str>()
+        bins.push("mapped=sub/inner_tool")
+        let pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "mapped",
+            version: "1.0.0",
+            target: "linux-x86_64",
+            url: "https://example.invalid/mapped.tar.gz",
+            sha256: sha.clone(),
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: move bins,
+            strip_components: 0u64,
+            store_key: marrow.core.store_key("mapped", "1.0.0", "linux-x86_64", sha, 2u64),
+            schema_version: 2u64,
+        }
+        let pdir: str = extract_blob_to_store(archive, pkg, store_root)?
+        let resolved: str = std.path.join(pdir, "sub/inner_tool")
+        let out: RunnerOutput = CommandRunner.run_capture(resolved, Vec.new<str>(), "")?
+        assert out.exit_code == 0u8
+        assert out.stdout.trim() == "chmod-mapped-ok"
+    }
+}
+
