@@ -1,0 +1,154 @@
+namespace marrow.store
+
+/// Pass launcher verbatim as the first argument to node. Resolving the
+/// absolute alias to its script would lose the command name in argv[1].
+@derive(Eq, Show)
+pub struct NpmCommand {
+    pub name: str,
+    pub launcher: str,
+}
+
+@derive(Eq, Show)
+pub struct NpmToolInstallation {
+    pub node: str,
+    pub commands: Vec<NpmCommand>,
+}
+
+priv fn npm_tool_key(pin: marrow.core.NpmToolPin, target: marrow.core.Target) -> str {
+    let lock = marrow.core.Lockfile { target: target.as_str(), npm_tools: [pin.clone()] }
+    "v1-${marrow.core.sha256_str(marrow.core.serialize_lockfile(lock))}"
+}
+
+priv fn private_npm_dir(path: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let created = try std.sys.Fs.create_dir_mode(path, 448u32)
+    if created is .Err(e) && e.kind != .Exists { fail e }
+    npm_path(path, .Dir)?
+}
+
+// Like the Python cache, fingerprint the identity and change time of every
+// dependency without rereading the whole payload. Only the installation root
+// may have aliases (already checked individually) and a completion marker.
+priv fn stamp_npm_tree(
+    dir: str, depth: u64, installation_root: bool, mut stamp: std.crypto.Sha256,
+) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if depth > 64u64 || !listing.invalid.is_empty() {
+        fail StoreError.Core { detail: "invalid npm tree at '$dir'" }
+    }
+    listing.entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in listing.entries {
+        let name = entry.name
+        if installation_root && (name == ".marrow-complete" || name == "aliases") { continue }
+        let path = "$dir/$name"
+        let st = std.sys.Fs.lstat(path)?
+        stamp.update("$depth:${name.len()}:$name:${st.mode}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+        match st.kind {
+            .Dir => stamp_npm_tree(path, depth + 1u64, false, mut stamp)?,
+            .File if st.nlink == 1u64 => {},
+            _ => fail StoreError.Core { detail: "unsafe npm tree entry '$path'" },
+        }
+    }
+}
+
+priv fn npm_marker(
+    dir: str, key: str, node: str, graph: marrow.core.NpmToolLock,
+) -> str needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let stamp = std.crypto.Sha256.new()
+    let st = std.sys.Fs.lstat(node)?
+    stamp.update("${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+    stamp_npm_tree(dir, 0u64, true, mut stamp)?
+    for bin in graph.bins {
+        let path = "$dir/node_modules/${graph.spec.name}/${bin.path}"
+        let bytes = read_regular_download_nofollow(path, bin.name)?
+        stamp.update(marrow.core.sha256_bytes(bytes.view_of()))
+    }
+    "$key\n${std.enc.hex_32(stamp.finish())}\n"
+}
+
+priv fn npm_commands(dir: str, node: str, graph: marrow.core.NpmToolLock) -> NpmToolInstallation {
+    let commands = Vec.new<NpmCommand>()
+    for bin in graph.bins {
+        commands.push(NpmCommand { name: bin.name.clone(), launcher: "$dir/aliases/${bin.name}" })
+    }
+    NpmToolInstallation { node: node.clone(), commands: move commands }
+}
+
+// Called under the writer lock. npm may populate a shared tarball cache,
+// but must never follow links left by another installation in that cache.
+priv fn publish_npm_tool(
+    store_root: str, graph: marrow.core.NpmToolLock, key: str, offline: bool,
+) -> NpmToolInstallation needs { std.sys.Fs, std.sys.Process, CommandRunner } fails { StoreError, std.sys.IoError } {
+    let parent = "$store_root/npm-tools"
+    let cache = "$store_root/npm-cache"
+    private_npm_dir(cache)?
+    let cache_stamp = std.crypto.Sha256.new()
+    stamp_npm_tree(cache, 0u64, false, mut cache_stamp)?
+    let runtime = prepare_tool_runtime(store_root, graph.spec, graph.target, offline)?
+    let .Npm { node, npm } = runtime.executables else {
+        fail StoreError.Core { detail: "expected a Node runtime" }
+    }
+    let paths = NpmRuntime { node: node.clone(), npm_cli: npm.clone() }
+    let stage = install_npm_tool(graph, paths, parent, cache, offline)?
+    defer cleanup_exclusive_download_dir(stage)
+    let marker = npm_marker(stage, key, node, graph)?
+    write_wheel_input("$stage/.marrow-complete", std.bytes.of_str(marker).view_of())?
+    let dest = "$parent/$key"
+    if check_store_pkg_dir_hit(dest, graph.spec.name)? {
+        fail StoreError.Core { detail: "unexpected npm installation at '$dest' during publication" }
+    }
+    std.sys.Fs.rename(stage, dest)?
+    npm_commands(dest, node, graph)
+}
+
+/// Prepare a native, locked npm tool in a shared absolute store. Hits need
+/// only the pinned catalog, installed Node and the complete installation.
+pub fn prepare_npm_tool(
+    store_root: str,
+    pin: marrow.core.NpmToolPin,
+    target: marrow.core.Target,
+    offline: bool,
+) -> NpmToolInstallation needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    if target != marrow.core.Target.detect() {
+        fail StoreError.Core { detail: "npm tools require the native target" }
+    }
+    let graph = pin.graph()
+    let packages = tool_runtime_packages(graph.spec, target)?
+    if !pin.matches_runtime(target, packages.view_of()) {
+        fail StoreError.Core { detail: "locked npm tool does not match the Node runtime catalog for ${target.as_str()}" }
+    }
+    check_wheel_path(store_root)?
+    let base = pkg_store_dir(store_root, packages[0])
+    check_wheel_path("$base/bin")?
+    let parent = "$store_root/npm-tools"
+    let key = npm_tool_key(pin, target)
+    let dest = "$parent/$key"
+    try {
+        if check_store_pkg_dir_hit(parent, graph.spec.name)? {
+            npm_path(parent, .Dir)?
+        } else {
+            ensure_dir(store_root)?
+            private_npm_dir(parent)?
+        }
+        // Serialize cold writers sharing the runtime and npm cache. Readers
+        // bypass the lock. A waiter always validates the winner as a hit.
+        if !check_store_pkg_dir_hit(dest, graph.spec.name)? {
+            let lock = lock_rust_stages(parent, .Exclusive)?
+            defer std.sys.Fs.close_quiet(move lock)
+            if !check_store_pkg_dir_hit(dest, graph.spec.name)? {
+                return publish_npm_tool(store_root, graph, key, offline)?
+            }
+        }
+        let node = runtime_executable(base, "bin/node", "")?
+        validate_npm_install(graph, dest)?
+        let marker = "$dest/.marrow-complete"
+        let st = std.sys.Fs.lstat(marker)?
+        if st.kind != .File || st.nlink != 1u64
+            || verify_regular_file_exact(marker, npm_marker(dest, key, node, graph)?, .EnvPrivate).is_none() {
+            fail StoreError.Core { detail: "invalid npm tool marker at '$marker'" }
+        }
+        npm_commands(dest, node, graph)
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+}

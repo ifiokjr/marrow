@@ -1,0 +1,192 @@
+namespace marrow.store
+
+// Opt in with a disposable root containing shared/store/<catalog Node>,
+// projectA and projectB. Run resolve, then cold (optionally concurrently),
+// then warm under network denial after removing shared/npm-cache.
+@timeout(ms: 300000)
+test "npm_tool_cache_live_shared_store" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("MARROW_TEST_NPM_STORE")
+        assert dir.is_some() == std.sys.Env.var("MARROW_TEST_NPM_PHASE").is_some()
+        let .Some(root) = dir else { return }
+        let phase = std.sys.Env.var("MARROW_TEST_NPM_PHASE") ?? ""
+        assert phase == "resolve" || phase == "cold" || phase == "warm"
+        let project = if phase == "warm" { "$root/projectB" } else { "$root/projectA" }
+        let store = "$root/shared"
+        let tmp = std.r#test.TempDir.with_prefix("marrow-live-cache-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let exe = runtime_fixture(std.sys.Fs.resolve(tmp.path())?)?
+        let target = marrow.core.Target.detect()
+        provide { RuntimeRunner(exe) } {
+            for (name, version, key) in [("@babel/cli", "7.28.3", "babel"), ("cowsay", "1.6.0", "cowsay")] {
+                let spec = marrow.core.ToolSpec { provider: .Npm, name: name.clone(), version: version.clone() }
+                let file = "$project/$key.lock"
+                if phase == "resolve" {
+                    let runtime = prepare_tool_runtime(store, spec, target, true)?
+                    let assert .Npm { node, npm } = runtime.executables
+                    let paths = NpmRuntime { node, npm_cli: npm }
+                    let start = std.perf.now_ns()
+                    let graph = try { resolve_npm_tool(spec, target, paths, project)? } catch {
+                        e => { std.sys.Stdio.eprintln(e.message()); fail e },
+                    }
+                    let pin = marrow.core.NpmToolPin.from_lock(graph, runtime.packages.view_of())?
+                    let lock = marrow.core.Lockfile { target: target.as_str(), npm_tools: [pin] }
+                    let text = marrow.core.serialize_lockfile(lock)
+                    std.sys.write_text(file, text)?
+                    std.sys.write_text("$root/projectB/$key.lock", text)?
+                    std.sys.Stdio.eprintln("$phase $name@$version ${graph.package_count} packages ${graph.sha256} ${std.perf.now_ns() - start} ns")
+                    continue
+                }
+                let lock = marrow.core.parse_lockfile(std.sys.Fs.read_text(file)?)?
+                let pin = lock.npm_tools[0]
+                let start = std.perf.now_ns()
+                let tool = try { prepare_npm_tool(store, pin, target, phase == "warm")? } catch {
+                    e => { std.sys.Stdio.eprintln(e.message()); fail e },
+                }
+                std.sys.Stdio.eprintln("$phase $name@$version start=$start elapsed=${std.perf.now_ns() - start} ns ${npm_tool_key(pin, target)}")
+                assert tool.commands.len() == 2u64
+                for command in tool.commands {
+                    let args: Vec<str> = [command.launcher.clone()]
+                    let expected = match command.name {
+                        "babel" => { args.push("--version"); "7.28.3" },
+                        "babel-external-helpers" => "babelHelpers",
+                        "cowsay" => { args.push("hello world"); "< hello world >" },
+                        "cowthink" => { args.push("hello world"); "( hello world )" },
+                        _ => fail StoreError.Core { detail: "unexpected command ${command.name}" },
+                    }
+                    let output = std.sys.Process.run_status(std.sys.Command {
+                        program: tool.node.clone(), args: move args, cwd: project.clone(),
+                        env: .Some(["HOME=$project", "PATH="]), stdout: .Capture, stderr: .Capture,
+                        timeout_ns: 10_000_000_000u64,
+                    })?
+                    if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr) }
+                    assert exit_to_u8(output.status) == 0u8 && output.stdout.contains(expected)
+                    std.sys.Stdio.eprintln("${command.name} matched $expected")
+                }
+            }
+        }
+        if phase == "warm" { assert !std.sys.Fs.exists("$store/npm-cache")? }
+    }
+}
+
+test "npm_tool_cache_keys_original_bytes_target_and_node_before_writing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-pin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let target = marrow.core.Target.detect()
+        let fixture = npm_install_fixture(root)?
+        let input = fixture.pin.package_lock.replace("linux-x86_64", target.as_str())
+        let graph = marrow.core.NpmToolLock.parse(fixture.pin.spec, target, input)?
+        let store = "$root/store"
+        provide { RuntimeRunner(exe) } {
+            let catalog = tool_runtime_packages(graph.spec, target)?
+            let pin = marrow.core.NpmToolPin.from_lock(graph, catalog.view_of())?
+            let key = npm_tool_key(pin, target)
+            let lock = marrow.core.Lockfile { target: target.as_str(), npm_tools: [pin.clone()] }
+            let parsed = marrow.core.parse_lockfile(marrow.core.serialize_lockfile(lock))?
+            assert key.starts_with("v1-") && npm_tool_key(parsed.npm_tools[0], target) == key
+            let other = if target == .DarwinArm64 { marrow.core.Target.LinuxArm64 } else { marrow.core.Target.DarwinArm64 }
+            assert npm_tool_key(pin, other) != key
+            assert (try prepare_npm_tool(store, pin, other, false)) is .Err(.Core { detail: "npm tools require the native target" })
+            let changed = marrow.core.NpmToolLock.parse(graph.spec, target, "$input\n")?
+            assert npm_tool_key(marrow.core.NpmToolPin.from_lock(changed, catalog.view_of())?, target) != key
+            for version in [false, true] {
+                let stale = catalog.clone()
+                if version { stale[0].version = "1.0.0" } else { stale[0].sha256 = marrow.core.sha256_str("stale") }
+                let bad = marrow.core.NpmToolPin.from_lock(graph, stale.view_of())?
+                assert npm_tool_key(bad, target) != key
+                let result = try prepare_npm_tool(store, bad, target, false)
+                assert result is .Err(.Core { detail }) && detail.contains("catalog")
+            }
+            assert !std.sys.Fs.exists(store)?
+        }
+    }
+}
+
+test "npm_tool_cache_rejects_unsafe_stages_and_rechecks_hits_without_npm" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-cache-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let target = marrow.core.Target.detect()
+        let fixture = npm_install_fixture(root)?
+        let input = fixture.pin.package_lock.replace("linux-x86_64", target.as_str())
+        let graph = marrow.core.NpmToolLock.parse(fixture.pin.spec, target, input)?
+        let store = "$root/shared store"
+        let parent = "$store/npm-tools"
+        let cache = "$store/npm-cache"
+        provide { RuntimeRunner(exe) } {
+            let catalog = tool_runtime_packages(graph.spec, target)?
+            let pin = marrow.core.NpmToolPin.from_lock(graph, catalog.view_of())?
+            let dest = "$parent/${npm_tool_key(pin, target)}"
+            let base = pkg_store_dir(store, catalog[0])
+            let node = "$base/bin/node"
+            let npm = "$base/lib/node_modules/npm/bin/npm-cli.js"
+            std.sys.Fs.make_dir_all("$base/bin")?
+            std.sys.Fs.make_dir_all("$base/lib/node_modules/npm/bin")?
+            write_executable_file(node, "#!/bin/sh\nexec /bin/sh \"$$@\"\n")?
+            std.sys.Fs.symlink("../lib/node_modules/npm/bin/npm-cli.js", "$base/bin/npm")?
+            for script in ["exit 37", "ln -s / node_modules/escape", "ln package.json extra",
+                           "echo broken > $$pkg/lib/cli.js", "ln -s / .marrow-complete"] {
+                write_executable_file(npm, "$NPM_INSTALL_SCRIPT\n$script\n")?
+                assert (try prepare_npm_tool(store, pin, target, true)).is_err()
+                assert std.sys.Fs.list(parent)?.is_empty()
+            }
+            write_executable_file(npm, """
+$NPM_INSTALL_SCRIPT
+mkdir node_modules/dep
+echo abc >node_modules/dep/index.js
+""")?
+            std.sys.Fs.symlink(root, "$cache/_cacache")?
+            assert (try prepare_npm_tool(store, pin, target, false)).is_err()
+            std.sys.Fs.remove("$cache/_cacache")?
+            std.sys.Fs.create_dir_mode(dest, 448u32)?
+            assert (try prepare_npm_tool(store, pin, target, false)).is_err()
+            assert std.sys.Fs.list(dest)?.is_empty()
+            std.sys.Fs.remove_tree(dest)?
+            let entry = "$dest/node_modules/@scope/tool/lib/cli.js"
+            let dep = "$dest/node_modules/dep/index.js"
+            // Start each mutation from a fresh verified installation. Even a
+            // rename and restore can legitimately invalidate a change time.
+            for (path, replacement) in [
+                (entry.clone(), "#!/usr/bin/env node\nthrow 42\n"),
+                (dep.clone(), "xyz\n"),
+                (node.clone(), "#!/bin/sh\nexit 1\n"),
+            ] {
+                let _ = prepare_npm_tool(store, pin, target, true)?
+                let original = std.sys.Fs.read_text(path)?
+                std.sys.write_text(path, replacement)?
+                let changed = try prepare_npm_tool(store, pin, target, false)
+                assert changed is .Err(.Core { detail }) && detail.contains("marker")
+                std.sys.write_text(path, original)?
+                std.sys.Fs.remove_tree(dest)?
+            }
+            let tool = prepare_npm_tool(store, pin, target, true)?
+            assert tool.node == node && tool.commands.len() == 1u64
+            assert tool.commands[0] == NpmCommand { name: "tool", launcher: "$dest/aliases/tool" }
+            assert std.sys.Fs.list(parent)?.len() == 1u64
+            std.sys.Fs.remove_tree(cache)?
+            std.sys.Fs.remove(npm)?
+            assert prepare_npm_tool(store, pin, target, true)? == tool
+            assert prepare_npm_tool(store, pin, target, false)? == tool
+            for path in [parent.clone(), dest.clone(), "$dest/aliases", "$dest/.marrow-complete"] {
+                test_set_path_mode(path, 493u32)?
+                assert (try prepare_npm_tool(store, pin, target, false)).is_err()
+                test_set_path_mode(path, if path.ends_with("complete") { 384u32 } else { 448u32 })?
+            }
+            for path in [parent.clone(), dest.clone(), "$dest/.marrow-complete", "$base/bin",
+                         "$dest/aliases/tool", entry.clone(), dep.clone(), node.clone()] {
+                std.sys.Fs.rename(path, "$root/saved")?
+                std.sys.Fs.symlink("$root/saved", path)?
+                let assert .Err(e) = try prepare_npm_tool(store, pin, target, false)
+                assert e.message().contains(path)
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.rename("$root/saved", path)?
+            }
+            assert !std.sys.Fs.exists(cache)? && !std.sys.Fs.exists(npm)?
+        }
+    }
+}
