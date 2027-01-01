@@ -1,0 +1,94 @@
+namespace marrow.core
+
+priv fn uv_header() -> str {
+    "lock-version = \"1.0\"\ncreated-by = \"uv\"\nrequires-python = \">=3.13.18\"\n\n"
+}
+
+priv fn uv_candidate(file: str) -> str {
+    let url = "https://files.pythonhosted.org/packages/f1/13/63c0a02c44024ee16f664e0b36eefeb22d54e93531630bd99e237986f534/$file"
+    "{ url = \"$url\", upload-time = 2023-09-25T16:30:01Z, size = 25560, hashes = { sha256 = \"${sha256_str(file)}\" } }"
+}
+
+priv fn uv_package(name: str, version: str, wheels: str) -> str {
+    "[[packages]]\nname = \"$name\"\nversion = \"$version\"\nwheels = [$wheels]"
+}
+
+test "python_tool_graph_preserves_root_and_sorts_all_candidates" {
+    let root = parse_manifest("[tools.python]\n'Z.__tool' = '2.0-rc.1'")?.tools[0].clone()
+    assert python_tool_requirement(root)? == "z-tool==2.0-rc.1\n"
+    let plain = uv_candidate("Z_tool-2.0rc1-py3-none-any.whl")
+    let native = uv_candidate("Z_tool-2.0rc1-cp313-cp313-macosx_11_0_arm64.whl")
+    let dep = uv_package("a", "1", uv_candidate("a-1-2-py2.py3-none-any.whl"))
+    let tool = uv_package("z-tool", "2.0rc1", "\n    $plain,\n    $native,\n")
+    let graph = parse_python_tool_graph(root, "${uv_header()}$tool\n\n$dep\n")?
+    let reordered = uv_package("z-tool", "2.0rc1", "\n    $native,\n    $plain,\n")
+    assert graph == parse_python_tool_graph(root, "${uv_header()}$dep\n\n$reordered")?
+    assert graph.root == root && graph.packages.len() == 2u64
+    assert graph.packages[0].name == "a" && graph.packages[1].version == "2.0rc1"
+    assert graph.packages[1].wheels.len() == 2u64
+    let wheel = graph.packages[1].wheels[1]
+    assert wheel.filename == "Z_tool-2.0rc1-py3-none-any.whl"
+    assert wheel.url.ends_with("/${wheel.filename}") && wheel.sha256 == sha256_str(wheel.filename)
+}
+
+test "python_tool_graph_compares_exact_pep440_pins" {
+    let root = ToolSpec { provider: .Python, name: "tool", version: "V01!01.002.0PRE_4-5.dev+local_003" }
+    let pin = "1!1.2rc4.post5.dev0+local.3"
+    let pkg = uv_package("tool", pin, uv_candidate("tool-$pin-py3-none-any.whl"))
+    let graph = parse_python_tool_graph(root, "${uv_header()}$pkg")?
+    assert graph.packages[0].version == pin
+    for wrong in ["1.2rc4.post5.dev0+local.3", "1!1.2rc4.post5.dev0", "1!1.2rc4.post5.dev0+local.4", "1!1.2rc4.post6.dev0+local.3"] {
+        let other = ToolSpec { provider: .Python, name: "tool", version: wrong.clone() }
+        let res = try parse_python_tool_graph(other, "${uv_header()}$pkg")
+        assert res.is_err()
+    }
+}
+
+test "python_tool_graph_rejects_incomplete_redirected_or_conflicting_records" {
+    let root = ToolSpec { provider: .Python, name: "tool", version: "1" }
+    let file = "tool-1-py3-none-any.whl"
+    let wheel = uv_candidate(file)
+    let pkg = uv_package("tool", "1", wheel)
+    let header = uv_header()
+    let good = "$header$pkg"
+    let conflict = uv_package("tool", "2", uv_candidate("tool-2-py3-none-any.whl"))
+    assert parse_python_tool_graph(root, good)?.packages.len() == 1u64
+    for bad in [
+        "", header.clone(), pkg.clone(), good.replace("1.0", "2.0"),
+        good.replace("created-by", "index"), good.replace("version = \"1\"", "version = \"1\"\nversion = \"1\""),
+        good.replace("name = \"tool\"", "name = \"tool\"\nname = \"evil\""),
+        good.replace("wheels = ", "sdist = "), good.replace("wheels = ", "archive = "),
+        good.replace("wheels = ", "url = \"file:///tmp/x\"\nwheels = "),
+        good.replace(wheel, ""), good.replace(wheel, "$wheel, $wheel"),
+        good.replace("sha256", "md5"), good.replace("sha256", "sha256 = \"x\", sha256"),
+        good.replace(sha256_str(file), "00"), good.replace(sha256_str(file), "${sha256_str(file)}g"),
+        good.replace("size = 25560", "path = \"../wheel\""), good.replace("size = 25560", "size = -1"),
+        good.replace("https:", "http:"), good.replace("files.pythonhosted.org", "files.pythonhosted.org.evil"),
+        good.replace("/packages/", "@evil/packages/"), good.replace("/f1/", "/../"),
+        good.replace("/f1/", "/%2e%2e/"), good.replace("/f1/", "/aa/bb/"),
+        good.replace(file, "evil-1-py3-none-any.whl"), good.replace(file, "tool-2-py3-none-any.whl"),
+        good.replace(file, "tool-1.tar.gz"), good.replace(file, "tool-1.whl"),
+        good.replace(file, "tool-1-py3-none-any.whl?other.whl"), good.replace(file, "tool-1-py3-none-..\\x.whl"),
+        good.replace("tool", "other"), good.replace("tool", "Tool"), "$good\n\n$pkg",
+        "$good\n\n$conflict", "$header$conflict",
+        "$good\n--extra-index-url https://evil",
+    ] {
+        let result = try parse_python_tool_graph(root, bad)
+        assert result.is_err()
+    }
+}
+
+test "python_tool_graph_rejects_colliding_filenames_and_reused_hashes" {
+    let root = ToolSpec { provider: .Python, name: "tool", version: "1" }
+    let file = "tool-1-py3-none-any.whl"
+    let first = uv_candidate(file)
+    for second in [
+        first.clone(), uv_candidate("Tool-1-py3-none-any.whl"),
+        first.replace(file, "tool-1-py2-none-any.whl"),
+        first.replace("/f1/", "/00/").replace(sha256_str(file), sha256_str("other")),
+    ] {
+        let pkg = uv_package("tool", "1", "\n    $first,\n    $second,\n")
+        let result = try parse_python_tool_graph(root, "${uv_header()}$pkg")
+        assert result.is_err()
+    }
+}

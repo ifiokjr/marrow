@@ -1,0 +1,80 @@
+namespace marrow.store
+
+// A real pinned uv response. Only emit it for the exact private invocation.
+layer PythonCompileRunner(offline: bool, code: u8): CommandRunner {
+    fn run_capture_stdin(program: str, args: Vec<str>, cwd: str, stdin: str) -> RunnerOutput fails { StoreError } {
+        let base = "-i\nHOME=/private work\nTMPDIR=/private work\nUV_CACHE_DIR=/private work/cache\n/verified/uv\n--no-config\n--no-python-downloads\npip\ncompile\n-\n--python\n/verified/python 3\n--default-index\nhttps://pypi.org/simple\n--keyring-provider\ndisabled\n--only-binary\n:all:\n--no-sources\n--no-header\n--format\npylock.toml"
+        let expected = if offline { "$base\n--offline" } else { base.clone() }
+        if program != "/usr/bin/env" || cwd != "/private work" || stdin != "cowsay==6.1\n" || std.text.join(args, "\n") != expected {
+            fail StoreError.Core { detail: "unexpected uv invocation" }
+        }
+        let stdout = """
+lock-version = "1.0"
+created-by = "uv"
+requires-python = ">=3.13.18"
+
+[[packages]]
+name = "cowsay"
+version = "6.1"
+wheels = [{ url = "https://files.pythonhosted.org/packages/f1/13/63c0a02c44024ee16f664e0b36eefeb22d54e93531630bd99e237986f534/cowsay-6.1-py3-none-any.whl", upload-time = 2023-09-25T16:30:01Z, size = 25560, hashes = { sha256 = "274b1e6fc1b966d53976333eb90ac94cb07a450a700b455af9fbdf882244b30a" } }]
+"""
+        RunnerOutput { exit_code: code, stdout, stderr: "uv diagnostic" }
+    }
+
+    fn run_capture(_program: str, _args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "expected requirements on stdin" }
+    }
+
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected subprocess" }
+    }
+
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+
+    fn self_path() -> str { "/bin/marrow" }
+    fn pid() -> u32 { 1u32 }
+}
+
+test "python_tool_only_accepts_successful_isolated_uv_compile" {
+    let root = marrow.core.ToolSpec { provider: .Python, name: "cowsay", version: "6.1" }
+    for offline in [true, false] {
+        provide { PythonCompileRunner(offline, 0u8) } {
+            let graph = resolve_python_tool(root, "/verified/uv", "/verified/python 3", "/private work", offline)?
+            assert graph.root == root && graph.packages.len() == 1u64
+            assert graph.packages[0].wheels[0].sha256 == "274b1e6fc1b966d53976333eb90ac94cb07a450a700b455af9fbdf882244b30a"
+        }
+    }
+    provide { PythonCompileRunner(true, 2u8) } {
+        let res = try resolve_python_tool(root, "/verified/uv", "/verified/python 3", "/private work", true)
+        assert res.is_err()
+        if res is .Err(e) {
+            assert e == StoreError.CommandFailed { program: "/verified/uv", code: 2u8, stderr: "uv diagnostic" }
+        }
+    }
+}
+
+test "python_tool_rejects_unsafe_input_before_running_uv" {
+    provide { CommandRunner.Noop } {
+        let root = marrow.core.ToolSpec { provider: .Python, name: "cowsay", version: "6.1" }
+        for bad in [
+            marrow.core.ToolSpec { provider: .Npm, name: "cowsay", version: "6.1" },
+            marrow.core.ToolSpec { provider: .Python, name: "cowsay", version: "6.1", from_source: true },
+            marrow.core.ToolSpec { provider: .Python, name: "a @ https://evil", version: "1" },
+            marrow.core.ToolSpec { provider: .Python, name: "a", version: "1\n--index-url https://evil" },
+            marrow.core.ToolSpec { provider: .Python, name: "a[extra]", version: "1" },
+        ] {
+            let result = try resolve_python_tool(bad, "/uv", "/py", "/work", false)
+            assert result is .Err(.Core { .. })
+        }
+        let assignment = try resolve_python_tool(root, "/uv=bad", "/py", "/work", true)
+        assert assignment is .Err(.Core { .. })
+        for path in ["uv", "", "/", "/bad\npath", "/a/../b", "/.", "//path"] {
+            let uv = try resolve_python_tool(root, path, "/py", "/work", true)
+            let py = try resolve_python_tool(root, "/uv", path, "/work", true)
+            let dir = try resolve_python_tool(root, "/uv", "/py", path, true)
+            assert uv is .Err(.Core { .. }) && py is .Err(.Core { .. }) && dir is .Err(.Core { .. })
+        }
+    }
+}

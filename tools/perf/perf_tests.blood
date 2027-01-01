@@ -165,6 +165,22 @@ test "aggregate_report_json_and_markdown_fail_closed_states" {
         status: GateStatus.Ok,
     })
 
+    let transfers: Vec<TransferMetricResult> = Vec.new<TransferMetricResult>()
+    transfers.push(evaluate_transfer_metric(
+        TRANSFER_METRIC_COLD_SYNC,
+        "offline 8-package cold `marrow sync` transfer budget via fail-closed fake curl (outside timed samples)",
+        TransferCounts { requests: 8u64, bytes: 5632u64 },
+        TransferCounts { requests: 8u64, bytes: 5632u64 },
+        TransferCounts { requests: 8u64, bytes: 5632u64 },
+    ))
+    transfers.push(evaluate_transfer_metric(
+        TRANSFER_METRIC_WARM_REPEAT,
+        "warm online repeat `marrow sync` against existing store via fail-closed fake curl (outside timed samples)",
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+    ))
+
     let cfg: BenchConfig = BenchConfig {
         base_bin: "/tmp/base",
         head_bin: "/tmp/head",
@@ -181,6 +197,7 @@ test "aggregate_report_json_and_markdown_fail_closed_states" {
         true,
         move scenarios,
         move sizes,
+        move transfers,
         Vec.new<str>(),
     )
     assert rep.status == "regression"
@@ -189,31 +206,37 @@ test "aggregate_report_json_and_markdown_fail_closed_states" {
     assert rep.total_regressions == 1u64
     assert rep.failure_reasons.len() == 1u64
 
-    // Verify rendered JSON parses cleanly and carries samples + binary size
+    // Verify rendered JSON parses cleanly and carries samples + binary size + transfer_metrics
     let json_text: str = render_report_json(rep)
     let doc: std.json.Value = std.json.Value.parse(json_text)?
     assert doc.get_view("status").is_some()
+    assert doc.get_view("transfer_metrics").is_some()
     assert json_text.contains("\"status\":\"regression\"")
     assert json_text.contains("\"samples_us\":[2000,2100,2200]")
     assert json_text.contains("\"binary_bytes\"")
+    assert json_text.contains("\"transfer_metrics\":[")
+    assert json_text.contains("\"warm_sync_online_repeat\"")
 
     let md: str = render_report_markdown(rep)
     assert md.contains("FAIL:")
     assert md.contains("warm_env_zsh")
     assert md.contains("binary_bytes")
+    assert md.contains("### Transfer Budget")
+    assert md.contains("`warm_sync_online_repeat`")
     assert md.contains("REGRESSION")
 
-    // Empty scenarios fail closed as "invalid"
+    // Empty scenarios, sizes, and transfer metrics fail closed as "invalid"
     let invalid_rep: ComparisonReport = aggregate_report(
         BenchConfig { base_bin: "/a", head_bin: "/b" },
         "linux-x86_64",
         true,
         Vec.new<ScenarioResult>(),
         Vec.new<SizeMetricResult>(),
+        Vec.new<TransferMetricResult>(),
         Vec.new<str>(),
     )
     assert invalid_rep.status == "invalid"
-    assert invalid_rep.invalid_count >= 2u64
+    assert invalid_rep.invalid_count >= 3u64
 }
 
 test "parse_compare_args_validates_required_and_bounds" {
@@ -329,7 +352,7 @@ test "warm_rust_env_json_rejects_successful_but_inactive_samples" {
             program: side.bin_path.clone(), args: vec2("-c", r#"printf '%s\n' '{"active":false}'"#),
             cwd: tmp.path(), env: clean_child_env(tmp.path(), tmp.path()), timeout_ns: 5000000000u64,
         }
-        let result: Result<u64, PerfError> = try time_and_verify_once(.WarmRustEnvJson { sysroot_key: "unused" }, side, cmd)
+        let result: Result<u64, PerfError> = try time_and_verify_once(.WarmRustEnvJson, side, cmd)
         assert result is .Err(.VerificationFailed { .. })
     }
 }
@@ -778,25 +801,48 @@ done
             status: GateStatus.Ok,
         })
 
+        let expected_cold_bytes: u64 = expected_cold_transfer_bytes(fix)?
+        let transfers: Vec<TransferMetricResult> = Vec.new<TransferMetricResult>()
+        transfers.push(evaluate_transfer_metric(
+            TRANSFER_METRIC_COLD_SYNC,
+            "offline 8-package cold `marrow sync` transfer budget via fail-closed fake curl (outside timed samples)",
+            TransferCounts { requests: COLD_SYNC_TOOL_COUNT, bytes: expected_cold_bytes },
+            TransferCounts { requests: COLD_SYNC_TOOL_COUNT, bytes: expected_cold_bytes },
+            TransferCounts { requests: COLD_SYNC_TOOL_COUNT, bytes: expected_cold_bytes },
+        ))
+        transfers.push(evaluate_transfer_metric(
+            TRANSFER_METRIC_WARM_REPEAT,
+            "warm online repeat `marrow sync` against existing store via fail-closed fake curl (outside timed samples)",
+            TransferCounts { requests: 0u64, bytes: 0u64 },
+            TransferCounts { requests: 0u64, bytes: 0u64 },
+            TransferCounts { requests: 0u64, bytes: 0u64 },
+        ))
+
         let rep: ComparisonReport = aggregate_report(
             cfg,
             fix.host_target,
             true,
             move ok_scenarios,
             move sizes,
+            move transfers,
             Vec.new<str>(),
         )
         assert rep.status == "regression"
         assert rep.scenarios.len() == 8u64
+        assert rep.size_metrics.len() == 2u64
+        assert rep.transfer_metrics.len() == 2u64
         assert rep.latency_regressions == 1u64
         assert rep.total_regressions == 1u64
 
         let json_text: str = render_report_json(rep)
         let parsed_doc: std.json.Value = std.json.Value.parse(json_text)?
         assert parsed_doc.get_view("summary").is_some()
+        assert parsed_doc.get_view("transfer_metrics").is_some()
         assert json_text.contains("\"scenario_count\":8")
+        assert json_text.contains("\"size_metric_count\":2")
         assert json_text.contains("\"name\":\"warm_rust_env_json\"")
         assert json_text.contains("\"name\":\"cold_sync\"")
+        assert json_text.contains("\"name\":\"warm_sync_online_repeat\"")
         assert json_text.contains("\"status\":\"regression\"")
 
         let md_text: str = render_report_markdown(rep)
@@ -836,7 +882,7 @@ test "cold_sync_preserves_preexisting_workdir_entries_supports_repeat_runs_and_c
         std.sys.Fs.symlink(outside_dir, prior_head_lock_link)?
         std.sys.Fs.symlink(outside_file, prior_outside_link)?
 
-        // Minimal test-only fake curl and fake marrow supporting lock, sync, status, exec, and run.
+        // Minimal test-only fake curl and fake marrow supporting lock, sync (cold + warm cache hit), status, exec, and run.
         let test_fake_curl: str = tmp.join("test-fake-curl")?
         write_exec_text(test_fake_curl, r#"#!/bin/sh
 set -eu
@@ -858,6 +904,10 @@ while IFS="$tab" read -r name rurl asset sha; do
   if [ "$rurl" = "$url" ]; then
     cp "$asset" "$dest"
     printf '%s\n%s\n' "$rurl" "$sha" > "$MARROW_PERF_FAKE_CURL_TRACE_DIR/$name.fetched"
+    if [ -n "${MARROW_PERF_FAKE_CURL_TRANSFER_DIR:-}" ]; then
+      nbytes="$(wc -c < "$asset" | tr -d ' \t\n')"
+      printf 'ok\t%s\t%s\t%s\t%s\n' "$name" "$rurl" "$sha" "$nbytes" > "$MARROW_PERF_FAKE_CURL_TRANSFER_DIR/req-$$-$name.tsv"
+    fi
     matched=1
     break
   fi
@@ -885,20 +935,31 @@ case "$cmd" in
     proj_dir="$(pwd -P)"
     mkdir -p "$MARROW_HOME/blobs/sha256" "$MARROW_HOME/store" "$MARROW_HOME/envs/$ENV_KEY/bin"
     tab="$(printf '\t')"
+    dl=0
+    cached=0
     while IFS="$tab" read -r name url _asset sha; do
-      tmpf="$MARROW_HOME/blobs/sha256/.tmp-$name"
-      curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$tmpf" --url "$url"
-      mv "$tmpf" "$MARROW_HOME/blobs/sha256/$sha"
+      if [ -f "$MARROW_HOME/blobs/sha256/$sha" ]; then
+        cached=$((cached + 1))
+      else
+        tmpf="$MARROW_HOME/blobs/sha256/.tmp-$name"
+        curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$tmpf" --url "$url"
+        mv "$tmpf" "$MARROW_HOME/blobs/sha256/$sha"
+        dl=$((dl + 1))
+      fi
       pdir="$MARROW_HOME/store/$name-1.0.0-$HOST_TARGET-$sha"
       mkdir -p "$pdir"
-      cp "$MARROW_HOME/blobs/sha256/$sha" "$pdir/$name"
-      chmod +x "$pdir/$name"
-      ln -s "$pdir/$name" "$MARROW_HOME/envs/$ENV_KEY/bin/$name"
+      if [ ! -f "$pdir/$name" ]; then
+        cp "$MARROW_HOME/blobs/sha256/$sha" "$pdir/$name"
+        chmod +x "$pdir/$name"
+      fi
+      if [ ! -L "$MARROW_HOME/envs/$ENV_KEY/bin/$name" ]; then
+        ln -s "$pdir/$name" "$MARROW_HOME/envs/$ENV_KEY/bin/$name"
+      fi
     done < "$MARROW_PERF_FAKE_CURL_ROUTES"
     printf '#!/bin/sh\nexec sh -c cold-tool-01\n' > "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
     chmod +x "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
     printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$proj_dir" > "$MARROW_HOME/envs/$ENV_KEY/ready"
-    printf 'synced 8 package(s) (downloaded: 8, cached: 0, source: 0)\nenv ready: %s (8 bins, 1 scripts) -> %s/envs/%s\n' "$ENV_KEY" "$MARROW_HOME" "$ENV_KEY"
+    printf 'synced 8 package(s) (downloaded: %s, cached: %s, source: 0)\nenv ready: %s (8 bins, 1 scripts) -> %s/envs/%s\n' "$dl" "$cached" "$ENV_KEY" "$MARROW_HOME" "$ENV_KEY"
     ;;
   status)
     printf '{"found":true,"env_ready":true,"has_lockfile":true,"package_count":8,"script_count":1,"env_key":"%s"}\n' "$ENV_KEY"
@@ -939,12 +1000,25 @@ esac
         }
 
         // Run twice in a row against the same caller-supplied workdir.
-        let sc1: ScenarioResult = run_cold_sync_in_workdir(cfg, rt)?
-        let sc2: ScenarioResult = run_cold_sync_in_workdir(cfg, rt)?
-        assert sc1.name == COLD_SYNC_SCENARIO_NAME
-        assert sc2.name == COLD_SYNC_SCENARIO_NAME
-        assert sc1.base.count == 2u64
-        assert sc2.head.count == 2u64
+        let out1: ColdSyncRunOutput = run_cold_sync_in_workdir(cfg, rt)?
+        let out2: ColdSyncRunOutput = run_cold_sync_in_workdir(cfg, rt)?
+        assert out1.scenario.name == COLD_SYNC_SCENARIO_NAME
+        assert out2.scenario.name == COLD_SYNC_SCENARIO_NAME
+        assert out1.scenario.base.count == 2u64
+        assert out2.scenario.head.count == 2u64
+        assert out1.transfer_metrics.len() == 2u64
+        assert out1.transfer_metrics[0].name == TRANSFER_METRIC_COLD_SYNC
+        assert out1.transfer_metrics[0].status == "ok"
+        assert out1.transfer_metrics[0].base_requests == 8u64
+        assert out1.transfer_metrics[0].head_requests == 8u64
+        assert out1.transfer_metrics[0].base_bytes > 0u64
+        assert out1.transfer_metrics[0].head_bytes == out1.transfer_metrics[0].base_bytes
+        assert out1.transfer_metrics[1].name == TRANSFER_METRIC_WARM_REPEAT
+        assert out1.transfer_metrics[1].status == "ok"
+        assert out1.transfer_metrics[1].base_requests == 0u64
+        assert out1.transfer_metrics[1].head_requests == 0u64
+        assert out1.transfer_metrics[1].base_bytes == 0u64
+        assert out1.transfer_metrics[1].head_bytes == 0u64
 
         // All preexisting files, directories, and symlinks (and their external targets) must survive untouched.
         assert std.sys.Fs.read_text(prior_sentinel_file)? == "workdir-sentinel\n"
@@ -974,8 +1048,9 @@ esac
             warmup: 1u64,
             keep_workdir: true,
         }
-        let sc_keep: ScenarioResult = run_cold_sync_in_workdir(keep_cfg, rt)?
-        assert sc_keep.base.count == 2u64
+        let out_keep: ColdSyncRunOutput = run_cold_sync_in_workdir(keep_cfg, rt)?
+        assert out_keep.scenario.base.count == 2u64
+        assert out_keep.transfer_metrics.len() == 2u64
 
         let kept_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(resolved_workdir)?
         assert kept_entries.len() == 5u64
@@ -1030,5 +1105,551 @@ esac
         assert std.sys.Fs.read_text(outside_file)? == "do-not-delete-outside\n"
         assert std.sys.Fs.list(owned_fix.runs_dir)?.len() == 2u64
     }
+}
+
+test "fake_curl_transfer_recording_counts_real_bytes_and_captures_duplicates_and_unexpected_requests" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-transfer-curl-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dummy_curl: str = tmp.join("dummy-curl")?
+        write_exec_text(dummy_curl, "#!/bin/sh\nexit 0\n")?
+
+        let (fix_td, fix) = create_cold_sync_fixture_in(tmp.path(), "cold-fixture-", dummy_curl, 0u64)?
+        defer std.r#test.TempDir.close_quiet(move fix_td)
+
+        let sample_home: str = tmp.join("sample-home")?
+        let blobs_dir: str = std.path.join(std.path.join(sample_home, "blobs"), "sha256")
+        let trace_dir: str = tmp.join("trace")?
+        let transfer_dir: str = tmp.join("transfer")?
+        let warm_transfer_dir: str = tmp.join("warm-transfer")?
+        let warm_trace_dir: str = tmp.join("warm-trace")?
+        std.sys.Fs.make_dir_all(blobs_dir)?
+        std.sys.Fs.make_dir_all(trace_dir)?
+        std.sys.Fs.make_dir_all(transfer_dir)?
+        std.sys.Fs.make_dir_all(warm_transfer_dir)?
+        std.sys.Fs.make_dir_all(warm_trace_dir)?
+
+        let expected_bytes: u64 = expected_cold_transfer_bytes(fix)?
+        assert expected_bytes > 0u64
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(FAKE_CURL_MODE_ENV, "1")
+            std.sys.Env.Test.set(FAKE_CURL_ROUTES_ENV, fix.routes_file)
+            std.sys.Env.Test.set(FAKE_CURL_DELAY_MS_ENV, "0")
+            std.sys.Env.Test.set(FAKE_CURL_DEST_PREFIX_ENV, sample_home)
+            std.sys.Env.Test.set(FAKE_CURL_TRACE_DIR_ENV, trace_dir)
+            std.sys.Env.Test.set(FAKE_CURL_TRANSFER_DIR_ENV, transfer_dir)
+
+            // 1. Serving each of the 8 fixture tools once produces exact request + real payload byte counts.
+            for i in 0u64..fix.tools.len() {
+                let t: ColdToolSpec = fix.tools[i].clone()
+                let dest: str = std.path.join(blobs_dir, ".tmp-${t.name}")
+                let req_args: Vec<str> = Vec.new<str>()
+                req_args.push("-q")
+                req_args.push("-fsSL")
+                req_args.push("--proto")
+                req_args.push("=https")
+                req_args.push("-o")
+                req_args.push(dest)
+                req_args.push("--url")
+                req_args.push(t.url)
+                run_fake_curl(req_args.view_of())?
+            }
+
+            let totals: TransferCounts = audit_cold_transfer_dir(fix, transfer_dir, "test")?
+            assert totals.requests == COLD_SYNC_TOOL_COUNT
+            assert totals.bytes == expected_bytes
+
+            // 2. Requesting cold-tool-01 a second time writes a distinct record and fails closed as duplicate.
+            let t0: ColdToolSpec = fix.tools[0].clone()
+            let dup_args: Vec<str> = Vec.new<str>()
+            dup_args.push("-o")
+            dup_args.push(std.path.join(blobs_dir, ".tmp-dup"))
+            dup_args.push("--url")
+            dup_args.push(t0.url.clone())
+            run_fake_curl(dup_args.view_of())?
+            assert std.sys.Fs.list(transfer_dir)?.len() == 9u64
+            let dup_res: Result<TransferCounts, PerfError> = try audit_cold_transfer_dir(fix, transfer_dir, "test")
+            assert dup_res is .Err(.VerificationFailed { .. })
+
+            // 3. Unallowlisted URL fails closed AND records an unexpected entry so warm/cold audits catch ignored errors.
+            std.sys.Env.Test.set(FAKE_CURL_TRANSFER_DIR_ENV, warm_transfer_dir)
+            std.sys.Env.Test.set(FAKE_CURL_TRACE_DIR_ENV, warm_trace_dir)
+            let bad_args: Vec<str> = Vec.new<str>()
+            bad_args.push("-o")
+            bad_args.push(std.path.join(blobs_dir, ".tmp-evil"))
+            bad_args.push("--url")
+            bad_args.push("https://example.invalid/unexpected.tar.gz")
+            let bad_res: Result<(), PerfError> = try run_fake_curl(bad_args.view_of())
+            assert bad_res is .Err(.VerificationFailed { .. })
+            assert std.sys.Fs.list(warm_transfer_dir)?.len() == 1u64
+            let warm_audit: Result<TransferCounts, PerfError> = try audit_warm_transfer_dir(warm_transfer_dir, warm_trace_dir, "test")
+            assert warm_audit is .Err(.VerificationFailed { .. })
+
+            // 4. Relative or non-directory transfer_dir fails closed.
+            std.sys.Env.Test.set(FAKE_CURL_TRANSFER_DIR_ENV, "relative/dir")
+            let rel_res: Result<(), PerfError> = try run_fake_curl(dup_args.view_of())
+            assert rel_res is .Err(.VerificationFailed { .. })
+            std.sys.Env.Test.set(FAKE_CURL_TRANSFER_DIR_ENV, dummy_curl)
+            let file_res: Result<(), PerfError> = try run_fake_curl(dup_args.view_of())
+            assert file_res is .Err(.VerificationFailed { .. })
+        }
+    }
+}
+
+test "audit_transfer_dirs_fail_closed_on_duplicate_missing_unexpected_and_malformed_counts" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-transfer-audit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dummy_curl: str = tmp.join("dummy-curl")?
+        write_exec_text(dummy_curl, "#!/bin/sh\nexit 0\n")?
+        let (fix_td, fix) = create_cold_sync_fixture_in(tmp.path(), "cold-fixture-", dummy_curl, 0u64)?
+        defer std.r#test.TempDir.close_quiet(move fix_td)
+
+        let expected_bytes: u64 = expected_cold_transfer_bytes(fix)?
+
+        // Helper directory with all 8 valid transfer records.
+        let valid_dir: str = tmp.join("valid")?
+        std.sys.Fs.make_dir_all(valid_dir)?
+        for i in 0u64..fix.tools.len() {
+            let t: ColdToolSpec = fix.tools[i].clone()
+            std.sys.write_text(
+                std.path.join(valid_dir, "r-$i.tsv"),
+                "ok\t${t.name}\t${t.url}\t${t.sha256}\t${t.payload_bytes}\n",
+            )?
+        }
+        let ok_counts: TransferCounts = audit_cold_transfer_dir(fix, valid_dir, "valid")?
+        assert ok_counts.requests == 8u64
+        assert ok_counts.bytes == expected_bytes
+
+        // 1. Missing package (7 records) fails closed.
+        let missing_dir: str = tmp.join("missing")?
+        std.sys.Fs.make_dir_all(missing_dir)?
+        for i in 0u64..7u64 {
+            let t: ColdToolSpec = fix.tools[i].clone()
+            std.sys.write_text(
+                std.path.join(missing_dir, "r-$i.tsv"),
+                "ok\t${t.name}\t${t.url}\t${t.sha256}\t${t.payload_bytes}\n",
+            )?
+        }
+        let missing_res: Result<TransferCounts, PerfError> = try audit_cold_transfer_dir(fix, missing_dir, "missing")
+        assert missing_res is .Err(.VerificationFailed { .. })
+
+        // 2. Duplicate package with exact count 8 (tool-01 twice, tool-08 missing) fails closed.
+        let dup8_dir: str = tmp.join("dup8")?
+        std.sys.Fs.make_dir_all(dup8_dir)?
+        for i in 0u64..7u64 {
+            let t: ColdToolSpec = fix.tools[i].clone()
+            std.sys.write_text(
+                std.path.join(dup8_dir, "r-$i.tsv"),
+                "ok\t${t.name}\t${t.url}\t${t.sha256}\t${t.payload_bytes}\n",
+            )?
+        }
+        let t0: ColdToolSpec = fix.tools[0].clone()
+        std.sys.write_text(
+            std.path.join(dup8_dir, "r-dup.tsv"),
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\t${t0.payload_bytes}\n",
+        )?
+        let dup8_res: Result<TransferCounts, PerfError> = try audit_cold_transfer_dir(fix, dup8_dir, "dup8")
+        assert dup8_res is .Err(.VerificationFailed { .. })
+
+        // 3. Unexpected package name, URL, digest, and unexpected status all fail closed.
+        let unexp_cases: [str; 4] = [
+            "ok\tcold-tool-99\t${t0.url}\t${t0.sha256}\t${t0.payload_bytes}\n",
+            "ok\t${t0.name}\thttps://evil.marrow.invalid/v1/x\t${t0.sha256}\t${t0.payload_bytes}\n",
+            "ok\t${t0.name}\t${t0.url}\t0000000000000000000000000000000000000000000000000000000000000000\t${t0.payload_bytes}\n",
+            "unexpected\t-\thttps://evil.marrow.invalid/v1/x\t-\t0\n",
+        ]
+        for c in 0u64..unexp_cases.len {
+            let udir: str = tmp.join("unexp-$c")?
+            std.sys.Fs.make_dir_all(udir)?
+            for i in 1u64..fix.tools.len() {
+                let t: ColdToolSpec = fix.tools[i].clone()
+                std.sys.write_text(
+                    std.path.join(udir, "r-$i.tsv"),
+                    "ok\t${t.name}\t${t.url}\t${t.sha256}\t${t.payload_bytes}\n",
+                )?
+            }
+            std.sys.write_text(std.path.join(udir, "r-0.tsv"), unexp_cases[c])?
+            let ures: Result<TransferCounts, PerfError> = try audit_cold_transfer_dir(fix, udir, "unexp-$c")
+            assert ures is .Err(.VerificationFailed { .. })
+        }
+
+        // 4. Malformed counts and malformed records all fail closed with InvalidData.
+        let wrong_bytes: u64 = t0.payload_bytes + 1u64
+        let bad_records: [str; 10] = [
+            "",
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\n",
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\t${t0.payload_bytes}\textra\n",
+            "partial\t${t0.name}\t${t0.url}\t${t0.sha256}\t${t0.payload_bytes}\n",
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\t0\n",
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\t$wrong_bytes\n",
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\t-42\n",
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\tabc\n",
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\t99999999999999999999999999999\n",
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\t${t0.payload_bytes}\nsecond-line\n",
+        ]
+        for c in 0u64..bad_records.len {
+            let bdir: str = tmp.join("bad-$c")?
+            std.sys.Fs.make_dir_all(bdir)?
+            for i in 1u64..fix.tools.len() {
+                let t: ColdToolSpec = fix.tools[i].clone()
+                std.sys.write_text(
+                    std.path.join(bdir, "r-$i.tsv"),
+                    "ok\t${t.name}\t${t.url}\t${t.sha256}\t${t.payload_bytes}\n",
+                )?
+            }
+            std.sys.write_text(std.path.join(bdir, "r-0.tsv"), bad_records[c])?
+            let bres: Result<TransferCounts, PerfError> = try audit_cold_transfer_dir(fix, bdir, "bad-$c")
+            assert bres is .Err(.InvalidData { .. })
+        }
+
+        // 5. Symlink or subdirectory inside transfer_dir fails closed.
+        let sym_dir: str = tmp.join("sym-transfer")?
+        std.sys.Fs.make_dir_all(sym_dir)?
+        std.sys.Fs.symlink(std.path.join(valid_dir, "r-0.tsv"), std.path.join(sym_dir, "link.tsv"))?
+        let sym_res: Result<TransferCounts, PerfError> = try audit_cold_transfer_dir(fix, sym_dir, "sym")
+        assert sym_res is .Err(.InvalidData { .. })
+
+        // 6. Warm online repeat audit: empty succeeds, any transfer record or trace marker fails closed.
+        let w_transfer: str = tmp.join("warm-ok-transfer")?
+        let w_trace: str = tmp.join("warm-ok-trace")?
+        std.sys.Fs.make_dir_all(w_transfer)?
+        std.sys.Fs.make_dir_all(w_trace)?
+        let w_ok: TransferCounts = audit_warm_transfer_dir(w_transfer, w_trace, "warm-ok")?
+        assert w_ok.requests == 0u64
+        assert w_ok.bytes == 0u64
+
+        std.sys.write_text(std.path.join(w_trace, "${t0.name}.fetched"), "${t0.url}\n${t0.sha256}\n")?
+        let w_trace_err: Result<TransferCounts, PerfError> = try audit_warm_transfer_dir(w_transfer, w_trace, "warm-trace")
+        assert w_trace_err is .Err(.VerificationFailed { .. })
+        std.sys.Fs.remove(std.path.join(w_trace, "${t0.name}.fetched"))?
+
+        std.sys.write_text(
+            std.path.join(w_transfer, "r-warm.tsv"),
+            "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\t${t0.payload_bytes}\n",
+        )?
+        let w_req_err: Result<TransferCounts, PerfError> = try audit_warm_transfer_dir(w_transfer, w_trace, "warm-req")
+        assert w_req_err is .Err(.VerificationFailed { .. })
+
+        std.sys.write_text(std.path.join(w_transfer, "r-warm.tsv"), "ok\t${t0.name}\t${t0.url}\t${t0.sha256}\tnot-a-num\n")?
+        let w_bad_err: Result<TransferCounts, PerfError> = try audit_warm_transfer_dir(w_transfer, w_trace, "warm-bad")
+        assert w_bad_err is .Err(.InvalidData { .. })
+    }
+}
+
+test "measure_transfer_metrics_rejects_duplicate_cold_and_nonzero_warm_repeat_candidates" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-transfer-e2e-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let test_fake_curl: str = tmp.join("test-fake-curl")?
+        write_exec_text(test_fake_curl, r#"#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin"
+dest=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--output) dest="$2"; shift 2 ;;
+    --url) url="$2"; shift 2 ;;
+    --proto|--proto-redir|--retry|--connect-timeout) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+tab="$(printf '\t')"
+matched=0
+while IFS="$tab" read -r name rurl asset sha; do
+  if [ "$rurl" = "$url" ]; then
+    cp "$asset" "$dest"
+    printf '%s\n%s\n' "$rurl" "$sha" > "$MARROW_PERF_FAKE_CURL_TRACE_DIR/$name.fetched"
+    if [ -n "${MARROW_PERF_FAKE_CURL_TRANSFER_DIR:-}" ]; then
+      nbytes="$(wc -c < "$asset" | tr -d ' \t\n')"
+      seq=0
+      while [ -e "$MARROW_PERF_FAKE_CURL_TRANSFER_DIR/req-$$-$seq.tsv" ]; do
+        seq=$((seq + 1))
+      done
+      printf 'ok\t%s\t%s\t%s\t%s\n' "$name" "$rurl" "$sha" "$nbytes" > "$MARROW_PERF_FAKE_CURL_TRANSFER_DIR/req-$$-$seq.tsv"
+    fi
+    matched=1
+    break
+  fi
+done < "$MARROW_PERF_FAKE_CURL_ROUTES"
+if [ "$matched" -ne 1 ]; then
+  if [ -n "${MARROW_PERF_FAKE_CURL_TRANSFER_DIR:-}" ]; then
+    printf 'unexpected\t-\t%s\t-\t0\n' "$url" > "$MARROW_PERF_FAKE_CURL_TRANSFER_DIR/req-$$-unexp.tsv"
+  fi
+  exit 22
+fi
+"#)?
+
+        let (fix_td, fix) = create_cold_sync_fixture_in(tmp.path(), "cold-fixture-", test_fake_curl, 0u64)?
+        defer std.r#test.TempDir.close_quiet(move fix_td)
+
+        let env_key: str = "1234567890abcdef"
+        let expected_bytes: u64 = expected_cold_transfer_bytes(fix)?
+        let header: str = """
+#!/bin/sh
+set -eu
+ENV_KEY="$env_key"
+HOST_TARGET="${fix.host_target}"
+PROJECT_DIR="${fix.project_dir}"
+"""
+        let sync_core: str = r#"PATH="$PATH:/usr/bin:/bin"
+mkdir -p "$MARROW_HOME/blobs/sha256" "$MARROW_HOME/store" "$MARROW_HOME/envs/$ENV_KEY/bin"
+tab="$(printf '\t')"
+dl=0
+cached=0
+first_url=""
+while IFS="$tab" read -r name url _asset sha; do
+  if [ -z "$first_url" ]; then first_url="$url"; fi
+  if [ -f "$MARROW_HOME/blobs/sha256/$sha" ]; then
+    cached=$((cached + 1))
+  else
+    tmpf="$MARROW_HOME/blobs/sha256/.tmp-$name"
+    curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$tmpf" --url "$url"
+    mv "$tmpf" "$MARROW_HOME/blobs/sha256/$sha"
+    dl=$((dl + 1))
+  fi
+  pdir="$MARROW_HOME/store/$name-1.0.0-$HOST_TARGET-$sha"
+  mkdir -p "$pdir"
+  if [ ! -f "$pdir/$name" ]; then
+    cp "$MARROW_HOME/blobs/sha256/$sha" "$pdir/$name"
+    chmod +x "$pdir/$name"
+  fi
+  if [ ! -L "$MARROW_HOME/envs/$ENV_KEY/bin/$name" ]; then
+    ln -s "$pdir/$name" "$MARROW_HOME/envs/$ENV_KEY/bin/$name"
+  fi
+done < "$MARROW_PERF_FAKE_CURL_ROUTES"
+printf '#!/bin/sh\nexec sh -c cold-tool-01\n' > "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+chmod +x "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME/envs/$ENV_KEY/ready"
+"#
+        let tail_ok: str = r#"printf 'synced 8 package(s) (downloaded: %s, cached: %s, source: 0)\nenv ready: %s (8 bins, 1 scripts) -> %s/envs/%s\n' "$dl" "$cached" "$ENV_KEY" "$MARROW_HOME" "$ENV_KEY"
+"#
+
+        // Compliant binary: 8 downloads on cold, 0 downloads on warm online repeat.
+        let good_bin: str = tmp.join("marrow-good")?
+        write_exec_text(good_bin, "$header\n$sync_core\n$tail_ok")?
+
+        // Bad candidate 1: duplicates first cold download while still printing downloaded: 8.
+        let dup_extra: str = r#"if [ "$dl" -eq 8 ]; then
+  curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$MARROW_HOME/blobs/sha256/.tmp-dup" --url "$first_url"
+  rm -f "$MARROW_HOME/blobs/sha256/.tmp-dup"
+fi
+"#
+        let dup_bin: str = tmp.join("marrow-dup-cold")?
+        write_exec_text(dup_bin, "$header\n$sync_core\n$dup_extra\n$tail_ok")?
+
+        // Bad candidate 2: makes a hidden download during warm online repeat while printing downloaded: 0, cached: 8.
+        let warm_leak_extra: str = r#"if [ "$cached" -eq 8 ]; then
+  curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$MARROW_HOME/blobs/sha256/.tmp-warm-leak" --url "$first_url"
+  rm -f "$MARROW_HOME/blobs/sha256/.tmp-warm-leak"
+fi
+"#
+        let warm_leak_bin: str = tmp.join("marrow-warm-leak")?
+        write_exec_text(warm_leak_bin, "$header\n$sync_core\n$warm_leak_extra\n$tail_ok")?
+
+        // Bad candidate 3: makes an unexpected unallowlisted request on warm repeat and swallows curl exit 22.
+        let unexp_extra: str = r#"if [ "$cached" -eq 8 ]; then
+  curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$MARROW_HOME/blobs/sha256/.tmp-unexp" --url "https://leak.marrow.invalid/probe" || true
+fi
+"#
+        let unexp_bin: str = tmp.join("marrow-unexp-warm")?
+        write_exec_text(unexp_bin, "$header\n$sync_core\n$unexp_extra\n$tail_ok")?
+
+        // Bad candidate 4: skips calling fake curl for cold-tool-08 (copies local asset directly) while claiming downloaded: 8.
+        let missing_body: str = r#"PATH="$PATH:/usr/bin:/bin"
+mkdir -p "$MARROW_HOME/blobs/sha256" "$MARROW_HOME/store" "$MARROW_HOME/envs/$ENV_KEY/bin"
+tab="$(printf '\t')"
+while IFS="$tab" read -r name url asset sha; do
+  if [ "$name" = "cold-tool-08" ]; then
+    cp "$asset" "$MARROW_HOME/blobs/sha256/$sha"
+    printf '%s\n%s\n' "$url" "$sha" > "$MARROW_PERF_FAKE_CURL_TRACE_DIR/$name.fetched"
+  else
+    tmpf="$MARROW_HOME/blobs/sha256/.tmp-$name"
+    curl -q -fsSL --globoff --proto =https --proto-redir =https -o "$tmpf" --url "$url"
+    mv "$tmpf" "$MARROW_HOME/blobs/sha256/$sha"
+  fi
+  pdir="$MARROW_HOME/store/$name-1.0.0-$HOST_TARGET-$sha"
+  mkdir -p "$pdir"
+  cp "$MARROW_HOME/blobs/sha256/$sha" "$pdir/$name"
+  chmod +x "$pdir/$name"
+  ln -s "$pdir/$name" "$MARROW_HOME/envs/$ENV_KEY/bin/$name"
+done < "$MARROW_PERF_FAKE_CURL_ROUTES"
+printf '#!/bin/sh\nexec sh -c cold-tool-01\n' > "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+chmod +x "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
+printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME/envs/$ENV_KEY/ready"
+printf 'synced 8 package(s) (downloaded: 8, cached: 0, source: 0)\nenv ready: %s (8 bins, 1 scripts) -> %s/envs/%s\n' "$ENV_KEY" "$MARROW_HOME" "$ENV_KEY"
+"#
+        let missing_bin: str = tmp.join("marrow-missing-cold")?
+        write_exec_text(missing_bin, "$header\n$missing_body")?
+
+        let base_side: ColdVerifiedSide = ColdVerifiedSide { label: "base:good", bin_path: good_bin.clone(), env_key: env_key.clone() }
+        let head_good: ColdVerifiedSide = ColdVerifiedSide { label: "head:good", bin_path: good_bin, env_key: env_key.clone() }
+        let head_dup: ColdVerifiedSide = ColdVerifiedSide { label: "head:dup", bin_path: dup_bin, env_key: env_key.clone() }
+        let head_warm_leak: ColdVerifiedSide = ColdVerifiedSide { label: "head:warm-leak", bin_path: warm_leak_bin, env_key: env_key.clone() }
+        let head_unexp: ColdVerifiedSide = ColdVerifiedSide { label: "head:unexp", bin_path: unexp_bin, env_key: env_key.clone() }
+        let head_missing: ColdVerifiedSide = ColdVerifiedSide { label: "head:missing", bin_path: missing_bin, env_key: env_key.clone() }
+        let timeout_ns: u64 = 30000000000u64
+
+        // Positive case: both base and head pass cold + warm repeat transfer budgets.
+        let metrics: Vec<TransferMetricResult> = measure_transfer_metrics(fix, base_side, head_good, timeout_ns)?
+        assert metrics.len() == 2u64
+        assert metrics[0].name == TRANSFER_METRIC_COLD_SYNC
+        assert metrics[0].status == "ok"
+        assert metrics[0].expected_requests == 8u64
+        assert metrics[0].expected_bytes == expected_bytes
+        assert metrics[0].base_requests == 8u64
+        assert metrics[0].head_requests == 8u64
+        assert metrics[0].delta_requests == 0i64
+        assert metrics[0].base_bytes == expected_bytes
+        assert metrics[0].head_bytes == expected_bytes
+        assert metrics[0].delta_bytes == 0i64
+        assert metrics[0].delta_bytes_pct_x100 == 0i64
+        assert metrics[1].name == TRANSFER_METRIC_WARM_REPEAT
+        assert metrics[1].status == "ok"
+        assert metrics[1].expected_requests == 0u64
+        assert metrics[1].expected_bytes == 0u64
+        assert metrics[1].base_requests == 0u64
+        assert metrics[1].head_requests == 0u64
+        assert metrics[1].delta_requests == 0i64
+        assert metrics[1].base_bytes == 0u64
+        assert metrics[1].head_bytes == 0u64
+        assert metrics[1].delta_bytes == 0i64
+
+        // Negative cases: duplicate cold download, missing cold download, warm repeat leak, and swallowed unexpected request all fail closed.
+        let r_dup: Result<Vec<TransferMetricResult>, PerfError> = try measure_transfer_metrics(fix, base_side, head_dup, timeout_ns)
+        assert r_dup is .Err(.VerificationFailed { .. })
+        let r_missing: Result<Vec<TransferMetricResult>, PerfError> = try measure_transfer_metrics(fix, base_side, head_missing, timeout_ns)
+        assert r_missing is .Err(.VerificationFailed { .. })
+        let r_warm: Result<Vec<TransferMetricResult>, PerfError> = try measure_transfer_metrics(fix, base_side, head_warm_leak, timeout_ns)
+        assert r_warm is .Err(.VerificationFailed { .. })
+        let r_unexp: Result<Vec<TransferMetricResult>, PerfError> = try measure_transfer_metrics(fix, base_side, head_unexp, timeout_ns)
+        assert r_unexp is .Err(.VerificationFailed { .. })
+    }
+}
+
+test "evaluate_transfer_metric_and_aggregate_report_fail_closed_on_budget_violations" {
+    let valid_cold: TransferMetricResult = evaluate_transfer_metric(
+        TRANSFER_METRIC_COLD_SYNC,
+        "cold",
+        TransferCounts { requests: 8u64, bytes: 5632u64 },
+        TransferCounts { requests: 8u64, bytes: 5632u64 },
+        TransferCounts { requests: 8u64, bytes: 5632u64 },
+    )
+    assert valid_cold.status == "ok"
+    assert valid_cold.delta_requests == 0i64
+    assert valid_cold.delta_bytes == 0i64
+
+    let valid_warm: TransferMetricResult = evaluate_transfer_metric(
+        TRANSFER_METRIC_WARM_REPEAT,
+        "warm",
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+    )
+    assert valid_warm.status == "ok"
+
+    // Extra cold request or bytes -> invalid.
+    let bad_cold: TransferMetricResult = evaluate_transfer_metric(
+        TRANSFER_METRIC_COLD_SYNC,
+        "cold",
+        TransferCounts { requests: 8u64, bytes: 5632u64 },
+        TransferCounts { requests: 8u64, bytes: 5632u64 },
+        TransferCounts { requests: 9u64, bytes: 6336u64 },
+    )
+    assert bad_cold.status == "invalid"
+    assert bad_cold.delta_requests == 1i64
+    assert bad_cold.delta_bytes == 704i64
+    assert bad_cold.delta_bytes_pct_x100 == 1250i64
+
+    // Non-zero warm repeat -> invalid.
+    let bad_warm: TransferMetricResult = evaluate_transfer_metric(
+        TRANSFER_METRIC_WARM_REPEAT,
+        "warm",
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        TransferCounts { requests: 1u64, bytes: 704u64 },
+    )
+    assert bad_warm.status == "invalid"
+    assert bad_warm.delta_requests == 1i64
+    assert bad_warm.delta_bytes == 704i64
+
+    // Malformed expected counts (zero cold or non-zero warm) -> invalid.
+    let bad_expected_cold: TransferMetricResult = evaluate_transfer_metric(
+        TRANSFER_METRIC_COLD_SYNC,
+        "cold",
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+        TransferCounts { requests: 0u64, bytes: 0u64 },
+    )
+    assert bad_expected_cold.status == "invalid"
+    let bad_expected_warm: TransferMetricResult = evaluate_transfer_metric(
+        TRANSFER_METRIC_WARM_REPEAT,
+        "warm",
+        TransferCounts { requests: 1u64, bytes: 10u64 },
+        TransferCounts { requests: 1u64, bytes: 10u64 },
+        TransferCounts { requests: 1u64, bytes: 10u64 },
+    )
+    assert bad_expected_warm.status == "invalid"
+
+    // Passing valid scenarios/sizes + invalid transfer metric forces report.status == "invalid".
+    let st: SampleStats = compute_stats([2000u64, 2100u64, 2200u64])?
+    let scs: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
+    scs.push(ScenarioResult {
+        name: "warm_env_zsh",
+        description: "ok",
+        base: st.clone(),
+        head: st,
+        delta_us: 0i64,
+        delta_pct_x100: 0i64,
+        min_delta_us: 0i64,
+        min_delta_pct_x100: 0i64,
+        status: GateStatus.Ok,
+    })
+    let sizes: Vec<SizeMetricResult> = Vec.new<SizeMetricResult>()
+    sizes.push(SizeMetricResult {
+        name: "binary_bytes",
+        base_bytes: 1000000u64,
+        head_bytes: 1000000u64,
+        delta_bytes: 0i64,
+        delta_pct_x100: 0i64,
+        status: GateStatus.Ok,
+    })
+    let bad_transfers: Vec<TransferMetricResult> = Vec.new<TransferMetricResult>()
+    bad_transfers.push(valid_cold.clone())
+    bad_transfers.push(bad_warm)
+
+    let rep_bad: ComparisonReport = aggregate_report(
+        BenchConfig { base_bin: "/a", head_bin: "/b" },
+        "linux-x86_64",
+        true,
+        scs.clone(),
+        sizes.clone(),
+        move bad_transfers,
+        Vec.new<str>(),
+    )
+    assert rep_bad.status == "invalid"
+    assert rep_bad.invalid_count == 1u64
+    assert rep_bad.total_regressions == 0u64
+
+    // Incomplete transfer_metrics (missing warm repeat) also fails closed as "invalid".
+    let partial_transfers: Vec<TransferMetricResult> = Vec.new<TransferMetricResult>()
+    partial_transfers.push(valid_cold)
+    let rep_partial: ComparisonReport = aggregate_report(
+        BenchConfig { base_bin: "/a", head_bin: "/b" },
+        "linux-x86_64",
+        true,
+        move scs,
+        move sizes,
+        move partial_transfers,
+        Vec.new<str>(),
+    )
+    assert rep_partial.status == "invalid"
+    assert rep_partial.invalid_count == 1u64
 }
 

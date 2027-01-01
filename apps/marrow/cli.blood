@@ -14,6 +14,8 @@ pub fn write_stderr(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
+priv const DEPS_USAGE: str = "deps [npm [--offline]|pnpm|deno|cargo [--offline]|go [--offline]]"
+
 pub fn help_text() -> str {
     """
 marrow ${marrow.core.VERSION} - isolated, deterministic project development environments
@@ -25,7 +27,8 @@ COMMANDS:
   init [--template rust|deno|pnpm|minimal]   Create a starter marrow.toml
   lock [--offline]                           Resolve and write deterministic marrow.lock
   sync [--offline] [--from-source]           Fetch, verify, extract, and materialize env
-  deps [npm|pnpm|deno|cargo [--offline]]     Install frozen deps or fetch locked Cargo deps
+  $DEPS_USAGE
+                                             Install frozen deps or fetch locked Cargo or Go deps
   env [--shell <shell>] [--synced-only]      Emit fast activation/deactivation script
   hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
   exec -- <cmd...>                           Run a command inside the isolated env
@@ -295,53 +298,52 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 }
 
 priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
-    let usage: str = "usage: marrow deps [npm|pnpm|deno|cargo [--offline]]"
+    let usage: str = "usage: marrow $DEPS_USAGE"
     if args.len == 0u64 {
         let cwd: str = marrow.store.current_dir()
         let target: marrow.core.Target = marrow.core.Target.detect()
         return run_deps(cwd, target, .None)
     }
     let first: str = args[0]
-    if first == "-h" || first == "--help" {
-        if args.len != 1u64 {
-            write_stderr(usage)
-            return 2u8
-        }
+    if args.len == 1u64 && (first == "-h" || first == "--help") {
         write_stdout("$usage\n")
         return 0u8
     }
-    if first == "cargo" {
-        let offline: bool = false
-        if args.len == 2u64 {
-            if args[1] == "--offline" {
-                offline = true
-            } else if args[1] == "-h" || args[1] == "--help" {
-                write_stdout("usage: marrow deps cargo [--offline]\n")
-                return 0u8
-            } else {
-                write_stderr(usage)
-                return 2u8
-            }
-        } else if args.len > 2u64 {
+    if first.starts_with("-") {
+        write_stderr(usage)
+        return 2u8
+    }
+    if args.len > 1u64 {
+        if args.len != 2u64 || (first != "npm" && first != "cargo" && first != "go") {
             write_stderr(usage)
             return 2u8
         }
+        if args[1] == "-h" || args[1] == "--help" {
+            write_stdout("usage: marrow deps $first [--offline]\n")
+            return 0u8
+        }
+        if args[1] != "--offline" {
+            write_stderr(usage)
+            return 2u8
+        }
+    }
+    let offline: bool = args.len == 2u64
+    if first == "go" {
+        return run_go_deps(marrow.store.current_dir(), marrow.core.Target.detect(), offline)
+    }
+    if first == "cargo" {
         let cwd: str = marrow.store.current_dir()
         let target: marrow.core.Target = marrow.core.Target.detect()
         return run_cargo_deps(cwd, target, offline)
-    }
-    if args.len > 1u64 {
-        write_stderr(usage)
-        return 2u8
     }
     match DepsManager.parse(first) {
         .Some(m) => {
             let cwd: str = marrow.store.current_dir()
             let target: marrow.core.Target = marrow.core.Target.detect()
-            run_deps(cwd, target, .Some(m))
+            run_deps(cwd, target, .Some(m), offline)
         },
         .None => {
-            write_stderr("error: unknown dependency manager '$first' (expected npm, pnpm, deno, or cargo)")
+            write_stderr("error: unknown dependency manager '$first' (expected npm, pnpm, deno, cargo, or go)")
             2u8
         },
     }
