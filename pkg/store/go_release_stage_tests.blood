@@ -279,3 +279,109 @@ test "go_release_stage_rejects_corrupt_headers_truncation_and_ambiguous_zip" {
         assert short.is_err()
     }
 }
+
+// Ignore curl's cap deliberately. Sparse files let the test exercise the
+// actual limit without constructing a second 64 MiB buffer in the runner.
+priv layer GoArchiveCurl(log: str, size: u64, link: Option<str>): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        assert program == "curl"
+        let output = ""
+        let limits = 0u64
+        for i in 0u64..args.len() {
+            if args[i] == "-o" { output = args[i + 1u64].clone() }
+            if args[i] == "--max-filesize" {
+                assert args[i + 1u64] == "67108864"
+                limits += 1u64
+            }
+        }
+        assert limits == 1u64 && !output.is_empty()
+        dl_test_append_log(log, "curl")
+        try {
+            if link is .Some(target) {
+                std.sys.Fs.symlink(target, output)?
+            } else {
+                std.sys.write_text(output, "")?
+                test_truncate_file(output, size)?
+            }
+        } catch {
+            e => fail io_err(e),
+        }
+        RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+    }
+
+    fn run_capture_stdin(_program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected authenticated download" }
+    }
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected subprocess" }
+    }
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected batch download" }
+    }
+    fn self_path() -> str { "" }
+    fn pid() -> u32 { 0u32 }
+}
+
+test "go_release_stage_enforces_curl_and_blob_limits_before_publication_and_offline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("go-limit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/private"
+        let log = "$root/log"
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+
+        // SHA-256 of 67108865 zero bytes. Even the correct digest must fail.
+        let release = fixture_go_release("tar.gz", "")?
+        release.sha256 = "91990977345985aaf03af1358f4f989d7eaf985b58529efb72f613c588f6599a"
+        let blob = blob_path(root, release.sha256)
+        provide { GoArchiveCurl(log, 67108865u64, .None) } {
+            let cold = try stage_go_release(release, scratch, root, false)
+            let .Err(.Core { detail }) = cold else { assert false; return }
+            assert detail.contains("exceeds 67108864 bytes")
+            assert std.sys.Fs.list(blobs_dir(root))?.is_empty()
+            std.sys.write_text(blob, "")?
+            test_truncate_file(blob, 67108865u64)?
+            for offline in [true, false] {
+                let warm = try stage_go_release(release, scratch, root, offline)
+                assert warm == cold
+            }
+            assert std.sys.Fs.lstat(blob)?.len == 67108865u64 && std.sys.Fs.read_text(log)? == "curl\n"
+            assert std.sys.Fs.list(scratch)?.is_empty()
+        }
+
+        std.sys.Fs.rename(blob, "$root/source")?
+        provide { GoArchiveCurl(log, 0u64, .Some("$root/source")) } {
+            let link = try stage_go_release(release, scratch, root, false)
+            let .Err(.Core { detail }) = link else { assert false; return }
+            assert detail.contains("regular file") && std.sys.Fs.list(blobs_dir(root))?.is_empty()
+            assert std.sys.Fs.lstat("$root/source")?.len == 67108865u64
+        }
+
+        // SHA-256 of exactly 64 MiB of zeroes. Test the verified blob layer
+        // directly because the all-zero fixture is not a gzip archive.
+        release.sha256 = "3b6a07d0d404fab4e23b6d34bc6696a6a312dd92821332385e5af7c01c421351"
+        provide { GoArchiveCurl(log, 67108864u64, .None) } {
+            assert go_release_bytes(release, root, false)?.len() == 67108864u64
+            assert std.sys.Fs.lstat(blob_path(root, release.sha256))?.len == 67108864u64
+            assert go_release_bytes(release, root, true)?.len() == 67108864u64
+            assert std.sys.Fs.read_text(log)? == "curl\ncurl\ncurl\n"
+        }
+    }
+}
+
+test "go_release_stage_rejects_growth_after_descriptor_size_check" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("go-growth-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("archive")?
+        std.sys.write_text(path, "ok")?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let before = std.sys.Fs.stat_fd(fd)?
+        test_truncate_file(path, GO_ARCHIVE_LIMIT + 1u64)?
+        let changed = try read_download_snapshot(fd, path, "run", before, GO_ARCHIVE_LIMIT)
+        let .Err(.Core { detail }) = changed else { assert false; return }
+        assert detail.contains("changed before publication")
+    }
+}

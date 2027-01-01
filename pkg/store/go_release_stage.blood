@@ -32,23 +32,28 @@ priv fn go_release_bytes(
     let digest = release.sha256
     let path = blob_path(root, digest)
     let name = release.asset_name
-    let st = try {
-        std.sys.Fs.lstat(path)?
+    let cached = try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
     } catch {
-        std.sys.IoError { kind: .NotFound, .. } => {
-            if offline { fail StoreError.Core { detail: "missing offline Go archive '$name' (SHA-256 $digest)" } }
-            let tasks: Vec<BlobDownloadTask> = [BlobDownloadTask {
-                pkg_name: name.clone(), expected_sha256: digest.clone(), expected_lower: digest.clone(),
-                dest_blob: path.clone(), tmp_file: "", urls: [release.url.clone()],
-            }]
-            run_blob_download_tasks(blobs_dir(root), mut tasks, .None)?
-            try { std.sys.Fs.lstat(path)? } catch { e => fail io_err(e), }
-        },
+        std.sys.IoError { kind: .NotFound, .. } => false,
         e => fail io_err(e),
     }
-    if st.len > GO_ARCHIVE_LIMIT { fail bad_go_archive("archive exceeds 64 MiB") }
-    let bytes = read_regular_download_nofollow(path, name)?
-    if bytes.len() != st.len { fail bad_go_archive("archive changed during read") }
+    if !cached {
+        if offline { fail StoreError.Core { detail: "missing offline Go archive '$name' (SHA-256 $digest)" } }
+        // Use the single transfer primitives directly. Batch cache probes
+        // cannot impose a per-archive allocation limit on a peer's new blob.
+        let stage = create_exclusive_download_dir(blobs_dir(root))?
+        defer cleanup_exclusive_download_dir(stage)
+        let task = BlobDownloadTask {
+            pkg_name: name.clone(), expected_sha256: digest.clone(), expected_lower: digest.clone(),
+            dest_blob: path.clone(), tmp_file: "$stage/archive", urls: [release.url.clone()],
+        }
+        require_absent_download_target(task.tmp_file)?
+        let _ = run_curl(release.url, .Some(task.tmp_file.clone()), true, .None, .Some(GO_ARCHIVE_LIMIT))?
+        return verify_and_publish_blob_up_to(task, task.tmp_file, GO_ARCHIVE_LIMIT)?
+    }
+    let (bytes, _) = read_regular_download_up_to(path, name, GO_ARCHIVE_LIMIT)?
     let actual = marrow.core.sha256_bytes(bytes.view_of())
     if actual != digest {
         fail StoreError.ChecksumMismatch { pkg: name.clone(), expected: digest.clone(), actual }
