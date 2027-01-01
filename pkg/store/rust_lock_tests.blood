@@ -83,7 +83,7 @@ priv fn assert_rust_sync_refused(
     root: str,
     text: str,
     expected: str,
-) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { std.sys.IoError, std.Malformed } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { std.sys.IoError, std.Malformed } {
     std.sys.write_text("$root/marrow.lock", text)?
     for mode in [SyncMode.Offline, SyncMode.Online, SyncMode.OnlineFromSource] {
         let result: Result<SyncReport, StoreError> = try sync_project_with_mode(root, mode, .DarwinArm64)

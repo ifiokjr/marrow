@@ -242,7 +242,7 @@ priv fn lock_counts(packages: u64, tools: u64) -> str {
     "$packages package(s) and $tools standalone tool(s)"
 }
 
-priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, marrow.store.CommandRunner } {
     let offline: bool = false
     let from_source: bool = false
     let target_override: Option<str> = .None

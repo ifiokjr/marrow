@@ -144,13 +144,13 @@ LOCK
             std.sys.write_text("$root/marrow.toml", manifest)?
             for offline in [false, true] {
                 assert lock_project(root, offline, target)? == mixed
-                let sync = if offline { try sync_project_offline(root, target) } else { try sync_project(root, false, target) }
-                assert sync is .Err(.Core { detail }) && detail.contains("[tools.npm]")
                 assert std.sys.Fs.read_text("$root/marrow.lock")? == text && !std.sys.Fs.exists(store)?
             }
             std.sys.write_text("$root/marrow.toml", manifest.replace("1.6.0", "1.6.1"))?
             let changed = try lock_project(root, true, target)
             assert changed is .Err(.Core { detail }) && detail.contains("1.6.1")
+            let changed_sync = try sync_project(root, false, target)
+            assert changed_sync is .Err(.Core { detail }) && detail.contains("stale") && detail.contains("marrow lock")
             assert std.sys.Fs.read_text("$root/marrow.lock")? == text
             std.sys.write_text("$root/marrow.toml", manifest)?
             let stale = text.replace(catalog[0].sha256, marrow.core.sha256_str("other node"))
@@ -158,6 +158,20 @@ LOCK
             let refused = try lock_project(root, true, target)
             assert refused is .Err(.Core { detail }) && detail.contains("stale")
             assert std.sys.Fs.read_text("$root/marrow.lock")? == stale && !std.sys.Fs.exists(store)?
+            let reversed = "[tools.python]\ncowsay = '6.1'\n[tools.npm]\ncowsay = '1.6.0'\n"
+            for input in [manifest, reversed] {
+                std.sys.write_text("$root/marrow.toml", input)?
+                for (provider, digest) in [("npm", catalog[0].sha256.clone()), ("python", python[1].sha256.clone())] {
+                    let old = text.replace(digest, marrow.core.sha256_str("stale runtime"))
+                    std.sys.write_text("$root/marrow.lock", old)?
+                    for offline in [false, true] {
+                        let sync = if offline { try sync_project_offline(root, target) } else { try sync_project(root, false, target) }
+                        let assert .Err(e) = sync
+                        assert e.message().contains("[tools.$provider]") && e.message().contains("catalog")
+                        assert std.sys.Fs.read_text("$root/marrow.lock")? == old && !std.sys.Fs.exists(store)?
+                    }
+                }
+            }
         }
     }
 }
