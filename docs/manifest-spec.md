@@ -95,7 +95,7 @@ jq = "1.8.2"
 Each key corresponds to `<registry>/<package-name>.toml`. The version value must match the package manifest version (or resolved catalog version when locking).
 
 #### `[ecosystems.<name>]`
-Controls language-ecosystem binary exposure and integration inside the materialized view. Supported ecosystems: `pnpm`, `npm`, `deno`, `rust`.
+Controls language-ecosystem integration for `pnpm`, `npm`, `deno`, `rust`, and `python`.
 
 | Table | Keys | Description |
 | --- | --- | --- |
@@ -103,6 +103,7 @@ Controls language-ecosystem binary exposure and integration inside the materiali
 | `[ecosystems.npm]` | `enabled: bool`, `expose_bins: bool` | Exposes `<project>/node_modules/.bin` for npm workspaces. |
 | `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
 | `[ecosystems.rust]` | `enabled: bool`, `toolchain: string` | Set `enabled = true` and `toolchain = "rust-toolchain.toml"` to select the project's locked Rust toolchain. |
+| `[ecosystems.python]` | `enabled: bool` | Enables explicit dependency preparation with `marrow deps uv`. |
 
 > **Note on the `rustup` catalog package:** `packages/rustup.toml` installs only the standalone `rustup` manager binary (the versioned `static.rust-lang.org` `rustup-init` binary materialized under the name `rustup`, so it runs in manager mode rather than installer mode). It does **not** include `cargo`/`rustc`/`rustfmt`/`clippy` proxy symlinks, Rust toolchains, target SDKs, automatic toolchain installation, or shell config changes. Linux targets pin the official `-gnu` binaries so `rustup`'s compile-time default host triple matches glibc Linux hosts (Alpine/musl hosts are not covered by this recipe). Unpinned version resolution fetches `rustup-init.sha256`, matches its `*./rustup-init` entry by distribution basename without downloading the binary at lock time, and fails visibly instead of falling back to download-and-hash if the upstream checksum is unavailable, invalid, or unmatched.
 
@@ -119,6 +120,27 @@ For `npm`, `marrow deps` executes the pinned `node` interpreter directly with th
 - `<pinned deno> install --frozen` (requires `deno.lock`, without granting scripts)
 
 Run `marrow deps npm` once online to populate npm's cache. Then `marrow deps npm --offline` reinstalls from that cache and disables npm's own update check to avoid contacting the registry. A missing required package fails the install and Marrow returns npm's exit code. Specify `npm` explicitly for offline installs even when it is the only enabled manager.
+
+#### Python dependencies
+
+Add both tools to `marrow.toml` and enable Python.
+
+```toml
+[packages]
+python3 = "3.13.18"
+uv = "0.14.0"
+
+[ecosystems.python]
+enabled = true
+```
+
+Start with regular `pyproject.toml` and `uv.lock` files beside `marrow.toml`. Run `marrow lock`, `marrow sync`, then `marrow deps uv`. Only the last command prepares Python packages. Bare `marrow deps` keeps its JavaScript selection rules.
+
+Marrow runs `uv lock --check --no-sources` before `uv sync --frozen --no-install-project --no-install-local`. Both commands disable configuration discovery, builds, managed Python and Python downloads, and select the absolute locked `python3`. They ignore inherited variables and project `[env]` overrides. Update a stale lock separately. Use a standalone project with static metadata and registry wheels. Dynamic metadata, direct references, workspaces and projects under another `pyproject.toml` are unsupported.
+
+Run `.marrow/python/venv/bin/python` or a console script under the same `bin/` directly. Marrow leaves `.venv` and shell activation alone. It refuses redirected paths and foreign environments. After changing the interpreter, move the old managed venv aside before preparing a new one.
+
+`marrow deps uv --offline` applies to both commands. It can recreate the venv from `<store>/uv-cache/v1-<SHA-256 of the canonical project root>`. If a wheel is missing, run the online command to populate that project's cache.
 
 #### Rust toolchains
 

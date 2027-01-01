@@ -1,0 +1,208 @@
+namespace marrow
+
+priv const UV_MANIFEST: str = """
+[project]
+name = "example"
+[isolation]
+mode = "strict"
+[packages]
+uv = "0.14.0"
+python3 = "3.13.18"
+[ecosystems.python]
+enabled = true
+[env]
+UV_PROJECT_ENVIRONMENT = "/wrong"
+PYTHONHOME = "/wrong"
+PATH = "/wrong"
+"""
+
+priv const UV_PROJECT: str = "[project]\nname = 'example'\nversion = '1.0'\ndependencies = ['demo==1']\n"
+
+priv fn uv_fixture(root: str, store: str, target: marrow.core.Target) -> (str, str, str) needs {
+    std.sys.Fs, marrow.store.CommandRunner,
+} fails { std.sys.IoError, marrow.store.StoreError } {
+    let uv = make_single_bin_pkg("uv", "0.14.0", target)
+    let python = make_single_bin_pkg("python3", "3.13.18", target)
+    let uv_path = populate_single_bin_store(store, uv, "uv")?
+    let python_path = populate_single_bin_store(store, python, "python3")?
+    let lock = marrow.core.Lockfile {
+        version: 1u64, target: target.as_str(), packages: [uv, python],
+    }
+    let (_, bin) = write_project_and_materialize(store, root, UV_MANIFEST, lock, target, "uv.lock")?
+    std.sys.write_text("$root/pyproject.toml", UV_PROJECT)?
+    std.sys.Fs.make_dir_all("$root/sub")?
+    (uv_path, python_path, bin)
+}
+
+test "uv_deps_explicit_only_and_usage" {
+    let manifest = marrow.core.parse_manifest(UV_MANIFEST)?
+    assert select_deps_manager(manifest, .None).is_err()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+        let help: Vec<str> = ["deps", "uv", "--help"]
+        assert dispatch(help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "usage: marrow deps uv [--offline]\n"
+        let build: Vec<str> = ["deps", "uv", "--build"]
+        assert dispatch(build) == 2u8
+        let extra: Vec<str> = ["deps", "uv", "--offline", "--offline"]
+        assert dispatch(extra) == 2u8
+        let offline: Vec<str> = ["deps", "uv", "--offline"]
+        assert dispatch(offline) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.toml")
+    }
+}
+
+test "uv_deps_checks_before_frozen_sync_and_isolates_both_processes" {
+    provide { std.sys.Host, marrow.store.CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-uv-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("project with spaces")?
+        let store = tmp.join("store with spaces")?
+        let target = marrow.core.Target.DarwinArm64
+        let (uv, python, _) = uv_fixture(root, store, target)?
+        let canonical = std.sys.Fs.resolve(root)?
+        let cache = "$store/uv-cache/v1-${marrow.core.sha256_str(canonical)}"
+        let venv = "$canonical/.marrow/python/venv"
+        let marker = "$venv/.marrow-state"
+        let common = "--no-config --no-build --no-python-downloads --no-managed-python --python $python"
+        let check = "lock --check --no-sources $common"
+        let sync = "sync --frozen --no-install-project --no-install-local $common"
+        std.sys.Fs.make_dir_all("$root/.venv")?
+        std.sys.write_text("$root/.venv/pyvenv.cfg", "untouched")?
+        marrow.store.write_executable_file(uv, r#"#!/bin/sh
+set -eu
+test -z "${VIRTUAL_ENV+x}${CONDA_PREFIX+x}${PYTHONPATH+x}${PYTHONHOME+x}${UV_PYTHON+x}${UV_CONFIG_FILE+x}${UV_INDEX_URL+x}${UV_OFFLINE+x}"
+test "$HOME" = /dev/null
+test "$UV_PROJECT_ENVIRONMENT" = "$PWD/.marrow/python/venv"
+printf '%s\n' "$*" >> calls
+printf '%s\n' "$PATH" "$UV_CACHE_DIR" >> paths
+if [ "$1" = lock ]; then
+    [ ! -e stale ] || exit 17
+    exit 0
+fi
+v=$UV_PROJECT_ENVIRONMENT
+if [ ! -d "$v" ]; then
+    /bin/mkdir -p "$v/bin" "$v/lib"
+    /bin/ln -s "$PATH/python3" "$v/bin/python"
+    /bin/ln -s python "$v/bin/python3"
+    printf 'test' > "$v/pyvenv.cfg"
+fi
+[ ! -e miss ] || exit 23
+"#)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            for key in ["PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "PYTHONPATH", "UV_PYTHON",
+                "UV_PROJECT_ENVIRONMENT", "UV_CACHE_DIR", "UV_CONFIG_FILE", "UV_INDEX_URL", "UV_OFFLINE"] {
+                std.sys.Env.Test.set(key, "/wrong")
+            }
+            std.sys.write_text("$root/stale", "")?
+            assert run_uv_deps("$root/sub", target, true) == 17u8
+            assert std.sys.Fs.read_text("$root/calls")? == "$check --offline\n"
+            assert !std.sys.Fs.exists(venv)?
+            std.sys.Fs.remove("$root/stale")?
+            std.sys.Fs.remove("$root/calls")?
+            std.sys.Fs.remove("$root/paths")?
+            std.sys.write_text("$root/miss", "")?
+            assert run_uv_deps(root, target, true) == 23u8
+            assert std.sys.Fs.read_text("$root/calls")? == "$check --offline\n$sync --offline\n"
+            let paths = "${parent_or_self(python)}\n$cache\n"
+            assert std.sys.Fs.read_text("$root/paths")? == "$paths$paths"
+            let owner = std.sys.Fs.read_text(marker)?
+            assert owner == "v1\n${marrow.core.sha256_str(canonical)}\n${marrow.core.sha256_str(python)}\n${marrow.core.sha256_str("test")}\n"
+            std.sys.Fs.remove("$root/miss")?
+            std.sys.Fs.remove("$root/calls")?
+            assert run_uv_deps(root, target, false) == 0u8
+            assert std.sys.Fs.read_text("$root/calls")? == "$check\n$sync\n"
+            let ready = "$owner${marrow.core.sha256_str(UV_PROJECT)}\n${marrow.core.sha256_str("{}")}\n"
+            assert std.sys.Fs.read_text(marker)? == ready
+            std.sys.Fs.remove_tree(venv)?
+            assert run_uv_deps(root, target, true) == 0u8
+            assert std.sys.Fs.read_text(marker)? == ready
+            assert std.sys.Fs.read_text("$root/.venv/pyvenv.cfg")? == "untouched"
+            assert std.sys.Fs.read_text("$root/uv.lock")? == "{}"
+            assert std.sys.Fs.read_text("$root/pyproject.toml")? == UV_PROJECT
+            std.sys.Fs.remove("$root/calls")?
+            std.sys.Fs.symlink(store, "$venv/lib/redirect")?
+            assert run_uv_deps(root, target, false) == 1u8
+            std.sys.Fs.remove("$venv/lib/redirect")?
+            std.sys.write_text("$venv/pyvenv.cfg", "changed")?
+            assert run_uv_deps(root, target, false) == 1u8
+            std.sys.write_text("$venv/pyvenv.cfg", "test")?
+            std.sys.Fs.remove("$venv/bin/python")?
+            std.sys.Fs.symlink(uv, "$venv/bin/python")?
+            assert run_uv_deps(root, target, false) == 1u8
+            assert !std.sys.Fs.exists("$root/calls")?
+        }
+    }
+}
+
+test "uv_deps_refuses_missing_pins_unsafe_inputs_and_foreign_paths_before_running_uv" {
+    provide { std.sys.Host, marrow.store.CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-uv-negative-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("project")?
+        let store = tmp.join("store")?
+        let target = marrow.core.Target.DarwinArm64
+        let (uv, python, bin) = uv_fixture(root, store, target)?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        let lock = std.sys.Fs.read_text("$root/marrow.lock")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.write_text("$root/marrow.toml", UV_MANIFEST.replace("enabled = true", "enabled = false"))?
+            assert run_uv_deps(root, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("[ecosystems.python]")
+            std.sys.write_text("$root/marrow.toml", UV_MANIFEST)?
+            std.sys.Fs.remove("$root/marrow.lock")?
+            assert run_uv_deps(root, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("missing marrow.lock")
+            std.sys.write_text("$root/marrow.lock", lock)?
+            std.sys.write_text("$root/marrow.toml", UV_MANIFEST.replace("3.13.18", "3.12.16"))?
+            assert run_uv_deps(root, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("stale marrow.lock")
+            std.sys.write_text("$root/marrow.toml", UV_MANIFEST)?
+            for file in ["pyproject.toml", "uv.lock"] {
+                std.sys.Fs.rename("$root/$file", "$outside/$file")?
+                assert run_uv_deps(root, target, false) == 1u8
+                std.sys.Fs.symlink("$outside/$file", "$root/$file")?
+                assert run_uv_deps(root, target, true) == 1u8
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("regular file '$file'")
+                std.sys.Fs.remove("$root/$file")?
+                std.sys.Fs.rename("$outside/$file", "$root/$file")?
+            }
+            for text in [
+                "${UV_PROJECT}dynamic = ['dependencies']\n",
+                "${UV_PROJECT}[tool.uv.workspace]\nmembers = ['sub']\n",
+                UV_PROJECT.replace("demo==1", "demo @ file:///local"),
+            ] {
+                std.sys.write_text("$root/pyproject.toml", text)?
+                assert run_uv_deps(root, target, false) == 1u8
+            }
+            std.sys.write_text("$root/pyproject.toml", UV_PROJECT)?
+            for (name, executable) in [("python3", python), ("uv", uv)] {
+                std.sys.Fs.remove("$bin/$name")?
+                std.sys.Fs.symlink("$outside/$name", "$bin/$name")?
+                assert run_uv_deps(root, target, false) == 1u8
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("does not point to pinned store binary")
+                std.sys.Fs.remove("$bin/$name")?
+                std.sys.Fs.symlink(executable, "$bin/$name")?
+            }
+            assert !std.sys.Fs.exists("$root/.marrow")?
+            let venv = "$root/.marrow/python/venv"
+            let cache = "$store/uv-cache/v1-${marrow.core.sha256_str(std.sys.Fs.resolve(root)?)}"
+            for path in ["$root/.marrow", "$root/.marrow/python", venv.clone(), "$store/uv-cache", cache] {
+                std.sys.Fs.make_dir_all(parent_or_self(path))?
+                std.sys.Fs.symlink(outside, path)?
+                assert run_uv_deps(root, target, true) == 1u8
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("real directory at '$path'")
+                std.sys.Fs.remove(path)?
+            }
+            std.sys.Fs.make_dir_all(venv)?
+            std.sys.write_text("$venv/pyvenv.cfg", "foreign")?
+            assert run_uv_deps(root, target, false) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing foreign")
+            assert std.sys.Fs.read_text("$venv/pyvenv.cfg")? == "foreign"
+            assert std.sys.Fs.list(outside)?.is_empty()
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("unexpected command execution")
+        }
+    }
+}

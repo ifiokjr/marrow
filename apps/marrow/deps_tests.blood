@@ -300,7 +300,7 @@ enabled = false
         a_help.push("deps")
         a_help.push("--help")
         assert dispatch(a_help) == 0u8
-        let usage: str = "usage: marrow deps [npm [--offline]|pnpm|deno|cargo [--offline]]"
+        let usage: str = "usage: marrow deps [npm [--offline]|pnpm|deno|cargo [--offline]|uv [--offline]]"
         assert std.sys.Stdio.Capture.stdout_text()? == "$usage\n"
         std.sys.Stdio.Capture.clear_stdout()
 

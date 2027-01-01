@@ -124,6 +124,7 @@ dev = "pnpm run dev"
 | `marrow lock [--offline]` | Resolve pinned versions and SHA-256 digests into `marrow.lock` |
 | `marrow sync [--offline] [--from-source]` | Download, verify, extract, and materialize the isolated env (`--offline` reconstructs strictly from verified local cache without network or source builds) |
 | `marrow deps [npm [--offline]\|pnpm\|deno\|cargo [--offline]]` | Install frozen dependencies with scripts disabled or fetch locked Cargo dependencies. Use `--offline` with npm or Cargo to require cached dependencies. |
+| `marrow deps uv [--offline]` | [Check the Python lock and prepare wheels](docs/manifest-spec.md#python-dependencies) in `.marrow/python/venv` using pinned uv and Python |
 | `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json] [--synced-only]` | Emit activation or restore script (`--synced-only` restricts to synced local snapshots) |
 | `marrow hook <zsh\|bash\|fish\|nu>` | Print shell hook for automatic `cd` activation |
 | `marrow exec -- <cmd...>` | Execute a command inside the isolated environment |

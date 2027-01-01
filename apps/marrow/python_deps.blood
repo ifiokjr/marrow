@@ -1,0 +1,277 @@
+namespace marrow
+
+priv struct UvProject {
+    root: str,
+    uv: str,
+    python: str,
+    cache: str,
+}
+
+priv fn uv_dir(path: str, create: bool) needs { std.sys.Fs } fails { std.sys.IoError, marrow.store.StoreError } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } if create => {
+            std.sys.Fs.create_dir_mode(path, 448u32)?
+            return
+        },
+        _ => ?,
+    }
+    if st.kind != .Dir {
+        fail marrow.store.StoreError.Core { detail: "expected a real directory at '$path' (no redirects)" }
+    }
+}
+
+priv fn uv_project(cwd: str, target: marrow.core.Target) -> UvProject needs { std.sys.Fs, std.sys.Env } fails {
+    std.sys.IoError, marrow.store.StoreError,
+} {
+    let .Some(root) = marrow.store.find_project_root(cwd) else {
+        fail marrow.store.StoreError.Core { detail: "no marrow.toml found in '$cwd' or parent directories" }
+    }
+    let (text, manifest, lock_text, maybe_lock) = marrow.store.load_project_files(root)?
+    let enabled = match manifest.ecosystem("python") {
+        .Some(eco) => eco.enabled,
+        .None => false,
+    }
+    if !enabled {
+        fail marrow.store.StoreError.Core { detail: "`marrow deps uv` requires enabled = true in [ecosystems.python]" }
+    }
+    let .Some(lock) = maybe_lock else {
+        fail marrow.store.StoreError.Core { detail: "missing marrow.lock; run `marrow lock && marrow sync` first" }
+    }
+    if !marrow.core.lockfile_matches_manifest(lock, manifest, target, false) {
+        fail marrow.store.StoreError.Core { detail: "stale marrow.lock for this manifest or target; run `marrow lock && marrow sync` first" }
+    }
+    let store = marrow.store.resolve_store_root()
+    if !store.starts_with("/") || !root.starts_with("/") {
+        fail marrow.store.StoreError.Core { detail: "`marrow deps uv` requires absolute store and project paths" }
+    }
+    let key = marrow.core.env_key(text, lock_text, target.as_str(), root)
+    marrow.store.require_rust_environment(root, manifest, maybe_lock, target, store, key)?
+    let bin = marrow.store.env_bin_dir(store, key)
+    if !is_regular_file(marrow.store.env_ready_path(store, key)) {
+        fail marrow.store.StoreError.Core { detail: "environment '$key' is not synced; run `marrow sync` first" }
+    }
+    for dir in [
+        store.clone(), marrow.store.store_packages_dir(store), marrow.store.envs_dir(store),
+        marrow.store.env_dir(store, key), bin.clone(),
+    ] {
+        uv_dir(dir, false)?
+    }
+    for file in ["pyproject.toml", "uv.lock"] {
+        if require_regular_project_file(root, file) is .Err(msg) {
+            fail marrow.store.StoreError.Core { detail: msg }
+        }
+    }
+    for name in ["uv", "python3"] {
+        let .Some(pkg) = lock.find_package(name) else {
+            fail marrow.store.StoreError.Core { detail: "missing pinned '$name' in marrow.lock" }
+        }
+        if !pkg_provides_bin(pkg, name) {
+            fail marrow.store.StoreError.Core { detail: "package '$name' must provide its own executable" }
+        }
+        uv_dir(marrow.store.pkg_store_dir(store, pkg), false)?
+    }
+    let uv = match resolve_locked_executable(store, bin, manifest, lock, target, "uv") {
+        .Ok(path) => path,
+        .Err(msg) => fail marrow.store.StoreError.Core { detail: msg },
+    }
+    let python = match resolve_locked_executable(store, bin, manifest, lock, target, "python3") {
+        .Ok(path) => path,
+        .Err(msg) => fail marrow.store.StoreError.Core { detail: msg },
+    }
+    let canonical = std.sys.Fs.resolve(root)?
+    let cache = "$store/uv-cache/v1-${marrow.core.sha256_str(canonical)}"
+    UvProject { root: canonical, uv, python, cache }
+}
+
+priv fn uv_args(check: bool, python: str, offline: bool) -> Vec<str> {
+    // uv rejects --no-sources alongside --frozen. Check without sources
+    // first, then install only the checked lock's non-local dependencies.
+    let args: Vec<str> = if check {
+        ["lock", "--check", "--no-sources"]
+    } else {
+        ["sync", "--frozen", "--no-install-project", "--no-install-local"]
+    }
+    for flag in ["--no-config", "--no-build", "--no-python-downloads", "--no-managed-python", "--python"] {
+        args.push(flag.clone())
+    }
+    args.push(python.clone())
+    if offline { args.push("--offline") }
+    move args
+}
+
+priv fn uv_env(project: UvProject, venv: str) -> std.sys.EnvMap fails { std.Malformed } {
+    let env = std.sys.EnvMap.empty()
+    env = env.set("PATH", parent_or_self(project.python))?
+    env = env.set("HOME", "/dev/null")?
+    env = env.set("UV_CACHE_DIR", project.cache)?
+    env.set("UV_PROJECT_ENVIRONMENT", venv)?
+}
+
+pub fn run_uv_deps(cwd: str, target: marrow.core.Target, offline: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner,
+} {
+    try {
+        let project = uv_project(cwd, target)?
+        sync_uv_project(project, offline)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            write_stderr("error: $path: ${kind.message()}")
+            1u8
+        },
+        std.Malformed { .. } => {
+            write_stderr("error: invalid uv project input or environment")
+            1u8
+        },
+        e => {
+            write_stderr("error: ${e.message()}")
+            1u8
+        },
+    }
+}
+
+// uv may run a local build backend to discover dynamic metadata even under
+// --no-build. Only check standalone projects with static requirements.
+priv fn uv_static_project(text: str, root: str) needs { std.sys.Fs } fails { marrow.store.StoreError } {
+    let doc = try {
+        marrow.core.parse_toml(text)?
+    } catch {
+        e => fail marrow.store.StoreError.Core { detail: "unsupported pyproject.toml: ${e.message()}" },
+    }
+    let .Some(project) = doc.get_section("project") else {
+        fail marrow.store.StoreError.Core { detail: "expected [project] in pyproject.toml" }
+    }
+    if project.get("dynamic").is_some() || doc.get_root("tool").is_some()
+        || (doc.get_section("tool") is .Some(tool) && tool.get("uv").is_some())
+        || doc.get_section("tool.uv.workspace").is_some()
+        || (doc.get_section("tool.uv") is .Some(uv) && uv.get("workspace").is_some()) {
+        fail marrow.store.StoreError.Core { detail: "uv requires a standalone project with static metadata" }
+    }
+    if doc.get_root("dependency-groups") is .Some(groups) { require_registry_deps(groups)? }
+    for section in doc.sections {
+        for entry in section.entries {
+            if section.name == "project.optional-dependencies" || section.name == "dependency-groups"
+                || (section.name == "project" && (entry.key == "dependencies" || entry.key == "optional-dependencies"))
+                || (section.name == "tool.uv" && entry.key == "dev-dependencies") {
+                require_registry_deps(entry.value)?
+            }
+        }
+    }
+    // --no-config still discovers a parent workspace and uses its lock.
+    let dir = parent_or_self(root)
+    while dir != "/" && dir != "." {
+        if path_exists("$dir/pyproject.toml") {
+            fail marrow.store.StoreError.Core { detail: "cannot guarantee use of the project uv.lock under '$dir/pyproject.toml'" }
+        }
+        dir = parent_or_self(dir)
+    }
+}
+
+priv fn require_registry_deps(value: marrow.core.TomlValue) fails { marrow.store.StoreError } {
+    match value {
+        .Str(req) if req.contains("@") => fail marrow.store.StoreError.Core { detail: "uv requires registry dependencies without direct references" },
+        .Array(items) => {
+            for item in items { require_registry_deps(item)? }
+        },
+        .Table(entries) => {
+            for entry in entries { require_registry_deps(entry.value)? }
+        },
+        _ => {},
+    }
+}
+
+// uv stores relative wheel-cache links. They must resolve inside this
+// project's cache. Only the venv's interpreter may point into the store.
+priv fn uv_check_links(dir: str, base: str, interpreter: Option<str>) needs { std.sys.Fs } fails {
+    std.sys.IoError, marrow.store.StoreError,
+} {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let path = "$dir/${entry.name}"
+        if entry.kind == .Dir {
+            uv_check_links(path, base, interpreter)?
+        } else if entry.kind == .Symlink {
+            let resolved = std.sys.Fs.resolve(path)?
+            if interpreter is .Some(python) && path.starts_with("$base/bin/python") && resolved == python {
+                continue
+            }
+            if !is_path_within_dir(resolved, base) {
+                fail marrow.store.StoreError.Core { detail: "redirected uv path '$path'" }
+            }
+        }
+    }
+}
+
+priv fn uv_venv_owner(project: UvProject, venv: str) -> str needs { std.sys.Fs } fails {
+    std.sys.IoError, marrow.store.StoreError,
+} {
+    uv_dir(venv, false)?
+    uv_dir("$venv/bin", false)?
+    uv_dir("$venv/lib", false)?
+    let python = std.sys.Fs.resolve(project.python)?
+    if !is_regular_file("$venv/pyvenv.cfg") || resolve_path("$venv/bin/python") != .Some(python.clone())
+        || resolve_path("$venv/bin/python3") != .Some(python.clone()) {
+        fail marrow.store.StoreError.Core { detail: "foreign or redirected Python environment '$venv'" }
+    }
+    uv_check_links(venv, venv, .Some(python))?
+    let cfg = std.sys.Fs.read("$venv/pyvenv.cfg")?
+    "v1\n${marrow.core.sha256_str(project.root)}\n${marrow.core.sha256_str(project.python)}\n${marrow.core.sha256_bytes(cfg.view_of())}\n"
+}
+
+priv fn sync_uv_project(project: UvProject, offline: bool) -> u8 needs {
+    std.sys.Fs, marrow.store.CommandRunner,
+} fails { std.sys.IoError, std.Malformed, marrow.store.StoreError } {
+    let root = project.root
+    let text = std.sys.Fs.read_text("$root/pyproject.toml")?
+    uv_static_project(text, root)?
+    let lock = std.sys.Fs.read("$root/uv.lock")?
+    let state = "$root/.marrow/python"
+    let venv = "$state/venv"
+    let marker = "$venv/.marrow-state"
+    uv_dir("$root/.marrow", true)?
+    uv_dir(state, true)?
+    let guard = std.sys.Fs.open(state, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move guard)
+    std.sys.Fs.lock(guard, .ExclusiveNonBlocking)?
+    let existing = try {
+        let _ = std.sys.Fs.lstat(venv)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        _ => ?,
+    }
+    let prior: Option<str> = if existing {
+        uv_dir(venv, false)?
+        if !is_regular_file(marker) {
+            fail marrow.store.StoreError.Core { detail: "refusing foreign Python environment '$venv'" }
+        }
+        let owner = uv_venv_owner(project, venv)?
+        if !std.sys.Fs.read_text(marker)?.starts_with(owner) {
+            fail marrow.store.StoreError.Core { detail: "foreign or modified Python environment '$venv'" }
+        }
+        .Some(owner)
+    } else { .None }
+    uv_dir(parent_or_self(project.cache), true)?
+    uv_dir(project.cache, true)?
+    let cache = std.sys.Fs.resolve(project.cache)?
+    uv_check_links(cache, cache, .None)?
+    let env = uv_env(project, venv)?
+    let check = uv_args(true, project.python, offline)
+    let status = marrow.store.CommandRunner.run_inherit(project.uv, check, root, .Some(env.clone()))?
+    if status != 0u8 { return status }
+
+    // Invalidate readiness before changing packages. An offline cache miss
+    // can still create a venv. Keep ownership so the next sync can retry.
+    if prior is .Some(owner) { std.sys.write_text(marker, owner)? }
+    let args = uv_args(false, project.python, offline)
+    let code = marrow.store.CommandRunner.run_inherit(project.uv, args, root, .Some(move env))?
+    if code == 0u8 || stat_path(venv).is_some() {
+        let owner = uv_venv_owner(project, venv)?
+        let ready = if code == 0u8 {
+            "${marrow.core.sha256_str(text)}\n${marrow.core.sha256_bytes(lock.view_of())}\n"
+        } else { "" }
+        std.sys.write_text(marker, "$owner$ready")?
+    }
+    code
+}
