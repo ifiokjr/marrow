@@ -802,3 +802,10 @@ test "cli_status_doctor_and_warnings_name_the_next_command" {
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("warning:")
     }
 }
+
+test "cli_init_manifest_can_be_appended_to" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        assert dispatch(["init"]) == 0u8
+        assert std.sys.Fs.read_text(std.path.join(marrow.store.current_dir(), "marrow.toml"))?.ends_with("\"\n")
+    }
+}

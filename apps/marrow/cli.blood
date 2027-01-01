@@ -128,7 +128,7 @@ priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         },
     }
     try {
-        std.sys.write_text(dest, content)?
+        std.sys.write_text(dest, cat2(content, "\n"))?
     } catch {
         e => {
             write_stderr("error: failed to write '$dest': ${e.kind.message()}")

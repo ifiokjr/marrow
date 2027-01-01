@@ -2351,4 +2351,3 @@ priv fn hook_shell_name(shell_path: str) -> str {
     }
     "bash"
 }
-
