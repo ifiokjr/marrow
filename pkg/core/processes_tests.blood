@@ -111,7 +111,7 @@ init = "db/it's init.sql"
     assert pg.cmd.starts_with("v=16 p=8090 i='db/it'\\''s init.sql' dbs='app app_test'\n")
     assert pg.cmd.contains(r#"initdb -D "$d/data.init" --encoding=UTF8 --locale=C --auth=trust"#)
     assert pg.cmd.contains(r#"exec postgres -D "$d/data" "$@""#)
-    assert pg.ready == "test -f .marrow/postgres/data/PG_VERSION && pg_isready -q -h 127.0.0.1 -p 8090"
+    assert pg.ready == "test -f .marrow/postgres/data/PG_VERSION && pg_isready -q -h 127.0.0.1 -p 8090 -d postgres"
     assert pg.ready_timeout == 120u64 && pg.stop_int && pg.stop_timeout == 30u64
     let plain = parse_manifest("[services.postgres]\nversion = '19'")?
     assert plain.processes[0].cmd.starts_with("v=19 p=5432 i='' dbs=''\n")

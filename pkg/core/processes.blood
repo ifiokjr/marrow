@@ -207,7 +207,7 @@ if [ ! -d "$d/data" ]; then
   postgres -D "$d/data.init" "$@" &
   pid=$!
   n=0
-  until pg_isready -q -h 127.0.0.1 -p "$p"; do
+  until pg_isready -q -h 127.0.0.1 -p "$p" -d postgres; do
     kill -0 "$pid" 2>/dev/null || { pid=; fail "the temporary server exited"; }
     n=$((n + 1))
     [ "$n" -lt 600 ] || fail "the temporary server did not accept connections"
@@ -233,7 +233,7 @@ priv fn postgres_process(pg: PostgresService) -> ProcessSpec {
     ProcessSpec {
         name: "postgres",
         cmd: "v=${pg.version} p=${pg.port} i='$init' dbs='$dbs'\n${POSTGRES_SH}",
-        ready: "test -f .marrow/postgres/data/PG_VERSION && pg_isready -q -h 127.0.0.1 -p ${pg.port}",
+        ready: "test -f .marrow/postgres/data/PG_VERSION && pg_isready -q -h 127.0.0.1 -p ${pg.port} -d postgres",
         ready_timeout: 120u64,
         stop_int: true,
         stop_timeout: 30u64,
