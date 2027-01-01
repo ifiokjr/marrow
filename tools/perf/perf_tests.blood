@@ -329,7 +329,7 @@ test "warm_rust_env_json_rejects_successful_but_inactive_samples" {
             program: side.bin_path.clone(), args: vec2("-c", r#"printf '%s\n' '{"active":false}'"#),
             cwd: tmp.path(), env: clean_child_env(tmp.path(), tmp.path()), timeout_ns: 5000000000u64,
         }
-        let result: Result<u64, PerfError> = try time_and_verify_once(.WarmRustEnvJson { sysroot_key: "unused" }, side, cmd)
+        let result: Result<u64, PerfError> = try time_and_verify_once(.WarmRustEnvJson, side, cmd)
         assert result is .Err(.VerificationFailed { .. })
     }
 }
