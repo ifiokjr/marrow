@@ -75,7 +75,7 @@ schema_version = 1
 "doctl" = { version = "2.20.0", manifest = "doctl.toml" }
 "nats-server" = { version = "2.15.4", manifest = "nats-server.toml" }
 "cvc5" = { version = "1.5.0", manifest = "cvc5.toml" }
-"z3" = { version = "5.5.0", manifest = "z3.toml" }
+"z3" = { version = "5.4.1", manifest = "z3.toml" }
 "fzf" = { version = "0.77.0", manifest = "fzf.toml" }
 "nushell" = { version = "0.118.0", manifest = "nushell.toml" }
 "zoxide" = { version = "0.11.0", manifest = "zoxide.toml" }
@@ -93,7 +93,7 @@ schema_version = 1
 "carapace" = { version = "1.8.6", manifest = "carapace.toml" }
 "ouch" = { version = "0.8.3", manifest = "ouch.toml" }
 "tealdeer" = { version = "1.9.1", manifest = "tealdeer.toml" }
-"fish" = { version = "4.10.0", manifest = "fish.toml" }
+"fish" = { version = "4.9.3", manifest = "fish.toml" }
 "kubectl" = { version = "1.38.0", manifest = "kubectl.toml" }
 "helm" = { version = "4.3.3", manifest = "helm.toml" }
 "act" = { version = "0.2.99", manifest = "act.toml" }
