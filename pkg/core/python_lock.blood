@@ -1,0 +1,154 @@
+namespace marrow.core
+
+/// A root and its isolated resolution. Only the immutable artifact identities
+/// are recorded here. Installation must use freshly derived runtime packages.
+@derive(Eq, Show)
+pub struct PythonToolLock {
+    priv resolution: PythonToolGraph,
+    priv target: Target,
+    priv uv: RuntimePin,
+    priv python3: RuntimePin,
+}
+
+@derive(Eq, Show)
+priv struct RuntimePin {
+    version: str,
+    sha256: str,
+}
+
+pub fn PythonToolLock.graph(pin: PythonToolLock) -> view PythonToolGraph {
+    pin.resolution
+}
+
+pub fn Lockfile.find_python_tool(lock: Lockfile, name: str) -> Option<view PythonToolLock> {
+    for i in 0u64..lock.python_tools.len() {
+        if lock.python_tools[i].graph().root.name == name {
+            return lock.python_tools.get_view(i)
+        }
+    }
+    .None
+}
+
+priv fn runtime_pin(version: str, sha256: str) -> RuntimePin fails { CoreError } {
+    if !exact_semver(version, false) || !is_valid_sha256_hex(sha256) || std.text.ascii_lower_str(sha256) != sha256 {
+        fail CoreError.InvalidLockfile { message: "invalid runtime version or SHA-256" }
+    }
+    RuntimePin { version: version.clone(), sha256: sha256.clone() }
+}
+
+priv fn python_runtimes(target: Target, packages: [LockPackage]) -> bool {
+    packages.len == 2u64 && packages[0].name == "uv" && packages[1].name == "python3"
+        && packages[0].target == target.as_str() && packages[1].target == target.as_str()
+}
+
+/// Compare against the reviewed catalog's uv and python3 packages, in that order.
+pub fn PythonToolLock.matches_runtime(pin: PythonToolLock, target: Target, runtimes: [LockPackage]) -> bool {
+    pin.target == target && python_runtimes(target, runtimes)
+        && pin.uv.version == runtimes[0].version && pin.uv.sha256 == runtimes[0].sha256
+        && pin.python3.version == runtimes[1].version && pin.python3.sha256 == runtimes[1].sha256
+}
+
+pub fn PythonToolLock.from_graph(
+    graph: PythonToolGraph,
+    target: Target,
+    runtimes: [LockPackage],
+) -> PythonToolLock fails { CoreError } {
+    if !python_runtimes(target, runtimes) {
+        fail CoreError.InvalidLockfile { message: "expected uv and python3 for ${target.as_str()}" }
+    }
+    PythonToolLock {
+        resolution: checked_python_graph(graph.root, graph.packages.clone())?,
+        target,
+        uv: runtime_pin(runtimes[0].version, runtimes[0].sha256)?,
+        python3: runtime_pin(runtimes[1].version, runtimes[1].sha256)?,
+    }
+}
+
+// Validate both untrusted TOML and caller-constructed graphs. A wheel's
+// separately recorded basename must agree with the literal PyPI URL.
+priv fn checked_python_graph(root: ToolSpec, move packages: Vec<PythonPackage>) -> PythonToolGraph fails { CoreError } {
+    if (try python_tool_requirement(root)).is_err() {
+        fail CoreError.InvalidLockfile { message: "invalid Python tool declaration" }
+    }
+    for pkg in packages {
+        for wheel in pkg.wheels {
+            if python_wheel_filename(wheel.url, pkg.name, pkg.version) != Option.Some(wheel.filename.clone())
+                || !is_valid_sha256_hex(wheel.sha256) || std.text.ascii_lower_str(wheel.sha256) != wheel.sha256 {
+                fail CoreError.InvalidLockfile { message: "invalid wheel for '${pkg.name}'" }
+            }
+        }
+    }
+    canonical_python_graph(root, move packages)?
+}
+
+priv fn python_lock_string(fields: [TomlEntry], key: str) -> str fails { CoreError } {
+    let .Some(value) = entry_str(fields, key) else {
+        fail CoreError.InvalidLockfile { message: "expected Python lock string '$key'" }
+    }
+    value
+}
+
+priv fn parse_python_lock(doc: TomlDoc, section: TomlSection, name: str, target: str) -> PythonToolLock fails { CoreError } {
+    let fields = section.entries.view_of()
+    if fields.len != 7u64 || python_lock_string(fields, "target")? != target {
+        fail CoreError.InvalidLockfile { message: "invalid fields or target in [${section.name}]" }
+    }
+    let root = ToolSpec { provider: .Python, name: name.clone(), version: python_lock_string(fields, "version")? }
+    let .Some(.Table(versions)) = section.get("packages") else {
+        fail CoreError.InvalidLockfile { message: "expected distribution versions in [${section.name}]" }
+    }
+    let packages = Vec.new<PythonPackage>()
+    for entry in versions {
+        let .Str(version) = entry.value else {
+            fail CoreError.InvalidLockfile { message: "expected Python version for '${entry.key}'" }
+        }
+        let .Some(table) = doc.get_section("${section.name}.wheels.${entry.key}") else {
+            fail CoreError.InvalidLockfile { message: "missing wheels for '${entry.key}'" }
+        }
+        let wheels = Vec.new<PythonWheel>()
+        for item in table.entries {
+            let .Table(values) = item.value else {
+                fail CoreError.InvalidLockfile { message: "expected a wheel record for '${item.key}'" }
+            }
+            if values.len() != 2u64 {
+                fail CoreError.InvalidLockfile { message: "expected only url and sha256 for '${item.key}'" }
+            }
+            wheels.push(PythonWheel {
+                filename: item.key.clone(),
+                url: python_lock_string(values.view_of(), "url")?,
+                sha256: python_lock_string(values.view_of(), "sha256")?,
+            })
+        }
+        packages.push(PythonPackage { name: entry.key.clone(), version: version.clone(), wheels: move wheels })
+    }
+    PythonToolLock {
+        resolution: checked_python_graph(root, move packages)?,
+        target: Target.parse(target)?,
+        uv: runtime_pin(python_lock_string(fields, "uv_version")?, python_lock_string(fields, "uv_sha256")?)?,
+        python3: runtime_pin(python_lock_string(fields, "python3_version")?, python_lock_string(fields, "python3_sha256")?)?,
+    }
+}
+
+priv fn write_python_locks(mut out: std.bytes.Bytes, pins: [PythonToolLock]) {
+    let sorted = pins.to_vec()
+    sorted.sort_by { a, b => std.text.cmp(a.graph().root.name, b.graph().root.name) }
+    for pin in sorted {
+        let graph = pin.graph()
+        let key = "tools.python.${graph.root.name}"
+        out.push_str("\n[$key]\nversion = \"${graph.root.version}\"\ntarget = \"${pin.target.as_str()}\"\n")
+        out.push_str("uv_version = \"${pin.uv.version}\"\nuv_sha256 = \"${pin.uv.sha256}\"\n")
+        out.push_str("python3_version = \"${pin.python3.version}\"\npython3_sha256 = \"${pin.python3.sha256}\"\n")
+        out.push_str("packages = { ")
+        for i in 0u64..graph.packages.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str("${graph.packages[i].name} = \"${graph.packages[i].version}\"")
+        }
+        out.push_str(" }\n")
+        for pkg in graph.packages {
+            out.push_str("\n[$key.wheels.${pkg.name}]\n")
+            for wheel in pkg.wheels {
+                out.push_str("\"${wheel.filename}\" = { url = \"${wheel.url}\", sha256 = \"${wheel.sha256}\" }\n")
+            }
+        }
+    }
+}
