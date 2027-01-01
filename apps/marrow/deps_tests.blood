@@ -300,7 +300,12 @@ enabled = false
         a_help.push("deps")
         a_help.push("--help")
         assert dispatch(a_help) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm|pnpm|deno|cargo [--offline]]")
+        let usage: str = "usage: marrow deps [npm [--offline]|pnpm|deno|cargo [--offline]]"
+        assert std.sys.Stdio.Capture.stdout_text()? == "$usage\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert dispatch("deps npm --help".split(" ")) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "usage: marrow deps npm [--offline]\n"
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_bad: Vec<str> = Vec.new<str>()
@@ -310,12 +315,20 @@ enabled = false
         assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown dependency manager 'yarn'")
         std.sys.Stdio.Capture.clear_stderr()
 
-        let a_extra: Vec<str> = Vec.new<str>()
-        a_extra.push("deps")
-        a_extra.push("npm")
-        a_extra.push("--allow-scripts")
-        assert dispatch(a_extra) == 2u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: marrow deps [npm|pnpm|deno|cargo [--offline]]")
+        let invalid: [str; 7] = [
+            "deps --offline",
+            "deps npm --allow-scripts",
+            "deps npm --offline=true",
+            "deps npm --offline --offline",
+            "deps npm --offline extra",
+            "deps npm --help --offline",
+            "deps --offline npm",
+        ]
+        for i in 0u64..7u64 {
+            assert dispatch(invalid[i].split(" ")) == 2u8
+            assert std.sys.Stdio.Capture.stderr_text()? == "$usage\n"
+            std.sys.Stdio.Capture.clear_stderr()
+        }
     }
 }
 
@@ -385,6 +398,25 @@ NPM_CONFIG_UPDATE_NOTIFIER = "false"
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
             assert run_deps(npm_sub, target, .None) == 42u8
+            assert run_deps(npm_sub, target, .Some(.Npm)) == 42u8
+        }
+
+        provide {
+            std.sys.Env.Test,
+            std.sys.Stdio.Capture,
+            RecordingDepsRunner(
+                store_node_bin,
+                "$store_npm_bin ci --offline --no-update-notifier --ignore-scripts --no-audit --no-fund",
+                npm_root,
+                expected_npm_path,
+                "NPM_CONFIG_UPDATE_NOTIFIER",
+                "false",
+                37u8,
+            ),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("PATH", "$ambient_bin:/usr/bin:/bin")
+            assert run_deps(npm_sub, target, .Some(.Npm), true) == 37u8
         }
 
         // 2. pnpm explicit selection when multiple enabled
@@ -661,6 +693,9 @@ enabled = true
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_no_node, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.lock entry provides pinned 'node'")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_deps(r_no_node, target, .Some(.Npm), true) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.lock entry provides pinned 'node'")
         }
 
         // 8. Tampered env/bin/npm (regular file instead of symlink) rejected
@@ -684,6 +719,9 @@ enabled = true
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_tamper_link, target, .None) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("does not point to pinned store binary")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_deps(r_tamper_link, target, .Some(.Npm), true) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("does not point to pinned store binary")
         }
 
@@ -753,6 +791,9 @@ enabled = true
             std.sys.Env.Test.set("MARROW_HOME", store_root)
             assert run_deps(r_no_proj_lock, target, .None) == 1u8
             assert std.sys.Stdio.Capture.stderr_text()?.contains("package-lock.json")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_deps(r_no_proj_lock, target, .Some(.Npm), true) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("expected package-lock.json or npm-shrinkwrap.json")
         }
 
         // 13. Store binary symlink escaping package store dir rejected

@@ -128,7 +128,7 @@ toolchain = "rust-toolchain.toml"
         a_help.push("deps")
         a_help.push("--help")
         assert dispatch(a_help) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm|pnpm|deno|cargo [--offline]]")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm [--offline]|pnpm|deno|cargo [--offline]]")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_cargo_help: Vec<str> = Vec.new<str>()
@@ -158,7 +158,8 @@ toolchain = "rust-toolchain.toml"
         a_js_offline.push("deps")
         a_js_offline.push("npm")
         a_js_offline.push("--offline")
-        assert dispatch(a_js_offline) == 2u8
+        assert dispatch(a_js_offline) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no marrow.toml found")
         std.sys.Stdio.Capture.clear_stderr()
 
         let a_pnpm_offline: Vec<str> = Vec.new<str>()
