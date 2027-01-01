@@ -170,7 +170,7 @@ priv fn rust_layout_marker(
                 rust_require_dir(target)?
                 rust_require_dir("$target/lib")?
                 rust_sentinel(rust_host_std("$target/lib")?, false, mut stamp)?
-                if triple == "wasm32-wasip1" {
+                if triple.starts_with("wasm32-wasi") {
                     rust_require_dir("$target/lib/self-contained")?
                     rust_sentinel("$target/lib/self-contained/libc.a", false, mut stamp)?
                 }
@@ -180,7 +180,7 @@ priv fn rust_layout_marker(
     if rust_darwin_llvm_layout(dist) is .Some((tool, _)) {
         rust_require_dir("$host/bin")?
         rust_sentinel("$host/bin/$tool", true, mut stamp)?
-        // 1.98.0 was reviewed to ship a shared LLVM. Older toolchains link
+        // Toolchains from 1.98.0 ship a shared LLVM. Older ones link
         // LLVM into each tool, so there is no library for the tool to find.
         let shared: bool = dist.channel == marrow.core.RUST_STABLE_1_98_0_CHANNEL || (try {
             let _ = std.sys.Fs.lstat("$dir/lib/libLLVM.dylib")?

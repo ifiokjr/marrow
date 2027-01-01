@@ -1422,6 +1422,13 @@ test "rust_layout_checks_every_selected_target_library_and_the_miri_tools" {
             assert std_lib.message().contains("missing Rust standard library") && std_lib.message().contains(lib)
             // The file name carries a per-release hash, so no name is pinned.
             std.sys.write_text("$stage/$lib/libstd-0123456789abcdef.rlib", "std for $triple")?
+            if triple == "wasm32-wasip2" {
+                let no_libc = try publish_rust_sysroot(stage, dest, dist)
+                let .Err(libc) = no_libc else { assert false; return }
+                assert libc.message().contains("wasm32-wasip2/lib/self-contained")
+                std.sys.Fs.make_dir_all("$stage/$lib/self-contained")?
+                std.sys.write_text("$stage/$lib/self-contained/libc.a", "libc")?
+            }
             assert !std.sys.Fs.exists("$stage/.marrow-complete")?
         }
         assert publish_rust_sysroot(stage, dest, dist)?
@@ -1481,6 +1488,10 @@ test "rust_darwin_links_llvm_for_any_wasm_target_only_when_the_toolchain_ships_o
             make_rust_layout(stage, dist.host_triple)?
             std.sys.Fs.make_dir_all("$stage/lib/rustlib/$triple/lib")?
             std.sys.write_text("$stage/lib/rustlib/$triple/lib/libstd-0123456789abcdef.rlib", "std")?
+            if triple.starts_with("wasm32-wasi") {
+                std.sys.Fs.make_dir_all("$stage/lib/rustlib/$triple/lib/self-contained")?
+                std.sys.write_text("$stage/lib/rustlib/$triple/lib/self-contained/libc.a", "libc")?
+            }
             std.sys.Fs.make_dir_all("$stage/$host/bin")?
             let no_linker = try publish_rust_sysroot(stage, dest, dist)
             let .Err(e) = no_linker else { assert false; return }
