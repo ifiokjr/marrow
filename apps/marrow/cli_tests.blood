@@ -36,6 +36,29 @@ test "cli_version_help_and_usage_exit_codes" {
     }
 }
 
+test "cli_hooks_usage_failure_report_and_silent_pass_outside_a_project" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-hooks")
+        assert dispatch(["hooks"]) == 2u8
+        assert dispatch(["hooks", "run"]) == 2u8
+        assert dispatch(["hooks", "install", "--forced"]) == 2u8
+        assert dispatch(["hooks", "uninstall", "now"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: marrow hooks <install [--force] | uninstall | run <hook> [args...]>")
+        assert dispatch(["hooks", "--help"]) == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // The shim is shared by checkouts without a marrow.toml: say nothing, pass.
+        assert dispatch(["hooks", "run", "pre-commit"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty() && std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        // No Git here: install reports it instead of writing anywhere.
+        std.sys.write_text("marrow.toml", "[hooks]\n\"pre-commit\" = \"true\"\n")?
+        assert dispatch(["hooks", "install"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("error: ")
+    }
+}
+
 test "cli_hook_status_cache_and_bench_json" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-cache")

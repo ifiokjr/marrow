@@ -1,0 +1,289 @@
+namespace marrow.store
+
+// Real git, cut off from the machine's configuration: a global core.hooksPath
+// would otherwise send these installs into a developer's own hooks.
+priv layer SandboxedGit: CommandRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals } {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
+        assert program == "git"
+        let argv: Vec<str> = [
+            "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_AUTHOR_NAME=hooks-test", "GIT_AUTHOR_EMAIL=hooks-test@example.invalid",
+            "GIT_COMMITTER_NAME=hooks-test", "GIT_COMMITTER_EMAIL=hooks-test@example.invalid",
+            "git",
+        ]
+        for arg in args {
+            argv.push(arg.clone())
+        }
+        provide { CommandRunner.Live } {
+            CommandRunner.run_capture("/usr/bin/env", argv, cwd)?
+        }
+    }
+    fn run_capture_stdin(_program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected captured stdin" }
+    }
+    fn run_inherit(program: str, args: Vec<str>, cwd: str, env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        provide { CommandRunner.Live } {
+            CommandRunner.run_inherit(program, args, cwd, env)?
+        }
+    }
+    fn run_inherit_stdin(
+        program: str,
+        args: Vec<str>,
+        cwd: str,
+        env: Option<std.sys.EnvMap>,
+        stdin: std.bytes.Bytes,
+    ) -> u8 fails { StoreError } {
+        provide { CommandRunner.Live } {
+            CommandRunner.run_inherit_stdin(program, args, cwd, env, stdin)?
+        }
+    }
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected download" }
+    }
+    fn self_path() -> str { "/opt/it's here/marrow" }
+    fn pid() -> u32 { 0u32 }
+}
+
+priv fn git(cwd: str, args: Vec<str>) -> str needs { CommandRunner } fails { StoreError } {
+    let out: RunnerOutput = CommandRunner.run_capture("git", args, cwd)?
+    assert out.exit_code == 0u8
+    out.stdout
+}
+
+priv fn hook_repo(root: str, hooks: str) needs { std.sys.Fs, CommandRunner } fails { StoreError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    std.sys.write_text("$root/marrow.toml", "[project]\nname = \"hooks\"\n\n$hooks")?
+}
+
+priv const FOREIGN_HOOK: str = "#!/bin/sh\necho someone else's hook\n"
+
+test "git_hooks_install_where_git_reads_them" {
+    provide { std.sys.Host, SandboxedGit } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-hooks-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = std.sys.Fs.resolve(tmp.path())?
+        let hooks: str = "[hooks]\n\"pre-commit\" = \"true\"\n\"pre-push\" = [\"true\", \"true\"]\n"
+
+        // The main checkout, then a linked worktree whose .git is a file.
+        let main: str = "$root/main"
+        hook_repo(main, hooks)?
+        let _ = git(main, ["add", "marrow.toml"])?
+        let _ = git(main, ["commit", "-q", "-m", "init"])?
+        let _ = git(main, ["worktree", "add", "-q", "../linked", "-b", "linked"])?
+        let linked: str = "$root/linked"
+        assert std.sys.Fs.lstat("$linked/.git")?.kind == std.sys.FileKind.File
+
+        let from_linked: HookInstallReport = install_git_hooks(linked, false)?
+        assert from_linked.hooks_dir == "$main/.git/hooks"
+        assert from_linked.installed.len() == 2u64 && from_linked.installed[1] == "pre-push"
+        assert from_linked.saved.is_empty()
+        assert std.sys.Fs.lstat("$linked/.git")?.kind == std.sys.FileKind.File
+        let shim: str = std.sys.Fs.read_text("$main/.git/hooks/pre-commit")?
+        assert shim == render_git_hook_shim("pre-commit", "/opt/it's here/marrow")
+        assert shim.contains("marrow='/opt/it'\\''s here/marrow'\n")
+        assert shim.ends_with("exec \"$$marrow\" hooks run 'pre-commit' \"$$@\"\n")
+        assert (std.sys.Fs.stat("$main/.git/hooks/pre-commit")?.mode & 73u16) == 73u16
+
+        // Installing again from the main checkout rewrites its own shims.
+        let from_main: HookInstallReport = install_git_hooks(main, false)?
+        assert from_main.hooks_dir == from_linked.hooks_dir && from_main.installed.len() == 2u64
+
+        // core.hooksPath moves the directory Git reads.
+        let pathed: str = "$root/pathed"
+        hook_repo(pathed, hooks)?
+        let _ = git(pathed, ["config", "core.hooksPath", ".githooks"])?
+        let with_path: HookInstallReport = install_git_hooks(pathed, false)?
+        assert with_path.hooks_dir == "$pathed/.githooks"
+        assert std.sys.Fs.exists("$pathed/.githooks/pre-push")?
+        assert !std.sys.Fs.exists("$pathed/.git/hooks/pre-push")?
+
+        // Git runs hooks at the top of the work tree, so the project must be there.
+        std.sys.Fs.make_dir_all("$root/nested/sub")?
+        let _ = git("$root/nested", ["init", "-q"])?
+        std.sys.write_text("$root/nested/sub/marrow.toml", hooks)?
+        let below: Result<HookInstallReport, StoreError> = try install_git_hooks("$root/nested/sub", false)
+        assert below is .Err(StoreError.Core { detail }) && detail.contains("top of the Git work tree")
+        assert !std.sys.Fs.exists("$root/nested/.git/hooks/pre-commit")?
+
+        std.sys.Fs.make_dir_all("$root/plain")?
+        std.sys.write_text("$root/plain/marrow.toml", hooks)?
+        let plain: Result<HookInstallReport, StoreError> = try install_git_hooks("$root/plain", false)
+        assert plain is .Err(StoreError.NotGitRepo { .. })
+
+        // Nothing declared: nothing written.
+        let empty: str = "$root/empty"
+        hook_repo(empty, "")?
+        assert install_git_hooks(empty, false)?.installed.is_empty()
+        assert !std.sys.Fs.exists("$empty/.git/hooks/pre-commit")?
+    }
+}
+
+test "git_hooks_never_replace_a_foreign_hook_unasked_and_uninstall_restores_it" {
+    provide { std.sys.Host, SandboxedGit } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-hooks-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = std.sys.Fs.resolve(tmp.path())?
+        hook_repo(root, "[hooks]\n\"pre-commit\" = \"true\"\n\"commit-msg\" = \"true\"\n\"pre-push\" = \"true\"\n\"post-merge\" = \"true\"\n")?
+        let dir: str = "$root/.git/hooks"
+        std.sys.Fs.make_dir_all(dir)?
+        write_executable_file("$dir/pre-commit", FOREIGN_HOOK)?
+        // A hook from the installer before shims is Marrow's own.
+        write_executable_file("$dir/commit-msg", "#!/bin/sh\n# Managed by marrow\nset -e\nexec marrow run 'lint' \"$$@\"\n")?
+        // A symlinked hook: replacing it must not write through to its target.
+        std.sys.write_text("$root/shared-hook", FOREIGN_HOOK)?
+        std.sys.Fs.symlink("$root/shared-hook", "$dir/pre-push")?
+
+        let refused: Result<HookInstallReport, StoreError> = try install_git_hooks(root, false)
+        assert refused is .Err(StoreError.Core { detail }) && detail.contains("pre-commit, pre-push") && detail.contains("--force")
+        assert std.sys.Fs.read_text("$dir/pre-commit")? == FOREIGN_HOOK
+        assert std.sys.Fs.read_text("$dir/commit-msg")?.contains("# Managed by marrow")
+        assert !std.sys.Fs.exists("$dir/post-merge")?
+
+        let forced: HookInstallReport = install_git_hooks(root, true)?
+        assert forced.installed.len() == 4u64
+        assert forced.saved.len() == 2u64 && forced.saved[0] == "pre-commit" && forced.saved[1] == "pre-push"
+        assert std.sys.Fs.read_text("$dir/pre-commit.marrow-saved")? == FOREIGN_HOOK
+        assert std.sys.Fs.lstat("$dir/pre-push.marrow-saved")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.lstat("$dir/pre-push")?.kind == std.sys.FileKind.File
+        assert std.sys.Fs.read_text("$root/shared-hook")? == FOREIGN_HOOK
+        assert std.sys.Fs.read_text("$dir/commit-msg")?.contains("hooks run 'commit-msg'")
+        assert !std.sys.Fs.exists("$dir/commit-msg.marrow-saved")?
+
+        // Its own shims need no force, and the saved hooks are not saved twice.
+        let again: HookInstallReport = install_git_hooks(root, false)?
+        assert again.installed.len() == 4u64 && again.saved.is_empty()
+
+        // Another tool takes pre-commit back while a saved hook still waits.
+        write_executable_file("$dir/pre-commit", "#!/bin/sh\necho a third hook\n")?
+        let clash: Result<HookInstallReport, StoreError> = try install_git_hooks(root, true)
+        assert clash is .Err(StoreError.Core { detail }) && detail.contains("already holds an earlier hook")
+        assert std.sys.Fs.read_text("$dir/pre-commit")? == "#!/bin/sh\necho a third hook\n"
+
+        let gone: HookUninstallReport = uninstall_git_hooks("$root/.git")?
+        assert gone.removed.len() == 3u64 && gone.removed[0] == "commit-msg" && gone.removed[2] == "pre-push"
+        assert gone.restored.len() == 1u64 && gone.restored[0] == "pre-push"
+        assert gone.kept.len() == 1u64 && gone.kept[0] == "pre-commit.marrow-saved"
+        assert std.sys.Fs.lstat("$dir/pre-push")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_text("$dir/pre-push")? == FOREIGN_HOOK
+        assert std.sys.Fs.read_text("$dir/pre-commit")? == "#!/bin/sh\necho a third hook\n"
+        assert !std.sys.Fs.exists("$dir/commit-msg")? && !std.sys.Fs.exists("$dir/post-merge")?
+
+        // Once the newer hook is gone the saved one returns with its bytes and mode.
+        std.sys.Fs.remove("$dir/pre-commit")?
+        let back: HookUninstallReport = uninstall_git_hooks(root)?
+        assert back.removed.is_empty() && back.kept.is_empty() && back.restored[0] == "pre-commit"
+        assert std.sys.Fs.read_text("$dir/pre-commit")? == FOREIGN_HOOK
+        assert (std.sys.Fs.stat("$dir/pre-commit")?.mode & 73u16) == 73u16
+    }
+}
+
+test "git_hook_runs_ordered_checks_with_arguments_stdin_and_staged_files" {
+    provide { std.sys.Host, SandboxedGit } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-hooks-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = std.sys.Fs.resolve(tmp.path())?
+        hook_repo(root, r#"[env]
+HOOK_ENV = "pinned"
+
+[scripts]
+record = 'printf "%s|%s|%s\n" "$0" "$1" "$HOOK_ENV" >> log'
+
+[hooks]
+"commit-msg" = ["record", "exit 7", "echo never >> log"]
+"pre-push" = ['cat > in1; printf "%s %s" "$1" "$2" > args', 'cat > in2']
+"pre-commit" = [
+  { run = 'printf "[%s]" "$@" > md', files = "*.md" },
+  { run = 'echo ran > rs', files = "*.rs" },
+  { run = 'echo "$#" > always', files = "*.rs", always = true },
+  { run = 'printf "[%s]" "$@" > top', files = [":(glob)*.md", "*.txt"] },
+]
+"#)?
+        for name in ["a.md", "with space.md", "b.txt", "docs/deep.md", "unstaged.md", "gone.md"] {
+            std.sys.Fs.make_dir_all("$root/docs")?
+            std.sys.write_text("$root/$name", "1\n")?
+        }
+        let _ = git(root, ["add", "a.md", "with space.md", "b.txt", "docs/deep.md", "gone.md"])?
+        let _ = git(root, ["commit", "-q", "-m", "init"])?
+        for name in ["a.md", "with space.md", "b.txt", "docs/deep.md", "unstaged.md"] {
+            std.sys.write_text("$root/$name", "2\n")?
+        }
+        let _ = git(root, ["rm", "-q", "gone.md"])?
+        let _ = git(root, ["add", "a.md", "with space.md", "b.txt", "docs/deep.md"])?
+        let target = marrow.core.Target.detect()
+
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+
+            // Ordered, stopping at the first failure; the hook's argument is $1.
+            let msg: HookRunReport = run_git_hook(root, target, "commit-msg", [".git/COMMIT_EDITMSG"])?
+            assert msg == HookRunReport { code: 7u8, failed: "exit 7" }
+            assert std.sys.Fs.read_text("$root/log")? == "record|.git/COMMIT_EDITMSG|pinned\n"
+
+            // Every pre-push check reads the same standard input.
+            let refs: str = "refs/heads/main 1111 refs/heads/main 0000\n"
+            std.sys.Stdio.Capture.feed_text(refs)
+            let push: HookRunReport = run_git_hook(root, target, "pre-push", ["origin", "/tmp/remote.git"])?
+            assert push.code == 0u8 && push.failed.is_empty()
+            assert std.sys.Fs.read_text("$root/in1")? == refs
+            assert std.sys.Fs.read_text("$root/in2")? == refs
+            assert std.sys.Fs.read_text("$root/args")? == "origin /tmp/remote.git"
+
+            // Staged names only, filtered per check; deleted and unstaged files stay out.
+            let commit: HookRunReport = run_git_hook(root, target, "pre-commit", [])?
+            assert commit.code == 0u8
+            assert std.sys.Fs.read_text("$root/md")? == "[a.md][docs/deep.md][with space.md]"
+            assert !std.sys.Fs.exists("$root/rs")?
+            assert std.sys.Fs.read_text("$root/always")? == "0\n"
+            assert std.sys.Fs.read_text("$root/top")? == "[a.md][b.txt][with space.md]"
+
+            // The shared shim passes for a hook this checkout does not declare,
+            // and for a directory that is no Marrow project.
+            assert run_git_hook(root, target, "post-merge", [])?.code == 0u8
+            std.sys.Fs.remove("$root/marrow.toml")?
+            assert run_git_hook(root, target, "commit-msg", [".git/COMMIT_EDITMSG"])?.code == 0u8
+            assert std.sys.Fs.read_text("$root/log")? == "record|.git/COMMIT_EDITMSG|pinned\n"
+        }
+    }
+}
+
+test "git_hook_refuses_to_run_checks_in_an_unsynced_environment" {
+    provide { std.sys.Host, SandboxedGit } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-hooks-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = std.sys.Fs.resolve(tmp.path())?
+        hook_repo(root, "[packages]\njq = \"1.8.2\"\n\n[hooks]\n\"pre-commit\" = \"echo ran > ran\"\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            let target = marrow.core.Target.detect()
+            let ran: Result<HookRunReport, StoreError> = try run_git_hook(root, target, "pre-commit", [])
+            assert ran is .Err(StoreError.Core { detail }) && detail.contains("marrow sync")
+            assert !std.sys.Fs.exists("$root/ran")?
+        }
+    }
+}
+
+test "git_hook_splits_a_long_staged_file_list_across_runs" {
+    provide { std.sys.Host, SandboxedGit } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-hooks-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = std.sys.Fs.resolve(tmp.path())?
+        hook_repo(root, "[hooks]\n\"pre-commit\" = { run = 'echo \"$$#\" >> batches', files = \"*.dat\" }\n")?
+        // 700 names of 208 bytes: more than one 128 KiB batch, less than two.
+        let stem: str = "x".repeat(200u64)
+        for i in 100u64..800u64 {
+            std.sys.write_text("$root/$i-$stem.dat", "")?
+        }
+        let _ = git(root, ["add", "."])?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            assert run_git_hook(root, marrow.core.Target.detect(), "pre-commit", [])?.code == 0u8
+            let counts: Vec<str> = std.text.split(std.sys.Fs.read_text("$root/batches")?.trim(), "\n")
+            assert counts.len() == 2u64
+            assert counts[0] == "627" && counts[1] == "73"
+        }
+    }
+}
