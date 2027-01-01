@@ -1,0 +1,156 @@
+namespace marrow.store
+
+/// Run each relative launcher with `<venv>/bin/python -I -B <venv>/<launcher>`.
+@derive(Eq, Show)
+pub struct PythonToolInstallation {
+    pub venv: str,
+    pub commands: Vec<PythonCommand>,
+}
+
+priv fn python_tool_key(pin: marrow.core.PythonToolLock, target: marrow.core.Target) -> str {
+    let lock = marrow.core.Lockfile { target: target.as_str(), python_tools: [pin.clone()] }
+    "v1-${marrow.core.sha256_str(marrow.core.serialize_lockfile(lock))}"
+}
+
+priv fn python_tool_parent(path: str, create: bool) -> bool needs { std.sys.Fs } fails { StoreError } {
+    try {
+        if create {
+            let created = try std.sys.Fs.create_dir_mode(path, 448u32)
+            if created is .Err(e) && e.kind != .Exists { fail io_err(e) }
+        }
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind != .Dir || (st.mode & 0x0fffu16) != 448u16 {
+            fail StoreError.Core { detail: "expected a private Python tool directory at '$path' (0700)" }
+        }
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } if !create => false,
+        std.sys.IoError { path: file, kind } => fail StoreError.Io { path: file, detail: kind.message() },
+        _ => ?,
+    }
+}
+
+// Fingerprint the installed files, including dependencies and .pth files.
+// A directory rename preserves its children's identities and change times.
+// Never descend through a link or interpret paths taken from RECORD.
+priv fn stamp_python_tree(
+    dir: str, depth: u64, mut stamp: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() || depth > 64u64 {
+        fail StoreError.Core { detail: "invalid Python installation tree at '$dir'" }
+    }
+    listing.entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in listing.entries {
+        let name = entry.name
+        if depth == 0u64 && name == ".marrow-complete" { continue }
+        let path = "$dir/$name"
+        let st = std.sys.Fs.lstat(path)?
+        stamp.push_str("$depth:${name.len()}:$name:${st.mode}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+        match st.kind {
+            .Dir => stamp_python_tree(path, depth + 1u64, mut stamp)?,
+            .File if st.nlink == 1u64 => {},
+            .Symlink => {
+                // check_python_stage has already checked bin/python itself.
+                if depth == 1u64 && dir.ends_with("/bin")
+                    && (name == "python" || (name.starts_with("python3") && link_matches(path, "python"))) { continue }
+                if depth == 0u64 && name == "lib64" && link_matches(path, "lib") { continue }
+                fail StoreError.Core { detail: "unexpected Python installation link '$path'" }
+            },
+            _ => fail StoreError.Core { detail: "unsafe Python installation entry '$path'" },
+        }
+    }
+}
+
+priv fn python_root_version(graph: marrow.core.PythonToolGraph) -> str fails { StoreError } {
+    for pkg in graph.packages {
+        if pkg.name == graph.root.name { return pkg.version.clone() }
+    }
+    fail StoreError.Core { detail: "missing root distribution '${graph.root.name}'" }
+}
+
+priv fn inspect_python_tool(
+    dir: str, key: str, python: str, graph: marrow.core.PythonToolGraph,
+) -> (Vec<PythonCommand>, str) needs { std.sys.Fs } fails { StoreError } {
+    check_python_stage(dir, python)?
+    let commands = discover_python_commands(dir, graph.root.name, python_root_version(graph)?)?
+    let stamp = std.bytes.Bytes.new()
+    try {
+        let st = std.sys.Fs.lstat(python)?
+        stamp.push_str("${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+        stamp_python_tree(dir, 0u64, mut stamp)?
+        for cmd in commands {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/${cmd.launcher}", 16u64 * 1024u64 * 1024u64)?
+            stamp.push_str("${cmd.name}:${marrow.core.sha256_bytes(bytes.view_of())}\n")
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+    (move commands, "$key\n${marrow.core.sha256_bytes(stamp.view_of())}\n")
+}
+
+priv fn published_python_tool(
+    dir: str, key: str, python: str, graph: marrow.core.PythonToolGraph,
+) -> PythonToolInstallation needs { std.sys.Fs } fails { StoreError } {
+    let marker = "$dir/.marrow-complete"
+    let (commands, expected) = inspect_python_tool(dir, key, python, graph)?
+    let st = try { std.sys.Fs.lstat(marker)? } catch { e => fail io_err(e), }
+    if st.kind != .File || st.nlink != 1u64 || verify_regular_file_exact(marker, expected, .EnvPrivate).is_none() {
+        fail StoreError.Core { detail: "invalid Python tool marker at '$marker'" }
+    }
+    PythonToolInstallation { venv: dir.clone(), commands: move commands }
+}
+
+/// Install a locked tool once per native target in a shared, absolute, link-free
+/// store. A hit needs only the installed catalog, CPython and the private venv.
+pub fn prepare_python_tool(
+    store_root: str,
+    pin: marrow.core.PythonToolLock,
+    target: marrow.core.Target,
+    offline: bool,
+) -> PythonToolInstallation needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    if target != marrow.core.Target.detect() {
+        fail StoreError.Core { detail: "Python tools require the native target" }
+    }
+    let graph = pin.graph()
+    let packages = tool_runtime_packages(graph.root, target)?
+    if !pin.matches_runtime(target, packages.view_of()) {
+        fail StoreError.Core { detail: "locked Python tool does not match the runtime catalog for ${target.as_str()}" }
+    }
+    check_wheel_path(store_root)?
+    let base = pkg_store_dir(store_root, packages[1])
+    check_wheel_path("$base/bin")?
+    let parent = "$store_root/python-tools"
+    let key = python_tool_key(pin, target)
+    let dest = "$parent/$key"
+    if python_tool_parent(parent, false)? && check_store_pkg_dir_hit(dest, graph.root.name)? {
+        // A missing runtime is a broken hit. Never fetch or restore it here.
+        let version = try { std.text.rsplit_once(packages[1].version, ".")?.before } catch {
+            NotFound => fail StoreError.Core { detail: "invalid CPython version" },
+        }
+        let python = runtime_executable(base, "bin/python3", "python$version")?
+        return published_python_tool(dest, key, python, graph)?
+    }
+
+    let runtime = prepare_tool_runtime(store_root, graph.root, target, offline)?
+    let .Python { uv, python3 } = runtime.executables else {
+        fail StoreError.Core { detail: "expected a Python runtime" }
+    }
+    let _ = python_tool_parent(parent, true)?
+    let scratch = create_exclusive_download_dir(parent)?
+    defer cleanup_exclusive_download_dir(scratch)
+    let stage = stage_python_tool(uv, python3, pin, scratch, store_root, offline)?
+    let (commands, marker) = inspect_python_tool(stage, key, python3, graph)?
+    write_wheel_input("$stage/.marrow-complete", std.bytes.of_str(marker).view_of())?
+    // Both a racing writer and a pre-existing incomplete entry must pass
+    // exactly the same checks as an ordinary hit.
+    if !check_store_pkg_dir_hit(dest, graph.root.name)? {
+        let renamed = try std.sys.Fs.rename(stage, dest)
+        if renamed is .Ok(_) {
+            return PythonToolInstallation { venv: dest, commands: move commands }
+        }
+        if renamed is .Err(e) && !check_store_pkg_dir_hit(dest, graph.root.name)? { fail io_err(e) }
+    }
+    published_python_tool(dest, key, python3, graph)?
+}
