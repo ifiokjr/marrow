@@ -1,0 +1,236 @@
+namespace marrow.store
+
+// Opt in with MARROW_TEST_NPM_INSTALL pointing at an empty disposable
+// directory and the same pinned Node paths as npm_tool_live_public_registry.
+// Re-run with MARROW_TEST_NPM_OFFLINE=1 under network denial to replay
+// only the saved locks and tarball cache. With a damaged or empty cache,
+// set MARROW_TEST_NPM_CACHE_MISS=1 too. The caller removes the directory.
+test "npm_install_live_and_replay" {
+    provide { std.sys.Host } {
+        let offline = std.sys.Env.var("MARROW_TEST_NPM_OFFLINE") == .Some("1")
+        let expect_miss = std.sys.Env.var("MARROW_TEST_NPM_CACHE_MISS") == .Some("1")
+        assert !expect_miss || offline
+        let .Some(dir) = std.sys.Env.var("MARROW_TEST_NPM_INSTALL") else { return }
+        let runtime = NpmRuntime {
+            node: std.sys.Env.var("MARROW_TEST_NPM_NODE") ?? "",
+            npm_cli: std.sys.Env.var("MARROW_TEST_NPM_CLI") ?? "",
+        }
+        let cache = "$dir/cache"
+        if !offline { std.sys.Fs.create_dir_mode(cache, 448u32)? }
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-rebuild-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let parent = std.sys.Fs.resolve(tmp.path())?
+        let target = marrow.core.Target.detect()
+        for (name, version, key) in [
+            ("@babel/parser", "7.26.3", "parser"), ("cowsay", "1.6.0", "cowsay"), ("nodemon", "3.1.9", "nodemon"),
+        ] {
+            let spec = marrow.core.ToolSpec { provider: .Npm, name: name.clone(), version: version.clone() }
+            let lock = "$dir/$key.json"
+            let pin = if offline {
+                marrow.core.NpmToolLock.parse(spec, target, std.sys.Fs.read_text(lock)?)?
+            } else {
+                let resolved = resolve_npm_tool(spec, target, runtime, parent)?
+                std.sys.write_text(lock, resolved.package_lock)?
+                resolved
+            }
+            let result = try install_npm_tool(pin, runtime, parent, cache, offline)
+            if expect_miss {
+                let assert .Err(e) = result
+                std.sys.Stdio.eprintln(e.message())
+                assert e.message().contains("ENOTCACHED") || e.message().contains("EINTEGRITY")
+                assert std.sys.Fs.list(parent)?.is_empty()
+                return
+            }
+            let stage = match result {
+                .Ok(path) => path,
+                .Err(e) => { std.sys.Stdio.eprintln(e.message()); fail e },
+            }
+            let root = "$parent/relocated"
+            std.sys.Fs.rename(stage, root)?
+            validate_npm_install(pin, root)?
+            assert !std.sys.Fs.exists("$root/node_modules/.bin")?
+            std.sys.Stdio.eprintln("$name@$version ${pin.package_count} packages ${pin.sha256} offline=$offline")
+            for bin in pin.bins {
+                let args = Vec.new<str>()
+                args.push("$root/aliases/${bin.name}")
+                let expected = match bin.name {
+                    "parser" => {
+                        std.sys.write_text("$parent/input.js", "const sample = 42;")?
+                        args.push("$parent/input.js")
+                        "\"name\": \"sample\""
+                    },
+                    "cowsay" => { args.push("hello world"); "< hello world >" },
+                    "cowthink" => { args.push("hello world"); "( hello world )" },
+                    "nodemon" => { args.push("--version"); "3.1.9" },
+                    _ => fail StoreError.Core { detail: "unexpected alias ${bin.name}" },
+                }
+                let env = Vec.new<str>()
+                env.push("HOME=$parent")
+                env.push("PATH=/nonexistent")
+                let output = std.sys.Process.run_status(std.sys.Command {
+                    program: runtime.node.clone(), args: move args, cwd: parent.clone(),
+                    env: .Some(move env), stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000u64,
+                })?
+                if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr) }
+                assert exit_to_u8(output.status) == 0u8 && output.stdout.contains(expected)
+                std.sys.Stdio.eprintln("${bin.name} matched $expected")
+            }
+            cleanup_exclusive_download_dir(root)
+            assert !std.sys.Fs.exists(root)?
+        }
+    }
+}
+
+priv struct NpmInstallFixture {
+    pin: marrow.core.NpmToolLock,
+    runtime: NpmRuntime,
+    parent: str,
+    cache: str,
+}
+
+priv fn npm_install_fixture(dir: str) -> NpmInstallFixture needs { std.sys.Fs } fails { marrow.core.CoreError, std.sys.IoError } {
+    let spec = marrow.core.ToolSpec { provider: .Npm, name: "@scope/tool", version: "1.0.0" }
+    let pin = marrow.core.NpmToolLock.parse(spec, .LinuxX86_64, """
+{"name":"marrow-npm-tool-linux-x86_64","lockfileVersion":3,"requires":true,"packages":{
+  "":{"name":"marrow-npm-tool-linux-x86_64","dependencies":{"@scope/tool":"1.0.0"}},
+  "node_modules/@scope/tool":{"version":"1.0.0","resolved":"https://registry.npmjs.org/@scope/tool/-/tool-1.0.0.tgz",
+    "integrity":"sha512-8C4H1jdrgNusTQr3Yu4SCm+ZKsAlDFbpa0KS0Z3im8ueag+9pGOf3CrioruvmeaW/A5oqg9L0ar6qeftAh03jw==",
+    "bin":{"tool":"lib/cli.js"}}
+}}
+""")?
+    let cache = "$dir/shared cache"
+    let parent = "$dir/scratch parent"
+    std.sys.Fs.create_dir_mode(cache, 448u32)?
+    std.sys.Fs.create_dir_mode(parent, 448u32)?
+    let runtime = NpmRuntime { node: std.sys.Fs.resolve("/bin/sh")?, npm_cli: "$dir/npm-cli.js" }
+    NpmInstallFixture { pin, runtime, parent, cache }
+}
+
+priv const NPM_INSTALL_SCRIPT: str = """
+set -eu
+pkg=node_modules/@scope/tool
+mkdir -p "$$pkg/lib"
+echo '{"name":"@scope/tool","version":"1.0.0","bin":"./lib/cli.js"}' > "$$pkg/package.json"
+echo '#!/usr/bin/env node' > "$$pkg/lib/cli.js"
+"""
+
+test "npm_install_private_ci_relocates_and_checks_each_component" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-ci-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let f = npm_install_fixture(dir)?
+        std.sys.write_text(f.runtime.npm_cli, """
+$NPM_INSTALL_SCRIPT
+test "$$1" = ci
+test "$$HOME" -ef . && test "$$TMPDIR" -ef .
+test "$$PATH" = /usr/bin:/bin
+test -z "$${USER-}$${NODE_OPTIONS-}$${npm_config_registry-}$${NPM_TOKEN-}"
+test -f userrc && test ! -s userrc && test -f globalrc && test ! -s globalrc
+test "$$(cat package-lock.json)" = '${f.pin.package_lock.trim()}'
+for expected in --offline --ignore-scripts --no-bin-links --no-audit --no-fund --no-update-notifier \\
+  --allow-git=none --allow-file=none --allow-directory=none --allow-remote=none \\
+  --workspaces=false --registry=https://registry.npmjs.org/ --os=linux --cpu=x64 \\
+  "--prefix=$$HOME" "--userconfig=$$HOME/userrc" "--globalconfig=$$HOME/globalrc" "--cache=${f.cache}"; do
+  found=no
+  for arg do
+    if test "$$expected" = "$$arg"; then found=yes; fi
+  done
+  test "$$found" = yes
+done
+""")?
+        let stage = install_npm_tool(f.pin, f.runtime, f.parent, f.cache, true)?
+        assert std.sys.Fs.read_link("$stage/aliases/tool")? == "../node_modules/@scope/tool/lib/cli.js"
+        let root = "$dir/moved"
+        std.sys.Fs.rename(stage, root)?
+        validate_npm_install(f.pin, root)?
+        let pkg = "node_modules/@scope/tool"
+        for relative in ["package.json", "package-lock.json", "node_modules", "node_modules/@scope",
+                         pkg.clone(), "$pkg/package.json", "$pkg/lib", "$pkg/lib/cli.js", "aliases", "aliases/tool"] {
+            let path = "$root/$relative"
+            std.sys.Fs.rename(path, "$dir/saved")?
+            std.sys.Fs.symlink("$dir/saved", path)?
+            let redirected = try validate_npm_install(f.pin, root)
+            assert redirected.is_err()
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename("$dir/saved", path)?
+        }
+        std.sys.Fs.symlink("../node_modules/@scope/tool/lib/cli.js", "$root/aliases/hidden")?
+        let extra = try validate_npm_install(f.pin, root)
+        assert extra.is_err()
+        std.sys.Fs.remove("$root/aliases/hidden")?
+        validate_npm_install(f.pin, root)?
+        cleanup_exclusive_download_dir(root)
+        assert !std.sys.Fs.exists(root)? && std.sys.Fs.exists(f.cache)?
+    }
+}
+
+test "npm_install_rejects_rewrites_bad_packages_launchers_and_collisions_and_cleans_up" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-fail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let f = npm_install_fixture(std.sys.Fs.resolve(tmp.path())?)?
+        for script in [
+            "exit 42", "echo >>package-lock.json", "echo >>package.json", "mkdir aliases",
+            "echo malformed > $$pkg/package.json", "echo '#!/bin/sh' > $$pkg/lib/cli.js",
+            "echo '#!/usr/bin/env node --require bad' > $$pkg/lib/cli.js",
+            "echo '{\"name\":\"other\",\"version\":\"1.0.0\",\"bin\":\"lib/cli.js\"}' > $$pkg/package.json",
+            "echo '{\"name\":\"@scope/tool\",\"version\":\"1.0.1\",\"bin\":\"lib/cli.js\"}' > $$pkg/package.json",
+            "echo '{\"name\":\"@scope/tool\",\"version\":\"1.0.0\",\"bin\":\"../lib/cli.js\"}' > $$pkg/package.json",
+            "echo '{\"name\":\"@scope/tool\",\"version\":\"1.0.0\",\"bin\":{\"tool\":\"lib/cli.js\",\"TOOL\":\"lib/cli.js\"}}' > $$pkg/package.json",
+            "ln $$pkg/lib/cli.js extra", "mv $$pkg/lib/cli.js $$pkg/lib/CLI.js",
+            "mv $$pkg/lib lib && ln -s \"$$HOME/lib\" $$pkg/lib",
+            "mv $$pkg/lib/cli.js cli && ln -s \"$$HOME/cli\" $$pkg/lib/cli.js",
+            "unlink $$pkg/lib/cli.js && mkfifo $$pkg/lib/cli.js",
+        ] {
+            std.sys.write_text(f.runtime.npm_cli, "$NPM_INSTALL_SCRIPT\n$script\n")?
+            let assert .Err(e) = try install_npm_tool(f.pin, f.runtime, f.parent, f.cache, false)
+            assert std.sys.Fs.list(f.parent)?.is_empty()
+            if script == "exit 42" {
+                assert e.message().contains("42")
+            } else {
+                assert !(e is .CommandFailed { .. })
+            }
+        }
+    }
+}
+
+test "npm_install_checks_lock_and_inputs_before_running_npm" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-inputs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let f = npm_install_fixture(dir)?
+        std.sys.write_text(f.runtime.npm_cli, "touch ../../ran")?
+        for field in ["hash", "lock", "target", "spec", "count", "bin", "collision"] {
+            let bad = f.pin.clone()
+            match field {
+                "hash" => bad.sha256 = "wrong",
+                "lock" => bad.package_lock = "${f.pin.package_lock} ",
+                "target" => bad.target = .LinuxArm64,
+                "spec" => bad.spec.version = "1.0.1",
+                "count" => bad.package_count = 0u64,
+                "bin" => bad.bins[0].path = "../escape",
+                _ => bad.bins.push(marrow.core.NpmBin { name: "TOOL", path: "lib/cli.js" }),
+            }
+            let result = try install_npm_tool(bad, f.runtime, f.parent, f.cache, false)
+            assert result.is_err()
+        }
+        std.sys.Fs.symlink(dir, "$dir/link")?
+        std.sys.Fs.symlink(f.runtime.node, "$dir/node")?
+        std.sys.Fs.symlink(f.runtime.npm_cli, "$dir/cli")?
+        for (node, cli, scratch, shared) in [
+            ("node", f.runtime.npm_cli.clone(), f.parent.clone(), f.cache.clone()),
+            ("$dir/node", f.runtime.npm_cli.clone(), f.parent.clone(), f.cache.clone()),
+            (f.runtime.node.clone(), "$dir/cli", f.parent.clone(), f.cache.clone()),
+            (f.runtime.node.clone(), "$dir/link/npm-cli.js", f.parent.clone(), f.cache.clone()),
+            (f.runtime.node.clone(), f.runtime.npm_cli.clone(), "$dir/link/scratch parent", f.cache.clone()),
+            (f.runtime.node.clone(), f.runtime.npm_cli.clone(), f.parent.clone(), "$dir/link/shared cache"),
+        ] {
+            let bad = NpmRuntime { node: node.clone(), npm_cli: cli.clone() }
+            let result = try install_npm_tool(f.pin, bad, scratch, shared, false)
+            assert result.is_err()
+        }
+        assert !std.sys.Fs.exists("$dir/ran")? && std.sys.Fs.list(f.parent)?.is_empty()
+    }
+}
