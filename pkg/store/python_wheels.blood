@@ -1,0 +1,174 @@
+namespace marrow.store
+
+/// Disposable installation inputs. Pass wheels to --find-links and requirements
+/// to pip sync. Remove dir with cleanup_exclusive_download_dir after use.
+@derive(Eq, Show)
+pub struct PythonWheelhouse {
+    pub dir: str,
+    pub wheels: str,
+    pub requirements: str,
+}
+
+// The resolver validates compatibility and PEP 440 equivalence. Recheck the
+// concrete network and filesystem destinations even for a manually built graph.
+priv fn safe_python_wheel(pkg: marrow.core.PythonPackage, wheel: marrow.core.PythonWheel) -> bool {
+    let prefix = "https://files.pythonhosted.org/packages/"
+    let file = wheel.filename
+    if !wheel.url.starts_with(prefix) || !file.ends_with(".whl") || file.len() > 255u64
+        || file.contains("..") || !marrow.core.is_valid_sha256_hex(wheel.sha256)
+        || std.text.ascii_lower_str(wheel.sha256) != wheel.sha256 { return false }
+    let path = wheel.url[prefix.len()..wheel.url.len()].clone().split("/")
+    if path.len() != 4u64 || path[0].len() != 2u64 || path[1].len() != 2u64
+        || path[2].len() != 60u64 || path[3] != file { return false }
+    let digest = "${path[0]}${path[1]}${path[2]}"
+    if !marrow.core.is_valid_sha256_hex(digest) || digest != std.text.ascii_lower_str(digest) { return false }
+
+    let parts = file[0..file.len() - 4u64].clone().split("-")
+    if (parts.len() != 5u64 && parts.len() != 6u64) || parts[1] != pkg.version { return false }
+    let name = std.text.ascii_lower_str(parts[0]).replace("_", "-").replace(".", "-")
+    while name.contains("--") { name = name.replace("--", "-") }
+    if name != pkg.name { return false }
+    for i in 2u64..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".") { return false }
+        for j in 0u64..part.len() {
+            let b = part.byte(j)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' { return false }
+        }
+    }
+    parts.len() == 5u64 || std.text.is_ascii_digit(parts[2].byte(0))
+}
+
+priv fn python_wheel_requirements(graph: marrow.core.PythonToolGraph) -> std.bytes.Bytes fails { marrow.core.CoreError } {
+    let text = std.bytes.Bytes.new()
+    let names = Set.new<str>()
+    let files = Set.new<str>()
+    let hashes = Set.new<str>()
+    let _ = marrow.core.python_tool_requirement(graph.root)?
+    for pkg in graph.packages {
+        let pin = marrow.core.ToolSpec { provider: .Python, name: pkg.name.clone(), version: pkg.version.clone() }
+        let requirement = marrow.core.python_tool_requirement(pin)?
+        if !names.insert(pkg.name.clone()) || pkg.wheels.is_empty() {
+            fail marrow.core.CoreError.InvalidLockfile { message: "duplicate or wheel-less Python package '${pkg.name}'" }
+        }
+        text.push_str(requirement.trim())
+        for wheel in pkg.wheels {
+            if !safe_python_wheel(pkg, wheel) || !files.insert(std.text.ascii_lower_str(wheel.filename))
+                || !hashes.insert(wheel.sha256.clone()) {
+                fail marrow.core.CoreError.InvalidLockfile { message: "invalid or duplicate PyPI wheel for '${pkg.name}'" }
+            }
+            text.push_str(" --hash=sha256:${wheel.sha256}")
+        }
+        text.push_byte('\n')
+    }
+    if !names.contains(graph.root.name) {
+        fail marrow.core.CoreError.InvalidLockfile { message: "missing Python tool '${graph.root.name}'" }
+    }
+    text
+}
+
+priv fn check_wheel_path(path: str) needs { std.sys.Fs } fails { StoreError } {
+    if !path.starts_with("/") || path == "/" || std.path.normalize(path) != path {
+        fail StoreError.Core { detail: "expected an absolute normalized Python wheel path" }
+    }
+    for i in 0u64..path.len() {
+        if path.byte(i) < 32u8 { fail StoreError.Core { detail: "invalid Python wheel path" } }
+    }
+    let current: str = "/"
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        current = std.path.join(current, part)
+        if !check_store_pkg_dir_hit(current, "Python wheels")? { break }
+    }
+}
+
+priv fn write_wheel_input(path: str, data: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+        let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, data)
+        std.sys.Fs.close(move fd)?
+        if written is .Err(e) { fail e }
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+// Hash exactly what we write. Never reopen the blob after verification or
+// expose the store inode to the installer.
+priv fn copy_python_wheel(task: BlobDownloadTask, wheels: str) needs { std.sys.Fs } fails { StoreError } {
+    let bytes = read_regular_download_nofollow(task.dest_blob, task.pkg_name)?
+    let actual = marrow.core.sha256_bytes(bytes.view_of())
+    if actual != task.expected_lower {
+        fail StoreError.ChecksumMismatch { pkg: task.pkg_name.clone(), expected: task.expected_lower.clone(), actual }
+    }
+    write_wheel_input("$wheels/${task.pkg_name}", bytes.view_of())?
+}
+
+/// Prepare all candidates of one validated target-specific graph. scratch must
+/// be an existing private directory. Both paths must be absolute and link-free.
+/// Only complete, verified blobs persist across failed or interrupted downloads.
+pub fn prepare_python_wheels(
+    graph: marrow.core.PythonToolGraph,
+    scratch: str,
+    store_root: str,
+    offline: bool,
+) -> PythonWheelhouse needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let requirements = try { python_wheel_requirements(graph)? } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+    check_wheel_path(scratch)?
+    let st = try { std.sys.Fs.lstat(scratch)? } catch { e => fail io_err(e), }
+    if st.kind != .Dir || (st.mode & 511u16) != 448u16 {
+        fail StoreError.Core { detail: "Python wheel scratch directory must be private (0700)" }
+    }
+    if store_root == "/" { fail StoreError.Core { detail: "expected a dedicated blob store" } }
+    let blobs = blobs_dir(store_root)
+    check_wheel_path(blobs)?
+    let dir = create_exclusive_download_dir(scratch)?
+    errdefer cleanup_exclusive_download_dir(dir)
+    let wheels = "$dir/wheels"
+    try { std.sys.Fs.create_dir_mode(wheels, 448u32)? } catch { e => fail io_err(e), }
+
+    let missing = Vec.new<BlobDownloadTask>()
+    for pkg in graph.packages {
+        for wheel in pkg.wheels {
+            let task = BlobDownloadTask {
+                pkg_name: wheel.filename.clone(),
+                expected_sha256: wheel.sha256.clone(),
+                expected_lower: wheel.sha256.clone(),
+                dest_blob: blob_path(store_root, wheel.sha256),
+                tmp_file: "",
+                urls: [wheel.url.clone()],
+            }
+            let cached = try {
+                let _ = std.sys.Fs.lstat(task.dest_blob)?
+                true
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => false,
+                e => fail io_err(e),
+            }
+            if cached {
+                copy_python_wheel(task, wheels)?
+            } else if offline {
+                fail StoreError.Core { detail: "missing offline wheel '${wheel.filename}' (SHA-256 ${wheel.sha256})" }
+            } else {
+                missing.push(move task)
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        // Use the interrupt-aware batch runner even for a single wheel.
+        let stage = create_exclusive_download_dir(blobs)?
+        defer cleanup_exclusive_download_dir(stage)
+        for i in 0u64..missing.len() { missing[i].tmp_file = "$stage/blob-$i" }
+        if !CommandRunner.download_blobs_batch(missing, .None, MAX_CONCURRENT_DOWNLOADS)? {
+            for task in missing { download_single_blob_task(task, .None)? }
+        }
+        check_wheel_path(blobs)?
+        for task in missing { copy_python_wheel(task, wheels)? }
+    }
+    let path = "$dir/requirements.txt"
+    write_wheel_input(path, requirements.view_of())?
+    PythonWheelhouse { dir, wheels, requirements: path }
+}
