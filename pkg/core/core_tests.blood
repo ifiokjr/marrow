@@ -135,6 +135,23 @@ test "manifest_templates_parse_cleanly" {
     assert bad.is_err()
 }
 
+// `marrow init` followed by `marrow lock` must work offline: a version the
+// catalog does not pin needs a release lookup that older releases cannot answer.
+test "manifest_templates_pin_catalog_versions" {
+    provide { std.sys.Host } {
+        let names: [str; 4] = ["minimal", "rust", "deno", "pnpm"]
+        for i in 0u64..4u64 {
+            let m: Manifest = parse_manifest(render_template(names[i], "demo-app")?)?
+            for pkg in m.packages {
+                let recipe: str = std.sys.Fs.read_text("packages/${pkg.name}.toml")?
+                if !recipe.contains("\nversion = \"${pkg.version}\"\n") {
+                    std.r#test.fail_msg("template '${names[i]}' pins ${pkg.name} ${pkg.version}, which packages/${pkg.name}.toml does not")
+                }
+            }
+        }
+    }
+}
+
 test "lockfile_deterministic_canonical_roundtrip" {
     let bins_rg: Vec<str> = Vec.new<str>()
     bins_rg.push("rg")
