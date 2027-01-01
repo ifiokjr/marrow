@@ -171,10 +171,6 @@ pub fn parse_python_tool_graph(root: ToolSpec, input: str) -> PythonToolGraph fa
         fail CoreError.InvalidLockfile { message: "invalid uv Python requirement" }
     }
     let packages = Vec.new<PythonPackage>()
-    let names = Set.new<str>()
-    let files = Set.new<str>()
-    let hashes = Set.new<str>()
-    let found = false
     for i in 1u64..blocks.len() {
         let lines = std.text.split_views(blocks[i], "\n")
         if lines.len() < 4u64 || lines[0] != "[[packages]]" {
@@ -182,10 +178,6 @@ pub fn parse_python_tool_graph(root: ToolSpec, input: str) -> PythonToolGraph fa
         }
         let name = uv_field(lines[1], "name = \"", "\"")?
         let version = uv_field(lines[2], "version = \"", "\"")?
-        if (tool_name(.Python, name) ?? "") != name || !names.insert(name.clone()) || !exact_python_version(version) {
-            fail CoreError.InvalidLockfile { message: "invalid or duplicate uv package" }
-        }
-        if name == root.name { found = python_version_key(version) == python_version_key(root.version) }
         let single = lines.len() == 4u64
         if !single && (lines[3] != "wheels = [" || lines[lines.len() - 1u64] != "]" || lines.len() < 6u64) {
             fail CoreError.InvalidLockfile { message: "expected only wheels for '$name'" }
@@ -195,17 +187,37 @@ pub fn parse_python_tool_graph(root: ToolSpec, input: str) -> PythonToolGraph fa
         let end = if single { 4u64 } else { lines.len() - 1u64 }
         for j in start..end {
             let raw = if single { uv_field(lines[j], "wheels = [", "]")? } else { uv_field(lines[j], "    ", ",")? }
-            let wheel = parse_uv_wheel(raw, name, version)?
-            if !files.insert(std.text.ascii_lower_str(wheel.filename)) || !hashes.insert(wheel.sha256.clone()) {
-                fail CoreError.InvalidLockfile { message: "duplicate wheel filename or hash for '$name'" }
-            }
-            wheels.push(move wheel)
+            wheels.push(parse_uv_wheel(raw, name, version)?)
         }
-        wheels.sort_by { a, b => std.text.cmp(a.filename, b.filename) }
         packages.push(PythonPackage { name, version, wheels: move wheels })
     }
+    canonical_python_graph(root, move packages)?
+}
+
+// Apply the same identity, uniqueness and ordering rules to uv output and
+// lockfile pins. Each caller checks its own wheel records before this step.
+priv fn canonical_python_graph(root: ToolSpec, move packages: Vec<PythonPackage>) -> PythonToolGraph fails { CoreError } {
+    let names = Set.new<str>()
+    let files = Set.new<str>()
+    let hashes = Set.new<str>()
+    let found = false
+    for pkg in packages {
+        if pkg.name.is_empty() || (tool_name(.Python, pkg.name) ?? "") != pkg.name
+            || !names.insert(pkg.name.clone()) || !exact_python_version(pkg.version) || pkg.wheels.is_empty() {
+            fail CoreError.InvalidLockfile { message: "invalid or duplicate Python distribution '${pkg.name}'" }
+        }
+        if pkg.name == root.name { found = python_version_key(pkg.version) == python_version_key(root.version) }
+        for wheel in pkg.wheels {
+            if !files.insert(std.text.ascii_lower_str(wheel.filename)) || !hashes.insert(wheel.sha256.clone()) {
+                fail CoreError.InvalidLockfile { message: "duplicate wheel filename or hash for '${pkg.name}'" }
+            }
+        }
+    }
     if !found {
-        fail CoreError.InvalidLockfile { message: "uv did not resolve ${root.name}==${root.version}" }
+        fail CoreError.InvalidLockfile { message: "missing or stale Python distribution for ${root.name}==${root.version}" }
+    }
+    for pkg in mut packages {
+        pkg.wheels.sort_by { a, b => std.text.cmp(a.filename, b.filename) }
     }
     packages.sort_by { a, b => std.text.cmp(a.name, b.name) }
     PythonToolGraph { root: root.clone(), packages: move packages }

@@ -20,10 +20,11 @@ pub struct Lockfile {
     pub target: str = "",
     pub packages: Vec<LockPackage> = Vec.new<LockPackage>(),
     pub rust: Option<RustLock> = .None,
+    pub python_tools: Vec<PythonToolLock> = Vec.new<PythonToolLock>(),
 }
 
 pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
-    let doc: TomlDoc = parse_toml(text)?
+    let doc = parse_toml_with_strict_tables(text, "tools")?
     let version_i: i64 = entry_i64(doc.root.view_of(), "version") ?? 1i64
     if version_i < 1i64 {
         fail CoreError.InvalidLockfile { message: "lockfile version must be >= 1" }
@@ -36,10 +37,27 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
     }
 
     let rust: Option<RustLock> = parse_rust_lock(text, doc)?
+    if doc.get_root("tools").is_some() {
+        fail CoreError.InvalidLockfile { message: "expected tool lock tables under [tools.python.<name>]" }
+    }
+    let python_tools = Vec.new<PythonToolLock>()
+    let wheel_tables = 0u64
+    let distributions = 0u64
     let pkgs: Vec<LockPackage> = Vec.new<LockPackage>()
     for i in 0u64..doc.sections.len() {
         let sname: str = doc.sections[i].name.clone()
-        if sname.starts_with("package.") {
+        if sname == "tools" || sname.starts_with("tools.") {
+            let parts = sname.split(".")
+            if parts.len() == 3u64 && parts[1] == "python" {
+                let pin = parse_python_lock(doc, doc.sections[i], parts[2], lock_target)?
+                distributions += pin.graph().packages.len()
+                python_tools.push(move pin)
+            } else if parts.len() == 5u64 && parts[1] == "python" && parts[3] == "wheels" {
+                wheel_tables += 1u64
+            } else {
+                fail CoreError.InvalidLockfile { message: "unexpected tool lock table [$sname]" }
+            }
+        } else if sname.starts_with("package.") {
             let entries: [TomlEntry] = doc.sections[i].entries.view_of()
             let fallback_name: str = sname[8..sname.len()].clone()
             let name: str = entry_str(entries, "name") ?? fallback_name
@@ -109,7 +127,17 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
         }
     }
 
-    Lockfile { version: version_i.to_u64(), target: lock_target, packages: move pkgs, rust: move rust }
+    // Every distribution consumed one distinct table. No orphan pins may remain.
+    if wheel_tables != distributions {
+        fail CoreError.InvalidLockfile { message: "unexpected Python wheel table" }
+    }
+    if !python_tools.is_empty() {
+        python_tools.sort_by { a, b => std.text.cmp(a.graph().root.name, b.graph().root.name) }
+    }
+    Lockfile {
+        version: version_i.to_u64(), target: lock_target, packages: move pkgs,
+        rust: move rust, python_tools: move python_tools,
+    }
 }
 
 pub fn serialize_lockfile(lock: Lockfile) -> str {
@@ -133,6 +161,9 @@ pub fn serialize_lockfile(lock: Lockfile) -> str {
 
     if lock.rust is .Some(pin) {
         write_rust_lock(mut out, pin)
+    }
+    if !lock.python_tools.is_empty() {
+        write_python_locks(mut out, lock.python_tools.view_of())
     }
 
     for i in 0u64..sorted.len() {
@@ -235,9 +266,18 @@ pub fn lockfile_matches_manifest(
     target: Target,
     cli_from_source: bool,
 ) -> bool {
-    // Package pins alone cannot satisfy a standalone tool request.
-    if !manifest.tools.is_empty() || lock.target != target.as_str() {
+    if lock.target != target.as_str() || manifest.tools.len() != lock.python_tools.len() {
         return false
+    }
+    // Runtime provenance must also be compared with fresh catalog packages
+    // before installation. Unsupported providers cannot match a Python pin.
+    for i in 0u64..manifest.tools.len() {
+        let spec = manifest.tools[i]
+        for j in 0u64..i {
+            if manifest.tools[j].name == spec.name { return false }
+        }
+        let .Some(pin) = lock.find_python_tool(spec.name) else { return false }
+        if pin.target != target || pin.graph().root != spec { return false }
     }
     // Presence only. The store must compare the full pin against a fresh
     // resolution of the exact toolchain input before using any artifact.
