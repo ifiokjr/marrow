@@ -14,7 +14,7 @@ pub fn write_stderr(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
-priv const DEPS_USAGE: str = "deps [npm [--offline]|pnpm|deno|cargo [--offline]]"
+priv const DEPS_USAGE: str = "deps [npm [--offline]|pnpm|deno|cargo [--offline]|go [--offline]]"
 
 pub fn help_text() -> str {
     """
@@ -28,7 +28,7 @@ COMMANDS:
   lock [--offline]                           Resolve and write deterministic marrow.lock
   sync [--offline] [--from-source]           Fetch, verify, extract, and materialize env
   $DEPS_USAGE
-                                             Install frozen deps or fetch locked Cargo deps
+                                             Install frozen deps or fetch locked Cargo or Go deps
   env [--shell <shell>] [--synced-only]      Emit fast activation/deactivation script
   hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
   exec -- <cmd...>                           Run a command inside the isolated env
@@ -314,7 +314,7 @@ priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         return 2u8
     }
     if args.len > 1u64 {
-        if args.len != 2u64 || (first != "npm" && first != "cargo") {
+        if args.len != 2u64 || (first != "npm" && first != "cargo" && first != "go") {
             write_stderr(usage)
             return 2u8
         }
@@ -328,6 +328,9 @@ priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         }
     }
     let offline: bool = args.len == 2u64
+    if first == "go" {
+        return run_go_deps(marrow.store.current_dir(), marrow.core.Target.detect(), offline)
+    }
     if first == "cargo" {
         let cwd: str = marrow.store.current_dir()
         let target: marrow.core.Target = marrow.core.Target.detect()
@@ -340,7 +343,7 @@ priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             run_deps(cwd, target, .Some(m), offline)
         },
         .None => {
-            write_stderr("error: unknown dependency manager '$first' (expected npm, pnpm, deno, or cargo)")
+            write_stderr("error: unknown dependency manager '$first' (expected npm, pnpm, deno, cargo, or go)")
             2u8
         },
     }
