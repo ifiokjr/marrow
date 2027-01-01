@@ -101,6 +101,14 @@ Every pull request runs the blocking **`Performance`** workflow job (`.github/wo
   - **Binary footprint** (`binary_bytes` and `binary_gzip_bytes`): fails closed when **both** `> +5%` relative **and** `> +16384 B` (16 KiB) absolute delta are exceeded.
   - **Fail-closed invariants**: missing/invalid refs, Blood version mismatch, build failure, activation/output mismatch, missing samples, or missing/invalid `compare.json` all fail the `Performance` check.
 
+### Pull request reports
+
+After **Performance** finishes, a separate `workflow_run` publisher runs only default-branch code. It verifies the current PR and run attempt against GitHub, reads bounded `compare.json` data from that attempt, and updates one bot comment. The **Performance report** commit status succeeds on the PR head only after a passing comparison and successful publication. Require both **Performance** and **Performance report** before merging. Merge groups validate their own comparison and receive the status on the queue commit without a PR comment.
+
+When present, `transfer_metrics` must show exactly eight cold requests for the expected fixture payload and zero requests or bytes on warm repeat. These offline measurements run outside timed samples. Legacy reports show transfers as unavailable.
+
+Run the offline publisher tests with `node --test .github/scripts/performance-comment.test.mjs` (Node.js, `zip` and `unzip`).
+
 ### Reproducing Locally
 
 ```sh
