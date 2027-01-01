@@ -159,7 +159,14 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
     if doc.get_section("project") is .Some(sec) {
         project_name = entry_str(sec.entries.view_of(), "name") ?? ""
         project_desc = entry_str(sec.entries.view_of(), "description") ?? ""
-        require_attestations = entry_bool(sec.entries.view_of(), "require_attestations") ?? false
+        // A mistyped value must not quietly turn a security policy off.
+        for entry in sec.entries {
+            if entry.key != "require_attestations" { continue }
+            match entry.value {
+                .Bool(required) => { require_attestations = required },
+                _ => fail CoreError.InvalidManifest { message: "[project] require_attestations must be true or false" },
+            }
+        }
     }
 
     let iso_mode: IsolationMode = .Overlay

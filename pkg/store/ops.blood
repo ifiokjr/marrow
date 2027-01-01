@@ -562,10 +562,11 @@ priv fn lock_attestation(
                     detail: "cannot verify the attestation for '$name' offline and marrow.lock holds no verified record for this digest and signer; run `marrow lock` online, or pass $SKIP_ATTESTATION_FLAG to record it as skipped",
                 }
             }
-            if verifier.is_none() {
-                verifier = .Some(prepare_attestation_verifier(store_root)?)
+            let gh = match verifier {
+                .Some(ready) => ready.clone(),
+                .None => prepare_attestation_verifier(store_root)?,
             }
-            let .Some(gh) = verifier else { return .None }
+            verifier = .Some(gh.clone())
             .Some(verify_package_attestation(store_root, gh, name, expected, digest, urls, github_token)?)
         },
     }

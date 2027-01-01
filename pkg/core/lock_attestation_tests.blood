@@ -83,3 +83,13 @@ test "lock_attestation_rejects_partial_and_unknown_records" {
         assert message.contains("invalid attestation record")
     }
 }
+
+test "require_attestations_is_off_by_default_and_rejects_non_booleans" {
+    assert !parse_manifest("[packages]\njq = \"1.8.2\"\n")?.require_attestations
+    assert parse_manifest("[project]\nrequire_attestations = true\n")?.require_attestations
+    assert !parse_manifest("[project]\nrequire_attestations = false\n")?.require_attestations
+    for value in ["\"true\"", "1", "[true]"] {
+        let parsed = try parse_manifest("[project]\nrequire_attestations = $value\n")
+        assert parsed == .Err(CoreError.InvalidManifest { message: "[project] require_attestations must be true or false" })
+    }
+}
