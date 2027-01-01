@@ -123,7 +123,7 @@ dev = "pnpm run dev"
 | `marrow init [--template rust\|deno\|pnpm\|minimal]` | Scaffold a starter `marrow.toml` |
 | `marrow lock [--offline]` | Resolve pinned versions and SHA-256 digests into `marrow.lock` |
 | `marrow sync [--offline] [--from-source]` | Download, verify, extract, and materialize the isolated env (`--offline` reconstructs strictly from verified local cache without network or source builds) |
-| `marrow deps [npm\|pnpm\|deno\|cargo\|go [--offline]]` | Install frozen dependencies or fetch locked Cargo or [Go dependencies](docs/manifest-spec.md#go-modules) with the synced manager |
+| `marrow deps [npm [--offline]\|pnpm\|deno\|cargo [--offline]\|go [--offline]]` | Install frozen dependencies with scripts disabled or fetch locked Cargo or [Go dependencies](docs/manifest-spec.md#go-modules). Use `--offline` with npm, Cargo or Go to require cached dependencies. |
 | `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json] [--synced-only]` | Emit activation or restore script (`--synced-only` restricts to synced local snapshots) |
 | `marrow hook <zsh\|bash\|fish\|nu>` | Print shell hook for automatic `cd` activation |
 | `marrow exec -- <cmd...>` | Execute a command inside the isolated environment |

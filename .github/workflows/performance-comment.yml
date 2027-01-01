@@ -1,0 +1,37 @@
+name: Publish performance report
+
+on:
+  workflow_run:
+    workflows: [Performance]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.repository.id == github.event.repository.id &&
+      github.event.workflow.path == '.github/workflows/benchmark.yml' &&
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'merge_group')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: performance-comment-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+      # workflow_run's SHA belongs to the default branch. Never use workflow_run.head_sha here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/scripts/performance-comment.mjs
+      - name: Validate and publish the comparison
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/performance-comment.mjs
