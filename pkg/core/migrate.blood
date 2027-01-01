@@ -676,12 +676,13 @@ priv fn migrate_devenv_with_pins_opt(
     let env_conds: CondSummary = CondSummary.empty()
     let pkg_tokens: Vec<ExtractedPkgToken> = Vec.new<ExtractedPkgToken>()
     let scripts: Vec<MigratedScript> = Vec.new<MigratedScript>()
+    let processes: Vec<EnvSlot> = Vec.new<EnvSlot>()
     let diagnostics: Vec<ScriptDiag> = Vec.new<ScriptDiag>()
     let envs: Vec<EnvSlot> = Vec.new<EnvSlot>()
     let enter_shell: EnterShellState = EnterShellState.new()
     let eco: EcosystemState = EcosystemState.new()
     let aliases: Vec<InputAlias> = Vec.new<InputAlias>()
-    scan_nix_module(nix_text, target, mut conds, mut env_conds, mut pkg_tokens, mut scripts, mut diagnostics, mut envs, mut enter_shell, mut eco, mut aliases)
+    scan_nix_module(nix_text, target, mut conds, mut env_conds, mut pkg_tokens, mut scripts, mut processes, mut diagnostics, mut envs, mut enter_shell, mut eco, mut aliases)
     let resolved: Vec<PackagePin> = Vec.new<PackagePin>()
     let resolved_cond: Vec<PkgCond> = Vec.new<PkgCond>()
     let resolved_input: Vec<str> = Vec.new<str>()
@@ -751,7 +752,7 @@ priv fn migrate_devenv_with_pins_opt(
     }
 
     let input_use: Vec<InputUse> = Vec.filled<InputUse>(inputs.len(), InputUse { resolved: 0u64, missing: 0u64 })
-    report_marks(nix_text, pkg_tokens.view_of(), aliases.view_of(), inputs.view_of(), available_pins, target, envs.view_of(), eco, mut lines, mut input_use, mut report)
+    report_marks(nix_text, pkg_tokens.view_of(), aliases.view_of(), inputs.view_of(), available_pins, target, envs.view_of(), processes.view_of(), eco, mut lines, mut input_use, mut report)
 
     // Decide which scripts run, and rewrite their runtime references, before
     // anything is written: the header counts what the report found.
@@ -954,6 +955,14 @@ priv fn migrate_devenv_with_pins_opt(
         buf_push_str(mut out, "\n")
     }
 
+    for process in processes {
+        if process.valid {
+            push3(mut out, "[processes.", process.key, "]\ncmd = \"")
+            buf_push_str(mut out, toml_escape_str(process.value))
+            buf_push_str(mut out, "\"\n\n")
+        }
+    }
+
     if !runnable.is_empty() || !diagnostics.is_empty() {
         buf_push_str(mut out, "[scripts]\n")
         for i in 0u64..runnable.len() {
@@ -1085,6 +1094,7 @@ priv fn report_marks(
     available_pins: [PackagePin],
     target: Option<Target>,
     envs: [EnvSlot],
+    processes: [EnvSlot],
     eco: EcosystemState,
     mut lines: LineCursor,
     mut input_use: Vec<InputUse>,
@@ -1179,7 +1189,7 @@ priv fn report_marks(
                 report.push(nix_construct("profile", "", line, .NotTranslated, "profiles are not translated: Marrow has one environment per project", "merge what the profile adds into the manifest, or keep a second marrow.toml for it"))
             },
             .Hook => {
-                let c: Construct = nix_construct("git-hook", tok.raw, line, .NotTranslated, "git hooks are not translated: Marrow runs one [scripts] entry per hook stage", "add `\"<stage>\" = \"<script>\"` under [hooks] and run `marrow hooks install`")
+                let c: Construct = nix_construct("git-hook", tok.raw, line, .NotTranslated, "hooks are not translated", "add its command as a check under its stage in [hooks] (pre-commit when it declares none), then run `marrow hooks install`")
                 c.detail = tok.mapped.clone()
                 c.waits_on = waits_label(tok.waits)
                 report.push(move c)
@@ -1193,9 +1203,20 @@ priv fn report_marks(
                 report.push(nix_construct("service", tok.raw, line, .NotTranslated, "Marrow does not manage services", "run it outside Marrow, for example in a container"))
             },
             .Process => {
-                let c: Construct = nix_construct("process", tok.raw, line, .NotTranslated, "this process was not translated", "start it from a [scripts] entry")
-                c.waits_on = waits_label(tok.waits)
-                report.push(move c)
+                let kept: bool = for j in 0u64..processes.len {
+                    if processes[j].key == tok.raw {
+                        break processes[j].valid
+                    }
+                } else {
+                    false
+                }
+                if kept {
+                    report.push(nix_construct("process", tok.raw, line, .Translated, "", ""))
+                } else {
+                    let c: Construct = nix_construct("process", tok.raw, line, .NotTranslated, "only a process written as `processes.<name>.exec = \"<command>\";` with no Nix interpolation is translated", "add `[processes.<name>]` with `cmd` by hand")
+                    c.waits_on = waits_label(tok.waits)
+                    report.push(move c)
+                }
             },
             .Option => {
                 report.push(option_construct(tok.raw, tok.mapped, line))
@@ -1260,6 +1281,7 @@ priv fn scan_nix_module(
     mut env_conds: CondSummary,
     mut out: Vec<ExtractedPkgToken>,
     mut scripts: Vec<MigratedScript>,
+    mut processes: Vec<EnvSlot>,
     mut diagnostics: Vec<ScriptDiag>,
     mut envs: Vec<EnvSlot>,
     mut enter_shell: EnterShellState,
@@ -1376,9 +1398,9 @@ priv fn scan_nix_module(
                 pos = after_ident
             }
 
-            if ident == "scripts" && can_be_binding && is_profile_top_level {
+            if (ident == "scripts" || ident == "processes") && can_be_binding && is_profile_top_level {
                 let after_ident: u64 = pos
-                if consume_nix_assign(nix_text, mut pos) {
+                if ident == "scripts" && consume_nix_assign(nix_text, mut pos) {
                     parse_nix_attrset_value(nix_text, mut pos, ident_start, false, "", mut scripts, mut diagnostics)
                     prev_sig = ';'
                     config_prefix = false
@@ -1389,7 +1411,26 @@ priv fn scan_nix_module(
                     pos += 1u64
                     let (segs, dyn_hint) = parse_nix_attr_path(nix_text, mut pos)
                     if (!segs.is_empty() || dyn_hint is .Some(_)) && consume_nix_assign(nix_text, mut pos) {
-                        dispatch_scripts_binding(nix_text, mut pos, ident_start, segs, dyn_hint, true, mut scripts, mut diagnostics)
+                        if ident == "scripts" {
+                            dispatch_scripts_binding(nix_text, mut pos, ident_start, segs, dyn_hint, true, mut scripts, mut diagnostics)
+                        } else {
+                            // The report decides what happened to the process once every binding is read.
+                            let pname: str = if segs.is_empty() { "" } else { segs[0].clone() }
+                            if !contains_mark(out.view_of(), .Process, pname) {
+                                push_mark(mut out, .Process, pname, "", ident_start, .Always)
+                            }
+                            let rhs = parse_nix_string_stmt(nix_text, mut pos)
+                            let imported = false
+                            if dyn_hint.is_none() && segs.len() == 2u64 && segs[1] == "exec" && valid_process_name(segs[0]) {
+                                if rhs is .Literal(cmd) && !cmd.trim().is_empty() && is_representable_env_value(cmd)
+                                    && pos > 0u64 && nix_text.byte(pos - 1u64) == ';' {
+                                    imported = insert_env_slot(mut processes, segs[0], cmd)
+                                } else {
+                                    poison_env_slot(mut processes, segs[0])
+                                }
+                            }
+                            if !imported { diagnostics.push(ScriptDiag { text: "Skipped unsupported or duplicate process binding" }) }
+                        }
                         prev_sig = ';'
                         config_prefix = false
                         continue

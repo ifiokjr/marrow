@@ -716,6 +716,10 @@ priv fn option_construct(name: str, value: str, line: u64) -> Construct {
         c.status = .Changed
         c.reason = "not needed: it configures DevEnv itself"
         c.action = ""
+    } else if name == "git-hooks.package" || name == "pre-commit.package" {
+        c.status = .Changed
+        c.reason = "not needed: `marrow hooks install` writes the hooks, so no hook runner is installed"
+        c.action = ""
     } else if name == "stdenv" {
         c.reason = "Marrow has no stdenv: it does not provide a C compiler toolchain"
         c.action = "install the compiler this override selected on the host, or add a recipe for it"

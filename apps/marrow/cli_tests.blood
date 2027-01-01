@@ -36,6 +36,29 @@ test "cli_version_help_and_usage_exit_codes" {
     }
 }
 
+test "cli_hooks_usage_failure_report_and_silent_pass_outside_a_project" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-hooks")
+        assert dispatch(["hooks"]) == 2u8
+        assert dispatch(["hooks", "run"]) == 2u8
+        assert dispatch(["hooks", "install", "--forced"]) == 2u8
+        assert dispatch(["hooks", "uninstall", "now"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: marrow hooks <install [--force] | uninstall | run <hook> [args...]>")
+        assert dispatch(["hooks", "--help"]) == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // The shim is shared by checkouts without a marrow.toml: say nothing, pass.
+        assert dispatch(["hooks", "run", "pre-commit"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty() && std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        // No Git here: install reports it instead of writing anywhere.
+        std.sys.write_text("marrow.toml", "[hooks]\n\"pre-commit\" = \"true\"\n")?
+        assert dispatch(["hooks", "install"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("error: ")
+    }
+}
+
 test "cli_hook_status_cache_and_bench_json" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-cache")
@@ -724,5 +747,66 @@ unpinned = "1.0.0"
         let log_relock: str = cli_read_log("/cmd.log")
         assert !log_relock.contains("curl")
         assert !log_relock.contains("capture:sh:")
+    }
+}
+
+test "cli_hook_prepends_guarded_profile_snapshot_source" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        // No resolvable state dir: hook output is exactly the per-directory hook.
+        let a_plain: Vec<str> = Vec.new<str>()
+        a_plain.push("hook")
+        a_plain.push("bash")
+        assert dispatch(a_plain) == 0u8
+        let plain_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert !plain_out.contains("profile snapshot")
+        assert plain_out.starts_with("# marrow shell hook for bash")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.Env.Test.set("HOME", "/tmp/hook home")
+        let snap: str = "/tmp/hook home/.local/state/marrow/profile/current/shell."
+        for sh in ["zsh", "bash", "fish", "nu"] {
+            let a: Vec<str> = Vec.new<str>()
+            a.push("hook")
+            a.push(sh.clone())
+            assert dispatch(a) == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.starts_with("# marrow profile snapshot (loaded once at startup)\n")
+            assert out.contains("# marrow shell hook for ")
+            assert out.contains(snap)
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+
+        let a_zsh: Vec<str> = Vec.new<str>()
+        a_zsh.push("hook")
+        a_zsh.push("zsh")
+        assert dispatch(a_zsh) == 0u8
+        let zsh_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert zsh_out.contains("if [ -r '/tmp/hook home/.local/state/marrow/profile/current/shell.zsh' ]; then . '/tmp/hook home/.local/state/marrow/profile/current/shell.zsh'; fi\n")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_fish: Vec<str> = Vec.new<str>()
+        a_fish.push("hook")
+        a_fish.push("fish")
+        assert dispatch(a_fish) == 0u8
+        let fish_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert fish_out.contains("if test -r '/tmp/hook home/.local/state/marrow/profile/current/shell.fish'; source '/tmp/hook home/.local/state/marrow/profile/current/shell.fish'; end\n")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let a_nu: Vec<str> = Vec.new<str>()
+        a_nu.push("hook")
+        a_nu.push("nu")
+        assert dispatch(a_nu) == 0u8
+        let nu_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert nu_out.contains(r#"const _marrow_profile_snapshot = if ("/tmp/hook home/.local/state/marrow/profile/current/shell.nu" | path exists) { "/tmp/hook home/.local/state/marrow/profile/current/shell.nu" } else { null }
+source $_marrow_profile_snapshot
+"#)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Unknown shells still fail before any profile output.
+        let a_bad: Vec<str> = Vec.new<str>()
+        a_bad.push("hook")
+        a_bad.push("elvish")
+        assert dispatch(a_bad) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
     }
 }

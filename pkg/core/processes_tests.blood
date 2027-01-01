@@ -1,0 +1,48 @@
+namespace marrow.core
+
+test "processes_validate_the_entire_graph_and_fields" {
+    for bad in [
+        "[processes]\nweb = 'serve'", "[[processes.web]]\ncmd = 'serve'",
+        "[processes.'../web']\ncmd = 'serve'", "[processes.'a b']\ncmd = 'serve'",
+        "[processes.web.env]\ncmd = 'serve'", "[processes.web]\ncmd = '  '",
+        "[processes.web]\ncwd = '.'", "[processes.web]\ncmd = true",
+        "[processes.web]\ncmd = 'x'\ncmd = 'y'", "[processes.web]\ncmd = 'x'\n[processes.web]",
+        "[processes.web]\ncmd = 'x'\n[processes.api]\ncmd = 'y'\ndepends_on = ['api']",
+        "[processes.web]\ncmd = 'x'\ndepends_on = ['api']\n[processes.api]\ncmd = 'y'\ndepends_on = ['web']",
+    ] {
+        let parsed = try parse_manifest(bad)
+        assert parsed.is_err()
+    }
+    for field in [
+        "cwd = '/tmp'", "cwd = 'app/../..'", "cwd = false", "other = true",
+        "env = 'X=1'", "env = { PORT = 3000 }", "env = { PATH = '/tmp' }",
+        "env = { X = 'a', X = 'b' }", "env = { 'a-b' = 'b' }",
+        "depends_on = 'api'", "depends_on = [1]", "depends_on = ['missing']",
+    ] {
+        let parsed = try parse_manifest("[processes.web]\ncmd = 'x'\n$field")
+        assert parsed.is_err()
+    }
+}
+
+test "processes_migrate_only_static_dotted_exec" {
+    let text = migrate_devenv(r#"
+{ pkgs, ... }: {
+  # processes.comment.exec = "no";
+  processes.api.exec = "echo \"api\"";
+  processes.web-dev.exec = "pnpm dev";
+  processes.dynamic.exec = "${pkgs.server}/bin/server";
+  processes.variable.exec = someCommand;
+  processes.dupe.exec = "once";
+  processes.dupe.exec = "twice";
+  processes."bad/name".exec = "no";
+  other = { processes.nested.exec = "no"; };
+  scripts.ok.exec = "ok";
+}
+"#)
+    let m = parse_manifest(text)?
+    assert m.processes.len() == 2u64
+    assert m.processes[0].name == "api" && m.processes[0].cmd == "echo \"api\""
+    assert m.processes[1].name == "web-dev" && m.processes[1].cmd == "pnpm dev"
+    assert m.scripts.len() == 1u64 && m.scripts[0].name == "ok"
+    assert !text.contains("pkgs.server") && !text.contains("someCommand")
+}
