@@ -39,7 +39,7 @@ flowchart LR
 
 ### Git Hooks Integration
 
-Run `marrow hooks install` to write the hooks declared in `[hooks]`. It writes directly to `.git/hooks/` and can overwrite existing files. It ignores `core.hooksPath`. The generated hooks need `marrow` on `PATH`. They call `marrow run` for a script name or `marrow exec -- sh -c` for a shell command.
+Run `marrow hooks install` to write one shim for each hook declared in `[hooks]`. It writes where Git reads hooks: the directory all linked worktrees share, or `core.hooksPath` when that is set. It stops without changing anything if a hook it did not write has the name; `--force` saves that hook and `marrow hooks uninstall` puts it back. A shim records the path of the `marrow` that installed it and falls back to `PATH`. It calls `marrow hooks run <hook>`, which runs the committing checkout's checks in order inside the project environment.
 
 ---
 

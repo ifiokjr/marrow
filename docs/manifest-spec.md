@@ -280,15 +280,76 @@ Names use ASCII letters, digits, underscores and hyphens, up to 255 characters, 
 Marrow prefixes each line of combined stdout and stderr with `[name]`. A successful exit leaves peers running. A failure stops the remaining groups and returns a nonzero status. Ctrl-C and SIGTERM reach each process group. Marrow allows up to one second for shutdown before forcing termination. Keep commands in the foreground so descendants stay in their group.
 
 #### `[hooks]`
-Maps Git hook names (`"pre-commit"`, `"commit-msg"`, `"pre-push"`, `"post-checkout"`, etc.) to either a `[scripts]` key or an inline shell command:
+Maps a Git hook name (`"pre-commit"`, `"commit-msg"`, `"pre-push"`, `"post-checkout"`, and so on) to the checks that hook runs. A check is a `[scripts]` key or an inline shell command. A hook takes one check or an ordered array of them:
 
 ```toml
 [hooks]
-"pre-commit" = "lint:format"
-"pre-push" = "test"
+"pre-commit" = [
+  { run = 'dprint fmt "$@"', files = ["*.md", "*.toml"] },
+  { run = "cargo fmt --check", files = "*.rs" },
+  "lint",
+]
+"commit-msg" = 'grep -qE "^(feat|fix|chore)" "$1"'
+"pre-push" = ["lint", "test"]
 ```
 
-Run `marrow hooks install` to write these files to `.git/hooks/`. The generated hook invokes `marrow run` for a matching script or `marrow exec -- sh -c` for an inline command. Install again after editing the hook mappings.
+Checks run one at a time in the order written, from the project root. The first check that exits non-zero stops the hook, and Git aborts the commit or push.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `run` | `string` | Required | A `[scripts]` key, or a command for `sh -c`. A bare string is short for `{ run = "..." }`. |
+| `files` | `string \| [string]` | none | `pre-commit` only. [Git pathspecs](https://git-scm.com/docs/gitglossary#def_pathspec) that select staged files. The check runs only when at least one staged file matches. |
+| `always` | `bool` | `false` | With `files`: run the check with no file names when nothing staged matches. |
+
+**Arguments.** Whatever Git passes to the hook reaches every check as positional parameters: `commit-msg` gets the message file as `"$1"`, `pre-push` gets the remote name and URL as `"$1"` and `"$2"`. With `files`, the matching staged names follow them. Marrow does not append anything to the command: write `"$@"` where the names belong, and leave it out for a check that should only be triggered by those files. A `[scripts]` entry receives the same parameters.
+
+**Staged files.** The names come from `git diff --cached --name-only --diff-filter=ACMRT`, so they are relative to the project root, cover only what this commit stages, and leave out deleted files. A pathspec without a slash matches at any depth (`*.md` matches `docs/guide.md`); use `:(glob)*.md` for the top level only, or `:(exclude)vendor/` to leave a directory out. Names are passed as separate arguments, so spaces are safe. A very long list is split across several runs of the same check.
+
+**Standard input.** Git writes the refs being pushed to the standard input of `pre-push` (and the rewritten commits to `post-rewrite`). Marrow reads that input once and gives each check its own copy.
+
+**Environment.** Checks run with the project's `PATH` and `[env]`, whether or not the shell hook is active, so a commit from an editor or GUI client uses the same pinned tools. If the manifest has `[packages]` that are not synced, the hook fails and asks for `marrow sync` instead of running an unpinned tool from the ambient `PATH`.
+
+##### Installing
+
+```sh
+marrow hooks install            # one shim per [hooks] entry
+marrow hooks install --force    # also take over hooks Marrow did not write
+marrow hooks uninstall          # remove the shims, restore what was there
+```
+
+- Shims go where Git reads hooks: `git rev-parse --git-path hooks`. In a linked worktree that is the main repository's `hooks` directory, and with `core.hooksPath` set it is that directory. Run `install` from any worktree; once is enough for all of them.
+- A shim holds no checks. It runs `marrow hooks run <hook> "$@"`, which reads the `marrow.toml` of the checkout that is committing. Worktrees and branches with different `[hooks]` therefore share one shim, and a checkout that declares nothing for a hook passes straight away. Editing `[hooks]` needs no reinstall unless it adds a hook name.
+- With an empty `[hooks]`, `install` writes nothing, so Git has nothing to run.
+- `marrow.toml` must be at the top of the Git work tree, because that is where Git runs hooks.
+- Marrow replaces only files that carry its marker. If another hook has the name, `install` stops and changes nothing. `--force` moves that hook to `<name>.marrow-saved` beside it; `uninstall` moves it back with its contents and mode intact. Marrow never deletes a hook it did not write.
+- `install` never removes a shim, since another worktree may still declare that hook. `uninstall` removes all of them.
+
+##### Delegating to prek
+
+A project that already has a `.pre-commit-config.yaml` can keep it. Pin `prek` and make it the check:
+
+```toml
+[packages]
+prek = "0.6.2"
+
+[hooks]
+"pre-commit" = 'prek hook-impl --hook-type=pre-commit --config=.pre-commit-config.yaml -- "$@"'
+"pre-push" = 'prek hook-impl --hook-type=pre-push --config=.pre-commit-config.yaml -- "$@"'
+```
+
+`prek hook-impl` is the command `prek install` itself registers. Marrow supplies the pinned binary, the arguments and the standard input; `prek` keeps its own file filtering, `stages`, `pass_filenames`, `always_run` and `require_serial`. Do not also run `prek install`: with a recent Git (seen with Git 2.56 and prek 0.6.2) it registers its own hook in `.git/config` instead of writing a file, and Git runs that alongside the shim.
+
+For a project that moves its hooks into `[hooks]`, the `pre-commit` options map as follows:
+
+| pre-commit | `[hooks]` |
+| --- | --- |
+| `stages = ["pre-push"]` | The key the check is listed under. One entry per stage. |
+| `entry = "cmd"` | `run = "cmd"` |
+| `pass_filenames = true` (default) | `files = ...` and `"$@"` in `run` |
+| `pass_filenames = false` | No `"$@"` in `run` |
+| `files` (regex), `types`, `exclude` | `files` pathspecs, for example `*.rs` or `:(exclude)vendor/` |
+| `always_run = true` | No `files`, or `always = true` beside it |
+| `require_serial = true` | Always the case: one check at a time, one process per batch of names |
 
 ---
 
