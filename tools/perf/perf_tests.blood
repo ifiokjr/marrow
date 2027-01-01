@@ -200,17 +200,19 @@ test "aggregate_report_json_and_markdown_fail_closed_states" {
         move transfers,
         Vec.new<str>(),
     )
+    assert rep.schema_version == 2u64
     assert rep.status == "regression"
     assert rep.latency_regressions == 1u64
     assert rep.size_regressions == 0u64
     assert rep.total_regressions == 1u64
     assert rep.failure_reasons.len() == 1u64
 
-    // Verify rendered JSON parses cleanly and carries samples + binary size + transfer_metrics
+    // Verify rendered JSON parses cleanly and carries schema v2 + samples + binary size + transfer_metrics
     let json_text: str = render_report_json(rep)
     let doc: std.json.Value = std.json.Value.parse(json_text)?
     assert doc.get_view("status").is_some()
     assert doc.get_view("transfer_metrics").is_some()
+    assert json_text.contains("\"schema_version\":2")
     assert json_text.contains("\"status\":\"regression\"")
     assert json_text.contains("\"samples_us\":[2000,2100,2200]")
     assert json_text.contains("\"binary_bytes\"")
@@ -649,7 +651,7 @@ priv fn cold_sync_scenario_from_samples(
     }
 }
 
-test "cold_sync_scenario_detects_artificial_slowdown_and_renders_8_scenario_reports" {
+test "cold_sync_scenario_detects_artificial_slowdown_and_renders_9_scenario_reports" {
     provide { std.sys.Host } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cold-regress-")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -853,9 +855,9 @@ printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME
         assert sc_reg.delta_pct_x100 > 1500i64
         assert sc_reg.min_delta_pct_x100 > 1500i64
 
-        // 3. Verify 8-scenario JSON and Markdown report formatting matches CI verification contract
+        // 3. Verify 9-scenario schema v2 JSON and Markdown report formatting matches CI verification contract
         //    for both neutral passing and cold_sync regression outcomes.
-        let all_names: [str; 7] = [
+        let all_names: [str; 8] = [
             "warm_env_zsh",
             "warm_env_json",
             "cached_tool_exec",
@@ -863,6 +865,7 @@ printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME
             "shell_activate_and_exec",
             "warm_sync_noop",
             "warm_rust_env_json",
+            "warm_mixed_tools_env_json",
         ]
         let warm_scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
         for i in 0u64..all_names.len {
@@ -929,8 +932,9 @@ printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME
             transfers.clone(),
             Vec.new<str>(),
         )
+        assert rep_neutral.schema_version == 2u64
         assert rep_neutral.status == "ok"
-        assert rep_neutral.scenarios.len() == 8u64
+        assert rep_neutral.scenarios.len() == 9u64
         assert rep_neutral.size_metrics.len() == 2u64
         assert rep_neutral.transfer_metrics.len() == 2u64
         assert rep_neutral.latency_regressions == 0u64
@@ -940,14 +944,17 @@ printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME
         let neutral_doc: std.json.Value = std.json.Value.parse(neutral_json)?
         assert neutral_doc.get_view("summary").is_some()
         assert neutral_doc.get_view("transfer_metrics").is_some()
-        assert neutral_json.contains("\"scenario_count\":8")
+        assert neutral_json.contains("\"schema_version\":2")
+        assert neutral_json.contains("\"scenario_count\":9")
         assert neutral_json.contains("\"size_metric_count\":2")
         assert neutral_json.contains("\"name\":\"cold_sync\"")
+        assert neutral_json.contains("\"name\":\"warm_mixed_tools_env_json\"")
         assert neutral_json.contains("\"status\":\"ok\"")
 
         let neutral_md: str = render_report_markdown(rep_neutral)
         assert neutral_md.contains("PASS:")
         assert neutral_md.contains("`cold_sync`")
+        assert neutral_md.contains("`warm_mixed_tools_env_json`")
         assert neutral_md.contains("neutral")
 
         let rep: ComparisonReport = aggregate_report(
@@ -959,8 +966,9 @@ printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME
             move transfers,
             Vec.new<str>(),
         )
+        assert rep.schema_version == 2u64
         assert rep.status == "regression"
-        assert rep.scenarios.len() == 8u64
+        assert rep.scenarios.len() == 9u64
         assert rep.size_metrics.len() == 2u64
         assert rep.transfer_metrics.len() == 2u64
         assert rep.latency_regressions == 1u64
@@ -970,9 +978,11 @@ printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME
         let parsed_doc: std.json.Value = std.json.Value.parse(json_text)?
         assert parsed_doc.get_view("summary").is_some()
         assert parsed_doc.get_view("transfer_metrics").is_some()
-        assert json_text.contains("\"scenario_count\":8")
+        assert json_text.contains("\"schema_version\":2")
+        assert json_text.contains("\"scenario_count\":9")
         assert json_text.contains("\"size_metric_count\":2")
         assert json_text.contains("\"name\":\"warm_rust_env_json\"")
+        assert json_text.contains("\"name\":\"warm_mixed_tools_env_json\"")
         assert json_text.contains("\"name\":\"cold_sync\"")
         assert json_text.contains("\"name\":\"warm_sync_online_repeat\"")
         assert json_text.contains("\"status\":\"regression\"")
@@ -981,6 +991,7 @@ printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME
         assert md_text.contains("FAIL:")
         assert md_text.contains("`cold_sync`")
         assert md_text.contains("`warm_rust_env_json`")
+        assert md_text.contains("`warm_mixed_tools_env_json`")
         assert md_text.contains("REGRESSION")
     }
 }
@@ -1784,5 +1795,279 @@ test "evaluate_transfer_metric_and_aggregate_report_fail_closed_on_budget_violat
     )
     assert rep_partial.status == "invalid"
     assert rep_partial.invalid_count == 1u64
+}
+
+test "warm_mixed_tools_embedded_recipes_match_catalog_and_locks_validate_all_unix_targets" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("packages/uv.toml")? == EMBEDDED_UV_RECIPE
+        assert std.sys.Fs.read_text("packages/python3.toml")? == EMBEDDED_PYTHON3_RECIPE
+        assert std.sys.Fs.read_text("packages/node.toml")? == EMBEDDED_NODE_RECIPE
+        assert marrow.core.sha256_str(EMBEDDED_UV_RECIPE) == PINNED_UV_RECIPE_SHA256
+        assert marrow.core.sha256_str(EMBEDDED_PYTHON3_RECIPE) == PINNED_PYTHON3_RECIPE_SHA256
+        assert marrow.core.sha256_str(EMBEDDED_NODE_RECIPE) == PINNED_NODE_RECIPE_SHA256
+
+        let manifest: marrow.core.Manifest = marrow.core.parse_manifest(MIXED_TOOLS_MANIFEST)?
+        assert manifest.packages.is_empty()
+        assert manifest.scripts.is_empty()
+        assert manifest.tools.len() == 2u64
+
+        for target in [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ] {
+            let pins: MixedToolPins = build_mixed_tools_pins(target)?
+            let parsed: marrow.core.Lockfile = marrow.core.parse_lockfile(pins.lock_text)?
+            assert parsed.target == target.as_str()
+            assert parsed.packages.is_empty()
+            assert parsed.npm_tools.len() == 1u64
+            assert parsed.python_tools.len() == 1u64
+            assert parsed.npm_tools[0].graph().package_count == 2u64
+            assert parsed.npm_tools[0].graph().bins.len() == 2u64
+            assert parsed.python_tools[0].graph().packages.len() == 2u64
+            assert marrow.core.lockfile_matches_manifest(parsed, manifest, target, false)
+            assert pins.npm_key.starts_with("v1-")
+            assert pins.py_key.starts_with("v1-")
+        }
+    }
+}
+
+test "warm_mixed_tools_env_json_rejects_inactive_fast_returns_leaks_and_tampering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mixed-verify-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = std.sys.Fs.resolve(tmp.path())?
+        let project: str = "$root/project"
+        let home: str = "$root/home"
+        let install_dir: str = "$root/install"
+        let env_key: str = "abcdef0123456789"
+        let env_dir: str = "$home/envs/$env_key"
+        let env_bin: str = "$env_dir/bin"
+        let npm_dir: str = "$home/npm-tools/v1-npmfixture"
+        let py_venv: str = "$home/python-tools/v1-pyfixture"
+        let node_exe: str = "$home/store/node-fixture/bin/node"
+        let python_exe: str = "$home/store/python-fixture/bin/python3.13"
+
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.write_text("$project/marrow.toml", MIXED_TOOLS_MANIFEST)?
+        std.sys.write_text("$project/marrow.lock", "version = 1\n")?
+
+        std.sys.Fs.make_dir_all(env_bin)?
+        std.sys.Fs.make_dir_all("$npm_dir/aliases")?
+        std.sys.Fs.make_dir_all("$npm_dir/node_modules/$MIXED_NPM_NAME/lib")?
+        std.sys.Fs.make_dir_all("$py_venv/bin")?
+        std.sys.Fs.make_dir_all("$home/store/node-fixture/bin")?
+        std.sys.Fs.make_dir_all("$home/store/python-fixture/bin")?
+
+        write_exec_text(node_exe, NODE_STUB_SCRIPT)?
+        write_exec_text(python_exe, PYTHON_STUB_SCRIPT)?
+        std.sys.write_text("$npm_dir/node_modules/$MIXED_NPM_NAME/lib/cli.js", "#!/usr/bin/env node\n")?
+        for name in MIXED_NPM_CMDS {
+            std.sys.Fs.symlink("../node_modules/$MIXED_NPM_NAME/lib/cli.js", "$npm_dir/aliases/$name")?
+            write_exec_text("$env_bin/$name", expected_npm_wrapper(node_exe, npm_dir, name))?
+        }
+        std.sys.Fs.symlink(python_exe, "$py_venv/bin/python")?
+        write_exec_text("$py_venv/bin/$MIXED_PY_CMD", "#!/bin/sh\nexit 1\n")?
+        write_exec_text("$env_bin/$MIXED_PY_CMD", expected_python_wrapper(py_venv, MIXED_PY_CMD))?
+
+        let valid_json: str = """
+{"active":true,"env_key":"$env_key","project_root":"$project","mode":"strict","restore":true,"path_entries":["$env_bin"],"env":{}}
+"""
+        std.sys.write_text("$env_dir/env.json", valid_json)?
+        std.sys.write_text("$env_dir/ready", "env_key=$env_key\nproject_root=$project\n")?
+        std.sys.write_text("$env_dir/npm", "npm-record\n")?
+        std.sys.write_text("$env_dir/python", "bench-py\npython-record\n")?
+
+        let side = VerifiedSide {
+            label: "mixed-test",
+            bin_path: "/bin/sh",
+            marrow_home: home.clone(),
+            env_key: env_key.clone(),
+            version_line: "test",
+            mixed_tools: .Some(WarmMixedToolsState {
+                install_dir,
+                node_exe: node_exe.clone(),
+                python_exe: python_exe.clone(),
+                npm_dir: npm_dir.clone(),
+                py_venv: py_venv.clone(),
+            }),
+        }
+
+        // 1. Valid output and layout pass.
+        verify_warm_mixed_tools(side, project, valid_json)?
+
+        // 2. Exit-0 inactive fast return fails closed in time_and_verify_once.
+        let inactive_cmd = ChildSpec {
+            program: "/bin/sh",
+            args: vec2("-c", r#"printf '%s\n' '{"active":false}'"#),
+            cwd: project.clone(),
+            env: clean_child_env(home, root),
+            timeout_ns: 5000000000u64,
+        }
+        let inactive_res: Result<u64, PerfError> = try time_and_verify_once(.WarmMixedToolsEnvJson, side, inactive_cmd)
+        assert inactive_res is .Err(.VerificationFailed { .. })
+
+        // 3. Bad JSON payloads (inactive, wrong identity/mode/env/unset, leaked runtime paths) all fail closed.
+        for bad_json in [
+            "{\"active\":false}\n",
+            "{\"active\":false,\"action\":\"deactivate\"}\n",
+            "{\"active\":true,\"env_key\":\"wrong\",\"project_root\":\"$project\",\"mode\":\"strict\",\"restore\":true,\"path_entries\":[\"$env_bin\"],\"env\":{}}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$root/other\",\"mode\":\"strict\",\"restore\":true,\"path_entries\":[\"$env_bin\"],\"env\":{}}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$project\",\"mode\":\"overlay\",\"restore\":true,\"path_entries\":[\"$env_bin\"],\"env\":{}}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$project\",\"mode\":\"strict\",\"restore\":false,\"path_entries\":[\"$env_bin\"],\"env\":{}}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$project\",\"mode\":\"strict\",\"restore\":true,\"path_entries\":[\"$env_bin\"],\"env\":{\"NODE_PATH\":\"$npm_dir\"}}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$project\",\"mode\":\"strict\",\"restore\":true,\"path_entries\":[\"$env_bin\"],\"env\":[]}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$project\",\"mode\":\"strict\",\"restore\":true,\"path_entries\":[\"$env_bin\"],\"env\":{},\"unset\":[\"NODE_PATH\"]}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$project\",\"mode\":\"strict\",\"restore\":true,\"path_entries\":[\"$env_bin\",\"$npm_dir/aliases\"],\"env\":{}}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$project\",\"mode\":\"strict\",\"restore\":true,\"path_entries\":[\"$env_bin\",\"$py_venv/bin\"],\"env\":{}}\n",
+            "{\"active\":true,\"env_key\":\"$env_key\",\"project_root\":\"$project\",\"mode\":\"strict\",\"restore\":true,\"path_entries\":[\"$env_bin\",\"$home/store/node-fixture/bin\"],\"env\":{}}\n",
+        ] {
+            let res: Result<(), PerfError> = try verify_warm_mixed_tools(side, project, bad_json)
+            assert res is .Err(.VerificationFailed { .. })
+        }
+
+        // 4. Native manifest planted in disposable project fails closed.
+        for manifest_name in ["package.json", "pyproject.toml"] {
+            std.sys.write_text("$project/$manifest_name", "{}\n")?
+            let res: Result<(), PerfError> = try verify_warm_mixed_tools(side, project, valid_json)
+            std.sys.Fs.remove("$project/$manifest_name")?
+            assert res is .Err(.VerificationFailed { .. })
+        }
+
+        // 5. Extra transitive tool or runtime binary in env/bin fails closed.
+        for leaked in ["transitive-npm", "transitive-py", "node"] {
+            write_exec_text("$env_bin/$leaked", "#!/bin/sh\nexit 1\n")?
+            let res: Result<(), PerfError> = try verify_warm_mixed_tools(side, project, valid_json)
+            std.sys.Fs.remove("$env_bin/$leaked")?
+            assert res is .Err(.VerificationFailed { .. })
+        }
+
+        // 6. Tampered npm wrapper or symlinked wrapper fails closed.
+        let npm_w: str = "$env_bin/bench-npm"
+        let orig_npm_w: str = std.sys.Fs.read_text(npm_w)?
+        write_exec_text(npm_w, "#!/bin/sh\nexec /usr/bin/node \"$@\"\n")?
+        assert (try verify_warm_mixed_tools(side, project, valid_json)) is .Err(.VerificationFailed { .. })
+        std.sys.Fs.remove(npm_w)?
+        std.sys.Fs.symlink(node_exe, npm_w)?
+        assert (try verify_warm_mixed_tools(side, project, valid_json)) is .Err(.VerificationFailed { .. })
+        std.sys.Fs.remove(npm_w)?
+        write_exec_text(npm_w, orig_npm_w)?
+
+        // 7. Tampered Python wrapper fails closed.
+        let py_w: str = "$env_bin/$MIXED_PY_CMD"
+        let orig_py_w: str = std.sys.Fs.read_text(py_w)?
+        write_exec_text(py_w, orig_py_w.replace("-I -B", "-B"))?
+        assert (try verify_warm_mixed_tools(side, project, valid_json)) is .Err(.VerificationFailed { .. })
+        write_exec_text(py_w, orig_py_w)?
+
+        // 8. Leaked transitive alias in npm-tools/<key>/aliases fails closed.
+        std.sys.Fs.symlink("../node_modules/$MIXED_NPM_NAME/lib/cli.js", "$npm_dir/aliases/transitive-npm")?
+        assert (try verify_warm_mixed_tools(side, project, valid_json)) is .Err(.VerificationFailed { .. })
+        std.sys.Fs.remove("$npm_dir/aliases/transitive-npm")?
+
+        // 9. Missing ready/npm/python marker fails closed.
+        for marker in ["ready", "npm", "python"] {
+            std.sys.Fs.rename("$env_dir/$marker", "$root/saved-marker")?
+            let res: Result<(), PerfError> = try verify_warm_mixed_tools(side, project, valid_json)
+            std.sys.Fs.rename("$root/saved-marker", "$env_dir/$marker")?
+            assert res.is_err()
+        }
+
+        // Restored fixture passes again.
+        verify_warm_mixed_tools(side, project, valid_json)?
+
+        // 10. A cheating CLI that ignores tampering and still emits active JSON must fail the tamper gate.
+        let cheating_cmd = ChildSpec {
+            program: "/bin/sh",
+            args: vec2("-c", "cat \"$1\""),
+            cwd: project.clone(),
+            env: clean_child_env(home, root),
+            timeout_ns: 5000000000u64,
+        }
+        cheating_cmd.args.push("cheat")
+        cheating_cmd.args.push("$env_dir/env.json")
+        let cheat_res: Result<(), PerfError> = try verify_pre_timing_mixed_tampering_denied(side, project, cheating_cmd)
+        assert cheat_res is .Err(.VerificationFailed { .. })
+        // Wrapper was cleanly restored even after the tamper gate rejected the cheating CLI.
+        verify_warm_mixed_tools(side, project, valid_json)?
+    }
+}
+
+test "warm_mixed_tools_regression_reported_in_schema_v2_9_scenario_report" {
+    let other_names: [str; 8] = [
+        "warm_env_zsh",
+        "warm_env_json",
+        "cached_tool_exec",
+        "cached_script_run",
+        "shell_activate_and_exec",
+        "warm_sync_noop",
+        "cold_sync",
+        "warm_rust_env_json",
+    ]
+    let scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
+    for i in 0u64..other_names.len {
+        let st: SampleStats = compute_stats([2000u64, 2100u64, 2200u64])?
+        scenarios.push(ScenarioResult {
+            name: other_names[i].clone(),
+            description: "neutral scenario",
+            base: st.clone(),
+            head: st,
+            delta_us: 0i64,
+            delta_pct_x100: 0i64,
+            min_delta_us: 0i64,
+            min_delta_pct_x100: 0i64,
+            status: GateStatus.Ok,
+        })
+    }
+    let b_mixed: SampleStats = compute_stats([3000u64, 3100u64, 3200u64])?
+    let h_mixed: SampleStats = compute_stats([6000u64, 6200u64, 6400u64])?
+    let ev: LatencyEval = evaluate_latency(b_mixed, h_mixed, Thresholds {})
+    assert ev.status == GateStatus.Regression
+    scenarios.push(ScenarioResult {
+        name: WARM_MIXED_TOOLS_SCENARIO_NAME,
+        description: "mixed tools activation",
+        base: move b_mixed,
+        head: move h_mixed,
+        delta_us: ev.delta_us,
+        delta_pct_x100: ev.delta_pct_x100,
+        min_delta_us: ev.min_delta_us,
+        min_delta_pct_x100: ev.min_delta_pct_x100,
+        status: ev.status,
+    })
+
+    let sizes: Vec<SizeMetricResult> = [
+        SizeMetricResult { name: "binary_bytes", base_bytes: 1000000u64, head_bytes: 1000000u64, delta_bytes: 0i64, delta_pct_x100: 0i64, status: GateStatus.Ok },
+        SizeMetricResult { name: "binary_gzip_bytes", base_bytes: 500000u64, head_bytes: 500000u64, delta_bytes: 0i64, delta_pct_x100: 0i64, status: GateStatus.Ok },
+    ]
+    let transfers: Vec<TransferMetricResult> = [
+        evaluate_transfer_metric(TRANSFER_METRIC_COLD_SYNC, "cold", TransferCounts { requests: 8u64, bytes: 5632u64 }, TransferCounts { requests: 8u64, bytes: 5632u64 }, TransferCounts { requests: 8u64, bytes: 5632u64 }),
+        evaluate_transfer_metric(TRANSFER_METRIC_WARM_REPEAT, "warm", TransferCounts { requests: 0u64, bytes: 0u64 }, TransferCounts { requests: 0u64, bytes: 0u64 }, TransferCounts { requests: 0u64, bytes: 0u64 }),
+    ]
+    let rep: ComparisonReport = aggregate_report(
+        BenchConfig { base_bin: "/a", head_bin: "/b", iterations: 3u64, warmup: 1u64, fail_on_regression: true },
+        "linux-x86_64",
+        true,
+        move scenarios,
+        move sizes,
+        move transfers,
+        Vec.new<str>(),
+    )
+    assert rep.schema_version == 2u64
+    assert rep.status == "regression"
+    assert rep.scenarios.len() == 9u64
+    assert rep.latency_regressions == 1u64
+    assert rep.total_regressions == 1u64
+    assert rep.failure_reasons.len() == 1u64
+    assert rep.failure_reasons[0].contains(WARM_MIXED_TOOLS_SCENARIO_NAME)
+
+    let json_text: str = render_report_json(rep)
+    assert json_text.contains("\"schema_version\":2")
+    assert json_text.contains("\"scenario_count\":9")
+    assert json_text.contains("\"name\":\"warm_mixed_tools_env_json\"")
+    assert json_text.contains("\"status\":\"regression\"")
+    let md_text: str = render_report_markdown(rep)
+    assert md_text.contains("`warm_mixed_tools_env_json`")
+    assert md_text.contains("REGRESSION")
 }
 

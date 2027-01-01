@@ -1,6 +1,6 @@
 namespace marrow.perf
 
-pub const SCHEMA_VERSION: u64 = 1u64
+pub const SCHEMA_VERSION: u64 = 2u64
 pub const DEFAULT_ITERATIONS: u64 = 21u64
 pub const DEFAULT_WARMUP: u64 = 3u64
 pub const DEFAULT_REL_THRESHOLD_PCT_X100: u64 = 1500u64 // 15.00%
@@ -180,6 +180,7 @@ pub struct VerifiedSide {
     pub env_key: str,
     pub version_line: str,
     priv rust_sysroot: Option<WarmRustSysroot> = .None,
+    priv mixed_tools: Option<WarmMixedToolsState> = .None,
 }
 
 @derive(Eq, Show)
@@ -194,6 +195,7 @@ priv enum ScenarioKind {
     WarmEnvZsh,
     WarmEnvJson,
     WarmRustEnvJson,
+    WarmMixedToolsEnvJson,
     CachedToolExec,
     CachedScriptRun,
     ShellActivateAndExec,
@@ -953,7 +955,7 @@ pub fn render_report_markdown(rep: ComparisonReport) -> str {
         out.push_str("  - base (${sc.base.count}): `[${format_samples_ms(sc.base.samples_us.view_of())}]`\n")
         out.push_str("  - head (${sc.head.count}): `[${format_samples_ms(sc.head.samples_us.view_of())}]`\n")
     }
-    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline warm/activation fixture, strict Rust 1.98.0 default-profile fixture and separate 8-tool cold-sync fixture (fresh empty store and controlled child-only PATH with fail-closed local fake curl per sample). Controlled offline transfer budgets (exact 1 payload per expected package on cold sync, 0 requests / 0 bytes on warm online repeat against the existing store) are measured via fail-closed fake curl outside timed samples. Every warmup and measured invocation verifies exit code 0 and expected counts/output/materialized artifacts outside the timed window.\n")
+    out.push_str("\nMethod: both binaries are built on the same runner with the same pinned Blood toolchain and evaluated against the same offline warm/activation fixture, strict Rust 1.98.0 default-profile fixture, strict mixed npm and Python standalone tools fixture (no native manifests, real offline sync), and separate 8-tool cold-sync fixture (fresh empty store and controlled child-only PATH with fail-closed local fake curl per sample). Controlled offline transfer budgets (exact 1 payload per expected package on cold sync, 0 requests / 0 bytes on warm online repeat against the existing store) are measured via fail-closed fake curl outside timed samples. Every warmup and measured invocation verifies exit code 0 and expected counts/output/materialized artifacts outside the timed window.\n")
     out.push_str("\n</details>\n")
 
     out.to_str() ?? ""
@@ -1385,6 +1387,7 @@ priv fn run_comparison_in_workdir(
     let cold_out: ColdSyncRunOutput = run_cold_sync_in_workdir(cfg, rt)?
     scenarios.push(cold_out.scenario)
     scenarios.push(run_warm_rust(cfg, rt, base_side, head_side)?)
+    scenarios.push(run_warm_mixed_tools(cfg, rt, base_side, head_side)?)
 
     let resolved_cfg: BenchConfig = cfg.clone()
     resolved_cfg.base_bin = base_bin.clone()
@@ -1745,6 +1748,13 @@ priv fn build_scenario_command(
             env: move env_vars,
             timeout_ns,
         },
+        .WarmMixedToolsEnvJson => ChildSpec {
+            program: side.bin_path.clone(),
+            args: ["env", "--synced-only", "--shell", "json"],
+            cwd: fixture.project_dir.clone(),
+            env: move env_vars,
+            timeout_ns,
+        },
         .CachedToolExec => {
             let args: Vec<str> = Vec.new<str>()
             args.push("exec")
@@ -1828,6 +1838,7 @@ priv fn time_and_verify_once(
 priv fn verify_scenario_output(kind: ScenarioKind, side: VerifiedSide, project: str, stdout: str) needs { std.sys.Fs } fails { PerfError } {
     match kind {
         .WarmRustEnvJson => verify_warm_rust(side, project, stdout)?,
+        .WarmMixedToolsEnvJson => verify_warm_mixed_tools(side, project, stdout)?,
         .WarmEnvZsh => {
             if !stdout.contains("export MARROW_ACTIVE_ENV='${side.env_key}'") || !stdout.contains("export MARROW_BENCH_ENV='perf-fixture-v1'") {
                 fail PerfError.VerificationFailed { detail: "[${side.label}] warm_env_zsh output missing activation markers" }
