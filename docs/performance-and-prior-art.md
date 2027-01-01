@@ -1,6 +1,6 @@
 # Performance & Prior Art
 
-Marrow exists because developer environment activation should feel like changing directories, not running a build system. This document compares Marrow honestly against existing tools, identifies why Nix/DevEnv shells are structurally slow, and defines the measurable performance budgets Marrow must hold.
+Marrow exists because developer environment activation should feel like changing directories, not running a build system. This document compares Marrow honestly against existing tools, measures it against DevEnv, and defines the measurable performance budgets Marrow must hold.
 
 ---
 
@@ -11,7 +11,7 @@ Marrow exists because developer environment activation should feel like changing
 | **Nix** | C++ | Nix (lazy functional DSL) | Content/input-addressed `/nix/store` + binary caches | `nix develop` evaluates flake/derivation, dumps shell env | ~0 ms (direct store `PATH`) | Project, User (via HM), OS (NixOS) |
 | **Lix** | C++ / Rust | Nix DSL | Compatible `/nix/store` + binary caches | Same evaluation model as Nix, cleaner daemon/CLI | ~0 ms | Project, User, OS |
 | **Snix** (formerly Tvix) | Rust | Nix DSL (re-implemented evaluator) | Content-addressed / Nix-compatible store | Faster evaluator than C++ Nix, still evaluates nixpkgs graph | ~0 ms | Nix ecosystem replacement |
-| **DevEnv** | Rust (CLI) + Nix | `devenv.nix` + `devenv.yaml` | Nix store via flake/module evaluation | Evaluates NixOS-style module system + `print-dev-env` | ~0 ms (after slow shell entry) | Project dev shells, processes, scripts |
+| **DevEnv** | Rust (CLI) + Nix | `devenv.nix` + `devenv.yaml` | Nix store via flake/module evaluation | Evaluates NixOS-style module system + `print-dev-env` | ~0 ms inside the shell (entry is measured in §2) | Project dev shells, processes, scripts |
 | **Mise** | Rust | `mise.toml` | Prebuilt binaries / backends (aqua, ubi, cargo, asdf) | `PATH` mutation via shell hook (or optional shims) | ~0 ms with `PATH` mode; 10–30 ms with shims | Project & user runtimes/tools/tasks |
 | **Pixi** | Rust | `pixi.toml` | Conda-forge binary packages (prefix environments) | Subshell / activation scripts per prefix | ~0 ms (direct prefix `PATH`) | Project & global (strongest in Python/scientific) |
 | **Thorn** (Anomaly) | Blood / Rust ecosystem | Declarative Bloodline tooling | Native prebuilt & store-backed artifacts | Tightly integrated workspace/toolchain activation | ~0 ms | Bloodline ecosystem experiments |
@@ -20,7 +20,7 @@ Marrow exists because developer environment activation should feel like changing
 ### What Each Prior Tool Gets Right (and Where It Hurts)
 
 - **Nix / Lix / Snix**: Unmatched reproducibility and deep C/system-library dependency graphs (e.g., pinning exact `glibc`, OpenSSL, and LLVM patches together). **Trade-off**: Evaluating `nixpkgs` for a typical web/Rust/CLI repo parses tens of thousands of lines of lazy functional code just to place 12 static binaries on `PATH`. Snix and Lix improve C++ Nix's internals and ergonomics, but they intentionally preserve the Nix language and `nixpkgs` evaluation model—the exact source of complexity most application repos do not need.
-- **DevEnv**: Great developer UX on top of Nix (declarative `languages.*`, `scripts`, `git-hooks`, `enterShell`). **Trade-off**: Layers the NixOS module system on top of Nix evaluation. Cold activation frequently takes 10–60+ seconds; even cached `direnv` reloads pay hundreds of milliseconds to seconds checking store paths, evaluating module options, and sourcing huge `print-dev-env` scripts.
+- **DevEnv**: Great developer UX on top of Nix (declarative `languages.*`, `scripts`, `git-hooks`, `enterShell`). **Trade-off**: Layers the NixOS module system on top of Nix evaluation, so changing the environment means evaluating it again, and each shell entry does more work than setting `PATH`. Section 2 measures both.
 - **Mise**: Proved that flat TOML + upstream prebuilt binaries (`aqua`/`ubi` style) + direct `PATH` activation beats Nix by orders of magnitude for CLI tools and language runtimes. **Trade-off**: Tasks still require `mise run <task>` (or non-isolated aliases), multi-backend resolution can have inconsistent trust/checksum guarantees across plugins, and it does not aim to unify user dotfiles + machine-level atomic generations.
 - **Pixi**: Fast Rust SAT solver (`rattler`) and solid lockfile story. **Trade-off**: Tied primarily to the Conda package ecosystem, which lags upstream releases for Rust/Go/JS developer CLIs and adds Conda prefix relocation complexity.
 - **Thorn (Anomaly)**: Shares Bloodline's conviction that modern developer tooling should abandon heavy dynamic evaluation in favor of native, verifiable, low-latency binaries. Marrow builds on those lessons specifically for cross-language project environments, zero-prefix scripts, and the 3-tier Project/Profile/Machine model.
@@ -31,14 +31,83 @@ Honesty matters: Marrow is **not** a source-level C/C++ shared-library distribut
 
 ---
 
-## 2. Why Nix & DevEnv Are Structurally Slow
+## 2. Marrow Against DevEnv, Measured
 
-Entering a Nix/DevEnv shell triggers a chain of work that scales with `nixpkgs` size rather than project size:
+`scripts/bench-devenv.sh` builds two equivalent projects in a scratch directory and times both tools on them. Each project declares the same six tools, one script, one environment variable and one git pre-commit hook. Both sides resolved identical versions: jq 1.8.2, ripgrep 16.0.0, fd 10.5.2, Node.js 24.22.3 with npm 11.19.1, pnpm 12.9.0 and shellcheck 0.11.0.
 
-1. **Lazy expression evaluation**: Even with eval caches, Nix must resolve flake inputs, import `nixpkgs` (and module systems like `devenv`'s NixOS modules), merge option sets, and compute derivation hashes.
-2. **Daemon IPC & store queries**: Every activation round-trips through `nix-daemon` over a Unix socket to query path validity and closure metadata.
-3. **`print-dev-env` shell dump**: Nix generates a large bash script exporting build-system hooks (`stdenv`, `setupHook`, dozens of `NIX_*` variables) that the interactive shell must parse and `eval` on every directory transition.
-4. **Prefixed or shell-function scripts**: Scripts defined in `devenv.nix` generate wrapper derivations inside the Nix store; editing a one-line script forces a full Nix re-evaluation and derivation rebuild just to update a 3-line shell command.
+### Results
+
+Measured on an Intel Xeon at 2.20GHz with 8 logical CPUs and 31 GiB of memory, running Linux 7.0.0-1021-gcp on x86_64. Tool versions: Marrow 0.1.1 at commit `8cd9b8d62bc7` built with Blood 0.0.28, DevEnv 2.4.1, Determinate Nix 3.26.0, Nix 2.36.1, direnv 2.38.2 and hyperfine 2.0.0.
+
+Times are milliseconds of wall time. `vs Marrow` divides each median by the median of the scenario's first row. `CPU` is the median user plus system time. Load is the 1 minute average before and after the scenario.
+
+| Scenario | Contender | Runs | Median | Min | p95 | Std dev | CPU | vs Marrow | Load before, after | Attempts |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| First setup | Marrow, packages re-extracted from cached downloads | 5 | 3593 | 3171 | 4711 | 623 | 4047 | 1x | 32.30, 14.96 | 1 |
+| First setup | Marrow, packages already extracted | 5 | 49.6 | 48.3 | 49.7 | 0.71 | 9.04 | 0.01x | 32.30, 14.96 | 1 |
+| First setup | DevEnv, store paths already in the Nix store | 5 | 6710 | 5650 | 9084 | 1363 | 4284 | 1.87x | 32.30, 14.96 | 1 |
+| Enter, nothing changed | Marrow hook | 21 | 3.72 | 3.5 | 5.32 | 0.94 | 3.75 | 1x | 14.72, 12.17 | 3 |
+| Enter, nothing changed | DevEnv native hook | 21 | 269 | 245 | 476 | 81.8 | 233 | 72x | 14.72, 12.17 | 3 |
+| Enter, nothing changed | DevEnv direnv | 21 | 340 | 324 | 584 | 95.5 | 327 | 91x | 14.72, 12.17 | 3 |
+| Enter, nothing changed | Baseline: bash with no tool | 21 | 2.38 | 2.28 | 3.19 | 0.46 | 2.36 | 0.64x | 14.72, 12.17 | 3 |
+| Run one tool from outside | Marrow `marrow exec` | 21 | 2.28 | 2.11 | 3 | 0.26 | 2.17 | 1x | 14.50, 12.42 | 3 |
+| Run one tool from outside | DevEnv `devenv shell --` | 21 | 274 | 238 | 354 | 36.4 | 227 | 120x | 14.50, 12.42 | 3 |
+| Run one tool from outside | DevEnv `direnv exec` | 21 | 384 | 343 | 449 | 38.4 | 349 | 169x | 14.50, 12.42 | 3 |
+| Run one tool from outside | Baseline: the tool itself | 21 | 0.84 | 0.77 | 1.15 | 0.34 | 0.74 | 0.37x | 14.50, 12.42 | 3 |
+| Run the declared script | Marrow `marrow run` | 21 | 5.1 | 4.91 | 5.46 | 0.3 | 5.07 | 1x | 12.42, 11.05 | 1 |
+| Run the declared script | DevEnv `devenv shell --` | 21 | 243 | 231 | 288 | 18.9 | 210 | 48x | 12.42, 11.05 | 1 |
+| Run the declared script | DevEnv `direnv exec` | 21 | 356 | 328 | 426 | 32.1 | 339 | 70x | 12.42, 11.05 | 1 |
+| Enter after a source edit | Marrow hook | 21 | 3.85 | 3.52 | 4.38 | 0.26 | 3.88 | 1x | 11.05, 8.97 | 1 |
+| Enter after a source edit | DevEnv native hook | 21 | 268 | 251 | 311 | 17.7 | 232 | 69x | 11.05, 8.97 | 1 |
+| Enter after a source edit | DevEnv direnv | 21 | 357 | 340 | 393 | 26 | 340 | 93x | 11.05, 8.97 | 1 |
+| Enter after a source edit | Baseline: bash with no tool | 21 | 2.42 | 2.3 | 2.78 | 0.2 | 2.39 | 0.63x | 11.05, 8.97 | 1 |
+| Enter after adding a package | Marrow `marrow sync` then hook | 5 | 79.8 | 78.2 | 83.8 | 2.28 | 37.6 | 1x | 8.97, 6.17 | 1 |
+| Enter after adding a package | DevEnv native hook | 5 | 5941 | 5547 | 6817 | 485 | 4249 | 74x | 8.97, 6.17 | 1 |
+| Enter after adding a package | DevEnv direnv | 5 | 6163 | 5356 | 8700 | 1347 | 4481 | 77x | 8.97, 6.17 | 1 |
+
+Marrow was faster than DevEnv in every scenario, by the least in first setup when it has to extract every package again. Unchanged entry took Marrow about 1.3 ms more than starting bash alone.
+
+The script ran twice from scratch on the same commit, and the table shows the second, quieter run. The first ran under loads between 8 and 39 and gave the same order. The medians on DevEnv's two paths were 60 to 116 times Marrow's in the four warm scenarios and 100 to 115 times after adding a package, against 48 to 169 and 74 to 77 here. First setup was 2.0 times Marrow's re-extraction row, against 1.9 here. The ratios shift with load, so read them as orders of magnitude.
+
+Disk used for this project:
+
+| What | Marrow | DevEnv |
+| --- | ---: | ---: |
+| Manifest and lock files in the project | 2.7 KiB | 3.6 KiB |
+| Other per-project state | 72 KiB (`envs/<env-key>`) | 1428 KiB (`.devenv`, `.direnv`) |
+| Installed tools | 297.5 MiB (6 store directories) | 328 MiB (73 Nix store paths) |
+| Shell build environment | none | 445.1 MiB (62 more Nix store paths) |
+| Download cache | 91.3 MiB (`blobs/`) | 77.7 MiB (`~/.cache/nix`) |
+
+Each tool installs the packages once per machine. Marrow projects that pin the same package version share its store directory, and each project adds one `envs/<env-key>` directory. DevEnv projects share Nix store paths when they resolve to the same ones, usually because they use the same nixpkgs revision. DevEnv's tools bring their own C library and other dependencies, where Marrow's are static or use the host's. Marrow sizes are disk blocks and Nix sizes are archive sizes, so small differences mean nothing. DevEnv's per-project state grows with use because it keeps recent shell scripts.
+
+### Method
+
+- Every command runs with a fixed minimal environment and a private `HOME`. Both download caches are filled before any timing.
+- Each sample is one `hyperfine` run. Contenders take turns, and the order rotates every iteration. Warm scenarios take 21 measured runs after 3 warmups. First setup and adding a package take 5 after 1, so their p95 is the slowest run.
+- Every run must print the expected output. A scenario repeats when a Marrow or DevEnv standard deviation exceeds 25% of its median, up to three attempts for warm scenarios and two for the others. The table shows the attempt with the narrowest spread, and the JSON report keeps them all.
+- DevEnv runs as its documentation recommends, with the evaluation cache on and its native hook starting `devenv shell` in a trusted project. The direnv integration, now deprecated in those docs, is included because it changes the current shell in place as Marrow does.
+- First setup and adding a package give every sample a new environment variable value, so neither tool can reuse an environment from an earlier sample.
+
+### What DevEnv Does in That Time
+
+- It notices a changed `devenv.nix` and rebuilds the shell by itself. Marrow stays inactive until `marrow sync` runs, so its time for adding a package includes the sync.
+- Each `devenv shell` also runs tasks that write generated files and install git hooks. Marrow installs hooks only on `marrow hooks install`, which its first setup time includes.
+- It provides a full Nix build environment, and nixpkgs can build packages from source. Marrow sets `PATH` and the declared variables, and installs upstream release binaries from a much smaller catalog.
+- Its pre-commit hook checks staged files through a hook framework. Marrow's runs one shell command.
+
+### Caveats
+
+- This is one Linux x86_64 machine that other builds were using, with a load between 6 and 33 on 8 logical CPUs. Expect lower absolute times on an idle one. macOS was not measured.
+- The projects are small. DevEnv configurations that enable languages, services or processes were not measured.
+- Downloading from a cold network is not compared. Emptying the Nix store needs a garbage collection, which the script never runs. The first Marrow row, which extracts every package again, therefore does work that DevEnv skips, and the second is the closer match.
+- DevEnv's hook is timed through a command in the shell it starts, not an interactive prompt.
+- DevEnv 2.4.1 was installed. Version 2.5.0 was available and was not measured.
+
+### Where DevEnv's Time Goes
+
+- **Changed `devenv.nix`**: DevEnv evaluates the configuration again. Its own log put 85% to 95% of the time after a change in `Evaluating shell`. Editing only a script's body took this path too.
+- **Nothing changed**: the evaluation cache applies, but each entry still contacts the Nix daemon, runs the entry tasks and loads a generated bash script of about 78 KB. Marrow's bash snapshot for the same project is about 2 KB.
 
 ---
 
