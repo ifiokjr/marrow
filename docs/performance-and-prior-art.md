@@ -111,6 +111,8 @@ After **Performance** finishes, a separate `workflow_run` publisher runs only de
 
 Both checks require exactly one `cold_sync` and one `warm_sync_online_repeat` entry in `transfer_metrics`. On both baseline and candidate, cold sync must make eight requests and match the fixture’s positive byte total exactly. Warm repeat must make zero requests and transfer zero bytes. Both entries must report `ok` with zero deltas. Missing, duplicate, malformed or failed budgets fail both checks, including for older reports without transfer data.
 
+Because `workflow_run` executes `.github/scripts/performance-comment.mjs` from the default branch, adding a timed scenario requires landing trusted publisher support on `main` before the benchmark harness emits the new schema. The publisher validates both `schema_version: 1` (the current eight scenarios) and `schema_version: 2` (those eight scenarios plus `warm_mixed_tools_env_json`), requiring exact scenario names, counts, sample invariants, and regression summaries for the declared schema version so no report can silently drop metrics. Once `tools/perf/` and `.github/workflows/benchmark.yml` roll forward to `schema_version: 2` on `main`, a follow-up change removes `schema_version: 1` acceptance so all PRs must report all nine scenarios.
+
 Run the offline publisher and workflow validation tests with `node --test .github/scripts/performance-comment.test.mjs` (Node.js, `jq`, `zip` and `unzip`).
 
 ### Reproducing Locally
