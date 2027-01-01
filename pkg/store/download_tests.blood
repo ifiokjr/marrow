@@ -1561,8 +1561,63 @@ priv struct DlTestLockPeer {
     shell_script: str,
 }
 
-// Spawn a real OS child process that exclusively holds the per-SHA-256 flock
-// for `dest_blob` (parent closes its copy immediately so only the child owns the lock).
+// Create a FIFO and hold an O_RDWR anchor descriptor open for the test's lifetime so
+// writers that exit before a reader opens the FIFO never lose buffered wakeup bytes.
+priv fn dl_test_open_fifo(fifo_path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
+    dl_test_make_fifo(fifo_path)?
+    try {
+        std.sys.Fs.open(fifo_path, std.sys.OpenHow.ReadWrite)?
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+priv fn dl_test_fifo_send_path(fifo_path: str) needs { std.sys.Fs } fails { StoreError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(fifo_path, std.sys.OpenHow.ReadWrite)?
+    } catch {
+        e => fail io_err(e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let msg: Vec<u8> = std.bytes.of_str("go\n")
+    try {
+        std.sys.Fs.write_all(fd, msg.view_of())?
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+// Wait for one line on `fifo_path` using Bash's `read -r -t` (never /bin/sh/dash).
+// Timeouts and non-zero exits surface as StoreError.CommandFailed.
+priv fn dl_test_fifo_wait(
+    fifo_path: str,
+    timeout_secs: u64,
+) needs { std.sys.Process } fails { StoreError } {
+    let cmd: std.sys.Command = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-euo")
+    std.sys.arg(mut cmd, "pipefail")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec 7<>\"$$1\"; read -r -t \"$$2\" _ <&7")
+    std.sys.arg(mut cmd, "dl_test_fifo_wait")
+    std.sys.arg(mut cmd, fifo_path)
+    std.sys.arg(mut cmd, "$timeout_secs")
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let code: u8 = exit_to_u8(out.status)
+    if code != 0u8 {
+        fail StoreError.CommandFailed {
+            program: "bash",
+            code,
+            stderr: out.stderr.trim(),
+        }
+    }
+}
+
+// Spawn a real OS child process (explicitly Bash, never /bin/sh/dash) that exclusively
+// holds the per-SHA-256 flock for `dest_blob` (parent closes its copy immediately).
 priv fn dl_test_spawn_lock_holder(
     peer: DlTestLockPeer,
 ) -> i32 needs { std.sys.Fs, std.sys.ProcSys } fails { StoreError, std.sys.IoError, std.os.Errno } {
@@ -1581,8 +1636,13 @@ priv fn dl_test_spawn_lock_holder(
     )?
     defer std.sys.Fs.close_quiet(move log_fd)
 
-    let args: Vec<str> = ["-c", peer.shell_script.clone()]
-    spawn_rust_tar_program("/bin/sh", args, lock_fd, log_fd)?
+    let args: Vec<str> = ["-euo", "pipefail", "-c", peer.shell_script.clone()]
+    spawn_rust_tar_program("bash", args, lock_fd, log_fd)?
+}
+
+priv fn dl_test_kill_reap_peer(pid: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(pid, 9)
+    let _ = try wait_rust_tar(pid)
 }
 
 priv layer InjectSignalOnWait(
@@ -1641,8 +1701,10 @@ test "cross_process_batch_dedup_defers_contended_and_overlaps_unique" {
         std.sys.Fs.make_dir_all(reg_dir)?
         std.sys.Fs.make_dir_all(calls_dir)?
         std.sys.Fs.make_dir_all(bdir)?
-        dl_test_make_fifo(release_fifo1)?
-        dl_test_make_fifo(release_fifo2)?
+        let rel1_anchor: std.os.Fd = dl_test_open_fifo(release_fifo1)?
+        defer std.sys.Fs.close_quiet(move rel1_anchor)
+        let rel2_anchor: std.os.Fd = dl_test_open_fifo(release_fifo2)?
+        defer std.sys.Fs.close_quiet(move rel2_anchor)
 
         let body_s1: str = "#!/bin/sh\necho shared-1\n"
         let sha_s1: str = marrow.core.sha256_str(body_s1)
@@ -1679,14 +1741,14 @@ default = "packages"
         // start downloading; then each peer atomically publishes the verified blob and exits.
         let peer1_script: str = """
 exec 7<>"$release_fifo1"
-read -t 10 _ <&7 || exit 91
+read -r -t 10 _ <&7 || exit 91
 tmp="$blob_s1.peer-$$$$"
 printf '#!/bin/sh\necho shared-1\n' > "$$tmp"
 mv "$$tmp" "$blob_s1"
 """
         let peer2_script: str = """
 exec 7<>"$release_fifo2"
-read -t 10 _ <&7 || exit 92
+read -r -t 10 _ <&7 || exit 92
 tmp="$blob_s2.peer-$$$$"
 printf '#!/bin/sh\necho shared-2\n' > "$$tmp"
 mv "$$tmp" "$blob_s2"
@@ -1697,12 +1759,24 @@ mv "$$tmp" "$blob_s2"
             log_path: std.path.join(state_dir, "peer1.log"),
             shell_script: peer1_script,
         })?
+        let peer1_reaped: bool = false
+        defer {
+            if !peer1_reaped {
+                dl_test_kill_reap_peer(peer1)
+            }
+        }
         let peer2: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
             dest_blob: blob_s2,
             expected_lower: sha_s2,
             log_path: std.path.join(state_dir, "peer2.log"),
             shell_script: peer2_script,
         })?
+        let peer2_reaped: bool = false
+        defer {
+            if !peer2_reaped {
+                dl_test_kill_reap_peer(peer2)
+            }
+        }
 
         // fake-curl only serves unique-1 and unique-2 (fails if shared-1/shared-2 are ever fetched!)
         // and releases peer1/peer2 once unique downloads execute, proving uncontested tasks overlap
@@ -1770,8 +1844,12 @@ esac
             assert dl_test_count_owned_temps(bdir) == 0u64
         }
 
-        assert wait_rust_tar(peer1)? == 0u8
-        assert wait_rust_tar(peer2)? == 0u8
+        let peer1_exit: u8 = wait_rust_tar(peer1)?
+        peer1_reaped = true
+        assert peer1_exit == 0u8
+        let peer2_exit: u8 = wait_rust_tar(peer2)?
+        peer2_reaped = true
+        assert peer2_exit == 0u8
     }
 }
 
@@ -1791,7 +1869,8 @@ test "cross_process_peer_sigkill_recovers_and_stuck_owner_is_bounded" {
         std.sys.Fs.make_dir_all(reg_dir)?
         std.sys.Fs.make_dir_all(calls_dir)?
         std.sys.Fs.make_dir_all(bdir)?
-        dl_test_make_fifo(hold_fifo)?
+        let hold_anchor: std.os.Fd = dl_test_open_fifo(hold_fifo)?
+        defer std.sys.Fs.close_quiet(move hold_anchor)
 
         let body_dead: str = "#!/bin/sh\necho recovered-after-sigkill\n"
         let sha_dead: str = marrow.core.sha256_str(body_dead)
@@ -1815,15 +1894,22 @@ default = "packages"
 "sib-ok" = "1.0.0"
 """)?
 
-        // 1. Peer holds dead-peer's lock indefinitely; sibling download SIGKILLs the peer
-        //    without publishing, kernel releases flock immediately, and batch downloads dead-peer.
-        let hold_script: str = "exec 7<>\"$hold_fifo\"; read -t 30 _ <&7 || true"
+        // 1. Peer holds dead-peer's lock indefinitely (bounded by 30s timeout that fails loudly);
+        //    sibling download SIGKILLs the peer without publishing, kernel releases flock
+        //    immediately, and batch downloads dead-peer.
+        let hold_script: str = "exec 7<>\"$hold_fifo\"; read -r -t 30 _ <&7 || exit 94"
         let dead_pid: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
             dest_blob: blob_path(cache_dir, sha_dead),
             expected_lower: sha_dead.clone(),
             log_path: std.path.join(state_dir, "dead.log"),
             shell_script: hold_script.clone(),
         })?
+        let dead_reaped: bool = false
+        defer {
+            if !dead_reaped {
+                dl_test_kill_reap_peer(dead_pid)
+            }
+        }
 
         let fake_curl: str = tmp.join("fake-curl-recover.sh")?
         let script: str = """
@@ -1844,7 +1930,7 @@ name="$${asset%.bin}"
 : > "$$CALLS/$$name-$$$$"
 case "$$name" in
   sib-ok)
-    kill -9 $dead_pid 2>/dev/null || true
+    kill -9 $dead_pid
     printf '#!/bin/sh\necho sibling-ok\n' > "$$dest"
     ;;
   dead-peer)
@@ -1871,6 +1957,7 @@ esac
             assert std.sys.Fs.read_text(blob_path(cache_dir, sha_dead))? == body_dead
         }
         let dead_exit: u8 = wait_rust_tar(dead_pid)?
+        dead_reaped = true
         assert dead_exit == 137u8
 
         // 2. Stuck owner holding lock forever: batch, single-blob, and fetch_and_verify_blob
@@ -1882,10 +1969,7 @@ esac
             log_path: std.path.join(state_dir, "stuck.log"),
             shell_script: hold_script,
         })?
-        defer {
-            let _ = std.sys.ProcSys.kill(stuck_pid, 9)
-            let _ = try wait_rust_tar(stuck_pid)
-        }
+        defer dl_test_kill_reap_peer(stuck_pid)
 
         let short_timeout_ns: u64 = 40_000_000u64
         let stage: str = create_exclusive_download_dir(bdir)?
@@ -1943,6 +2027,8 @@ esac
             assert !was_hit
             assert got_path == stuck_blob
             assert std.sys.Fs.read_text(stuck_blob)? == body_stuck
+            // Confirm the stuck lock-holder stayed alive across all three bounded waits.
+            assert !dl_test_pid_is_dead(stuck_pid.to_u64())
         }
     }
 }
@@ -1962,7 +2048,8 @@ test "cross_process_contended_batch_signal_interrupt_and_single_profile_hits" {
         std.sys.Fs.make_dir_all(reg_dir)?
         std.sys.Fs.make_dir_all(state_dir)?
         std.sys.Fs.make_dir_all(bdir)?
-        dl_test_make_fifo(hold_fifo)?
+        let hold_anchor: std.os.Fd = dl_test_open_fifo(hold_fifo)?
+        defer std.sys.Fs.close_quiet(move hold_anchor)
 
         let body1: str = "#!/bin/sh\necho contended-1\n"
         let sha1: str = marrow.core.sha256_str(body1)
@@ -1983,25 +2070,21 @@ default = "packages"
 "c-two" = "1.0.0"
 """)?
 
-        let hold_script: str = "exec 7<>\"$hold_fifo\"; read -t 30 _ <&7 || true"
+        let hold_script: str = "exec 7<>\"$hold_fifo\"; read -r -t 30 _ <&7 || exit 94"
         let p1: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
             dest_blob: blob_path(cache_dir, sha1),
             expected_lower: sha1,
             log_path: std.path.join(state_dir, "p1.log"),
             shell_script: hold_script.clone(),
         })?
+        defer dl_test_kill_reap_peer(p1)
         let p2: i32 = dl_test_spawn_lock_holder(DlTestLockPeer {
             dest_blob: blob_path(cache_dir, sha2),
             expected_lower: sha2,
             log_path: std.path.join(state_dir, "p2.log"),
             shell_script: hold_script,
         })?
-        defer {
-            let _ = std.sys.ProcSys.kill(p1, 9)
-            let _ = std.sys.ProcSys.kill(p2, 9)
-            let _ = try wait_rust_tar(p1)
-            let _ = try wait_rust_tar(p2)
-        }
+        defer dl_test_kill_reap_peer(p2)
 
         // 1. All batch tasks contended -> SIGTERM interrupts wait_download_slice cleanly.
         let sig_flag: str = std.path.join(state_dir, "sig-injected")
@@ -2021,6 +2104,8 @@ default = "packages"
             if res is .Err(e) {
                 assert e.message().contains("SIGTERM")
             }
+            assert !dl_test_pid_is_dead(p1.to_u64())
+            assert !dl_test_pid_is_dead(p2.to_u64())
             assert std.sys.Signals.Test.open_count() == 0u64
             assert dl_test_count_owned_temps(bdir) == 0u64
             assert !std.sys.Fs.exists(std.path.join(root, "marrow.lock"))?
@@ -2044,16 +2129,24 @@ default = "packages"
 "single-hit" = "1.0.0"
 """)?
 
-        // Peer waits until run_blob_download_tasks creates its stage dir (after sync_project's
-        // pre-download verify_cached_blob returned None), then publishes verified blob and exits.
+        // Peer waits (bounded to 15s) until run_blob_download_tasks creates its stage dir
+        // (after sync_project's pre-download verify_cached_blob returned None), then publishes
+        // the verified blob and exits.
         let parent_pid: u32 = std.sys.Process.pid()
         let single_peer_script: str = """
+SECONDS=0
 while kill -0 $parent_pid 2>/dev/null; do
   set -- "$bdir"/.marrow-dl.blood-tmp-*
-  if [ -d "$$1" ]; then
+  if [[ -d "$$1" ]]; then
     break
   fi
+  if (( SECONDS >= 15 )); then
+    exit 95
+  fi
 done
+if ! kill -0 $parent_pid 2>/dev/null; then
+  exit 96
+fi
 tmp="$blob_single.peer-$$$$"
 printf '#!/bin/sh\necho single-peer-hit\n' > "$$tmp"
 mv "$$tmp" "$blob_single"
@@ -2064,6 +2157,12 @@ mv "$$tmp" "$blob_single"
             log_path: std.path.join(state_dir, "sp.log"),
             shell_script: single_peer_script,
         })?
+        let sp_reaped: bool = false
+        defer {
+            if !sp_reaped {
+                dl_test_kill_reap_peer(sp)
+            }
+        }
 
         provide { std.sys.Env.Test, CommandRunner.Noop } {
             std.sys.Env.Test.set("MARROW_HOME", cache_dir)
@@ -2077,7 +2176,9 @@ mv "$$tmp" "$blob_single"
             assert rep_single.linked_bins == 1u64
             assert dl_test_count_owned_temps(bdir) == 0u64
         }
-        assert wait_rust_tar(sp)? == 0u8
+        let sp_exit: u8 = wait_rust_tar(sp)?
+        sp_reaped = true
+        assert sp_exit == 0u8
 
         // 3. Profile / `fetch_and_verify_blob` path acquires lock, sees peer-published blob,
         //    and returns `(dest, true)` with zero network transfer.
@@ -2089,8 +2190,10 @@ mv "$$tmp" "$blob_single"
         // First confirm fetch_and_verify_blob waits for a concurrent peer under PoolTasks:
         let prof_started_fifo: str = std.path.join(state_dir, "prof-started.fifo")
         let prof_go_fifo: str = std.path.join(state_dir, "prof-go.fifo")
-        dl_test_make_fifo(prof_started_fifo)?
-        dl_test_make_fifo(prof_go_fifo)?
+        let started_anchor: std.os.Fd = dl_test_open_fifo(prof_started_fifo)?
+        defer std.sys.Fs.close_quiet(move started_anchor)
+        let go_anchor: std.os.Fd = dl_test_open_fifo(prof_go_fifo)?
+        defer std.sys.Fs.close_quiet(move go_anchor)
         let prof_curl: str = tmp.join("fake-curl-prof.sh")?
         let prof_curl_script: str = """
 #!/usr/bin/env bash
@@ -2105,7 +2208,7 @@ done
 exec 7<>"$prof_started_fifo"
 exec 8<>"$prof_go_fifo"
 printf 'started\n' >&7
-read -t 10 _ <&8 || exit 93
+read -r -t 10 _ <&8 || exit 93
 printf '#!/bin/sh\necho prof-peer-hit\n' > "$$dest"
 """
         write_executable_file(prof_curl, prof_curl_script)?
@@ -2118,10 +2221,7 @@ printf '#!/bin/sh\necho prof-peer-hit\n' > "$$dest"
                     }
                 }
                 // Wait deterministically until `first` holds the lock and is inside curl.
-                let wait_cmd: std.sys.Command = std.sys.command("/bin/sh")
-                std.sys.arg(mut wait_cmd, "-c")
-                std.sys.arg(mut wait_cmd, "exec 7<>\"$prof_started_fifo\"; read -t 10 _ <&7")
-                let wait_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(wait_cmd)
+                let wait_res: Result<(), StoreError> = try dl_test_fifo_wait(prof_started_fifo, 10u64)
 
                 // Start `second` with CommandRunner.Noop (any curl attempt would fail!)
                 let second = fork {
@@ -2130,11 +2230,8 @@ printf '#!/bin/sh\necho prof-peer-hit\n' > "$$dest"
                     }
                 }
 
-                // Release `first` so it publishes the verified blob and releases the lock.
-                let go_cmd: std.sys.Command = std.sys.command("/bin/sh")
-                std.sys.arg(mut go_cmd, "-c")
-                std.sys.arg(mut go_cmd, "exec 8<>\"$prof_go_fifo\"; printf 'go\\n' >&8")
-                let go_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(go_cmd)
+                // Always release `first` (even if wait_res failed) so join never hangs.
+                let go_res: Result<(), StoreError> = try dl_test_fifo_send_path(prof_go_fifo)
 
                 let first_res = std.tasks.Task.join(move first)
                 let second_res = std.tasks.Task.join(move second)
@@ -2295,8 +2392,10 @@ test "cross_process_large_deferred_queue_stable_linear_and_accurate" {
         std.sys.Fs.make_dir_all(calls_dir)?
         std.sys.Fs.make_dir_all(done_dir)?
         std.sys.Fs.make_dir_all(bdir)?
-        dl_test_make_fifo(ready_fifo)?
-        dl_test_make_fifo(release_fifo)?
+        let ready_anchor: std.os.Fd = dl_test_open_fifo(ready_fifo)?
+        defer std.sys.Fs.close_quiet(move ready_anchor)
+        let release_anchor: std.os.Fd = dl_test_open_fifo(release_fifo)?
+        defer std.sys.Fs.close_quiet(move release_anchor)
 
         let shared_count: u64 = 64u64
         let unique_count: u64 = 6u64
@@ -2375,6 +2474,12 @@ esac
 
         scope {
             let peer = fork {
+                let ready_sent: bool = false
+                defer {
+                    if !ready_sent {
+                        let _ = try dl_test_fifo_send_path(ready_fifo)
+                    }
+                }
                 let peer_locks: Vec<std.os.Fd> = std.Vec.new_linear<std.os.Fd>()
                 defer std.Vec.drain_with(move peer_locks, |move fd: std.os.Fd| {
                     std.sys.Fs.close_quiet(move fd)
@@ -2396,17 +2501,12 @@ esac
                     std.Vec.push_linear(mut peer_locks, move lfd)
                 }
 
+                dl_test_fifo_send_path(ready_fifo)?
+                ready_sent = true
+
+                dl_test_fifo_wait(release_fifo, 15u64)?
+
                 try {
-                    let sig_cmd: std.sys.Command = std.sys.command("/bin/sh")
-                    std.sys.arg(mut sig_cmd, "-c")
-                    std.sys.arg(mut sig_cmd, "exec 6<>\"$ready_fifo\"; printf 'ready\\n' >&6")
-                    let _ = std.sys.Process.run_status(sig_cmd)?
-
-                    let wait_cmd: std.sys.Command = std.sys.command("/bin/sh")
-                    std.sys.arg(mut wait_cmd, "-c")
-                    std.sys.arg(mut wait_cmd, "exec 7<>\"$release_fifo\"; read -t 15 _ <&7")
-                    let _ = std.sys.Process.run_status(wait_cmd)?
-
                     for k in 0u64..shared_blobs.len() {
                         let tmp_pub: str = "${shared_blobs[k]}.peer-pub"
                         std.sys.write_text(tmp_pub, shared_bodies[k])?
@@ -2417,19 +2517,24 @@ esac
                 }
             }
 
-            let wait_ready: std.sys.Command = std.sys.command("/bin/sh")
-            std.sys.arg(mut wait_ready, "-c")
-            std.sys.arg(mut wait_ready, "exec 6<>\"$ready_fifo\"; read -t 15 _ <&6")
-            let ready_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(wait_ready)
+            let ready_res: Result<(), StoreError> = try dl_test_fifo_wait(ready_fifo, 15u64)
 
-            let sync_res: Result<SyncReport, StoreError> = provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
-                std.sys.Env.Test.set("MARROW_HOME", cache_dir)
-                std.sys.Env.Test.set("HOME", root)
-                try sync_project(root, false, marrow.core.Target.DarwinArm64)
+            let sync_res: Result<SyncReport, StoreError> = if ready_res.is_ok() {
+                provide { std.sys.Env.Test, FakeCurlBatchRunner(fake_curl) } {
+                    std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+                    std.sys.Env.Test.set("HOME", root)
+                    try sync_project(root, false, marrow.core.Target.DarwinArm64)
+                }
+            } else {
+                .Err(StoreError.Core { detail: "peer lock setup did not signal ready" })
+            }
+            if ready_res.is_err() || sync_res.is_err() {
+                // Unblock peer immediately if sync failed before releasing release_fifo.
+                let _ = try dl_test_fifo_send_path(release_fifo)
             }
             let peer_res = std.tasks.Task.join(move peer)
-            let _ = ready_res?
             let _ = peer_res?
+            let _ = ready_res?
             let rep: SyncReport = sync_res?
 
             assert rep.total_packages == shared_count + unique_count
