@@ -48,3 +48,5 @@ schema_version = 1
 "binaryen" = { version = "134.a", manifest = "binaryen.toml" }
 "cargo-udeps" = { version = "0.1.61", manifest = "cargo-udeps.toml" }
 "yamlfmt" = { version = "0.21.0", manifest = "yamlfmt.toml" }
+"solana" = { version = "4.4.2", manifest = "solana.toml" }
+"anchor" = { version = "1.2.2", manifest = "anchor.toml" }

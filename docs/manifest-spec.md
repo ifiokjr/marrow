@@ -350,7 +350,9 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 ### Field Rules
 
 - **Template placeholders** in `[assets]`, `checksum_asset`, and `[source_build].cmd` use `{version}` for the requested version and `{tag}` for the corresponding release tag. A source build can override the recipe version only if its command includes `{version}` or `{tag}`. In source commands, substituted versions (including overrides used to derive tags) and names must start with an ASCII letter or digit and may then include ASCII letters, digits, `.`, `_`, `+`, and `-`. Tags also allow `@` anywhere and `/` after the first character, as in `@biomejs/biome@2.6.12`.
+- **Version-specific binaries**: When a prebuilt release changes its commands, an optional `[bins_by_version]` table can replace `bins` for an exact version, e.g. `"2.0.0" = ["tool", "tool-fmt"]`. Other versions and source builds use the top-level `bins`. Marrow records the selected list in the lockfile.
 - **Supported archive/binary formats**:
+  - `.tar.bz2` / `.tbz2` — extracted with system `tar -xjf` and `strip_components` path segments stripped.
   - `.tar.gz` / `.tgz` — extracted with `strip_components` path segments stripped.
   - `.zip` — extracted with `strip_components` path segments stripped.
   - `.gz` (single-file gzip, e.g., `taplo-darwin-aarch64.gz`) — decompressed directly to `<store>/<bins[0]>` and marked executable (`0755`).
