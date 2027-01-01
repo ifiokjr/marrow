@@ -32,6 +32,17 @@
 - **Local activation** — Marrow parses the manifest and reads a saved shell snapshot without downloading or installing tools.
 - **Scope** — Projects and package-only user profiles are available on macOS and Linux. Package coverage varies by target. Windows support, dotfile management and machine configuration are planned.
 
+## Install
+
+On Linux (x86_64 or arm64) or Apple silicon macOS, run the installer with `sh`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ifiokjr/marrow/main/scripts/install.sh -o install-marrow.sh &&
+  sh install-marrow.sh
+```
+
+Pass a version such as `sh install-marrow.sh 0.1.0` to pin a release. The installer checks SHA-256 and verifies build provenance if `gh` is installed. Put `~/.local/bin` on your `PATH` and add the printed hook line to your shell configuration.
+
 ## Quickstart
 
 ### Build from source (Blood `v0.0.28`)
