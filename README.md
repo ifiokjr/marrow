@@ -85,7 +85,7 @@ eval "$(marrow hook bash)"
 jq --version
 ```
 
-The templates use older versions than the bundled recipes. The Rust template also references `just`, which needs a separate recipe or removal before locking. The pnpm template exposes `node_modules/.bin` and defines scripts that call pnpm. Add `pnpm` to `[packages]` to pin the manager itself. For an existing DevEnv project, see [migration](docs/migration-from-devenv.md) before creating a manifest.
+The templates pin the versions in the bundled catalog. The pnpm template exposes `node_modules/.bin` and defines scripts that call pnpm. Add `pnpm` to `[packages]` to pin the manager itself. For an existing DevEnv project, see [migration](docs/migration-from-devenv.md) before creating a manifest.
 
 ### Run npm and Python commands in an empty folder
 
@@ -162,10 +162,15 @@ dev = "pnpm run dev"
 "pre-commit" = "lint:format"
 ```
 
+## Use with a coding agent
+
+[`skills/marrow`](skills/marrow/SKILL.md) is an [Agent Skill](https://agentskills.io) that teaches an agent to install Marrow, set up a project, migrate one from DevEnv and recover when something fails. Copy the directory to where your agent reads skills, for example `.claude/skills/` in a project. It relies on `marrow help --json` and `marrow doctor --json`, so it stays short. [`evals/`](evals/README.md) measures whether agents succeed with it.
+
 ## CLI overview
 
 | Command | Description |
 | --- | --- |
+| `marrow help [command\|manifest] [--json]` | Show help for Marrow, one command or the `marrow.toml` tables. `--json` prints the same as data. |
 | `marrow init [--template rust\|deno\|pnpm\|minimal] [--force]` | Create `marrow.toml` (default `minimal`). Use `--force` to overwrite it. |
 | `marrow lock [--offline] [--target <triple>]` | Resolve versions and digests into `marrow.lock` for one target. Standalone tools require the native host. |
 | `marrow sync [--offline\|--from-source] [--target <triple>]` | Prepare packages and the project environment. Offline mode requires local artifacts or installations. |
@@ -176,16 +181,16 @@ dev = "pnpm run dev"
 | `marrow run <script> [args...]` | Run a declared script from the project root. |
 | `marrow up [name...]` | Start all [project processes](docs/manifest-spec.md#processesname) or the named processes and their dependencies in the foreground. |
 | `marrow which <tool>` | Search project bin directories, then the system paths allowed by the isolation mode. |
-| `marrow status [--json]` | Show project, environment key and readiness. |
+| `marrow status [--json]` | Show project, lock and environment state, and the command to run next. |
 | `marrow pkg <list\|info <name>\|search <query>> [--json]` | Inspect local package recipes. |
 | `marrow cache <status\|path\|verify\|gc> [--json]` | Inspect the cache, verify blobs or remove temporary entries, incomplete environments and corrupt blobs. |
 | `marrow profile <plan\|sync\|switch\|rollback>` | Plan packages with `plan [path] [--target <triple>]`, prepare them with `sync [path] [--offline]`, activate installed binaries with `switch [path]` or restore the previous generation with `rollback`. |
 | `marrow hooks <install [--force]\|uninstall>` | Install one shim per `[hooks]` entry where Git reads hooks, leaving any hook Marrow did not write alone unless `--force` saves it, or remove the shims and restore what was saved. |
 | `marrow migrate devenv [path] [--write] [--target <triple>]` | Print a starter manifest or overwrite `./marrow.toml` with `--write`. |
 | `marrow bench [--iterations N] [--json]` | Time manifest parsing, key computation and snapshot lookup in a project. |
-| `marrow doctor [--json]` | Report the target, host tools, project files and cache integrity. |
+| `marrow doctor [--json]` | Report the target, host tools, project setup and cache integrity, with a fix for each unfinished or failed check. |
 
-Use `marrow --help` (`-h`) for the command list and `marrow --version` (`-V`) for the version. Short options include `-t` for `--template`, `-f` for `--force`, `-s` for `--shell`, `-w` for `--write` and `-n` for `--iterations`.
+`marrow <command> --help` shows the same help as `marrow help <command>`. Use `marrow --help` (`-h`) for the command list and `marrow --version` (`-V`) for the version. Short options include `-t` for `--template`, `-f` for `--force`, `-s` for `--shell`, `-w` for `--write` and `-n` for `--iterations`.
 
 ## Package catalog
 
