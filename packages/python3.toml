@@ -1,0 +1,26 @@
+name = "python3"
+version = "3.13.18"
+tag = "20261215"
+description = "CPython interpreter from Astral's python-build-standalone"
+homepage = "https://www.python.org/"
+license = "PSF-2.0"
+repo = "astral-sh/python-build-standalone"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/SHA256SUMS"
+bins = ["python3", "python"]
+strip_components = 1
+mirrors = []
+
+# Astral tags releases by date. Keep overrides within the same checksummed release.
+[assets]
+darwin-arm64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-{version}+20261215-aarch64-apple-darwin-install_only.tar.gz"
+darwin-x86_64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-{version}+20261215-x86_64-apple-darwin-install_only.tar.gz"
+linux-x86_64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-{version}+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz"
+linux-arm64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-{version}+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz"
+
+[sha256]
+darwin-arm64 = "181427362c2020b901e316118aecf7f1c8960a5cba34981c597e2dde35b01793"
+darwin-x86_64 = "7acd7e68e2acfc14a3ef90b9b542083a098cd2a34372827cc3169482b7516391"
+linux-x86_64 = "f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740"
+linux-arm64 = "afa942232391bfac4d2be350fc27cb5d9cff324ec3f1e6c512d7d3d9d59d8737"
