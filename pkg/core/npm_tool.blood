@@ -1,0 +1,276 @@
+namespace marrow.core
+
+@derive(Eq, Show)
+pub struct NpmBin {
+    pub name: str,
+    pub path: str,
+}
+
+/// The original package-lock.json (including whitespace) is the offline input.
+/// Integrity describes what to fetch. No tarball has been installed or verified yet.
+@derive(Eq, Show)
+pub struct NpmToolLock {
+    pub spec: ToolSpec,
+    pub target: Target,
+    pub package_lock: str,
+    pub sha256: str,
+    pub package_count: u64,
+    pub bins: Vec<NpmBin>,
+}
+
+pub fn Target.npm_os(target: Target) -> str {
+    if target == .WindowsX86_64 { "win32" } else { target.os() }
+}
+
+pub fn Target.npm_cpu(target: Target) -> str {
+    if target.arch() == "x86_64" { "x64" } else { "arm64" }
+}
+
+priv fn require_npm_spec(spec: ToolSpec) fails { CoreError } {
+    if spec.provider != .Npm || spec.from_source || tool_name(.Npm, spec.name).is_none() || !exact_semver(spec.version, false) {
+        fail CoreError.InvalidManifest { message: "expected an exact npm tool request" }
+    }
+}
+
+// npm checks package.json os/cpu against the host even with --os and --cpu.
+// Use the project name to bind the lock to the requested target instead.
+priv fn npm_project(target: Target) -> str {
+    "marrow-npm-tool-${target.as_str()}"
+}
+
+/// Recreate the single-dependency project for resolution or offline replay.
+pub fn npm_tool_package_json(spec: ToolSpec, target: Target) -> str fails { CoreError } {
+    require_npm_spec(spec)?
+    """
+{"name":"${npm_project(target)}","private":true,"dependencies":{${json_str(spec.name)}:${json_str(spec.version)}}}
+"""
+}
+
+priv fn bad_npm_lock(reason: str) -> CoreError {
+    CoreError.InvalidLockfile { message: "npm package-lock.json: $reason" }
+}
+
+// Value keeps duplicate members, but get_view alone would silently select the last.
+priv fn unique_npm_fields(value: std.json.Value) fails { CoreError } {
+    match value {
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for i in 0u64..keys.len() {
+                if !seen.insert(keys.get(i).clone()) { fail bad_npm_lock("duplicate JSON key") }
+                unique_npm_fields(values.get(i))?
+            }
+        },
+        .List { items } => {
+            for i in 0u64..items.len() { unique_npm_fields(items.get(i))? }
+        },
+        _ => {},
+    }
+}
+
+priv fn npm_string(obj: std.json.Value, key: str) -> str fails { CoreError } {
+    if obj.get_view(key) is .Some(field) && field.as_str() is .Some(s) { return s }
+    fail bad_npm_lock("expected string '$key'")
+}
+
+priv fn npm_integrity(s: str) -> bool {
+    if !s.starts_with("sha512-") || s.len() != 95u64 { return false }
+    let bytes: [u8] = s
+    let decoded = std.buf.new<u8>()
+    try {
+        std.enc.base64_decode(bytes[7u64..bytes.len], .Standard, mut decoded)? == 64u64
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn npm_bin_component(s: str) -> bool {
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") || s.starts_with("-") { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_bare_key_byte(b) && b != '.' && b != '+' && b != '@' { return false }
+    }
+    true
+}
+
+priv fn npm_bin(name: str, path: str) -> NpmBin fails { CoreError } {
+    if !npm_bin_component(name) { fail bad_npm_lock("unsafe bin name") }
+    let start = if path.starts_with("./") { 2u64 } else { 0u64 }
+    let relative = path[start..path.len()].clone()
+    for part in std.text.split_views(relative, "/") {
+        if !npm_bin_component(part) || std.text.eq_ignore_ascii_case(part, "node_modules") {
+            fail bad_npm_lock("unsafe bin target for '$name'")
+        }
+    }
+    NpmBin { name: name.clone(), path: relative }
+}
+
+priv fn npm_bins(pkg: std.json.Value, leaf: str) -> Vec<NpmBin> fails { CoreError } {
+    let bins = Vec.new<NpmBin>()
+    let .Some(bin) = pkg.get_view("bin") else { return bins }
+    match bin {
+        .Str { value } => bins.push(npm_bin(leaf, value)?),
+        .Object { keys, values } => {
+            let names = Set.new<str>()
+            for i in 0u64..keys.len() {
+                let name = keys.get(i).clone()
+                let .Some(path) = values.get(i).as_str() else { fail bad_npm_lock("expected bin path") }
+                if !names.insert(std.text.ascii_lower_str(name)) { fail bad_npm_lock("colliding bin names") }
+                bins.push(npm_bin(name, path)?)
+            }
+        },
+        _ => fail bad_npm_lock("invalid bin declaration"),
+    }
+    bins
+}
+
+priv fn npm_platform(pkg: std.json.Value, key: str, want: str) -> bool fails { CoreError } {
+    let .Some(field) = pkg.get_view(key) else { return true }
+    let .List { items } = field else { fail bad_npm_lock("invalid $key constraint") }
+    if items.len() == 0u64 { fail bad_npm_lock("empty $key constraint") }
+    let positive = false
+    let found = false
+    let excluded = false
+    for i in 0u64..items.len() {
+        let .Some(s) = items.get(i).as_str() else { fail bad_npm_lock("invalid $key value") }
+        if s.is_empty() || s == "!" { fail bad_npm_lock("empty $key value") }
+        if s == "!$want" { excluded = true }
+        if !s.starts_with("!") { positive = true }
+        if s == want || s == "any" { found = true }
+    }
+    !excluded && (!positive || found)
+}
+
+priv fn npm_root(root: std.json.Value, spec: ToolSpec, target: Target) fails { CoreError } {
+    if root.len() != 2u64 || npm_string(root, "name")? != npm_project(target) {
+        fail bad_npm_lock("unexpected project root")
+    }
+    let .Some(deps) = root.get_view("dependencies") else { fail bad_npm_lock("missing root dependency") }
+    if deps.len() != 1u64 || npm_string(deps, spec.name)? != spec.version {
+        fail bad_npm_lock("expected only ${spec.name}@${spec.version}")
+    }
+}
+
+// npm chooses versions. Permit registry ranges and tags, excluding paths,
+// schemes, git shorthands, aliases and archive filenames even on optional edges.
+priv fn npm_registry_ref(s: str) -> bool {
+    let ref = std.text.ascii_lower_str(s.trim())
+    if ref.is_empty() || ref.starts_with(".") || ref == "~" || ref.ends_with(".tgz") || ref.ends_with(".tar.gz") || ref.ends_with(".tar") { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 128u8 || (!is_bare_key_byte(b) && !".~^*<>=|+ ".contains(s[i..i + 1u64])) { return false }
+    }
+    true
+}
+
+// Search from the requiring package outwards, including scoped and hoisted dependencies.
+priv fn npm_dependency(index: Map<str, u64>, parent: str, name: str) -> Option<u64> {
+    let end = parent.len()
+    loop {
+        let prefix = parent[0u64..end].clone()
+        if index.get_cloned_str("$prefix/node_modules/$name") is .Some(i) { return .Some(i) }
+        let pos = try std.text.rfind(prefix, "/node_modules/")
+        let .Ok(offset) = pos else { return index.get_cloned_str("node_modules/$name") }
+        end = offset
+    }
+}
+
+priv fn npm_edges(
+    pkg: std.json.Value, path: str, index: Map<str, u64>, packages: buf<std.json.Value>,
+    mut seen: Set<u64>, mut queue: Vec<u64>,
+) fails { CoreError } {
+    for kind in ["dependencies", "optionalDependencies", "peerDependencies"] {
+        let .Some(deps) = pkg.get_view(kind) else { continue }
+        let .Object { keys, values } = deps else { fail bad_npm_lock("invalid $kind in $path") }
+        for j in 0u64..keys.len() {
+            let name = keys.get(j).clone()
+            let .Some(pin) = values.get(j).as_str() else { fail bad_npm_lock("invalid dependency in $path") }
+            if tool_name(.Npm, name).is_none() || !npm_registry_ref(pin) {
+                fail bad_npm_lock("non-registry dependency in $path")
+            }
+            let .Some(i) = npm_dependency(index, path, name) else {
+                if kind == "optionalDependencies" { continue }
+                if kind == "peerDependencies" && pkg.get_view("peerDependenciesMeta") is .Some(meta)
+                    && meta.get_view(name) is .Some(peer) && peer.get_view("optional") is .Some(flag)
+                    && flag.as_bool() == .Some(true) { continue }
+                fail bad_npm_lock("missing '$name' required by $path")
+            }
+            if exact_semver(pin, false) && npm_string(packages.get(i), "version")? != pin {
+                fail bad_npm_lock("wrong version of '$name' required by $path")
+            }
+            if seen.insert(i) { queue.push(i) }
+        }
+    }
+}
+
+/// Validate the private v3 graph without invoking npm. npm resolves semver
+/// ranges. Here we check exact pins, registry provenance and graph closure.
+pub fn NpmToolLock.parse(spec: ToolSpec, target: Target, input: str) -> NpmToolLock fails { CoreError } {
+    require_npm_spec(spec)?
+    let doc = try { std.json.Value.parse(input)? } catch {
+        std.json.Bad { at, .. } => fail bad_npm_lock("invalid JSON at byte $at"),
+    }
+    unique_npm_fields(doc)?
+    let .Some(version) = doc.get_view("lockfileVersion") else { fail bad_npm_lock("missing lockfileVersion") }
+    let .Some(required) = doc.get_view("requires") else { fail bad_npm_lock("missing requires") }
+    if doc.len() != 4u64 || version.as_u64() != .Some(3u64) || required.as_bool() != .Some(true)
+        || npm_string(doc, "name")? != npm_project(target) {
+        fail bad_npm_lock("expected a v3 tool lock")
+    }
+    let .Some(packages) = doc.get_view("packages") else { fail bad_npm_lock("missing packages") }
+    let .Object { keys, values } = packages else { fail bad_npm_lock("invalid packages") }
+    let .Some(root) = packages.get_view("") else { fail bad_npm_lock("missing project root") }
+    npm_root(root, spec, target)?
+    let index = Map.new<str, u64>()
+    for i in 0u64..keys.len() { index.insert(keys.get(i).clone(), i) }
+    let .Some(direct) = index.get_cloned_str("node_modules/${spec.name}") else { fail bad_npm_lock("missing direct package") }
+    let queue = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    let _ = seen.insert(direct)
+    queue.push(direct)
+    let bins = Vec.new<NpmBin>()
+    let cursor = 0u64
+    while cursor < queue.len() {
+        let i = queue[cursor]
+        cursor += 1u64
+        let path = keys.get(i).clone()
+        let pkg = values.get(i)
+        let nested = try std.text.rfind(path, "/node_modules/")
+        let start = match nested {
+            .Ok(pos) => pos + "/node_modules/".len(),
+            .Err(_) => "node_modules/".len(),
+        }
+        let name = path[start..path.len()].clone()
+        let names = std.text.split_views(name, "/")
+        let leaf = names[names.len() - 1u64].to_owned()
+        let pin = npm_string(pkg, "version")?
+        if !exact_semver(pin, false) || (i == direct && pin != spec.version)
+            || (pkg.get_view("name").is_some() && npm_string(pkg, "name")? != name)
+            || pkg.get_view("link").is_some() || pkg.get_view("inBundle").is_some()
+            || pkg.get_view("devDependencies").is_some() || pkg.get_view("workspaces").is_some()
+            || npm_string(pkg, "resolved")? != "https://registry.npmjs.org/$name/-/$leaf-$pin.tgz"
+            || !npm_integrity(npm_string(pkg, "integrity")?) {
+            fail bad_npm_lock("invalid registry pin for $path")
+        }
+        let optional = if pkg.get_view("optional") is .Some(flag) {
+            let .Some(value) = flag.as_bool() else { fail bad_npm_lock("invalid optional flag") }
+            value
+        } else { false }
+        // npm records optional packages for other platforms in the same lock.
+        let os_ok = npm_platform(pkg, "os", target.npm_os())?
+        let cpu_ok = npm_platform(pkg, "cpu", target.npm_cpu())?
+        if (i == direct || !optional) && (!os_ok || !cpu_ok) {
+            fail bad_npm_lock("incompatible target for $path")
+        }
+        let commands = npm_bins(pkg, leaf)?
+        if i == direct {
+            if commands.is_empty() { fail bad_npm_lock("no bin declared by ${spec.name}") }
+            bins = move commands
+        }
+        npm_edges(pkg, path, index, values, mut seen, mut queue)?
+    }
+    if queue.len() + 1u64 != keys.len() { fail bad_npm_lock("unreachable package entries") }
+    NpmToolLock {
+        spec: spec.clone(), target, package_lock: input.clone(), sha256: sha256_str(input),
+        package_count: queue.len(), bins: move bins,
+    }
+}

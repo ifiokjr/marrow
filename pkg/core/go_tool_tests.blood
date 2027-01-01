@@ -1,0 +1,67 @@
+namespace marrow.core
+
+priv fn go_inputs() -> GoToolInputs {
+    let sum = "h1:3zxHntH67maSHr6ynCjM44htw7LZNINmTzYn3tM2t+I="
+    let other = "h1:4yWIHXOLEJHQEFd4UjrWDrYeYlV7ncFWJOCBRLOZHQg="
+    GoToolInputs {
+        spec: ToolSpec { provider: .Go, name: "example.org/mod/cmd/test", version: "v1.2.3", from_source: true },
+        sdk: GoSdk { version: "1.27.5", archive_sha256: sha256_str("sdk") },
+        target: .DarwinArm64, executable: "test", go_version: "1.21",
+        owner: GoModule { path: "example.org/mod", version: "v1.2.3", sum: sum.clone() },
+        dependencies: [
+            GoModule { path: "example.org/z", version: "v0.1.0", sum: other.clone() },
+            GoModule { path: "example.org/a", version: "v0.1.0", sum: other.clone() },
+        ],
+        go_mod: "module example.invalid/bootstrap\n\ngo 1.21\n\nrequire example.org/mod v1.2.3\n",
+        go_sum: "example.org/a v0.1.0 $other\nexample.org/mod v1.2.3 $sum\nexample.org/z v0.1.0 $other\n",
+    }
+}
+
+test "go_source_pin_binds_complete_files_sdk_target_command_and_dependencies" {
+    let saved = GoToolPin.from_inputs(go_inputs())?
+    let data = saved.inputs()
+    assert data.dependencies[0].path == "example.org/a"
+    assert saved.go_mod_sha256() == sha256_str(data.go_mod)
+    assert saved.go_sum_sha256() == sha256_str(data.go_sum)
+    let reordered = GoToolPin.from_inputs(data.to_owned())?
+    saved.verify(reordered)?
+    assert saved.identity() == reordered.identity()
+    for field in ["mod", "sum", "sdk", "archive", "target", "name", "bin", "graph"] {
+        let changed = go_inputs()
+        match field {
+            "mod" => changed.go_mod.push("\n"),
+            "sum" => changed.go_sum.push("example.org/b v0.1.0/go.mod ${changed.owner.sum}\n"),
+            "sdk" => changed.sdk.version = "1.27.6",
+            "archive" => changed.sdk.archive_sha256 = sha256_str("other"),
+            "target" => changed.target = .LinuxArm64,
+            "name" => changed.spec.name = "example.org/mod/other/test",
+            "bin" => changed.executable = "other",
+            _ => changed.dependencies.clear(),
+        }
+        let pin = GoToolPin.from_inputs(move changed)?
+        assert saved.identity() != pin.identity()
+        let stale = try saved.verify(pin)
+        assert stale.is_err()
+    }
+}
+
+test "go_source_pin_rejects_changed_versions_and_missing_or_conflicting_module_evidence" {
+    for field in ["upgrade", "owner", "directive", "missing", "checksum", "local", "conflict", "malformed"] {
+        let data = go_inputs()
+        match field {
+            "upgrade" => data.owner.version = "v1.2.4",
+            "owner" => data.spec.name = "example.org/module/cmd/test",
+            "directive" => data.go_version = "1.22",
+            "missing" => data.go_sum = "",
+            "checksum" => data.dependencies[0].sum = data.owner.sum.clone(),
+            "local" => data.dependencies[0].path = "../other",
+            "conflict" => data.dependencies.push(data.owner.clone()),
+            _ => {
+                data.owner.sum = "h1:!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!="
+                data.go_sum.push("example.org/mod v1.2.3 ${data.owner.sum}\n")
+            },
+        }
+        let result = try GoToolPin.from_inputs(move data)
+        assert result.is_err()
+    }
+}

@@ -208,15 +208,26 @@ priv fn parse_rust_lock(text: str, doc: TomlDoc) -> Option<RustLock> fails { Cor
 }
 
 priv fn write_rust_lock(mut out: std.bytes.Bytes, pin: RustLock) {
-    out.push_str("\n[toolchain.rust]\n")
-    out.push_str("channel = \"${toml_escape_str(pin.channel)}\"\n")
-    out.push_str("profile = \"${toml_escape_str(pin.profile)}\"\n")
-    out.push_str("host_triple = \"${toml_escape_str(pin.host_triple)}\"\n")
-    out.push_str("input_sha256 = \"${toml_escape_str(pin.input_sha256)}\"\n")
-    out.push_str("manifest_sha256 = \"${toml_escape_str(pin.manifest_sha256)}\"\n")
+    buf_push_str(mut out, "\n[toolchain.rust]\nchannel = \"")
+    buf_push_str(mut out, toml_escape_str(pin.channel))
+    buf_push_str(mut out, "\"\nprofile = \"")
+    buf_push_str(mut out, toml_escape_str(pin.profile))
+    buf_push_str(mut out, "\"\nhost_triple = \"")
+    buf_push_str(mut out, toml_escape_str(pin.host_triple))
+    buf_push_str(mut out, "\"\ninput_sha256 = \"")
+    buf_push_str(mut out, toml_escape_str(pin.input_sha256))
+    buf_push_str(mut out, "\"\nmanifest_sha256 = \"")
+    buf_push_str(mut out, toml_escape_str(pin.manifest_sha256))
+    buf_push_str(mut out, "\"\n")
     for c in pin.components() {
-        out.push_str("${c.name}_url = \"${toml_escape_str(c.url)}\"\n")
-        out.push_str("${c.name}_sha256 = \"${toml_escape_str(c.sha256)}\"\n")
+        buf_push_str(mut out, c.name)
+        buf_push_str(mut out, "_url = \"")
+        buf_push_str(mut out, toml_escape_str(c.url))
+        buf_push_str(mut out, "\"\n")
+        buf_push_str(mut out, c.name)
+        buf_push_str(mut out, "_sha256 = \"")
+        buf_push_str(mut out, toml_escape_str(c.sha256))
+        buf_push_str(mut out, "\"\n")
     }
 }
 

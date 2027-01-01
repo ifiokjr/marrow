@@ -23,12 +23,14 @@ priv enum NixRhsString {
     Expr(str),
 }
 
+@inline(never)
 priv fn push3(mut out: std.bytes.Bytes, a: str, b: str, c: str) {
-    out.push_str(a)
-    out.push_str(b)
-    out.push_str(c)
+    buf_push_str(mut out, a)
+    buf_push_str(mut out, b)
+    buf_push_str(mut out, c)
 }
 
+@inline(never)
 priv fn cat3(a: str, b: str, c: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     push3(mut out, a, b, c)
@@ -42,10 +44,28 @@ priv fn push_paren_diag(mut diagnostics: Vec<str>, prefix: str, detail: str, suf
     diagnostics.push(out.to_str() ?? "")
 }
 
+priv fn push_cond_summary(mut out: std.bytes.Bytes, conds: CondSummary, target: Option<Target>) {
+    if target is .Some(t) {
+        push3(mut out, "# Target-specific selection for ", t.as_str(), " (cross-target reuse requires review):\n")
+        if conds.darwin_included {
+            buf_push_str(mut out, "# - stdenv.isDarwin: included\n")
+        }
+        if conds.darwin_skipped {
+            buf_push_str(mut out, "# - stdenv.isDarwin: skipped\n")
+        }
+        if conds.linux_included {
+            buf_push_str(mut out, "# - stdenv.isLinux: included\n")
+        }
+        if conds.linux_skipped {
+            buf_push_str(mut out, "# - stdenv.isLinux: skipped\n")
+        }
+    }
+}
+
 priv fn push_script_note(mut diagnostics: Vec<str>, sname: str, body: str) {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     push3(mut out, "Note: script '", sname, "' ")
-    out.push_str(body)
+    buf_push_str(mut out, body)
     diagnostics.push(out.to_str() ?? "")
 }
 
@@ -639,7 +659,7 @@ priv fn migrate_devenv_with_pins_opt(
     let has_env_cond: bool = env_conds.any()
 
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("# Migrated from devenv.nix by marrow\n")
+    buf_push_str(mut out, "# Migrated from devenv.nix by marrow\n")
     if has_cond {
         if target is .Some(t) {
             push3(mut out, "# NOTE: Platform-conditional packages resolved for target ", t.as_str(), "; review before reusing on another OS.\n")
@@ -651,28 +671,16 @@ priv fn migrate_devenv_with_pins_opt(
         }
     }
     if !unresolved.is_empty() {
-        out.push_str("# WARNING: Incomplete migration; ${unresolved.len()} unresolved item(s) require manual resolution.\n")
+        buf_push_str(mut out, "# WARNING: Incomplete migration; ")
+        out.push_u64(unresolved.len())
+        buf_push_str(mut out, " unresolved item(s) require manual resolution.\n")
     }
-    out.push_str("[project]\nname = \"migrated-project\"\ndescription = \"Migrated from devenv.nix\"\n\n[isolation]\nmode = \"overlay\"\nrestore = true\n\n[registries]\ndefault = \"packages\"\nmirrors = []\n\n[packages]\n")
+    buf_push_str(mut out, "[project]\nname = \"migrated-project\"\ndescription = \"Migrated from devenv.nix\"\n\n[isolation]\nmode = \"overlay\"\nrestore = true\n\n[registries]\ndefault = \"packages\"\nmirrors = []\n\n[packages]\n")
     if has_cond {
-        if target is .Some(t) {
-            push3(mut out, "# Target-specific selection for ", t.as_str(), " (cross-target reuse requires review):\n")
-            if conds.darwin_included {
-                out.push_str("# - stdenv.isDarwin: included\n")
-            }
-            if conds.darwin_skipped {
-                out.push_str("# - stdenv.isDarwin: skipped\n")
-            }
-            if conds.linux_included {
-                out.push_str("# - stdenv.isLinux: included\n")
-            }
-            if conds.linux_skipped {
-                out.push_str("# - stdenv.isLinux: skipped\n")
-            }
-        }
+        push_cond_summary(mut out, conds, target)
     }
     if resolved.is_empty() && unresolved.is_empty() && !has_cond {
-        out.push_str("# No Nix packages detected; add pinned versions here, e.g. ripgrep = \"16.0.0\"\n")
+        buf_push_str(mut out, "# No Nix packages detected; add pinned versions here, e.g. ripgrep = \"16.0.0\"\n")
     } else {
         for i in 0u64..resolved.len() {
             let pin: PackagePin = resolved[i].clone()
@@ -681,34 +689,34 @@ priv fn migrate_devenv_with_pins_opt(
             if !clabel.is_empty() {
                 push3(mut out, "\" # from ", clabel, "\n")
             } else {
-                out.push_str("\"\n")
+                buf_push_str(mut out, "\"\n")
             }
         }
         for i in 0u64..unresolved.len() {
             let issue: MigrationIssue = unresolved[i].clone()
             push3(mut out, "# UNRESOLVED: ", issue.raw, " - ")
-            out.push_str(issue.message())
+            buf_push_str(mut out, issue.message())
             let clabel: str = unresolved_cond[i].label()
             if !clabel.is_empty() {
                 push3(mut out, " (from ", clabel, ")\n")
             } else {
-                out.push_str("\n")
+                buf_push_str(mut out, "\n")
             }
         }
     }
 
-    out.push_str("\n")
+    buf_push_str(mut out, "\n")
     if has_pnpm {
-        out.push_str("[ecosystems.pnpm]\nenabled = true\nexpose_bins = true\n\n")
+        buf_push_str(mut out, "[ecosystems.pnpm]\nenabled = true\nexpose_bins = true\n\n")
     }
     if has_npm {
-        out.push_str("[ecosystems.npm]\nenabled = true\nexpose_bins = true\n\n")
+        buf_push_str(mut out, "[ecosystems.npm]\nenabled = true\nexpose_bins = true\n\n")
     }
     if has_deno {
-        out.push_str("[ecosystems.deno]\nenabled = true\nexpose_bins = true\n\n")
+        buf_push_str(mut out, "[ecosystems.deno]\nenabled = true\nexpose_bins = true\n\n")
     }
     if has_rust {
-        out.push_str("[ecosystems.rust]\nenabled = true\n\n")
+        buf_push_str(mut out, "[ecosystems.rust]\nenabled = true\n\n")
     }
 
     let has_valid_env: bool = for i in 0u64..envs.len() {
@@ -719,33 +727,19 @@ priv fn migrate_devenv_with_pins_opt(
         false
     }
     if has_valid_env || has_env_cond {
-        out.push_str("[env]\n")
+        buf_push_str(mut out, "[env]\n")
         if has_env_cond {
-            if target is .Some(t) {
-                push3(mut out, "# Target-specific selection for ", t.as_str(), " (cross-target reuse requires review):\n")
-                if env_conds.darwin_included {
-                    out.push_str("# - stdenv.isDarwin: included\n")
-                }
-                if env_conds.darwin_skipped {
-                    out.push_str("# - stdenv.isDarwin: skipped\n")
-                }
-                if env_conds.linux_included {
-                    out.push_str("# - stdenv.isLinux: included\n")
-                }
-                if env_conds.linux_skipped {
-                    out.push_str("# - stdenv.isLinux: skipped\n")
-                }
-            }
+            push_cond_summary(mut out, env_conds, target)
         }
         if has_valid_env {
             for i in 0u64..envs.len() {
                 if envs[i].valid {
                     push3(mut out, toml_format_key(envs[i].key), " = \"", toml_escape_str(envs[i].value))
-                    out.push_str("\"\n")
+                    buf_push_str(mut out, "\"\n")
                 }
             }
         }
-        out.push_str("\n")
+        buf_push_str(mut out, "\n")
     }
 
     let runnable: Vec<MigratedScript> = Vec.new<MigratedScript>()
@@ -770,7 +764,7 @@ priv fn migrate_devenv_with_pins_opt(
     }
 
     if !runnable.is_empty() || !diagnostics.is_empty() {
-        out.push_str("[scripts]\n")
+        buf_push_str(mut out, "[scripts]\n")
         for i in 0u64..runnable.len() {
             let s: MigratedScript = runnable[i].clone()
             let explicit_shell: bool = !s.shell.is_empty()
@@ -789,36 +783,22 @@ priv fn migrate_devenv_with_pins_opt(
                 if !s.description.is_empty() {
                     push3(mut out, ", description = \"", toml_escape_str(s.description), "\"")
                 }
-                out.push_str(" }\n")
+                buf_push_str(mut out, " }\n")
             } else {
                 push3(mut out, key, " = \"", esc_cmd)
-                out.push_str("\"\n")
+                buf_push_str(mut out, "\"\n")
             }
         }
         for i in 0u64..diagnostics.len() {
             push3(mut out, "# ", sanitize_single_line_text(diagnostics[i]), "\n")
         }
-        out.push_str("\n")
+        buf_push_str(mut out, "\n")
     }
 
     if enter_shell.emit_hint {
-        out.push_str("# Hint: original devenv.nix enterShell block (move setup steps into [scripts] or [env]):\n")
+        buf_push_str(mut out, "# Hint: original devenv.nix enterShell block (move setup steps into [scripts] or [env]):\n")
         if enter_shell.conds.any() {
-            if target is .Some(t) {
-                push3(mut out, "# Target-specific selection for ", t.as_str(), " (cross-target reuse requires review):\n")
-                if enter_shell.conds.darwin_included {
-                    out.push_str("# - stdenv.isDarwin: included\n")
-                }
-                if enter_shell.conds.darwin_skipped {
-                    out.push_str("# - stdenv.isDarwin: skipped\n")
-                }
-                if enter_shell.conds.linux_included {
-                    out.push_str("# - stdenv.isLinux: included\n")
-                }
-                if enter_shell.conds.linux_skipped {
-                    out.push_str("# - stdenv.isLinux: skipped\n")
-                }
-            }
+            push_cond_summary(mut out, enter_shell.conds, target)
         }
         push_hint_lines(mut out, enter_shell.text)
     }
@@ -2227,7 +2207,7 @@ priv fn parse_shell_operand(
                     return false
                 }
                 if active {
-                    joined.push_str(body)
+                    buf_push_str(mut joined, body)
                 }
                 return true
             },
@@ -3320,12 +3300,12 @@ priv fn dedent_nix_indented(raw: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in start..end {
         if i > start {
-            out.push_byte('\n')
+            buf_push_byte(mut out, '\n')
         }
         let line: str = lines[i]
         if !is_blank_line(line) {
             let off: u64 = if line.len() >= min_indent { min_indent } else { 0u64 }
-            out.push_str(line[off..line.len()])
+            buf_push_str(mut out, line[off..line.len()])
         }
     }
     out.to_str() ?? ""
@@ -3351,7 +3331,7 @@ priv fn normalize_script_body(raw: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in start..end {
         if i > start {
-            out.push_byte('\n')
+            buf_push_byte(mut out, '\n')
         }
         let line: str = lines[i]
         let lend: u64 = if line.len() > 0u64 && line.byte(line.len() - 1u64) == '\r' {
@@ -3359,7 +3339,7 @@ priv fn normalize_script_body(raw: str) -> str {
         } else {
             line.len()
         }
-        out.push_str(line[0..lend])
+        buf_push_str(mut out, line[0..lend])
     }
     out.to_str() ?? ""
 }

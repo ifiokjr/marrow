@@ -1,0 +1,170 @@
+namespace marrow.store
+
+/// Private inputs for tool installation. Invoke npm as `node <npm> ...`
+/// so its env shebang cannot select another Node from PATH.
+@derive(Eq, Show)
+pub enum ToolExecutables {
+    Python { uv: str, python3: str },
+    Npm { node: str, npm: str },
+    Go { go: str },
+}
+
+@derive(Eq, Show)
+pub struct ToolRuntime {
+    pub packages: Vec<marrow.core.LockPackage>,
+    pub executables: ToolExecutables,
+}
+
+// Pin the entire recipe, including its URLs, extraction layout and artifact
+// checksums. Only parse the bytes we checked, even in a project checkout.
+priv fn runtime_recipe(name: str) -> marrow.registry.Recipe needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let expected = match name {
+        "uv" => "0a17de90152564d9c70d6353d4629f111781e49c48fac5bdd0a0980f3d654f08",
+        "python3" => "cde17f049ebc8e9e01530fb8e7709e5c6c8c1ec3ea167a4a27f397c9912ca7f9",
+        "node" => "c7d53453caf720b012c501da96147d6f5e72953c7ad5799c73538b8ca8849972",
+        "go" => "9eaf0ea56933c9da04532f4e32fc16b08118c896b20012c55767171c7ac0439a",
+        _ => fail StoreError.Registry { detail: "unknown tool runtime '$name'" },
+    }
+    let exe = CommandRunner.self_path()
+    if !exe.starts_with("/") {
+        fail StoreError.Registry { detail: "cannot locate the installed Marrow catalog without an absolute executable path" }
+    }
+    let bin = try {
+        std.path.parent(std.sys.Fs.resolve(exe)?)?
+    } catch {
+        NotFound => fail StoreError.Registry { detail: "cannot locate the installed Marrow catalog" },
+        e => fail io_err(e),
+    }
+    let parent = try { std.path.parent(bin)? } catch { NotFound => bin.clone() }
+    for dir in [parent, bin] {
+        let path = std.path.join(dir, "packages/$name.toml")
+        let st = try {
+            std.sys.Fs.lstat(path)?
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            e => fail io_err(e),
+        }
+        if st.kind != .File {
+            fail StoreError.Registry { detail: "expected a regular runtime recipe at '$path'" }
+        }
+        let text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.Malformed { .. } => fail StoreError.Registry { detail: "invalid UTF-8 in runtime recipe '$path'" },
+            e => fail io_err(e),
+        }
+        if marrow.core.sha256_str(text) != expected {
+            fail StoreError.Registry { detail: "runtime recipe '$path' does not match the pinned Marrow catalog" }
+        }
+        return try {
+            marrow.registry.parse_recipe(text, name)?
+        } catch {
+            e => fail StoreError.Registry { detail: e.message() },
+        }
+    }
+    fail StoreError.Registry { detail: "missing installed runtime recipe 'packages/$name.toml' beside Marrow or one directory above it" }
+}
+
+priv fn runtime_package(name: str, target: marrow.core.Target) -> marrow.core.LockPackage needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let recipe = runtime_recipe(name)?
+    let artifact = try {
+        marrow.registry.resolve_artifact(recipe, target, "", [], false)?
+    } catch {
+        e => fail StoreError.Registry { detail: e.message() },
+    }
+    let sha = artifact.pinned_sha256 ?? ""
+    if artifact.kind != .Prebuilt || !marrow.core.is_valid_sha256_hex(sha) {
+        fail StoreError.Registry { detail: "no pinned prebuilt runtime '$name' for ${target.as_str()}" }
+    }
+    validate_prebuilt_urls(artifact.urls.view_of())?
+    let digest = std.text.ascii_lower_str(sha)
+    marrow.core.LockPackage {
+        name: name.clone(),
+        version: recipe.version.clone(),
+        target: target.as_str(),
+        url: artifact.urls[0].clone(),
+        sha256: digest.clone(),
+        source_kind: recipe.source_kind.clone(),
+        attestation: recipe.attestation.clone(),
+        bins: recipe.bins.clone(),
+        strip_components: recipe.strip_components,
+        store_key: marrow.core.store_key(name, recipe.version, target.as_str(), digest),
+    }
+}
+
+/// Resolve canonical lock inputs without consulting a project, installing or
+/// downloading anything. Order is uv then python3, node alone, or go alone.
+pub fn tool_runtime_packages(
+    spec: marrow.core.ToolSpec,
+    target: marrow.core.Target,
+) -> Vec<marrow.core.LockPackage> needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    match spec.provider {
+        .Python => [runtime_package("uv", target)?, runtime_package("python3", target)?],
+        .Npm => [runtime_package("node", target)?],
+        .Go if spec.from_source => [runtime_package("go", target)?],
+        .Go => fail StoreError.Core { detail: "a Go tool build requires explicit from_source = true" },
+    }
+}
+
+// Only the reviewed archive paths are usable. npm and python3 are relative
+// links upstream. Check the link as well as its exact, unredirected target.
+priv fn runtime_executable(dir: str, relative: str, link: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let root = std.sys.Fs.resolve(dir)?
+        let entry = std.path.join(root, relative)
+        let path = if link.is_empty() {
+            entry.clone()
+        } else {
+            let target = std.path.normalize("$root/bin/$link")
+            if !link_matches(entry, link) || std.sys.Fs.resolve(entry)? != target {
+                fail StoreError.Core { detail: "invalid runtime link '$entry'" }
+            }
+            target
+        }
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind != .File || st.nlink != 1u64 || st.len == 0u64
+            || !is_valid_script_wrapper_mode(st.mode) || std.sys.Fs.resolve(path)? != path {
+            fail StoreError.Core { detail: "invalid runtime executable '$path'" }
+        }
+        path
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        e => fail e,
+    }
+}
+
+/// Prepare only the pinned prebuilt packages in the shared store. Never
+/// materialize a project environment or expose runtime binaries on PATH.
+pub fn prepare_tool_runtime(
+    store_root: str,
+    spec: marrow.core.ToolSpec,
+    target: marrow.core.Target,
+    offline: bool,
+) -> ToolRuntime needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    if !store_root.starts_with("/") {
+        fail StoreError.Core { detail: "tool runtimes require an absolute store path" }
+    }
+    let packages = tool_runtime_packages(spec, target)?
+    for dir in [store_root.clone(), store_packages_dir(store_root), std.path.join(store_root, "blobs"), blobs_dir(store_root)] {
+        let _ = check_store_pkg_dir_hit(dir, "tool runtime")?
+    }
+    for pkg in packages {
+        let _ = prepare_prebuilt_package(store_root, pkg, [pkg.url.clone()], offline, .None)?
+    }
+    let dir = pkg_store_dir(store_root, packages[0])
+    let executables: ToolExecutables = match spec.provider {
+        .Python => {
+            let python = pkg_store_dir(store_root, packages[1])
+            .Python {
+                uv: runtime_executable(dir, "uv", "")?,
+                python3: runtime_executable(python, "bin/python3", "python3.13")?,
+            }
+        },
+        .Npm => .Npm {
+            node: runtime_executable(dir, "bin/node", "")?,
+            npm: runtime_executable(dir, "bin/npm", "../lib/node_modules/npm/bin/npm-cli.js")?,
+        },
+        .Go => .Go { go: runtime_executable(dir, "bin/go", "")? },
+    }
+    ToolRuntime { packages: move packages, executables }
+}

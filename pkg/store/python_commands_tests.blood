@@ -1,0 +1,106 @@
+namespace marrow.store
+
+priv fn python_fixture(venv: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let site = "$venv/lib/python3.13/site-packages"
+    let dist = "$site/my_tool-1.0.dist-info"
+    std.sys.Fs.make_dir_all(dist)?
+    std.sys.Fs.make_dir_all("$venv/bin")?
+    std.sys.write_text("$dist/METADATA", "Name: My._Tool\r\nVersion: 1.0\r\n\r\nName: other\n")?
+    std.sys.write_text("$dist/entry_points.txt", "[console_scripts]\nRun = my_tool.cli:main\n[gui_scripts]\nhidden = gui:main\n")?
+    std.sys.write_text("$dist/RECORD", "\"../../../bin/Run\",,\n\"data/a,b\",,\n")?
+    write_executable_file("$venv/bin/Run", "#!/bin/sh\nexit 42\n")?
+    dist
+}
+
+priv fn python_fixture_result(venv: str) -> Result<Vec<PythonCommand>, StoreError> needs { std.sys.Fs } {
+    try discover_python_commands(venv, "my-tool", "1.0")
+}
+
+test "python_commands_only_exports_the_root_even_when_dependencies_install_commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-python-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let venv = std.sys.Fs.resolve(tmp.path())?
+        let dist = python_fixture(venv)?
+        let site = "$venv/lib/python3.13/site-packages"
+        let dep = "$site/dep-2.dist-info"
+        std.sys.Fs.make_dir_all(dep)?
+        std.sys.write_text("$dep/METADATA", "Name: Dep\nVersion: 2\n")?
+        std.sys.write_text("$dep/entry_points.txt", "[console_scripts]\nextra = dep:main\n")?
+        std.sys.write_text("$dep/RECORD", "../../../bin/extra,,\n")?
+        write_executable_file("$venv/bin/extra", "#!/bin/sh\nexit 42\n")?
+        std.sys.write_text("$site/trap.pth", "import pathlib; pathlib.Path('$venv/ran').touch()\n")?
+        let commands = discover_python_commands(venv, "my-tool", "1.0")?
+        assert commands.len() == 1u64 && commands[0].name == "Run" && commands[0].launcher == "bin/Run"
+        let other = discover_python_commands(venv, "dep", "2")?
+        assert other.len() == 1u64 && other[0].name == "extra"
+        assert !std.sys.Fs.exists("$venv/ran")?
+        for claim in ["../../../bin/Run", "../../../bin/run", "../../../BIN/Run", "\"../../../bin/Run\"", "../../../bin/./Run"] {
+            std.sys.write_text("$dep/RECORD", "$claim,,\n")?
+            assert python_fixture_result(venv).is_err()
+        }
+        std.sys.Fs.remove("$dep/RECORD")?
+        assert python_fixture_result(venv).is_err()
+        std.sys.write_text("$dep/RECORD", "dep.py,,\n")?
+        std.sys.write_text("$dep/METADATA", "Name: MY-TOOL\nVersion: 1.0\n")?
+        assert python_fixture_result(venv).is_err()
+        std.sys.write_text("$dep/METADATA", "Name: Dep\nVersion: 2\n")?
+        for row in ["other.py,,", "../../../bin/run,,", "../../../bin/Run,,\n../../../bin/Run,,",
+            "../../../bin/Run", "/bin/Run,,", "../../../../bin/Run,,", "../../../bin/../bin/Run,,"] {
+            std.sys.write_text("$dist/RECORD", "$row\n")?
+            assert python_fixture_result(venv).is_err()
+        }
+    }
+}
+
+test "python_commands_rejects_missing_or_redirected_files_and_directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-python-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let venv = "$base/venv"
+        let dist = python_fixture(venv)?
+        assert python_fixture_result(venv).is_ok()
+        std.sys.Fs.rename(dist, "$dist.wrong.dist-info")?
+        assert python_fixture_result(venv).is_err()
+        std.sys.Fs.rename("$dist.wrong.dist-info", dist)?
+        for path in ["$venv/bin/Run", "$venv/bin", "$dist/METADATA", "$dist/entry_points.txt", "$dist/RECORD",
+            dist, "$venv/lib/python3.13/site-packages", "$venv/lib/python3.13", "$venv/lib", venv.clone()] {
+            std.sys.Fs.rename(path, "$base/saved")?
+            assert python_fixture_result(venv).is_err()
+            std.sys.Fs.symlink("$base/saved", path)?
+            assert python_fixture_result(venv).is_err()
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename("$base/saved", path)?
+        }
+        assert python_fixture_result(venv).is_ok()
+        test_set_path_mode("$venv/bin/Run", 420u32)?
+        assert python_fixture_result(venv).is_err()
+    }
+}
+
+test "python_commands_rejects_mismatched_identity_and_invalid_or_ambiguous_scripts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-python-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let venv = std.sys.Fs.resolve(tmp.path())?
+        let dist = python_fixture(venv)?
+        for fields in ["Name: other\nVersion: 1.0", "Name: my-tool\nVersion: 1", "Name: my-tool\n\nVersion: 1.0",
+            "Name: my-tool\nVersion: 1.0\nversion: 1.0", "name: my-tool\nName: my-tool\nVersion: 1.0"] {
+            std.sys.write_text("$dist/METADATA", fields)?
+            assert python_fixture_result(venv).is_err()
+        }
+        std.sys.write_text("$dist/METADATA", "Name: my-tool\nVersion: 1.0\n")?
+        let pair = python_console_scripts("[console_scripts]\nRun = x:y\nsecond-cli = a.b:c.d\n", "my-tool")?
+        assert pair.len() == 2u64 && pair[0].launcher == "bin/Run" && pair[1].launcher == "bin/second-cli"
+        for scripts in ["", "[gui_scripts]\nRun = x:y", "Run", "Run = x", "Run = :y", "Run = x:y:z",
+            "Run = x:y\nRun = x:y", "Run = x:y\nrun = x:y", "Run = x:y\n[console_scripts]",
+            "../Run = x:y", "a\\b = x:y", "-flag = x:y", "bad name = x:y", "Run = x:y()"] {
+            let result = try python_console_scripts("[console_scripts]\n$scripts\n", "my-tool")
+            assert result.is_err()
+        }
+        std.sys.Fs.remove("$dist/entry_points.txt")?
+        let .Err(err) = python_fixture_result(venv) else { assert false; return }
+        assert err.message().contains("no console scripts")
+    }
+}

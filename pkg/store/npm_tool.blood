@@ -1,0 +1,107 @@
+namespace marrow.store
+
+/// Both files must come from the caller's verified Node distribution. Never
+/// search PATH for Node or run an npm launcher with an ambient interpreter.
+pub struct NpmRuntime {
+    pub node: str,
+    pub npm_cli: str,
+}
+
+/// Resolve only metadata in a fresh private child of a trusted store directory.
+/// The caller retains the returned lock bytes. Nothing in scratch is reused.
+pub fn resolve_npm_tool(
+    spec: marrow.core.ToolSpec,
+    target: marrow.core.Target,
+    runtime: NpmRuntime,
+    scratch_parent: str,
+) -> marrow.core.NpmToolLock needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
+    let manifest = try {
+        marrow.core.npm_tool_package_json(spec, target)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+    for path in [runtime.node.clone(), runtime.npm_cli.clone(), scratch_parent.clone()] {
+        if !path.starts_with("/") || path.contains("\0") {
+            fail StoreError.Core { detail: "npm resolution requires absolute Unix runtime and scratch paths" }
+        }
+    }
+    let stage = create_exclusive_download_dir(scratch_parent)?
+    defer cleanup_exclusive_download_dir(stage)
+    let input = try {
+        std.sys.write_text("$stage/package.json", manifest)?
+        run_npm_tool(spec, target, runtime, stage, .Resolve)?
+        std.sys.Fs.read_text("$stage/package-lock.json")?
+    } catch {
+        std.sys.IoError { path, kind, .. } => fail StoreError.Io { path, detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "invalid npm lock UTF-8 at byte $at" },
+        _ => ?,
+    }
+    try {
+        marrow.core.NpmToolLock.parse(spec, target, input)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+}
+
+priv enum NpmAction {
+    Resolve,
+    Install { cache: str, offline: bool },
+}
+
+priv fn run_npm_tool(
+    spec: marrow.core.ToolSpec,
+    target: marrow.core.Target,
+    runtime: NpmRuntime,
+    stage: str,
+    action: NpmAction,
+) needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
+    try {
+        std.sys.write_text("$stage/userrc", "")?
+        std.sys.write_text("$stage/globalrc", "")?
+        let args = Vec.new<str>()
+        args.push(runtime.npm_cli.clone())
+        let operation = match action {
+            .Resolve => {
+                args.push("install")
+                args.push("--package-lock-only")
+                args.push("--cache=$stage/cache")
+                "lock"
+            },
+            .Install { cache, offline } => {
+                args.push("ci")
+                args.push("--cache=$cache")
+                if offline { args.push("--offline") }
+                "ci"
+            },
+        }
+        for arg in [
+            "--lockfile-version=3", "--ignore-scripts",
+            "--no-bin-links", "--no-audit", "--no-fund", "--no-update-notifier",
+            "--allow-git=none", "--allow-file=none", "--allow-directory=none", "--allow-remote=none",
+            "--registry=https://registry.npmjs.org/", "--user-agent=marrow", "--workspaces=false",
+            "--os=${target.npm_os()}", "--cpu=${target.npm_cpu()}", "--prefix=$stage",
+            "--userconfig=$stage/userrc", "--globalconfig=$stage/globalrc",
+        ] { args.push(arg.clone()) }
+        let env = Vec.new<str>()
+        env.push("HOME=$stage")
+        env.push("TMPDIR=$stage")
+        env.push("PATH=/usr/bin:/bin")
+        let cmd = std.sys.Command {
+            program: runtime.node.clone(),
+            args: move args,
+            cwd: stage.clone(),
+            env: .Some(move env),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 120_000_000_000u64,
+        }
+        let result = std.sys.Process.run_status(cmd)?
+        let code = exit_to_u8(result.status)
+        if code != 0u8 {
+            fail StoreError.CommandFailed { program: "npm $operation ${spec.name}", code, stderr: result.stderr }
+        }
+    } catch {
+        std.sys.IoError { path, kind, .. } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+}

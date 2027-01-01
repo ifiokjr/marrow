@@ -1,0 +1,229 @@
+namespace marrow.store
+
+/// Pass the venv-relative launcher to the private interpreter with `-I -B`.
+@derive(Eq, Show)
+pub struct PythonCommand {
+    pub name: str,
+    pub launcher: str,
+}
+
+priv fn python_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    if std.sys.Fs.lstat(path)?.kind != .Dir {
+        fail StoreError.Core { detail: "expected a real Python directory at '$path'" }
+    }
+}
+
+priv fn python_metadata(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .File || st.nlink != 1u64 {
+        fail StoreError.Core { detail: "expected a regular Python metadata file without links at '$path'" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16u64 * 1024u64 * 1024u64)?
+    try { std.bytes.Bytes.into_str(move bytes)? } catch {
+        std.Malformed { .. } => fail StoreError.Core { detail: "invalid UTF-8 in '$path'" },
+    }
+}
+
+priv fn python_site(venv: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    python_dir("$venv/lib")?
+    let site: str = ""
+    for entry in std.sys.Fs.list("$venv/lib")? {
+        let name = entry.name
+        let minor = try { std.num.parse_u64(std.text.strip_prefix(name, "python3.")?)? } catch {
+            NotFound | std.Malformed { .. } | std.Overflow => continue,
+        }
+        if name != "python3.$minor" { continue }
+        if !site.is_empty() { fail StoreError.Core { detail: "ambiguous Python installation in '$venv'" } }
+        python_dir("$venv/lib/$name")?
+        site = "$venv/lib/$name/site-packages"
+    }
+    if site.is_empty() { fail StoreError.Core { detail: "missing Python installation in '$venv'" } }
+    python_dir(site)?
+    site
+}
+
+// Compare a metadata Name to the already normalized distribution name.
+priv fn python_name_matches(raw: str, root: str) -> bool {
+    if raw.is_empty() || !is_ascii_alnum(raw.byte(0)) || !is_ascii_alnum(raw.byte(raw.len() - 1u64)) { return false }
+    let parts = Vec.new<str>()
+    let folded = std.text.ascii_lower_str(raw).replace("_", "-").replace(".", "-")
+    for part in folded.split("-") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    std.text.join(parts, "-") == root
+}
+
+priv fn python_root_metadata(text: str, root: str, version: str) -> bool fails { StoreError } {
+    let name: str = ""
+    let pin: str = ""
+    let identity = false
+    for line in std.text.lines_views(text) {
+        if line.is_empty() { break }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if identity { fail StoreError.Core { detail: "folded Python identity header" } }
+            continue
+        }
+        let fields = line.to_owned().splitn(":", 2u64)
+        if fields.len() != 2u64 || fields[0].trim() != fields[0] {
+            fail StoreError.Core { detail: "invalid Python METADATA header" }
+        }
+        let key = std.text.ascii_lower_str(fields[0])
+        identity = key == "name" || key == "version"
+        if !identity { continue }
+        let value = fields[1].trim()
+        if value.is_empty() || (key == "name" && !name.is_empty()) || (key == "version" && !pin.is_empty()) {
+            fail StoreError.Core { detail: "empty or duplicate Python METADATA '$key'" }
+        }
+        if key == "name" { name = value.clone() } else { pin = value.clone() }
+    }
+    if !python_name_matches(name, root) { return false }
+    if pin != version { fail StoreError.Core { detail: "expected Python '$root' version '$version', found '$pin'" } }
+    true
+}
+
+priv fn python_object_path(value: str) -> bool {
+    for part in std.text.split_views(value, ".") {
+        if part.is_empty() || std.text.is_ascii_digit(part.byte(0)) { return false }
+        for i in 0u64..part.len() {
+            if !std.text.is_ascii_alnum(part.byte(i)) && part.byte(i) != '_' { return false }
+        }
+    }
+    true
+}
+
+priv fn python_console_scripts(text: str, root: str) -> Vec<PythonCommand> fails { StoreError } {
+    let claimed = Vec.new<ClaimedBin>()
+    let commands = Vec.new<PythonCommand>()
+    let console = false
+    let seen = false
+    for raw in std.text.lines_views(text) {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { fail StoreError.Core { detail: "malformed Python entry point section" } }
+            console = line == "[console_scripts]"
+            if console && seen { fail StoreError.Core { detail: "duplicate [console_scripts] in '$root'" } }
+            if console { seen = true }
+            continue
+        }
+        if !console { continue }
+        let pair = line.split("=")
+        if pair.len() != 2u64 { fail StoreError.Core { detail: "malformed console script in '$root'" } }
+        let name = pair[0].trim()
+        validate_bin_name(root, name)?
+        for i in 0u64..name.len() {
+            let b = name.byte(i)
+            if !is_ascii_alnum(b) && b != '_' && (i == 0u64 || (b != '-' && b != '.' && b != '+')) {
+                fail StoreError.Core { detail: "invalid Python command '$name'" }
+            }
+        }
+        let target = std.text.split_views(pair[1], ":")
+        if target.len() != 2u64 || !python_object_path(target[0].trim()) || !python_object_path(target[1].trim()) {
+            fail StoreError.Core { detail: "invalid Python entry point for '$name'" }
+        }
+        claim_bin_name(mut claimed, name, root)?
+        commands.push(PythonCommand { name: name.clone(), launcher: "bin/$name" })
+    }
+    if commands.is_empty() { fail StoreError.Core { detail: "no console scripts in Python distribution '$root'" } }
+    commands
+}
+
+// uv writes paths relative to lib/python3.X/site-packages. Never follow a RECORD path.
+// Split from the right so quoted filenames containing commas remain a single field.
+priv fn python_record_path(row: str) -> str fails { StoreError } {
+    let path = try {
+        let fields = std.text.rsplit_once(row, ",")?
+        std.text.rsplit_once(fields.before, ",")?.before
+    } catch {
+        NotFound => fail StoreError.Core { detail: "malformed Python RECORD row" },
+    }
+    if path.len() >= 2u64 && path.starts_with("\"") && path.ends_with("\"") {
+        path = path[1u64..path.len() - 1u64].clone()
+    } else if path.contains(",") {
+        fail StoreError.Core { detail: "malformed Python RECORD path" }
+    }
+    if path.is_empty() || path.contains("\"") || path.contains("\\") || path.contains("\r") || path.contains("\0")
+        || path.starts_with("/") || path.starts_with("../../../../") || path.ends_with("/..")
+        || path == ".." || path == "." || path != std.path.normalize(path) {
+        fail StoreError.Core { detail: "unsafe Python RECORD path '$path'" }
+    }
+    path
+}
+
+priv fn verify_python_records(
+    dirs: Vec<str>,
+    root_dir: str,
+    commands: Vec<PythonCommand>,
+) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let owned = Set.new<str>()
+    for dir in dirs {
+        let record = python_metadata("$dir/RECORD")?
+        for row in std.text.lines_views(record) {
+            let path = python_record_path(row)?
+            if !starts_with_ascii_case(path, "../../../bin/") { continue }
+            for cmd in commands {
+                let expected = "../../../${cmd.launcher}"
+                if !std.text.eq_ignore_ascii_case(path, expected) { continue }
+                if dir != root_dir || path != expected || !owned.insert(cmd.name.clone()) {
+                    fail StoreError.Core { detail: "conflicting Python RECORD ownership of '${cmd.launcher}' in '$dir'" }
+                }
+            }
+        }
+    }
+    for cmd in commands {
+        if !owned.contains(cmd.name) { fail StoreError.Core { detail: "missing Python RECORD ownership of '${cmd.launcher}'" } }
+    }
+}
+
+/// Discover only the requested distribution's commands in a private, quiescent uv
+/// venv. Supply its canonical absolute path, normalized name and exact resolved version.
+pub fn discover_python_commands(
+    venv: str,
+    root: str,
+    version: str,
+) -> Vec<PythonCommand> needs { std.sys.Fs } fails { StoreError } {
+    try {
+        if !std.path.is_abs(venv) || std.sys.Fs.resolve(venv)? != venv {
+            fail StoreError.Core { detail: "expected a canonical absolute Python venv path" }
+        }
+        let site = python_site(venv)?
+        let dirs = Vec.new<str>()
+        let root_dir: str = ""
+        let listing = std.sys.Fs.list_lossless(site)?
+        if !listing.invalid.is_empty() { fail StoreError.Core { detail: "non-UTF-8 entry in '$site'" } }
+        for entry in listing.entries {
+            if !std.text.ascii_lower_str(entry.name).ends_with(".dist-info") { continue }
+            let dir = "$site/${entry.name}"
+            python_dir(dir)?
+            if python_root_metadata(python_metadata("$dir/METADATA")?, root, version)? {
+                if !root_dir.is_empty() { fail StoreError.Core { detail: "ambiguous Python distribution '$root'" } }
+                let stem = std.text.strip_suffix(entry.name, "-$version.dist-info") ?? ""
+                if !python_name_matches(stem, root) {
+                    fail StoreError.Core { detail: "Python METADATA disagrees with directory '$dir'" }
+                }
+                root_dir = dir.clone()
+            }
+            dirs.push(dir.clone())
+        }
+        if root_dir.is_empty() { fail StoreError.Core { detail: "missing Python distribution '$root'" } }
+        let scripts = try { python_metadata("$root_dir/entry_points.txt")? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail StoreError.Core { detail: "no console scripts in Python distribution '$root'" },
+            _ => ?,
+        }
+        let commands = python_console_scripts(scripts, root)?
+        verify_python_records(dirs, root_dir, commands)?
+        python_dir("$venv/bin")?
+        let bins = std.sys.Fs.list("$venv/bin")?
+        for cmd in commands {
+            let st = std.sys.Fs.lstat("$venv/${cmd.launcher}")?
+            if !dir_listing_has_exact_name(bins.view_of(), cmd.name) || st.kind != .File
+                || st.nlink != 1u64 || st.len == 0u64 || !is_valid_script_wrapper_mode(st.mode) {
+                fail StoreError.Core { detail: "invalid Python launcher '${cmd.launcher}'" }
+            }
+        }
+        commands
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+}

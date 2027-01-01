@@ -38,7 +38,6 @@ function change(base, head, percent, absolute) {
 }
 
 function transfers(rows) {
-  if (rows === undefined) return 'Fixture transfers unavailable in this legacy report.';
   if (!Array.isArray(rows) || rows.length !== 2) return null;
   const lines = [
     'Fixture transfers measured outside timed samples. These counts exclude internet traffic.',
@@ -105,7 +104,7 @@ export function render(report, base, head) {
     report.status === (latency + size ? 'regression' : 'ok') &&
     Array.isArray(report.failure_reasons) && report.failure_reasons.length === latency + size);
   const transfer = transfers(report.transfer_metrics);
-  lines.push('', transfer ?? '**Fixture transfers failed.** Invalid data or budget mismatch.');
+  lines.push('', transfer ?? '**Fixture transfers failed.** Measurements are missing, invalid or outside the budget.');
   return { passed: latency + size === 0 && transfer !== null, table: lines.join('\n') };
 }
 

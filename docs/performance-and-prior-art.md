@@ -109,9 +109,9 @@ Every pull request runs the blocking **`Performance`** workflow job (`.github/wo
 
 After **Performance** finishes, a separate `workflow_run` publisher runs only default-branch code. It verifies the current PR and run attempt against GitHub, reads bounded `compare.json` data from that attempt, and updates one bot comment. The **Performance report** commit status succeeds on the PR head only after a passing comparison and successful publication. Require both **Performance** and **Performance report** before merging. Merge groups validate their own comparison and receive the status on the queue commit without a PR comment.
 
-When present, `transfer_metrics` must show exactly eight cold requests for the expected fixture payload and zero requests or bytes on warm repeat. These offline measurements run outside timed samples. Legacy reports show transfers as unavailable.
+Both checks require exactly one `cold_sync` and one `warm_sync_online_repeat` entry in `transfer_metrics`. On both baseline and candidate, cold sync must make eight requests and match the fixture’s positive byte total exactly. Warm repeat must make zero requests and transfer zero bytes. Both entries must report `ok` with zero deltas. Missing, duplicate, malformed or failed budgets fail both checks, including for older reports without transfer data.
 
-Run the offline publisher tests with `node --test .github/scripts/performance-comment.test.mjs` (Node.js, `zip` and `unzip`).
+Run the offline publisher and workflow validation tests with `node --test .github/scripts/performance-comment.test.mjs` (Node.js, `jq`, `zip` and `unzip`).
 
 ### Reproducing Locally
 

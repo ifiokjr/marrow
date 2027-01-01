@@ -6,23 +6,23 @@ pub fn json_escape(s: str) -> str {
     for i in 0u64..n {
         let b: u8 = s.byte(i)
         if b == '"' {
-            out.push_str("\\\"")
+            buf_push_str(mut out, "\\\"")
         } else if b == '\\' {
-            out.push_str("\\\\")
+            buf_push_str(mut out, "\\\\")
         } else if b == '\n' {
-            out.push_str("\\n")
+            buf_push_str(mut out, "\\n")
         } else if b == '\r' {
-            out.push_str("\\r")
+            buf_push_str(mut out, "\\r")
         } else if b == '\t' {
-            out.push_str("\\t")
+            buf_push_str(mut out, "\\t")
         } else if b == 8u8 {
-            out.push_str("\\b")
+            buf_push_str(mut out, "\\b")
         } else if b == 12u8 {
-            out.push_str("\\f")
+            buf_push_str(mut out, "\\f")
         } else if b < 32u8 {
-            out.push_str("\\u00")
-            out.push_byte(hex_lower_nibble(b >> 4u8))
-            out.push_byte(hex_lower_nibble(b & 15u8))
+            buf_push_str(mut out, "\\u00")
+            buf_push_byte(mut out, hex_lower_nibble(b >> 4u8))
+            buf_push_byte(mut out, hex_lower_nibble(b & 15u8))
         } else {
             out.push_byte(b)
         }
@@ -38,19 +38,21 @@ priv fn hex_lower_nibble(v: u8) -> u8 {
     }
 }
 
+@inline(never)
 pub fn json_str(s: str) -> str {
     "\"${json_escape(s)}\""
 }
 
+@inline(never)
 pub fn json_str_array(items: [str]) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('[')
+    buf_push_byte(mut out, '[')
     for i in 0u64..items.len {
         if i > 0u64 {
-            out.push_str(", ")
+            buf_push_str(mut out, ", ")
         }
-        out.push_str(json_str(items[i]))
+        buf_push_str(mut out, json_str(items[i]))
     }
-    out.push_byte(']')
+    buf_push_byte(mut out, ']')
     out.to_str() ?? "[]"
 }

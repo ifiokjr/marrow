@@ -1,0 +1,109 @@
+namespace marrow.core
+
+priv fn npm_test_spec() -> ToolSpec {
+    ToolSpec { provider: .Npm, name: "@scope/tool", version: "1.2.3" }
+}
+
+priv const NPM_TEST_LOCK: str = """
+{"name":"marrow-npm-tool-linux-x86_64","lockfileVersion":3,"requires":true,"packages":{
+  "":{"name":"marrow-npm-tool-linux-x86_64","dependencies":{"@scope/tool":"1.2.3"}},
+  "node_modules/@scope/tool":{
+    "version":"1.2.3",
+    "resolved":"https://registry.npmjs.org/@scope/tool/-/tool-1.2.3.tgz",
+    "integrity":"sha512-8C4H1jdrgNusTQr3Yu4SCm+ZKsAlDFbpa0KS0Z3im8ueag+9pGOf3CrioruvmeaW/A5oqg9L0ar6qeftAh03jw==",
+    "dependencies":{"dep":"^2.0.0"},
+    "bin":{"one":"./lib/cli.js","two":"lib/cli.js"}
+  },
+  "node_modules/dep":{
+    "version":"2.0.1",
+    "resolved":"https://registry.npmjs.org/dep/-/dep-2.0.1.tgz",
+    "integrity":"sha512-+O9Jct8wf++lXxxFc4hc8LsjaSq0HFzzL7cVsw8pRDIPdjKD2mT4ytDZlLuSBZ4cLKZFXIrMGO7DbQCtMJJMKw==",
+    "bin":{"hidden":"bin.js"}
+  }
+}}
+"""
+
+priv fn reject_npm_lock(input: str) {
+    let result = try NpmToolLock.parse(npm_test_spec(), .LinuxX86_64, input)
+    assert result.is_err()
+}
+
+test "npm_tool_lock_keeps_bytes_target_and_only_direct_aliases" {
+    let spec = npm_test_spec()
+    let input = NPM_TEST_LOCK.replace("\n", "\r\n")
+    let lock = NpmToolLock.parse(spec, .LinuxX86_64, input)?
+    assert lock.spec == spec && lock.target == .LinuxX86_64
+    assert lock.package_lock == input && lock.sha256 == sha256_str(input)
+    assert lock.package_count == 2u64 && lock.bins.len() == 2u64
+    assert lock.bins[0] == NpmBin { name: "one", path: "lib/cli.js" }
+    assert lock.bins[1] == NpmBin { name: "two", path: "lib/cli.js" }
+    let nested = input.replace("node_modules/dep", "node_modules/@scope/tool/node_modules/dep")
+    let single = nested.replace("{\"one\":\"./lib/cli.js\",\"two\":\"lib/cli.js\"}", "\"cli.js\"")
+    let other = NpmToolLock.parse(spec, .LinuxX86_64, single)?
+    assert other.bins.len() == 1u64 && other.bins[0] == NpmBin { name: "tool", path: "cli.js" }
+    assert other.sha256 != lock.sha256
+    let wrong = try NpmToolLock.parse(spec, .LinuxArm64, input)
+    assert wrong.is_err()
+}
+
+test "npm_tool_rejects_ambiguous_or_incomplete_graphs" {
+    let s = NPM_TEST_LOCK
+    for bad in [
+        "", "[]", "$s trailing", s.replace("Version\":3", "Version\":2"),
+        s.replace("\"requires\"", "\"lockfileVersion\":2,\"requires\""),
+        s.replace("\"node_modules/dep\"", "\"node_modules/\\u0064ep\":{},\"node_modules/dep\""),
+        s.replace("\"version\":\"2", "\"version\":\"1.0.0\",\"version\":\"2"),
+        s.replace("linux-x86_64", "darwin-x86_64"), s.replace("x86_64", "arm64"),
+        s.replace("\"@scope/tool\":", "\"extra\":\"1.0.0\",\"@scope/tool\":"),
+        s.replace("\"@scope/tool\":\"1", "\"@scope/tool\":\"^1"),
+        s.replace("\"version\":\"1", "\"version\":\"2"),
+        s.replace("node_modules/@scope/tool", "node_modules/other"),
+        s.replace("node_modules/dep", "node_modules/../dep"),
+        s.replace("\"dep\":\"^2.0.0\"", ""),
+        s.replace("^2.0.0", "2.0.2"),
+        s.replace("\"version\":\"2", "\"optional\":\"true\",\"version\":\"2"),
+        s.replace("\"version\":\"2", "\"optional\":true,\"cpu\":[2],\"version\":\"2"),
+        s.replace("\"version\":\"2", "\"os\":[\"!linux\"],\"version\":\"2"),
+        s.replace("\"version\":\"2", "\"link\":true,\"version\":\"2"),
+        s.replace("\"version\":\"2", "\"name\":\"other\",\"version\":\"2"),
+        s.replace("\"bin\":{\"one\"", "\"other\":{\"one\""),
+        s.replace("{\"one\":\"./lib/cli.js\",\"two\":\"lib/cli.js\"}", "{}"),
+        s.replace("\"two\"", "\"one\""), s.replace("\"two\"", "\"ONE\""),
+        s.replace("\"one\"", "\"../bad\""), s.replace("\"two\"", "\"-x\""),
+        s.replace("\"./lib/cli.js\"", "false"),
+    ] { reject_npm_lock(bad) }
+    for path in ["", ".", "../x", "bin/../x", "/abs", "bin//x", "C:/x", "a\\b", "a\0b", "node_modules/dep/bin.js", "bin/./x"] {
+        reject_npm_lock(s.replace("\"./lib/cli.js\"", json_str(path)))
+    }
+}
+
+test "npm_tool_requires_registry_pins_and_full_sha512_for_every_package" {
+    let s = NPM_TEST_LOCK
+    for ref in ["../local", "file:x", "link:abc", "git+https://host/repo", "github:a/b", "a/b",
+                "https://example.org/x.tgz", "x.tgz", "x.TAR.GZ", "npm:alias@1", "é", ""] {
+        reject_npm_lock(s.replace("^2.0.0", ref))
+    }
+    for url in ["http://registry.npmjs.org/dep/-/dep-2.0.1.tgz", "https://registry.npmjs.org.evil/dep/-/dep-2.0.1.tgz",
+                "https://registry.npmjs.org/dep/-/dep-2.0.1.tgz?q", "https://registry.npmjs.org/a/../dep/-/dep-2.0.1.tgz",
+                "https://registry.npmjs.org/dep/-/dep-2.0.2.tgz", "file:/tmp/dep"] {
+        reject_npm_lock(s.replace("https://registry.npmjs.org/dep/-/dep-2.0.1.tgz", url))
+    }
+    for bad in [
+        s.replace("sha512-+O", "sha1-+O"), s.replace("sha512-+O", "sha512-?O"),
+        s.replace("sha512-+O", "sha512-O"), s.replace("MKw==", "MKx=="),
+        s.replace("\"integrity\"", "\"other\""), s.replace("\"resolved\"", "\"other\""),
+    ] { reject_npm_lock(bad) }
+}
+
+test "npm_tool_checks_programmatic_requests_before_resolving" {
+    for spec in [
+        ToolSpec { provider: .Go, name: "cli", version: "1.0.0" },
+        ToolSpec { provider: .Npm, name: "cli", version: "1.0.0", from_source: true },
+        ToolSpec { provider: .Npm, name: "--version", version: "1.0.0" },
+        ToolSpec { provider: .Npm, name: "@foo/../cli", version: "1.0.0" },
+        ToolSpec { provider: .Npm, name: "cli", version: "latest" },
+    ] {
+        let result = try npm_tool_package_json(spec, .LinuxArm64)
+        assert result.is_err()
+    }
+}

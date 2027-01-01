@@ -1,0 +1,140 @@
+namespace marrow.store
+
+priv fn go_test_sdk() -> marrow.core.GoSdk {
+    marrow.core.GoSdk {
+        version: "1.27.5",
+        archive_sha256: "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
+    }
+}
+
+priv fn go_test_spec(name: str, version: str) -> marrow.core.ToolSpec {
+    marrow.core.ToolSpec { provider: .Go, name: name.clone(), version: version.clone(), from_source: true }
+}
+
+// Opt in with the verified darwin-arm64 distribution; normal tests stay offline.
+@timeout(ms: 180000)
+test "go_resolver_live_checks_sdk_and_optionally_resolves_two_real_commands" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-go-live-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sdk = go_test_sdk()
+        let stale = tmp.join("stale go")?
+        write_executable_file(stale, """
+#!/bin/sh
+set -eu
+test "$$1" = version
+test "$$GOTOOLCHAIN:$$GOENV:$$GOWORK:$$GOAUTH" = local:off:off:off
+test "$$GOVCS:$$GOPROXY:$$CGO_ENABLED" = '*:off:off:0'
+test "$$GOMODCACHE" = "$${HOME%/home}/modcache"
+echo "go version go1.27.4 $$GOOS/$$GOARCH"
+""")?
+        let request = go_test_spec("example.org/tool", "v1.0.0")
+        let mismatch = try resolve_go_tool(request, stale, sdk, marrow.core.Target.detect(), tmp.join("old")?)
+        assert mismatch.is_err()
+        if mismatch is .Err(e) { assert e.message().contains("SDK version or platform") }
+
+        let .Some(go) = std.sys.Env.var("MARROW_TEST_GO") else { return }
+        let target = marrow.core.Target.DarwinArm64
+        for item in [
+            ("github.com/mikefarah/yq/v4", "v4.44.3", "github.com/mikefarah/yq/v4", "yq", "1.21"),
+            ("golang.org/x/tools/cmd/stringer", "v0.34.0", "golang.org/x/tools", "stringer", "1.23.0"),
+        ] {
+            let (name, version, module, exe, directive) = item
+            let spec = go_test_spec(name, version)
+            let scratch = tmp.join("private $exe")?
+            let pin = resolve_go_tool(spec, go, sdk, target, scratch)?
+            let inputs = pin.inputs()
+            assert inputs.spec == spec && inputs.sdk == sdk && inputs.target == target
+            assert inputs.owner.path == module && inputs.owner.version == version && inputs.executable == exe
+            assert inputs.go_version == directive && inputs.go_mod.contains("\ngo $directive\n")
+            assert inputs.go_mod == std.sys.Fs.read_text("$scratch/module/go.mod")?
+            assert inputs.go_sum == std.sys.Fs.read_text("$scratch/module/go.sum")?
+            assert !inputs.dependencies.is_empty() && !inputs.go_mod.contains(scratch)
+            assert inputs.go_sum.contains("$module $version ${inputs.owner.sum}\n")
+            assert std.sys.Fs.list("$scratch/bin")?.is_empty()
+            if exe == "yq" {
+                assert inputs.go_sum.lines().len() == 65u64
+                assert inputs.owner.sum == "h1:3zxHntH67maSHr6ynCjM44htw7LZNINmTzYn3tM2t+I="
+                assert inputs.dependencies.len() == 21u64
+                assert pin.go_sum_sha256() == "7845afdc1dc5fa47dddd6c952b0bbde3c0369c60065dc68b2549a85b8160dafd"
+            } else {
+                assert inputs.dependencies.len() == 2u64
+                assert pin.go_sum_sha256() == "bf7a7d8105ff4d1a2d8c044fdef7ff43c8a36d02fc8ee47afe05b6139e981fd0"
+            }
+        }
+        let lib = go_test_spec("golang.org/x/tools/go/ast/astutil", "v0.34.0")
+        let result = try resolve_go_tool(lib, go, sdk, target, tmp.join("library")?)
+        assert result.is_err()
+        if result is .Err(e) { assert e.message().contains("main package") }
+    }
+}
+
+test "go_resolver_checks_opt_in_and_paths_before_creating_scratch_or_running_go" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-go-invalid-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("empty")?
+        let spec = go_test_spec("example.org/cmd", "v1.0.0")
+        let sdk = go_test_sdk()
+        let target = marrow.core.Target.detect()
+        for bad in [
+            go_test_spec("example.org/x/../cmd", "v1.0.0"),
+            go_test_spec("example.org/...", "v1.0.0"),
+            go_test_spec("example.org//cmd", "v1.0.0"),
+            go_test_spec("example.org/cmd@v1", "v1.0.0"),
+            go_test_spec("example.org/cmd", "latest"),
+            marrow.core.ToolSpec { from_source: false, ..spec.clone() },
+            marrow.core.ToolSpec { provider: .Npm, ..spec.clone() },
+        ] {
+            let refused = try resolve_go_tool(bad, "/sdk/go", sdk, target, root)
+            assert refused.is_err() && !std.sys.Fs.exists(root)?
+        }
+        let assignment = try resolve_go_tool(spec, "/tmp/name=folder/go", sdk, target, root)
+        assert assignment.is_err() && !std.sys.Fs.exists(root)?
+        let relative = try resolve_go_tool(spec, "go", sdk, target, root)
+        let invalid = try resolve_go_tool(spec, "/sdk/go", marrow.core.GoSdk { version: "1.27.5", archive_sha256: "bad" }, target, root)
+        let windows = try resolve_go_tool(spec, "/sdk/go", sdk, .WindowsX86_64, root)
+        assert relative.is_err() && invalid.is_err() && windows.is_err() && !std.sys.Fs.exists(root)?
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        let reused = try resolve_go_tool(spec, "/sdk/go", sdk, target, root)
+        assert reused.is_err() && std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "go_resolver_rejects_ambiguous_commands_changed_pins_and_escaping_targets" {
+    let spec = go_test_spec("example.org/tool/v2", "v2.1.0")
+    let row = "main\texample.org/tool/v2\t/private/bin/tool\texample.org/tool/v2\tv2.1.0\tsum\t1.21\t/private/modcache/tool.mod"
+    let cmd = go_command("$row\n", spec, "/private")?
+    assert cmd.executable == "tool" && cmd.go_version == "1.21"
+    for bad in [
+        "", "$row\n$row", row.replace("main", "lib"), row.replace("v2.1.0", "v2.1.1"),
+        row.replace("example.org/tool/v2", "example.org/other"), row.replace("/private/bin/tool", "/other/bin/tool"),
+        row.replace("/bin/tool", "/bin/sub/tool"), row.replace("/bin/tool", "/bin/../other"),
+        row.replace("/modcache/", "/modcache/../"), "main\texample.org/tool/v2\t/private/bin/tool\tinvalid",
+    ] {
+        let result = try go_command(bad, spec, "/private")
+        assert result.is_err()
+    }
+    let dep = "example.org/lib\tv1.2.0\tsum"
+    let graph = go_dependencies("$dep\n$dep\n$row\n", row, cmd.owner)?
+    assert graph.len() == 1u64 && graph[0].path == "example.org/lib"
+    for bad in ["invalid\n$row", "$row\n$row", "$dep\n", row.replace("1.21", "1.22")] {
+        let result = try go_dependencies(bad, row, cmd.owner)
+        assert result.is_err()
+    }
+}
+
+test "go_resolver_refuses_ignored_upstream_replacements_and_exclusions" {
+    let header = "module example.org/tool\n\ngo 1.21\n"
+    check_go_directives(header, "1.21")?
+    for directive in [
+        "replace example.org/dep => ../local",
+        "replace (\n\texample.org/dep => example.org/fork v1.0.0\n)",
+        "exclude example.org/dep v1.2.0",
+    ] {
+        let result = try check_go_directives("$header\n$directive\n", "1.21")
+        assert result.is_err()
+    }
+    let changed = try check_go_directives(header, "1.22")
+    assert changed.is_err()
+}

@@ -1,0 +1,184 @@
+namespace marrow.store
+
+// Project just the fields we use. Go paths and versions cannot contain tabs
+// or newlines, and we reject those characters in our private paths too.
+priv const GO_COMMAND_FORMAT: str = "{{.Name}}\t{{.ImportPath}}\t{{.Target}}\t{{with .Module}}{{if or .Main .Replace}}invalid{{else}}{{.Path}}\t{{.Version}}\t{{.Sum}}\t{{.GoVersion}}\t{{.GoMod}}{{end}}{{end}}"
+priv const GO_DEP_FORMAT: str = "{{if not .Standard}}{{with .Module}}{{if or .Main .Replace}}invalid{{else}}{{.Path}}\t{{.Version}}\t{{.Sum}}{{end}}{{else}}invalid{{end}}{{end}}"
+
+priv struct GoResolver {
+    go: str,
+    root: str,
+    state: str,
+    platform: str,
+    arch: str,
+}
+
+priv fn run_go(r: GoResolver, args: [str]) -> str needs { CommandRunner } fails { StoreError } {
+    let root = r.root
+    let state = r.state
+    let proxy = if args[0] == "get" { "https://proxy.golang.org" } else { "off" }
+    let sumdb = if args[0] == "get" { "sum.golang.org" } else { "off" }
+    let argv: Vec<str> = [
+        "-i", "PATH=/usr/bin:/bin", "HOME=$state/home", "TMPDIR=$state/tmp", "GOPATH=$state/path",
+        "GOMODCACHE=$root/modcache", "GOCACHE=$state/cache", "GOBIN=$root/bin",
+        "GOENV=off", "GOWORK=off", "GOAUTH=off", "GOTOOLCHAIN=local", "GOVCS=*:off",
+        "GOPROXY=$proxy", "GOSUMDB=$sumdb", "GOFLAGS=-modcacherw",
+        "GOOS=${r.platform}", "GOARCH=${r.arch}", "CGO_ENABLED=0", r.go.clone(),
+    ]
+    for arg in args { argv.push(arg.clone()) }
+    let out = CommandRunner.run_capture("/usr/bin/env", argv, "$root/module")?
+    if out.exit_code != 0u8 {
+        fail StoreError.CommandFailed { program: "go ${args[0]}", code: out.exit_code, stderr: out.stderr }
+    }
+    out.stdout
+}
+
+priv fn go_private_path(path: str) -> bool {
+    for i in 0u64..path.len() {
+        if path.byte(i) < 32u8 || path.byte(i) == ':' { return false }
+    }
+    path.starts_with("/") && path != "/" && std.path.normalize(path) == path
+}
+
+priv struct GoCommand {
+    owner: marrow.core.GoModule,
+    executable: str,
+    go_version: str,
+    upstream_mod: str,
+}
+
+priv fn go_command(output: str, spec: marrow.core.ToolSpec, root: str) -> GoCommand fails { StoreError } {
+    let lines = output.lines()
+    if lines.len() != 1u64 {
+        fail StoreError.Core { detail: "expected exactly one Go command for '${spec.name}'" }
+    }
+    let fields = lines[0].split("\t")
+    if fields.len() != 8u64 || fields[0] != "main" || fields[1] != spec.name || fields[4] != spec.version
+        || fields[6].is_empty() || !go_private_path(fields[7]) || !fields[7].starts_with("$root/modcache/") {
+        fail StoreError.Core { detail: "expected an unreplaced main package '${spec.name}@${spec.version}' with an upstream go directive" }
+    }
+    let prefix = "$root/bin/"
+    if !fields[2].starts_with(prefix) || !marrow.core.is_valid_path_component(fields[2][prefix.len()..fields[2].len()]) {
+        fail StoreError.Core { detail: "Go command target must be directly inside private GOBIN" }
+    }
+    GoCommand {
+        owner: marrow.core.GoModule { path: fields[3].clone(), version: fields[4].clone(), sum: fields[5].clone() },
+        executable: fields[2][prefix.len()..fields[2].len()].clone(),
+        go_version: fields[6].clone(),
+        upstream_mod: fields[7].clone(),
+    }
+}
+
+// 'go get' ignores upstream replacements and exclusions. Ask Go to parse and
+// format the owning module before accepting its semantics in the private one.
+priv fn check_go_directives(text: str, version: str) fails { StoreError } {
+    let found = false
+    for line in text.lines() {
+        if line.starts_with("replace ") || line.starts_with("exclude ") {
+            fail StoreError.Core { detail: "unsupported Go module replacement or exclusion" }
+        }
+        if line == "go $version" || line.starts_with("go $version //") { found = true }
+    }
+    if !found { fail StoreError.Core { detail: "missing or changed upstream go directive" } }
+}
+
+priv fn go_dependencies(output: str, command: str, owner: marrow.core.GoModule) -> Vec<marrow.core.GoModule> fails { StoreError } {
+    let found = false
+    let seen = Set.new<str>()
+    let deps = Vec.new<marrow.core.GoModule>()
+    for line in output.lines() {
+        if line.is_empty() { continue }
+        if line == command && !found {
+            found = true
+            continue
+        }
+        let fields = std.text.split_views(line, "\t")
+        if fields.len() != 3u64 {
+            fail StoreError.Core { detail: "unexpected Go command or local/replaced dependency" }
+        }
+        if !seen.insert(line.clone()) { continue }
+        let dep = marrow.core.GoModule { path: fields[0].to_owned(), version: fields[1].to_owned(), sum: fields[2].to_owned() }
+        if dep != owner { deps.push(move dep) }
+    }
+    if !found { fail StoreError.Core { detail: "Go command changed after restoring upstream go directive" } }
+    deps
+}
+
+priv fn go_resolver(
+    spec: marrow.core.ToolSpec,
+    go: str,
+    sdk: marrow.core.GoSdk,
+    target: marrow.core.Target,
+    scratch: str,
+) -> GoResolver needs { std.sys.Env } fails { StoreError } {
+    if !marrow.core.valid_go_source_request(spec, sdk) || !go_private_path(go) || !go_private_path(scratch) {
+        fail StoreError.Core { detail: "expected an exact Go source request, pinned SDK and absolute private paths" }
+    }
+    if go.contains("=") {
+        fail StoreError.Core { detail: "Go executable path cannot contain '=' because /usr/bin/env treats it as an assignment" }
+    }
+    if target == .WindowsX86_64 || target != marrow.core.Target.detect() {
+        fail StoreError.Core { detail: "Go source tools require a native macOS or Linux target" }
+    }
+    let arch = if target.arch() == "x86_64" { "amd64" } else { "arm64" }
+    GoResolver { go: go.clone(), root: scratch.clone(), state: scratch.clone(), platform: target.os(), arch }
+}
+
+priv fn check_go_sdk(r: GoResolver, sdk: marrow.core.GoSdk) needs { CommandRunner } fails { StoreError } {
+    let version = run_go(r, ["version"])?
+    if version.trim() != "go version go${sdk.version} ${r.platform}/${r.arch}" {
+        fail StoreError.Core { detail: "Go SDK version or platform does not match pin" }
+    }
+}
+
+priv fn read_go_command(r: GoResolver, spec: marrow.core.ToolSpec) -> (GoCommand, str) needs { CommandRunner } fails { StoreError } {
+    let output = run_go(r, ["list", "-mod=readonly", "-f", GO_COMMAND_FORMAT, spec.name.clone()])?
+    let command = go_command(output, spec, r.root)?
+    let upstream = run_go(r, ["mod", "edit", "-print", command.upstream_mod.clone()])?
+    check_go_directives(upstream, command.go_version)?
+    (move command, move output)
+}
+
+/// Resolve into a fresh directory beneath a caller-owned private parent. The
+/// caller supplies a verified SDK and owns scratch cleanup, including on error.
+/// Only 'go get' has proxy access. No consumer path participates in the pin.
+pub fn resolve_go_tool(
+    spec: marrow.core.ToolSpec,
+    go: str,
+    sdk: marrow.core.GoSdk,
+    target: marrow.core.Target,
+    scratch: str,
+) -> marrow.core.GoToolPin needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let r = go_resolver(spec, go, sdk, target, scratch)?
+    let data = try {
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        for dir in ["module", "bin", "home", "tmp"] {
+            std.sys.Fs.create_dir_mode("$scratch/$dir", 448u32)?
+        }
+        check_go_sdk(r, sdk)?
+        let _ = run_go(r, ["mod", "init", "example.invalid/bootstrap"])?
+        let _ = run_go(r, ["get", "${spec.name}@${spec.version}"])?
+        let (command, output) = read_go_command(r, spec)?
+        let _ = run_go(r, ["mod", "edit", "-go=${command.go_version}"])?
+        let go_mod = std.sys.Fs.read_text("$scratch/module/go.mod")?
+        check_go_directives(go_mod, command.go_version)?
+        let format = "{{if .DepOnly}}$GO_DEP_FORMAT{{else}}$GO_COMMAND_FORMAT{{end}}"
+        let graph = run_go(r, ["list", "-mod=readonly", "-trimpath", "-buildvcs=false", "-deps", "-f", format, spec.name.clone()])?
+        let dependencies = go_dependencies(graph, output.trim(), command.owner)?
+        marrow.core.GoToolInputs {
+            spec: spec.clone(), sdk: sdk.clone(), target,
+            executable: command.executable, go_version: command.go_version,
+            owner: command.owner, dependencies, go_mod,
+            go_sum: std.sys.Fs.read_text("$scratch/module/go.sum")?,
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path: path.clone(), detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "invalid UTF-8 in Go module files at byte $at" },
+        _ => ?,
+    }
+    try {
+        marrow.core.GoToolPin.from_inputs(move data)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+}

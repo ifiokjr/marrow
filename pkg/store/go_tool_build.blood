@@ -1,0 +1,137 @@
+namespace marrow.store
+
+/// A verified executable in caller-owned scratch. No store entry or activation.
+pub struct StagedGoTool {
+    pub path: str,
+    pub sha256: str,
+}
+
+priv fn check_go_files(root: str, data: marrow.core.GoToolInputs) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let dir = "$root/module"
+    let files = std.sys.Fs.list_lossless(dir)?
+    if !files.invalid.is_empty() || files.entries.len() != 2u64
+        || !dir_listing_has_exact_name(files.entries.view_of(), "go.mod")
+        || !dir_listing_has_exact_name(files.entries.view_of(), "go.sum")
+        || !bytes_eq_str(read_regular_download_nofollow("$dir/go.mod", data.spec.name)?.view_of(), data.go_mod)
+        || !bytes_eq_str(read_regular_download_nofollow("$dir/go.sum", data.spec.name)?.view_of(), data.go_sum) {
+        fail StoreError.Core { detail: "private Go module files differ from the resolved pin" }
+    }
+}
+
+// Go hashes file contents. Also reject links that could redirect reads or
+// writes outside the caller's module cache before handing it back to Go.
+priv fn check_go_cache(dir: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind == .Dir {
+            check_go_cache(path)?
+        } else if st.kind != .File || st.nlink != 1u64 {
+            fail StoreError.Core { detail: "unsafe Go module cache entry at '$path'" }
+        }
+    }
+}
+
+// Match complete records, including every linked dependency exactly once.
+// Go does not record -mod or -buildvcs. We force both at invocation and
+// reject any replacement, VCS stamp or unexpected build flag here.
+priv fn check_go_build_info(text: str, path: str, data: marrow.core.GoToolInputs, arch: str) fails { StoreError } {
+    let owner = data.owner
+    let expected = Set.new<str>()
+    for row in [
+        "$path: go${data.sdk.version}", "\tpath\t${data.spec.name}",
+        "\tmod\t${owner.path}\t${owner.version}\t${owner.sum}",
+        "\tbuild\t-buildmode=exe", "\tbuild\t-compiler=gc", "\tbuild\t-trimpath=true",
+        "\tbuild\tCGO_ENABLED=0", "\tbuild\tGOARCH=$arch", "\tbuild\tGOOS=${data.target.os()}",
+        if arch == "arm64" { "\tbuild\tGOARM64=v8.0" } else { "\tbuild\tGOAMD64=v1" },
+    ] { let _ = expected.insert(row.clone()) }
+    for dep in data.dependencies {
+        let _ = expected.insert("\tdep\t${dep.path}\t${dep.version}\t${dep.sum}")
+    }
+    let seen = Set.new<str>()
+    let debug = false
+    for row in text.lines() {
+        if !debug && row.starts_with("\tbuild\tDefaultGODEBUG=") {
+            debug = true
+            continue
+        }
+        if !expected.contains(row) || !seen.insert(row.clone()) {
+            fail StoreError.Core { detail: "unexpected Go build identity or policy for '${data.spec.name}'" }
+        }
+    }
+    if seen.len() != expected.len() {
+        fail StoreError.Core { detail: "incomplete Go build identity for '${data.spec.name}'" }
+    }
+}
+
+priv fn check_go_output(dir: str, name: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let files = std.sys.Fs.list_lossless(dir)?
+    let st = std.sys.Fs.lstat("$dir/$name")?
+    if !files.invalid.is_empty() || files.entries.len() != 1u64 || files.entries[0].name != name
+        || st.kind != .File || st.nlink != 1u64 || st.len == 0u64 || !is_valid_script_wrapper_mode(st.mode) {
+        fail StoreError.Core { detail: "expected a single regular Go executable '$name'" }
+    }
+}
+
+/// Build offline from resolve_go_tool's private scratch using the caller's
+/// archive-verified Go executable. The caller retains exclusive ownership and
+/// cleans up scratch on either outcome. Only a verified build enters empty bin/.
+pub fn build_go_tool(
+    go: str,
+    sdk: marrow.core.GoSdk,
+    pin: marrow.core.GoToolPin,
+    scratch: str,
+) -> StagedGoTool needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let data = pin.inputs()
+    let r = go_resolver(data.spec, go, sdk, data.target, scratch)?
+    if sdk != data.sdk {
+        fail StoreError.Core { detail: "Go SDK does not match resolved pin" }
+    }
+    try {
+        for dir in [scratch.clone(), "$scratch/module", "$scratch/bin", "$scratch/modcache"] {
+            let st = std.sys.Fs.lstat(dir)?
+            if st.kind != .Dir || (dir == scratch && (st.mode & 63u16) != 0u16) {
+                fail StoreError.Core { detail: "unsafe Go scratch directory '$dir'" }
+            }
+        }
+        let bin = "$scratch/bin"
+        let listing = std.sys.Fs.list_lossless(bin)?
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+            fail StoreError.Core { detail: "expected empty private Go bin directory" }
+        }
+        check_go_files(scratch, data)?
+        check_go_cache("$scratch/modcache")?
+
+        // Reuse only the resolved module and module cache, never compiler output.
+        let stage = create_exclusive_download_dir(scratch)?
+        defer cleanup_exclusive_download_dir(stage)
+        r.state = stage.clone()
+        for dir in ["home", "tmp", "out"] { std.sys.Fs.create_dir_mode("$stage/$dir", 448u32)? }
+        check_go_sdk(r, sdk)?
+        let module = run_go(r, ["mod", "edit", "-print"])?
+        check_go_directives(module, data.go_version)?
+        if !module.starts_with("module example.invalid/bootstrap\n") {
+            fail StoreError.Core { detail: "unexpected private Go module" }
+        }
+        let _ = run_go(r, ["mod", "verify"])?
+        let (command, _) = read_go_command(r, data.spec)?
+        if command.owner != data.owner || command.executable != data.executable || command.go_version != data.go_version {
+            fail StoreError.Core { detail: "Go command does not match resolved pin" }
+        }
+        check_go_files(scratch, data)?
+        let candidate = "$stage/out/${data.executable}"
+        let _ = run_go(r, ["build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", candidate.clone(), data.spec.name.clone()])?
+        check_go_output("$stage/out", data.executable)?
+        let info = run_go(r, ["version", "-m", candidate.clone()])?
+        check_go_build_info(info, candidate, data, r.arch)?
+        check_go_files(scratch, data)?
+        let bytes = read_regular_download_nofollow(candidate, data.spec.name)?
+        let sha256 = marrow.core.sha256_bytes(bytes.view_of())
+        let path = "$bin/${data.executable}"
+        std.sys.Fs.rename(candidate, path)?
+        StagedGoTool { path, sha256 }
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path: path.clone(), detail: kind.message() },
+        _ => ?,
+    }
+}

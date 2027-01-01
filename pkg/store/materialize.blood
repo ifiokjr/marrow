@@ -535,23 +535,21 @@ pub fn compute_bin_dirs(
 pub fn render_script_wrapper(spec: marrow.core.ScriptSpec) -> str {
     let sh: str = if spec.shell.is_empty() { "sh" } else { spec.shell.clone() }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("#!/bin/sh\n")
-    out.push_str("# marrow generated script wrapper: ")
-    out.push_str(spec.name)
-    out.push_str("\n")
+    marrow.core.buf_push_str(mut out, "#!/bin/sh\n# marrow generated script wrapper: ")
+    marrow.core.buf_push_str(mut out, spec.name)
+    marrow.core.buf_push_byte(mut out, '\n')
     if !spec.description.is_empty() {
-        out.push_str("# ")
-        out.push_str(spec.description)
-        out.push_str("\n")
+        marrow.core.buf_push_str(mut out, "# ")
+        marrow.core.buf_push_str(mut out, spec.description)
+        marrow.core.buf_push_byte(mut out, '\n')
     }
-    out.push_str("exec ")
-    out.push_str(sh)
-    out.push_str(" -c ")
-    out.push_str(sh_single_quote(spec.cmd))
-    out.push_str(" ")
-    out.push_str(sh_single_quote(spec.name))
-    out.push_str(r#" "$@""#)
-    out.push_byte('\n')
+    marrow.core.buf_push_str(mut out, "exec ")
+    marrow.core.buf_push_str(mut out, sh)
+    marrow.core.buf_push_str(mut out, " -c ")
+    marrow.core.buf_push_str(mut out, sh_single_quote(spec.cmd))
+    marrow.core.buf_push_byte(mut out, ' ')
+    marrow.core.buf_push_str(mut out, sh_single_quote(spec.name))
+    marrow.core.buf_push_str(mut out, " \"$@\"\n")
     out.to_str() ?? "#!/bin/sh\n"
 }
 
