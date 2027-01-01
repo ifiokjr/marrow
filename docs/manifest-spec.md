@@ -330,6 +330,31 @@ Names use ASCII letters, digits, underscores and hyphens, up to 255 characters, 
 
 Marrow prefixes each line of combined stdout and stderr with `[name]`. A successful exit leaves peers running. A failure stops the remaining groups and returns a nonzero status. Ctrl-C and SIGTERM reach each process group. Marrow allows up to one second for shutdown before forcing termination. Keep commands in the foreground so descendants stay in their group.
 
+#### `[setup.<name>]`
+
+Setup steps prepare a fresh checkout once and skip when nothing relevant has changed. They run only when you invoke `marrow setup`, never on directory entry or during `marrow sync`, `marrow env`, `marrow hook`, `marrow exec`, `marrow run`, or `marrow up`. After a successful `marrow sync`, Marrow prints one `setup due:` line if any declared step needs to run.
+
+```toml
+[setup.deps]
+run = "pnpm install --frozen-lockfile"
+inputs = ["package.json", "pnpm-lock.yaml"]
+outputs = ["node_modules"]
+
+[setup.codegen]
+run = "pnpm generate"
+inputs = ["schema/**/*.graphql"]
+depends_on = ["deps"]
+```
+
+| Key | Type | Required | Description |
+| --- | --- | --- | --- |
+| `run` | `string` | Yes | A `[scripts]` key, or a command for `sh -c`. |
+| `inputs` | `string[]` | No | Project-relative path patterns (`*`, `?`, `**`). Empty patterns, absolute paths, `.`/`..` segments, and trailing slashes are rejected. Symlinks are not followed. |
+| `outputs` | `string[]` | No | Plain project-relative paths (no wildcards) that must exist (`lstat`) after the step succeeds and on later checks. |
+| `depends_on` | `string[]` | No | Other setup step names that must run first. |
+
+A step is due when no success record exists in the store for this checkout, its resolved command or shell changed, its input fingerprint changed, a declared output is missing, a plain input is missing, or a dependency is due or ran again. Environment variables and tool versions are not part of the fingerprint; list `marrow.lock` as an input if a step should rerun when tools change. Use `marrow setup --check` to report due steps without syncing or running anything (exits 1 if due, 0 if up to date), and `marrow setup --force` to rerun selected steps even when up to date.
+
 #### `[hooks]`
 Maps a Git hook name (`"pre-commit"`, `"commit-msg"`, `"pre-push"`, `"post-checkout"`, and so on) to the checks that hook runs. A check is a `[scripts]` key or an inline shell command. A hook takes one check or an ordered array of them:
 
