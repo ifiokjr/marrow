@@ -65,6 +65,9 @@ priv struct GenerationMeta {
     target: str,
     fingerprint: str,
     prev: str,
+    // SHA-256 of shell.zsh, shell.bash, shell.fish, shell.nu; empty when the
+    // generation has no snapshots.
+    shells: Vec<str>,
     bins: Vec<PlannedProfileBin>,
 }
 
@@ -360,6 +363,11 @@ priv fn parse_env_section(
     .None
 }
 
+// The shells Marrow renders snapshots and hooks for.
+priv fn is_profile_shell(s: str) -> bool {
+    s == "zsh" || s == "bash" || s == "fish" || s == "nu"
+}
+
 @inline(never)
 priv fn parse_shell_init_section(
     entries: [marrow.core.TomlEntry],
@@ -367,7 +375,7 @@ priv fn parse_shell_init_section(
 ) -> Option<str> {
     for j in 0u64..entries.len {
         let k: str = entries[j].key
-        if k != "zsh" && k != "bash" && k != "fish" && k != "nu" {
+        if !is_profile_shell(k) {
             return .Some(cat3("unsupported shell '", k, "' in [shell.init] (supported: zsh, bash, fish, nu)"))
         }
         for e in 0u64..shell_init.len() {
@@ -411,8 +419,8 @@ priv fn parse_profile_section(
             match entries[j].value {
                 .Str(v) => {
                     let t: str = v.trim()
-                    if !is_ascii_ident(t, false, false, false) {
-                        return .Some(cat3("invalid [profile].shell '", t, "'"))
+                    if !is_profile_shell(t) {
+                        return .Some(cat3("unsupported [profile].shell '", t, "' (supported: zsh, bash, fish, nu)"))
                     }
                     shell = t
                 },
@@ -1149,7 +1157,7 @@ priv fn check_active_state(
         if !planned_bins_match(cur_meta.bins.view_of(), planned_bins) {
             return .Err(gen_err(cur_name, "fingerprint matches target profile but metadata bin list does not match"))
         }
-        if !snapshots_match(std.path.join(ctx.state_dir, cur_name), snapshots) {
+        if !snapshots_match(cur_meta.shells.view_of(), snapshots) {
             return .Err(gen_err(cur_name, "fingerprint matches target profile but shell snapshots are missing or modified"))
         }
         return .Ok(ActiveGenState { name: cur_name, num: cnum, unchanged: true })
@@ -1191,7 +1199,7 @@ priv fn find_prepared_generation(
         if meta.fingerprint == fingerprint
             && meta.prev == active_name
             && planned_bins_match(meta.bins.view_of(), planned_bins)
-            && snapshots_match(std.path.join(ctx.state_dir, name), snapshots)
+            && snapshots_match(meta.shells.view_of(), snapshots)
         {
             best = n
             best_name = name.clone()
@@ -1467,6 +1475,10 @@ priv fn stage_generation(
     push3(mut meta, "version=1\ntarget=", spec.target_str, "\nfingerprint=")
     push3(mut meta, spec.fingerprint, "\nprev=", spec.prev_gen)
     push_s(mut meta, "\n")
+    for i in 0u64..snapshots.len {
+        push3(mut meta, "shell.", profile_shell_name(i), "=")
+        push3(mut meta, marrow.core.sha256_str(snapshots[i]), "\n", "")
+    }
 
     for i in 0u64..bins.len {
         let b: PlannedProfileBin = bins[i]
@@ -1585,20 +1597,15 @@ source $_marrow_profile_snapshot
     finish_s(move b)
 }
 
+// Recorded digests (already verified against the files on load) versus the
+// snapshots rendered for the current plan.
 @inline(never)
-priv fn snapshots_match(gen_dir: str, snapshots: [str]) -> bool needs { std.sys.Fs } {
+priv fn snapshots_match(digests: [str], snapshots: [str]) -> bool {
+    if digests.len != snapshots.len {
+        return false
+    }
     for i in 0u64..snapshots.len {
-        let p: str = std.path.join(gen_dir, cat2("shell.", profile_shell_name(i)))
-        if !is_regular_file(p) {
-            return false
-        }
-        let text: str = try {
-            std.sys.Fs.read_text(p)?
-        } catch {
-            std.sys.IoError { .. } => return false,
-            std.Malformed { .. } => return false,
-        }
-        if text != snapshots[i] {
+        if digests[i] != marrow.core.sha256_str(snapshots[i]) {
             return false
         }
     }
@@ -1680,6 +1687,7 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
     let fingerprint: str = ""
     let prev: str = ""
     let seen: u8 = 0u8
+    let shells: Vec<str> = Vec.new<str>()
     let bins: Vec<PlannedProfileBin> = Vec.new<PlannedProfileBin>()
     let claimed: Vec<marrow.store.ClaimedBin> = Vec.new<marrow.store.ClaimedBin>()
     let pending_bin: str = ""
@@ -1721,6 +1729,18 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
             }
             seen = seen | 8u8
             prev = v
+        } else if strip_prefix_str(line, "shell.") is .Some(v) {
+            let want: str = cat2(profile_shell_name(shells.len()), "=")
+            if (seen & 31u8) != 15u8 || shells.len() >= 4u64 || !v.starts_with(want) {
+                err = "has malformed or misplaced shell snapshot entry"
+                break
+            }
+            let digest: str = v[want.len()..v.len()].clone()
+            if !marrow.core.is_valid_sha256_hex(digest) {
+                err = "has invalid shell snapshot digest"
+                break
+            }
+            shells.push(digest)
         } else if strip_prefix_str(line, "bin=") is .Some(v) {
             if (seen & 15u8) != 15u8 || !pending_bin.is_empty() || !pending_pkg.is_empty() || v.is_empty() {
                 err = "has malformed or incomplete binary entry"
@@ -1774,6 +1794,8 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
             err = "has invalid fingerprint"
         } else if !prev.is_empty() && (parse_gen_number(prev).is_none() || prev == gen_name) {
             err = cat3("has invalid previous generation '", prev, "'")
+        } else if !shells.is_empty() && shells.len() != 4u64 {
+            err = "has incomplete shell snapshot entries"
         }
     }
     if !err.is_empty() {
@@ -1784,6 +1806,7 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
         target,
         fingerprint,
         prev,
+        shells: move shells,
         bins: move bins,
     })
 }
@@ -1824,8 +1847,54 @@ priv fn load_and_validate_generation(
             }
         }
     }
+    if check_gen_snapshots(gen_dir, meta.shells.view_of()) is .Some(detail) {
+        return .Err(gen_err(gen_name, detail))
+    }
 
     .Ok(move meta)
+}
+
+// The generation's shell.* files must be exactly the recorded ones: regular
+// files (not symlinks) whose SHA-256 matches metadata. Snapshot-free
+// generations must have none.
+@inline(never)
+priv fn check_gen_snapshots(gen_dir: str, digests: [str]) -> Option<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(gen_dir)?
+    } catch {
+        e => return .Some(cat2("could not be listed: ", e.kind.message())),
+    }
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name
+        if name.starts_with("shell.") {
+            let known: bool = false
+            for j in 0u64..digests.len {
+                if name == cat2("shell.", profile_shell_name(j)) {
+                    known = true
+                }
+            }
+            if !known {
+                return .Some(cat3("has unexpected shell snapshot '", name, "'"))
+            }
+        }
+    }
+    for i in 0u64..digests.len {
+        let name: str = cat2("shell.", profile_shell_name(i))
+        let p: str = std.path.join(gen_dir, name)
+        if !is_regular_file(p) {
+            return .Some(cat3("shell snapshot '", name, "' is missing or not a regular file"))
+        }
+        let text: str = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => return .Some(cat3("shell snapshot '", name, "' could not be read")),
+            std.Malformed { .. } => return .Some(cat3("shell snapshot '", name, "' does not match its recorded digest")),
+        }
+        if marrow.core.sha256_str(text) != digests[i] {
+            return .Some(cat3("shell snapshot '", name, "' does not match its recorded digest"))
+        }
+    }
+    .None
 }
 
 @inline(never)
