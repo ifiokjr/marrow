@@ -1,5 +1,49 @@
 namespace marrow.store
 
+priv fn resolve_go_locks(
+    tools: [marrow.core.ToolSpec],
+    existing: Option<marrow.core.Lockfile>,
+    target: marrow.core.Target,
+    offline: bool,
+) -> Vec<marrow.core.GoReleasePin> needs { std.sys.Env, CommandRunner } fails { StoreError } {
+    let pins = Vec.new<marrow.core.GoReleasePin>()
+    // Preflight every command before fetching metadata for the first miss.
+    let missing = Vec.new<marrow.core.ToolSpec>()
+    for spec in tools {
+        let request = try {
+            marrow.core.go_release_request(spec, target)?
+        } catch {
+            e => fail StoreError.Core { detail: "[tools.go] '${spec.name}': ${e.message()}" },
+        }
+        if existing is .Some(lock) && lock.find_go_tool(spec.name) is .Some(pin) {
+            if pin.request().target != target {
+                fail StoreError.Core { detail: "[tools.go] pin for '${spec.name}' in marrow.lock targets ${lock.target}, expected ${target.as_str()}" }
+            }
+            if pin.request() == request {
+                pins.push(pin.to_owned())
+                continue
+            }
+        }
+        if offline {
+            fail StoreError.Core { detail: "offline: missing or stale [tools.go] pin for '${spec.name}' version '${spec.version}' in marrow.lock" }
+        }
+        missing.push(spec.clone())
+    }
+    if missing.is_empty() { return pins }
+
+    let github_token = std.sys.Env.var("GITHUB_TOKEN")
+    for spec in missing {
+        let release = resolve_go_release(spec, target, github_token)?
+        let pin = try {
+            marrow.core.GoReleasePin.from_archive(spec, target, release.asset_name, release.sha256)?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+        pins.push(move pin)
+    }
+    pins
+}
+
 // Reuse each graph independently, even if a sibling changed or was removed.
 priv fn resolve_python_locks(
     tools: [marrow.core.ToolSpec],
