@@ -453,7 +453,7 @@ migration report: 11 construct(s) found: 2 translated, 7 translated with a chang
 }
 ```
 
-`detail` carries what the kind needs: the recipe and version of a package, the pin of an input, the stages of a hook, the reference itself. `waits_on` is `project-root`, `package-root` or `project-root+package-root` when the construct only needs a stable reference to the project directory or to a package's install directory, which Marrow does not have yet.
+`detail` carries what the kind needs: the recipe and version of a package, the pin of an input, the stages of a hook, the reference itself. `waits_on` is `project-root`, `package-root` or `project-root+package-root` when the construct only needs a stable reference to the project directory or to a package's install directory. Marrow has these in [`[env]`](manifest-spec.md), but the importer does not write them yet.
 
 `--check` prints the report without a manifest, writes nothing, and exits `1` when any construct is `not-translated` and `0` otherwise. Without `--check` the exit code is unchanged: `1` when a package, `env`, `enterShell`, `languages` or profile item could not be resolved (the `# UNRESOLVED:` lines), `0` otherwise. A hook, task or service therefore fails `--check` but not a plain run. `--check` combines with `--json` and is a usage error with `--write`.
 
