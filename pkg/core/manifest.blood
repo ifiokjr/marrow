@@ -393,14 +393,14 @@ default = "packages"
 mirrors = []
 
 [packages]
-jq = "1.7.1"
-ripgrep = "14.1.1"
+jq = "1.8.2"
+ripgrep = "16.0.0"
 
 [env]
 APP_ENV = "development"
 
 [scripts]
-check = "echo ok"
+check = "jq --version"
 """,
         "rust" => """
 [project]
@@ -416,9 +416,8 @@ default = "packages"
 mirrors = []
 
 [packages]
-ripgrep = "14.1.1"
-jq = "1.7.1"
-just = "1.39.0"
+ripgrep = "16.0.0"
+jq = "1.8.2"
 
 [ecosystems.rust]
 enabled = true
@@ -427,6 +426,7 @@ enabled = true
 RUST_BACKTRACE = "1"
 
 [scripts]
+check = "jq --version"
 build = "cargo build"
 test = "cargo test"
 "lint:clippy" = "cargo clippy --all-targets -- -D warnings"
@@ -450,9 +450,9 @@ default = "packages"
 mirrors = []
 
 [packages]
-deno = "2.2.4"
-dprint = "0.49.1"
-jq = "1.7.1"
+deno = "2.9.10"
+dprint = "0.67.2"
+jq = "1.8.2"
 
 [ecosystems.deno]
 enabled = true
@@ -462,6 +462,7 @@ expose_bins = true
 DENO_NO_UPDATE_CHECK = "1"
 
 [scripts]
+check = "deno --version"
 dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
 test = "deno test"
 "lint:format" = "dprint check"
@@ -484,9 +485,10 @@ default = "packages"
 mirrors = []
 
 [packages]
-jq = "1.7.1"
-ripgrep = "14.1.1"
-dprint = "0.49.1"
+pnpm = "12.31.0"
+jq = "1.8.2"
+ripgrep = "16.0.0"
+dprint = "0.67.2"
 
 [ecosystems.pnpm]
 enabled = true
@@ -496,6 +498,7 @@ expose_bins = true
 NODE_ENV = "development"
 
 [scripts]
+check = "pnpm --version"
 dev = { cmd = "pnpm dev", shell = "sh", description = "Start development server" }
 test = "pnpm test"
 "lint:format" = "dprint check"
