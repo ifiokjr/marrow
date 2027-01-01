@@ -12,13 +12,19 @@ pub struct TargetEntry {
     pub value: str,
 }
 
-@derive(Eq)
+@derive(Eq, Show)
 pub struct ChecksumIndex {
     pub url: str,
     pub channel: str = "",
     pub arch_key: str = "arch",
     pub arch: str = "",
     pub archive_key: str = "",
+}
+
+@derive(Eq, Show)
+pub struct TargetChecksumIndex {
+    pub target: str,
+    pub index: ChecksumIndex,
 }
 
 @derive(Eq, Show)
@@ -39,7 +45,7 @@ pub struct Recipe {
     pub source_kind: str,
     pub attestation: str,
     pub checksum_asset: str,
-    pub checksum_index: Vec<TargetEntry> = Vec.new<TargetEntry>(),
+    pub checksum_index: Vec<TargetChecksumIndex> = Vec.new<TargetChecksumIndex>(),
     pub bins: Vec<str>,
     pub bins_by_version: Vec<VersionBins>,
     pub strip_components: u64,
@@ -61,7 +67,7 @@ pub struct ResolvedArtifact {
     pub asset_name: str,
     pub urls: Vec<str>,
     pub checksum_url: Option<str>,
-    pub checksum_index: Option<str> = .None,
+    pub checksum_index: Option<ChecksumIndex> = .None,
     pub pinned_sha256: Option<str>,
     pub source_build_kind: str,
     pub source_build_cmd: str,
@@ -87,22 +93,14 @@ pub fn Recipe.asset_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
 }
 
 @cold
-pub fn Recipe.checksum_index_raw_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
+pub fn Recipe.checksum_index_for(r: Recipe, target: marrow.core.Target) -> Option<ChecksumIndex> {
     let key: str = target.as_str()
     for i in 0u64..r.checksum_index.len() {
         if r.checksum_index[i].target == key {
-            return .Some(r.checksum_index[i].value.clone())
+            return .Some(r.checksum_index[i].index.clone())
         }
     }
     .None
-}
-
-@cold
-pub fn Recipe.checksum_index_for(r: Recipe, target: marrow.core.Target) -> Option<ChecksumIndex> {
-    match r.checksum_index_raw_for(target) {
-        .Some(raw) => decode_checksum_index(raw),
-        .None => .None,
-    }
 }
 
 pub fn Recipe.sha256_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
@@ -205,7 +203,7 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         }
     }
 
-    let checksum_index: Vec<TargetEntry> = parse_checksum_index_section(doc, name)?
+    let checksum_index: Vec<TargetChecksumIndex> = parse_checksum_index_section(doc, name)?
 
     let source_build: Option<SourceBuild> = .None
     if doc.get_section("source_build") is .Some(sec) {
@@ -240,15 +238,15 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
 }
 
 @cold
-priv fn parse_checksum_index_section(doc: marrow.core.TomlDoc, name: str) -> Vec<TargetEntry> fails { RegistryError } {
-    let out: Vec<TargetEntry> = Vec.new<TargetEntry>()
+priv fn parse_checksum_index_section(doc: marrow.core.TomlDoc, name: str) -> Vec<TargetChecksumIndex> fails { RegistryError } {
+    let out: Vec<TargetChecksumIndex> = Vec.new<TargetChecksumIndex>()
     let .Some(sec) = doc.get_section("checksum_index") else { return out }
     for i in 0u64..sec.entries.len() {
         let target_key: str = sec.entries[i].key.clone()
         match sec.entries[i].value {
             .Table(tbl) => {
-                let encoded = parse_checksum_index_entry(name, tbl.view_of())?
-                out.push(TargetEntry { target: target_key, value: encoded })
+                let index = parse_checksum_index_entry(name, tbl.view_of())?
+                out.push(TargetChecksumIndex { target: target_key, index })
             },
             _ => fail RegistryError.Parse {
                 name: name.clone(),
@@ -263,7 +261,7 @@ priv fn parse_checksum_index_section(doc: marrow.core.TomlDoc, name: str) -> Vec
 priv fn parse_checksum_index_entry(
     name: str,
     tbl: [marrow.core.TomlEntry],
-) -> str fails { RegistryError } {
+) -> ChecksumIndex fails { RegistryError } {
     let url: str = ""
     let channel: str = ""
     let arch_key: str = "arch"
@@ -274,10 +272,6 @@ priv fn parse_checksum_index_entry(
         let k: str = tbl[i].key
         match tbl[i].value {
             .Str(v) => {
-                if v.contains("\n") || v.contains("\r") {
-                    err = "[checksum_index] fields must be single-line strings"
-                    break
-                }
                 if k == "url" { url = v.clone() }
                 else if k == "channel" { channel = v.clone() }
                 else if k == "arch_key" { arch_key = v.clone() }
@@ -300,32 +294,7 @@ priv fn parse_checksum_index_entry(
     if !err.is_empty() {
         fail RegistryError.Parse { name: name.clone(), message: err }
     }
-    let out = std.bytes.Bytes.new()
-    marrow.core.buf_push_str(mut out, url)
-    marrow.core.buf_push_byte(mut out, '\n')
-    marrow.core.buf_push_str(mut out, channel)
-    marrow.core.buf_push_byte(mut out, '\n')
-    marrow.core.buf_push_str(mut out, arch_key)
-    marrow.core.buf_push_byte(mut out, '\n')
-    marrow.core.buf_push_str(mut out, arch)
-    marrow.core.buf_push_byte(mut out, '\n')
-    marrow.core.buf_push_str(mut out, archive_key)
-    out.to_str() ?? ""
-}
-
-@cold
-pub fn decode_checksum_index(encoded: str) -> Option<ChecksumIndex> {
-    let parts = encoded.split("\n")
-    if parts.len() != 5u64 {
-        return .None
-    }
-    .Some(ChecksumIndex {
-        url: parts[0].clone(),
-        channel: parts[1].clone(),
-        arch_key: parts[2].clone(),
-        arch: parts[3].clone(),
-        archive_key: parts[4].clone(),
-    })
+    ChecksumIndex { url, channel, arch_key, arch, archive_key }
 }
 
 priv fn default_bins(name: str) -> Vec<str> {
@@ -442,8 +411,14 @@ pub fn resolve_artifact(
                 }
             }
 
-            let checksum_index: Option<str> = match recipe.checksum_index_raw_for(target) {
-                .Some(raw) => .Some(substitute_template(raw, recipe, target, ver, effective_tag, asset_name)),
+            let checksum_index: Option<ChecksumIndex> = match recipe.checksum_index_for(target) {
+                .Some(idx) => .Some(ChecksumIndex {
+                    url: substitute_template(idx.url, recipe, target, ver, effective_tag, asset_name),
+                    channel: idx.channel,
+                    arch_key: idx.arch_key,
+                    arch: idx.arch,
+                    archive_key: idx.archive_key,
+                }),
                 .None => .None,
             }
 

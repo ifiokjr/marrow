@@ -209,7 +209,10 @@ test "flutter_manifest_negative_missing_version_prefix_channel_and_arch" {
             std.sys.Env.Test.set("MARROW_HOME", home)
             std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
             let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .DarwinArm64)
-            assert res is .Err(e) && e.message().contains("3.47.0") && !e.message().contains("unexpected artifact download")
+            assert res is .Err(e)
+                && e.message().contains("version not found")
+                && e.message().contains("3.47.0")
+                && !e.message().contains("unexpected artifact download")
             assert !std.sys.Fs.exists(lock_path)?
             assert !std.sys.Fs.exists(blobs_dir(home))?
         }
@@ -237,7 +240,10 @@ test "flutter_manifest_negative_duplicate_match" {
             std.sys.Env.Test.set("MARROW_HOME", home)
             std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
             let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .DarwinArm64)
-            assert res is .Err(e) && e.message().contains("3.47.0") && !e.message().contains("unexpected artifact download")
+            assert res is .Err(e)
+                && e.message().contains("multiple matching entries")
+                && e.message().contains("3.47.0")
+                && !e.message().contains("unexpected artifact download")
             assert !std.sys.Fs.exists(lock_path)?
             assert !std.sys.Fs.exists(blobs_dir(home))?
         }
@@ -271,7 +277,10 @@ test "flutter_manifest_negative_malformed_hash" {
                 std.sys.Env.Test.set("MARROW_HOME", home)
                 std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
                 let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .LinuxX86_64)
-                assert res is .Err(e) && e.message().contains("3.47.2") && !e.message().contains("unexpected artifact download")
+                assert res is .Err(e)
+                    && e.message().contains("malformed SHA-256")
+                    && e.message().contains("3.47.2")
+                    && !e.message().contains("unexpected artifact download")
                 assert !std.sys.Fs.exists(lock_path)?
                 assert !std.sys.Fs.exists(blobs_dir(home))?
             }
@@ -292,7 +301,10 @@ test "flutter_and_dart_negative_unreachable_and_unparsable_manifests" {
             std.sys.Env.Test.set("MARROW_HOME", home)
             std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
             let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .LinuxX86_64)
-            assert res is .Err(e) && e.message().contains("3.47.4") && !e.message().contains("unexpected artifact download")
+            assert res is .Err(e)
+                && e.message().contains("failed to fetch")
+                && e.message().contains("3.47.4")
+                && !e.message().contains("unexpected artifact download")
             assert !std.sys.Fs.exists(lock_path)?
             assert !std.sys.Fs.exists(blobs_dir(home))?
         }
@@ -309,7 +321,10 @@ test "flutter_and_dart_negative_unreachable_and_unparsable_manifests" {
                 std.sys.Env.Test.set("MARROW_HOME", home)
                 std.sys.Env.Test.set("MARROW_REGISTRY", "$root/packages")
                 let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(proj, false, .LinuxX86_64)
-                assert res is .Err(e) && e.message().contains("3.47.4") && !e.message().contains("unexpected artifact download")
+                assert res is .Err(e)
+                    && e.message().contains("failed to parse")
+                    && e.message().contains("3.47.4")
+                    && !e.message().contains("unexpected artifact download")
                 assert !std.sys.Fs.exists(lock_path)?
                 assert !std.sys.Fs.exists(blobs_dir(home))?
             }
@@ -322,7 +337,10 @@ test "flutter_and_dart_negative_unreachable_and_unparsable_manifests" {
             std.sys.Env.Test.set("MARROW_HOME", dhome)
             std.sys.Env.Test.set("MARROW_REGISTRY", "$root/dart-bad/packages")
             let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(dproj, false, .LinuxX86_64)
-            assert res is .Err(e) && e.message().contains("3.10.9") && !e.message().contains("unexpected artifact download")
+            assert res is .Err(e)
+                && e.message().contains("failed to fetch upstream checksum")
+                && e.message().contains("3.10.9")
+                && !e.message().contains("unexpected artifact download")
             assert !std.sys.Fs.exists("$dproj/marrow.lock")?
             assert !std.sys.Fs.exists(blobs_dir(dhome))?
         }
@@ -330,7 +348,10 @@ test "flutter_and_dart_negative_unreachable_and_unparsable_manifests" {
             std.sys.Env.Test.set("MARROW_HOME", dhome)
             std.sys.Env.Test.set("MARROW_REGISTRY", "$root/dart-bad/packages")
             let res: Result<marrow.core.Lockfile, StoreError> = try lock_project(dproj, false, .LinuxX86_64)
-            assert res is .Err(e) && e.message().contains("3.10.9") && !e.message().contains("unexpected artifact download")
+            assert res is .Err(e)
+                && e.message().contains("no unique valid SHA-256 entry")
+                && e.message().contains("3.10.9")
+                && !e.message().contains("unexpected artifact download")
             assert !std.sys.Fs.exists("$dproj/marrow.lock")?
             assert !std.sys.Fs.exists(blobs_dir(dhome))?
         }

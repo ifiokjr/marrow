@@ -504,38 +504,6 @@ priv fn find_matching_prebuilt_sha(
     .Some(std.text.ascii_lower_str(prev.sha256))
 }
 
-@cold
-priv fn checksum_asset_err(pkg_name: str, version: str, kind: u8, safe_cs_url: str, extra: str) -> StoreError {
-    let out = std.bytes.Bytes.new()
-    if kind == 1u8 {
-        marrow.core.buf_push_str(mut out, "cannot match upstream checksum for '")
-        marrow.core.buf_push_str(mut out, pkg_name)
-        marrow.core.buf_push_str(mut out, "' (version '")
-        marrow.core.buf_push_str(mut out, version)
-        marrow.core.buf_push_str(mut out, "') from '")
-        marrow.core.buf_push_str(mut out, safe_cs_url)
-        marrow.core.buf_push_str(mut out, "': invalid distribution asset URL")
-    } else if kind == 2u8 {
-        marrow.core.buf_push_str(mut out, "failed to fetch upstream checksum for '")
-        marrow.core.buf_push_str(mut out, pkg_name)
-        marrow.core.buf_push_str(mut out, "' (version '")
-        marrow.core.buf_push_str(mut out, version)
-        marrow.core.buf_push_str(mut out, "'): ")
-        marrow.core.buf_push_str(mut out, extra)
-    } else {
-        marrow.core.buf_push_str(mut out, "upstream checksum file '")
-        marrow.core.buf_push_str(mut out, safe_cs_url)
-        marrow.core.buf_push_str(mut out, "' had no unique valid SHA-256 entry for '")
-        marrow.core.buf_push_str(mut out, pkg_name)
-        marrow.core.buf_push_str(mut out, "' ('")
-        marrow.core.buf_push_str(mut out, extra)
-        marrow.core.buf_push_str(mut out, "') at version '")
-        marrow.core.buf_push_str(mut out, version)
-        marrow.core.buf_push_byte(mut out, '\'')
-    }
-    StoreError.Core { detail: out.to_str() ?? "upstream checksum error" }
-}
-
 priv fn resolve_package_sha256(
     recipe: marrow.registry.Recipe,
     version: str,
@@ -569,17 +537,23 @@ priv fn resolve_package_sha256(
         if is_absolute_url(resolved.asset_name) {
             let safe_cs_url: str = safe_https_url(cs_url) ?? "<invalid-url>"
             let .Some(target_name) = checksum_target_basename(resolved.asset_name) else {
-                fail checksum_asset_err(pkg_name, version, 1u8, safe_cs_url, "")
+                fail StoreError.Core {
+                    detail: "cannot match upstream checksum for '$pkg_name' version '$version' from '$safe_cs_url': invalid distribution asset URL",
+                }
             }
             let txt: str = try {
                 fetch_text(cs_url, github_token)?
             } catch {
-                e => fail checksum_asset_err(pkg_name, version, 2u8, safe_cs_url, e.message()),
+                e => fail StoreError.Core {
+                    detail: "failed to fetch upstream checksum for '$pkg_name' version '$version': ${e.message()}",
+                },
             }
             if parse_checksum_for_basename(txt, target_name) is .Some(hex) {
                 return hex
             }
-            fail checksum_asset_err(pkg_name, version, 3u8, safe_cs_url, target_name)
+            fail StoreError.Core {
+                detail: "upstream checksum file '$safe_cs_url' had no unique valid SHA-256 entry for '$pkg_name' ('$target_name') at version '$version'",
+            }
         }
         let cs_text: Option<str> = try {
             .Some(fetch_text(cs_url, github_token)?)
