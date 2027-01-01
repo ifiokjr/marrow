@@ -529,27 +529,30 @@ priv fn resolve_package_sha256(
         fail StoreError.MissingChecksum { pkg: pkg_name.clone() }
     }
     let release_tag: Option<str> = prepare_release_override_tag(recipe, version, target, resolved)?
+    if resolved.checksum_index is .Some(idx) {
+        return fetch_checksum_index_digest(pkg_name, version, resolved, idx, github_token)?
+    }
     // Try checksum_asset first if available
     if resolved.checksum_url is .Some(cs_url) {
         if is_absolute_url(resolved.asset_name) {
             let safe_cs_url: str = safe_https_url(cs_url) ?? "<invalid-url>"
             let .Some(target_name) = checksum_target_basename(resolved.asset_name) else {
                 fail StoreError.Core {
-                    detail: "cannot match upstream checksum for '$pkg_name' from '$safe_cs_url': invalid distribution asset URL",
+                    detail: "cannot match upstream checksum for '$pkg_name' version '$version' from '$safe_cs_url': invalid distribution asset URL",
                 }
             }
             let txt: str = try {
                 fetch_text(cs_url, github_token)?
             } catch {
                 e => fail StoreError.Core {
-                    detail: "failed to fetch upstream checksum for '$pkg_name': ${e.message()}",
+                    detail: "failed to fetch upstream checksum for '$pkg_name' version '$version': ${e.message()}",
                 },
             }
             if parse_checksum_for_basename(txt, target_name) is .Some(hex) {
                 return hex
             }
             fail StoreError.Core {
-                detail: "upstream checksum file '$safe_cs_url' had no unique valid SHA-256 entry for '$pkg_name' ('$target_name')",
+                detail: "upstream checksum file '$safe_cs_url' had no unique valid SHA-256 entry for '$pkg_name' ('$target_name') at version '$version'",
             }
         }
         let cs_text: Option<str> = try {
@@ -1920,7 +1923,7 @@ pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus nee
 pub fn cache_status() -> CacheStatus needs { std.sys.Fs, std.sys.Env } {
     let root: str = resolve_store_root()
     let (blob_count, blob_bytes) = count_files_and_bytes(blobs_dir(root))
-    let package_count: u64 = count_non_temp_entries(store_packages_dir(root))
+    let package_count: u64 = count_non_temp_entries(store_packages_dir(root)) + count_non_temp_entries(flutter_sdks_dir(root))
     let env_count: u64 = count_non_temp_entries(envs_dir(root))
     CacheStatus {
         store_root: root,
@@ -1984,6 +1987,7 @@ pub fn cache_gc() -> CacheGcReport needs { std.sys.Fs, std.sys.Env } {
     // Remove .tmp-* staging files/dirs in blobs, store, and envs
     removed_temps += remove_temp_entries(blobs_dir(root))
     removed_temps += remove_temp_entries(store_packages_dir(root))
+    removed_temps += remove_temp_entries(flutter_sdks_dir(root))
     removed_temps += remove_temp_entries(envs_dir(root))
     removed_temps += gc_rust_stages(root) ?? 0u64
 

@@ -1,0 +1,21 @@
+name = "dart"
+version = "3.14.5"
+description = "Standalone Dart SDK"
+homepage = "https://dart.dev"
+license = "BSD-3-Clause"
+repo = "dart-lang/sdk"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256sum"
+bins = ["dart"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "https://storage.googleapis.com/dart-archive/channels/stable/release/{version}/sdk/dartsdk-macos-arm64-release.zip"
+linux-x86_64 = "https://storage.googleapis.com/dart-archive/channels/stable/release/{version}/sdk/dartsdk-linux-x64-release.zip"
+linux-arm64 = "https://storage.googleapis.com/dart-archive/channels/stable/release/{version}/sdk/dartsdk-linux-arm64-release.zip"
+
+[sha256]
+darwin-arm64 = "d2d889b38065b497a713ec766c88c73e2f057a3f47b0217b003e3aadcecbb57f"
+linux-x86_64 = "a3adc63537fd9b84a3cc53bd3efff002f9360afb73ca9da6c43e1295e1b1051c"
+linux-arm64 = "7558b59d3e4c1155a18227a57cbeef7d03169037cb56c08a7e09dca0b80bf8f5"

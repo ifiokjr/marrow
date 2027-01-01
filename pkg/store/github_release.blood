@@ -75,9 +75,16 @@ priv fn raw_str_eq(raw: [u8], want: str) -> bool {
 
 @inline(never)
 priv fn raw_digest_hex(raw: [u8]) -> Option<str> {
+    raw_sha256_hex(raw, true)
+}
+
+@inline(never)
+priv fn raw_sha256_hex(raw: [u8], prefixed: bool) -> Option<str> {
     if raw.len < 2u64 || raw[0] != '"' { return .None }
     let inner: [u8] = raw[1..raw.len - 1u64]
     let prefix: [u8] = "sha256:"
+    let skip: u64 = if prefixed { 7u64 } else { 0u64 }
+    let want_len: u64 = skip + 64u64
     let out = std.bytes.Bytes.new()
     let i: u64 = 0u64
     let pos: u64 = 0u64
@@ -92,18 +99,18 @@ priv fn raw_digest_hex(raw: [u8]) -> Option<str> {
             i += 1u64
             ch
         }
-        if pos < 7u64 {
+        if pos < skip {
             if b != prefix[pos] { return .None }
-        } else if pos < 71u64 {
-            let lower = if b >= 'A' && b <= 'F' { b + 32u8 } else { b }
-            if !((lower >= '0' && lower <= '9') || (lower >= 'a' && lower <= 'f')) { return .None }
-            out.push_byte(lower)
+        } else if pos < want_len {
+            let c = if prefixed && b >= 'A' && b <= 'F' { b + 32u8 } else { b }
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return .None }
+            out.push_byte(c)
         } else {
             return .None
         }
         pos += 1u64
     }
-    if pos != 71u64 { return .None }
+    if pos != want_len { return .None }
     try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
 }
 
