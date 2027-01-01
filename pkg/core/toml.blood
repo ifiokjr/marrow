@@ -117,15 +117,15 @@ pub fn toml_escape_str(s: str) -> str {
     for i in 0u64..n {
         let b: u8 = s.byte(i)
         if b == '"' {
-            out.push_str("\\\"")
+            buf_push_str(mut out, "\\\"")
         } else if b == '\\' {
-            out.push_str("\\\\")
+            buf_push_str(mut out, "\\\\")
         } else if b == '\n' {
-            out.push_str("\\n")
+            buf_push_str(mut out, "\\n")
         } else if b == '\r' {
-            out.push_str("\\r")
+            buf_push_str(mut out, "\\r")
         } else if b == '\t' {
-            out.push_str("\\t")
+            buf_push_str(mut out, "\\t")
         } else {
             out.push_byte(b)
         }

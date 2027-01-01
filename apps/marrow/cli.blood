@@ -1,5 +1,6 @@
 namespace marrow
 
+@inline(never)
 pub fn write_stdout(text: str) needs { std.sys.Stdio } {
     let bytes: Vec<u8> = std.bytes.of_str(text)
     let _ = try {
@@ -10,6 +11,7 @@ pub fn write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
+@inline(never)
 pub fn write_stderr(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
@@ -228,7 +230,15 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             return 1u8
         },
     }
-    write_stdout("locked ${lock.packages.len()} package(s) for ${lock.target} -> ${std.path.join(project_root, "marrow.lock")}\n")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    marrow.core.buf_push_str(mut b, "locked ")
+    b.push_u64(lock.packages.len())
+    marrow.core.buf_push_str(mut b, " package(s) for ")
+    marrow.core.buf_push_str(mut b, lock.target)
+    marrow.core.buf_push_str(mut b, " -> ")
+    marrow.core.buf_push_str(mut b, std.path.join(project_root, "marrow.lock"))
+    marrow.core.buf_push_byte(mut b, '\n')
+    write_stdout(b.to_str() ?? "")
     0u8
 }
 
@@ -292,8 +302,25 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             return 1u8
         },
     }
-    write_stdout("synced ${rep.total_packages} package(s) (downloaded: ${rep.downloaded}, cached: ${rep.cache_hits}, source: ${rep.source_built})\n")
-    write_stdout("env ready: ${rep.env_key} (${rep.linked_bins} bins, ${rep.script_wrappers} scripts) -> ${rep.env_dir}\n")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    marrow.core.buf_push_str(mut b, "synced ")
+    b.push_u64(rep.total_packages)
+    marrow.core.buf_push_str(mut b, " package(s) (downloaded: ")
+    b.push_u64(rep.downloaded)
+    marrow.core.buf_push_str(mut b, ", cached: ")
+    b.push_u64(rep.cache_hits)
+    marrow.core.buf_push_str(mut b, ", source: ")
+    b.push_u64(rep.source_built)
+    marrow.core.buf_push_str(mut b, ")\nenv ready: ")
+    marrow.core.buf_push_str(mut b, rep.env_key)
+    marrow.core.buf_push_str(mut b, " (")
+    b.push_u64(rep.linked_bins)
+    marrow.core.buf_push_str(mut b, " bins, ")
+    b.push_u64(rep.script_wrappers)
+    marrow.core.buf_push_str(mut b, " scripts) -> ")
+    marrow.core.buf_push_str(mut b, rep.env_dir)
+    marrow.core.buf_push_byte(mut b, '\n')
+    write_stdout(b.to_str() ?? "")
     0u8
 }
 
@@ -550,51 +577,71 @@ priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 
     if as_json {
         write_stdout(format_status_json(st))
-    } else if !st.found {
-        write_stdout("project:    none (no marrow.toml found)\n")
-        write_stdout("target:     ${st.target}\n")
-        write_stdout("store:      ${st.store_root}\n")
     } else {
-        write_stdout("project:    ${st.project_name} (${st.project_root})\n")
-        write_stdout("target:     ${st.target}\n")
-        write_stdout("isolation:  ${st.isolation_mode}\n")
-        write_stdout("env_key:    ${st.env_key} (ready: ${st.env_ready})\n")
-        write_stdout("lockfile:   ${st.has_lockfile}\n")
-        write_stdout("packages:   ${st.package_count}\n")
-        write_stdout("scripts:    ${st.script_count}\n")
-        write_stdout("hooks:      ${st.hook_count}\n")
-        write_stdout("store:      ${st.store_root}\n")
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !st.found {
+            marrow.core.buf_push_str(mut b, "project:    none (no marrow.toml found)\ntarget:     ")
+            marrow.core.buf_push_str(mut b, st.target)
+            marrow.core.buf_push_str(mut b, "\nstore:      ")
+            marrow.core.buf_push_str(mut b, st.store_root)
+            marrow.core.buf_push_byte(mut b, '\n')
+        } else {
+            marrow.core.buf_push_str(mut b, "project:    ")
+            marrow.core.buf_push_str(mut b, st.project_name)
+            marrow.core.buf_push_str(mut b, " (")
+            marrow.core.buf_push_str(mut b, st.project_root)
+            marrow.core.buf_push_str(mut b, ")\ntarget:     ")
+            marrow.core.buf_push_str(mut b, st.target)
+            marrow.core.buf_push_str(mut b, "\nisolation:  ")
+            marrow.core.buf_push_str(mut b, st.isolation_mode)
+            marrow.core.buf_push_str(mut b, "\nenv_key:    ")
+            marrow.core.buf_push_str(mut b, st.env_key)
+            marrow.core.buf_push_str(mut b, " (ready: ")
+            marrow.core.buf_push_str(mut b, if st.env_ready { "true" } else { "false" })
+            marrow.core.buf_push_str(mut b, ")\nlockfile:   ")
+            marrow.core.buf_push_str(mut b, if st.has_lockfile { "true" } else { "false" })
+            marrow.core.buf_push_str(mut b, "\npackages:   ")
+            b.push_u64(st.package_count)
+            marrow.core.buf_push_str(mut b, "\nscripts:    ")
+            b.push_u64(st.script_count)
+            marrow.core.buf_push_str(mut b, "\nhooks:      ")
+            b.push_u64(st.hook_count)
+            marrow.core.buf_push_str(mut b, "\nstore:      ")
+            marrow.core.buf_push_str(mut b, st.store_root)
+            marrow.core.buf_push_byte(mut b, '\n')
+        }
+        write_stdout(b.to_str() ?? "")
     }
     0u8
 }
 
 pub fn format_status_json(st: marrow.store.ProjectStatus) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("{\"found\":")
-    b.push_str(if st.found { "true" } else { "false" })
-    b.push_str(",\"project_root\":")
-    b.push_str(marrow.core.json_str(st.project_root))
-    b.push_str(",\"project_name\":")
-    b.push_str(marrow.core.json_str(st.project_name))
-    b.push_str(",\"target\":")
-    b.push_str(marrow.core.json_str(st.target))
-    b.push_str(",\"isolation_mode\":")
-    b.push_str(marrow.core.json_str(st.isolation_mode))
-    b.push_str(",\"env_key\":")
-    b.push_str(marrow.core.json_str(st.env_key))
-    b.push_str(",\"env_ready\":")
-    b.push_str(if st.env_ready { "true" } else { "false" })
-    b.push_str(",\"has_lockfile\":")
-    b.push_str(if st.has_lockfile { "true" } else { "false" })
-    b.push_str(",\"package_count\":")
+    marrow.core.buf_push_str(mut b, "{\"found\":")
+    marrow.core.buf_push_str(mut b, if st.found { "true" } else { "false" })
+    marrow.core.buf_push_str(mut b, ",\"project_root\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(st.project_root))
+    marrow.core.buf_push_str(mut b, ",\"project_name\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(st.project_name))
+    marrow.core.buf_push_str(mut b, ",\"target\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(st.target))
+    marrow.core.buf_push_str(mut b, ",\"isolation_mode\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(st.isolation_mode))
+    marrow.core.buf_push_str(mut b, ",\"env_key\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(st.env_key))
+    marrow.core.buf_push_str(mut b, ",\"env_ready\":")
+    marrow.core.buf_push_str(mut b, if st.env_ready { "true" } else { "false" })
+    marrow.core.buf_push_str(mut b, ",\"has_lockfile\":")
+    marrow.core.buf_push_str(mut b, if st.has_lockfile { "true" } else { "false" })
+    marrow.core.buf_push_str(mut b, ",\"package_count\":")
     b.push_u64(st.package_count)
-    b.push_str(",\"script_count\":")
+    marrow.core.buf_push_str(mut b, ",\"script_count\":")
     b.push_u64(st.script_count)
-    b.push_str(",\"hook_count\":")
+    marrow.core.buf_push_str(mut b, ",\"hook_count\":")
     b.push_u64(st.hook_count)
-    b.push_str(",\"store_root\":")
-    b.push_str(marrow.core.json_str(st.store_root))
-    b.push_str("}\n")
+    marrow.core.buf_push_str(mut b, ",\"store_root\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(st.store_root))
+    marrow.core.buf_push_str(mut b, "}\n")
     b.to_str() ?? "{}\n"
 }
 
@@ -639,10 +686,7 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             } else if list.is_empty() {
                 write_stdout("no package recipes found (searched: ${std.text.join(dirs, ", ")})\n")
             } else {
-                for i in 0u64..list.len() {
-                    let r: marrow.registry.Recipe = list[i].clone()
-                    write_stdout("${r.name}  ${r.version}  ${r.description}\n")
-                }
+                write_stdout(format_recipes_text(list.view_of()))
             }
             0u8
         },
@@ -665,10 +709,7 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             } else if list.is_empty() {
                 write_stdout("no packages matched '$query'\n")
             } else {
-                for i in 0u64..list.len() {
-                    let r: marrow.registry.Recipe = list[i].clone()
-                    write_stdout("${r.name}  ${r.version}  ${r.description}\n")
-                }
+                write_stdout(format_recipes_text(list.view_of()))
             }
             0u8
         },
@@ -689,16 +730,29 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             if as_json {
                 write_stdout("${format_recipe_json(r)}\n")
             } else {
-                write_stdout("name:        ${r.name}\n")
-                write_stdout("version:     ${r.version}\n")
-                write_stdout("description: ${r.description}\n")
-                write_stdout("homepage:    ${r.homepage}\n")
-                write_stdout("license:     ${r.license}\n")
-                write_stdout("repo:        ${r.repo}\n")
-                write_stdout("source_kind: ${r.source_kind}\n")
-                write_stdout("attestation: ${r.attestation}\n")
-                write_stdout("bins:        ${std.text.join(r.bins, ", ")}\n")
-                write_stdout("targets:     ${std.text.join(r.supported_targets(), ", ")}\n")
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                marrow.core.buf_push_str(mut b, "name:        ")
+                marrow.core.buf_push_str(mut b, r.name)
+                marrow.core.buf_push_str(mut b, "\nversion:     ")
+                marrow.core.buf_push_str(mut b, r.version)
+                marrow.core.buf_push_str(mut b, "\ndescription: ")
+                marrow.core.buf_push_str(mut b, r.description)
+                marrow.core.buf_push_str(mut b, "\nhomepage:    ")
+                marrow.core.buf_push_str(mut b, r.homepage)
+                marrow.core.buf_push_str(mut b, "\nlicense:     ")
+                marrow.core.buf_push_str(mut b, r.license)
+                marrow.core.buf_push_str(mut b, "\nrepo:        ")
+                marrow.core.buf_push_str(mut b, r.repo)
+                marrow.core.buf_push_str(mut b, "\nsource_kind: ")
+                marrow.core.buf_push_str(mut b, r.source_kind)
+                marrow.core.buf_push_str(mut b, "\nattestation: ")
+                marrow.core.buf_push_str(mut b, r.attestation)
+                marrow.core.buf_push_str(mut b, "\nbins:        ")
+                marrow.core.buf_push_str(mut b, std.text.join(r.bins, ", "))
+                marrow.core.buf_push_str(mut b, "\ntargets:     ")
+                marrow.core.buf_push_str(mut b, std.text.join(r.supported_targets(), ", "))
+                marrow.core.buf_push_byte(mut b, '\n')
+                write_stdout(b.to_str() ?? "")
             }
             0u8
         },
@@ -731,42 +785,56 @@ priv fn load_registry_default(project_root: str) -> str needs { std.sys.Fs } {
 
 priv fn format_recipe_json(r: marrow.registry.Recipe) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("{\"name\":")
-    b.push_str(marrow.core.json_str(r.name))
-    b.push_str(",\"version\":")
-    b.push_str(marrow.core.json_str(r.version))
-    b.push_str(",\"tag\":")
-    b.push_str(marrow.core.json_str(r.tag))
-    b.push_str(",\"description\":")
-    b.push_str(marrow.core.json_str(r.description))
-    b.push_str(",\"homepage\":")
-    b.push_str(marrow.core.json_str(r.homepage))
-    b.push_str(",\"license\":")
-    b.push_str(marrow.core.json_str(r.license))
-    b.push_str(",\"repo\":")
-    b.push_str(marrow.core.json_str(r.repo))
-    b.push_str(",\"source_kind\":")
-    b.push_str(marrow.core.json_str(r.source_kind))
-    b.push_str(",\"attestation\":")
-    b.push_str(marrow.core.json_str(r.attestation))
-    b.push_str(",\"bins\":")
-    b.push_str(marrow.core.json_str_array(r.bins.view_of()))
-    b.push_str(",\"targets\":")
-    b.push_str(marrow.core.json_str_array(r.supported_targets().view_of()))
-    b.push_byte('}')
+    marrow.core.buf_push_str(mut b, "{\"name\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.name))
+    marrow.core.buf_push_str(mut b, ",\"version\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.version))
+    marrow.core.buf_push_str(mut b, ",\"tag\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.tag))
+    marrow.core.buf_push_str(mut b, ",\"description\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.description))
+    marrow.core.buf_push_str(mut b, ",\"homepage\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.homepage))
+    marrow.core.buf_push_str(mut b, ",\"license\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.license))
+    marrow.core.buf_push_str(mut b, ",\"repo\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.repo))
+    marrow.core.buf_push_str(mut b, ",\"source_kind\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.source_kind))
+    marrow.core.buf_push_str(mut b, ",\"attestation\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(r.attestation))
+    marrow.core.buf_push_str(mut b, ",\"bins\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str_array(r.bins.view_of()))
+    marrow.core.buf_push_str(mut b, ",\"targets\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str_array(r.supported_targets().view_of()))
+    marrow.core.buf_push_byte(mut b, '}')
     b.to_str() ?? "{}"
+}
+
+priv fn format_recipes_text(list: [marrow.registry.Recipe]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..list.len {
+        let r: marrow.registry.Recipe = list[i].clone()
+        marrow.core.buf_push_str(mut b, r.name)
+        marrow.core.buf_push_str(mut b, "  ")
+        marrow.core.buf_push_str(mut b, r.version)
+        marrow.core.buf_push_str(mut b, "  ")
+        marrow.core.buf_push_str(mut b, r.description)
+        marrow.core.buf_push_byte(mut b, '\n')
+    }
+    b.to_str() ?? ""
 }
 
 priv fn format_recipes_json(list: [marrow.registry.Recipe]) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_byte('[')
+    marrow.core.buf_push_byte(mut b, '[')
     for i in 0u64..list.len {
         if i > 0u64 {
-            b.push_byte(',')
+            marrow.core.buf_push_byte(mut b, ',')
         }
-        b.push_str(format_recipe_json(list[i]))
+        marrow.core.buf_push_str(mut b, format_recipe_json(list[i]))
     }
-    b.push_str("]\n")
+    marrow.core.buf_push_str(mut b, "]\n")
     b.to_str() ?? "[]\n"
 }
 
@@ -802,23 +870,61 @@ priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
         },
         "status" => {
             let st: marrow.store.CacheStatus = marrow.store.cache_status()
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
             if as_json {
-                write_stdout("{\"store_root\":${marrow.core.json_str(st.store_root)},\"blob_count\":${st.blob_count},\"blob_bytes\":${st.blob_bytes},\"package_count\":${st.package_count},\"env_count\":${st.env_count}}\n")
+                marrow.core.buf_push_str(mut b, "{\"store_root\":")
+                marrow.core.buf_push_str(mut b, marrow.core.json_str(st.store_root))
+                marrow.core.buf_push_str(mut b, ",\"blob_count\":")
+                b.push_u64(st.blob_count)
+                marrow.core.buf_push_str(mut b, ",\"blob_bytes\":")
+                b.push_u64(st.blob_bytes)
+                marrow.core.buf_push_str(mut b, ",\"package_count\":")
+                b.push_u64(st.package_count)
+                marrow.core.buf_push_str(mut b, ",\"env_count\":")
+                b.push_u64(st.env_count)
+                marrow.core.buf_push_str(mut b, "}\n")
             } else {
-                write_stdout("store_root: ${st.store_root}\n")
-                write_stdout("blobs:      ${st.blob_count} (${st.blob_bytes} bytes)\n")
-                write_stdout("packages:   ${st.package_count}\n")
-                write_stdout("envs:       ${st.env_count}\n")
+                marrow.core.buf_push_str(mut b, "store_root: ")
+                marrow.core.buf_push_str(mut b, st.store_root)
+                marrow.core.buf_push_str(mut b, "\nblobs:      ")
+                b.push_u64(st.blob_count)
+                marrow.core.buf_push_str(mut b, " (")
+                b.push_u64(st.blob_bytes)
+                marrow.core.buf_push_str(mut b, " bytes)\npackages:   ")
+                b.push_u64(st.package_count)
+                marrow.core.buf_push_str(mut b, "\nenvs:       ")
+                b.push_u64(st.env_count)
+                marrow.core.buf_push_byte(mut b, '\n')
             }
+            write_stdout(b.to_str() ?? "")
             0u8
         },
         "verify" => {
             let rep: marrow.store.CacheVerifyReport = marrow.store.cache_verify()
             let ok: bool = rep.corrupted.is_empty()
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
             if as_json {
-                write_stdout("{\"ok\":${if ok { "true" } else { "false" }},\"store_root\":${marrow.core.json_str(rep.store_root)},\"checked\":${rep.checked},\"valid\":${rep.valid},\"corrupted\":${marrow.core.json_str_array(rep.corrupted.view_of())}}\n")
+                marrow.core.buf_push_str(mut b, "{\"ok\":")
+                marrow.core.buf_push_str(mut b, if ok { "true" } else { "false" })
+                marrow.core.buf_push_str(mut b, ",\"store_root\":")
+                marrow.core.buf_push_str(mut b, marrow.core.json_str(rep.store_root))
+                marrow.core.buf_push_str(mut b, ",\"checked\":")
+                b.push_u64(rep.checked)
+                marrow.core.buf_push_str(mut b, ",\"valid\":")
+                b.push_u64(rep.valid)
+                marrow.core.buf_push_str(mut b, ",\"corrupted\":")
+                marrow.core.buf_push_str(mut b, marrow.core.json_str_array(rep.corrupted.view_of()))
+                marrow.core.buf_push_str(mut b, "}\n")
+                write_stdout(b.to_str() ?? "")
             } else {
-                write_stdout("verified ${rep.valid}/${rep.checked} blob(s) in ${rep.store_root}\n")
+                marrow.core.buf_push_str(mut b, "verified ")
+                b.push_u64(rep.valid)
+                marrow.core.buf_push_byte(mut b, '/')
+                b.push_u64(rep.checked)
+                marrow.core.buf_push_str(mut b, " blob(s) in ")
+                marrow.core.buf_push_str(mut b, rep.store_root)
+                marrow.core.buf_push_byte(mut b, '\n')
+                write_stdout(b.to_str() ?? "")
                 if !ok {
                     write_stderr("corrupted blobs: ${std.text.join(rep.corrupted, ", ")}")
                 }
@@ -827,11 +933,29 @@ priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
         },
         "gc" => {
             let rep: marrow.store.CacheGcReport = marrow.store.cache_gc()
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
             if as_json {
-                write_stdout("{\"store_root\":${marrow.core.json_str(rep.store_root)},\"removed_temps\":${rep.removed_temps},\"removed_envs\":${rep.removed_envs},\"removed_blobs\":${rep.removed_blobs}}\n")
+                marrow.core.buf_push_str(mut b, "{\"store_root\":")
+                marrow.core.buf_push_str(mut b, marrow.core.json_str(rep.store_root))
+                marrow.core.buf_push_str(mut b, ",\"removed_temps\":")
+                b.push_u64(rep.removed_temps)
+                marrow.core.buf_push_str(mut b, ",\"removed_envs\":")
+                b.push_u64(rep.removed_envs)
+                marrow.core.buf_push_str(mut b, ",\"removed_blobs\":")
+                b.push_u64(rep.removed_blobs)
+                marrow.core.buf_push_str(mut b, "}\n")
             } else {
-                write_stdout("gc complete in ${rep.store_root}: removed ${rep.removed_temps} temp(s), ${rep.removed_envs} incomplete env(s), ${rep.removed_blobs} corrupt blob(s)\n")
+                marrow.core.buf_push_str(mut b, "gc complete in ")
+                marrow.core.buf_push_str(mut b, rep.store_root)
+                marrow.core.buf_push_str(mut b, ": removed ")
+                b.push_u64(rep.removed_temps)
+                marrow.core.buf_push_str(mut b, " temp(s), ")
+                b.push_u64(rep.removed_envs)
+                marrow.core.buf_push_str(mut b, " incomplete env(s), ")
+                b.push_u64(rep.removed_blobs)
+                marrow.core.buf_push_str(mut b, " corrupt blob(s)\n")
             }
+            write_stdout(b.to_str() ?? "")
             0u8
         },
         other => {
@@ -1056,42 +1180,62 @@ priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     if as_json {
         write_stdout(format_bench_json(rep))
     } else {
-        write_stdout("marrow bench (${rep.iterations} iterations, warm_env_hit=${rep.warm_env_hit}, env_key=${rep.env_key})\n")
-        write_stdout("  min: ${rep.min_us} us (${format_ms_from_us(rep.min_us)} ms)\n")
-        write_stdout("  p50: ${rep.p50_us} us (${format_ms_from_us(rep.p50_us)} ms)\n")
-        write_stdout("  p95: ${rep.p95_us} us (${format_ms_from_us(rep.p95_us)} ms)\n")
-        write_stdout("  max: ${rep.max_us} us (${format_ms_from_us(rep.max_us)} ms)\n")
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        marrow.core.buf_push_str(mut b, "marrow bench (")
+        b.push_u64(rep.iterations)
+        marrow.core.buf_push_str(mut b, " iterations, warm_env_hit=")
+        marrow.core.buf_push_str(mut b, if rep.warm_env_hit { "true" } else { "false" })
+        marrow.core.buf_push_str(mut b, ", env_key=")
+        marrow.core.buf_push_str(mut b, rep.env_key)
+        marrow.core.buf_push_str(mut b, ")\n  min: ")
+        b.push_u64(rep.min_us)
+        marrow.core.buf_push_str(mut b, " us (")
+        marrow.core.buf_push_str(mut b, format_ms_from_us(rep.min_us))
+        marrow.core.buf_push_str(mut b, " ms)\n  p50: ")
+        b.push_u64(rep.p50_us)
+        marrow.core.buf_push_str(mut b, " us (")
+        marrow.core.buf_push_str(mut b, format_ms_from_us(rep.p50_us))
+        marrow.core.buf_push_str(mut b, " ms)\n  p95: ")
+        b.push_u64(rep.p95_us)
+        marrow.core.buf_push_str(mut b, " us (")
+        marrow.core.buf_push_str(mut b, format_ms_from_us(rep.p95_us))
+        marrow.core.buf_push_str(mut b, " ms)\n  max: ")
+        b.push_u64(rep.max_us)
+        marrow.core.buf_push_str(mut b, " us (")
+        marrow.core.buf_push_str(mut b, format_ms_from_us(rep.max_us))
+        marrow.core.buf_push_str(mut b, " ms)\n")
+        write_stdout(b.to_str() ?? "")
     }
     0u8
 }
 
 pub fn format_bench_json(rep: marrow.store.BenchReport) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("{\"iterations\":")
+    marrow.core.buf_push_str(mut b, "{\"iterations\":")
     b.push_u64(rep.iterations)
-    b.push_str(",\"warm_env_hit\":")
-    b.push_str(if rep.warm_env_hit { "true" } else { "false" })
-    b.push_str(",\"env_key\":")
-    b.push_str(marrow.core.json_str(rep.env_key))
-    b.push_str(",\"min_us\":")
+    marrow.core.buf_push_str(mut b, ",\"warm_env_hit\":")
+    marrow.core.buf_push_str(mut b, if rep.warm_env_hit { "true" } else { "false" })
+    marrow.core.buf_push_str(mut b, ",\"env_key\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(rep.env_key))
+    marrow.core.buf_push_str(mut b, ",\"min_us\":")
     b.push_u64(rep.min_us)
-    b.push_str(",\"p50_us\":")
+    marrow.core.buf_push_str(mut b, ",\"p50_us\":")
     b.push_u64(rep.p50_us)
-    b.push_str(",\"p95_us\":")
+    marrow.core.buf_push_str(mut b, ",\"p95_us\":")
     b.push_u64(rep.p95_us)
-    b.push_str(",\"max_us\":")
+    marrow.core.buf_push_str(mut b, ",\"max_us\":")
     b.push_u64(rep.max_us)
-    b.push_str(",\"min_ms\":")
-    b.push_str(format_ms_from_us(rep.min_us))
-    b.push_str(",\"p50_ms\":")
-    b.push_str(format_ms_from_us(rep.p50_us))
-    b.push_str(",\"p95_ms\":")
-    b.push_str(format_ms_from_us(rep.p95_us))
-    b.push_str(",\"max_ms\":")
-    b.push_str(format_ms_from_us(rep.max_us))
-    b.push_str(",\"total_us\":")
+    marrow.core.buf_push_str(mut b, ",\"min_ms\":")
+    marrow.core.buf_push_str(mut b, format_ms_from_us(rep.min_us))
+    marrow.core.buf_push_str(mut b, ",\"p50_ms\":")
+    marrow.core.buf_push_str(mut b, format_ms_from_us(rep.p50_us))
+    marrow.core.buf_push_str(mut b, ",\"p95_ms\":")
+    marrow.core.buf_push_str(mut b, format_ms_from_us(rep.p95_us))
+    marrow.core.buf_push_str(mut b, ",\"max_ms\":")
+    marrow.core.buf_push_str(mut b, format_ms_from_us(rep.max_us))
+    marrow.core.buf_push_str(mut b, ",\"total_us\":")
     b.push_u64(rep.total_us)
-    b.push_str("}\n")
+    marrow.core.buf_push_str(mut b, "}\n")
     b.to_str() ?? "{}\n"
 }
 
@@ -1116,39 +1260,46 @@ priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     if as_json {
         write_stdout(format_doctor_json(rep))
     } else {
-        write_stdout("marrow doctor (target: ${rep.target})\n")
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        marrow.core.buf_push_str(mut b, "marrow doctor (target: ")
+        marrow.core.buf_push_str(mut b, rep.target)
+        marrow.core.buf_push_str(mut b, ")\n")
         for i in 0u64..rep.checks.len() {
             let c: marrow.store.DoctorCheck = rep.checks[i].clone()
-            let mark: str = if c.ok { "ok" } else { "FAIL" }
-            write_stdout("  [$mark] ${c.name}: ${c.detail}\n")
+            marrow.core.buf_push_str(mut b, if c.ok { "  [ok] " } else { "  [FAIL] " })
+            marrow.core.buf_push_str(mut b, c.name)
+            marrow.core.buf_push_str(mut b, ": ")
+            marrow.core.buf_push_str(mut b, c.detail)
+            marrow.core.buf_push_byte(mut b, '\n')
         }
+        write_stdout(b.to_str() ?? "")
     }
     if rep.ok { 0u8 } else { 1u8 }
 }
 
 pub fn format_doctor_json(rep: marrow.store.DoctorReport) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("{\"ok\":")
-    b.push_str(if rep.ok { "true" } else { "false" })
-    b.push_str(",\"target\":")
-    b.push_str(marrow.core.json_str(rep.target))
-    b.push_str(",\"store_root\":")
-    b.push_str(marrow.core.json_str(rep.store_root))
-    b.push_str(",\"checks\":[")
+    marrow.core.buf_push_str(mut b, "{\"ok\":")
+    marrow.core.buf_push_str(mut b, if rep.ok { "true" } else { "false" })
+    marrow.core.buf_push_str(mut b, ",\"target\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(rep.target))
+    marrow.core.buf_push_str(mut b, ",\"store_root\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(rep.store_root))
+    marrow.core.buf_push_str(mut b, ",\"checks\":[")
     for i in 0u64..rep.checks.len() {
         if i > 0u64 {
-            b.push_byte(',')
+            marrow.core.buf_push_byte(mut b, ',')
         }
         let c: marrow.store.DoctorCheck = rep.checks[i].clone()
-        b.push_str("{\"name\":")
-        b.push_str(marrow.core.json_str(c.name))
-        b.push_str(",\"ok\":")
-        b.push_str(if c.ok { "true" } else { "false" })
-        b.push_str(",\"detail\":")
-        b.push_str(marrow.core.json_str(c.detail))
-        b.push_byte('}')
+        marrow.core.buf_push_str(mut b, "{\"name\":")
+        marrow.core.buf_push_str(mut b, marrow.core.json_str(c.name))
+        marrow.core.buf_push_str(mut b, ",\"ok\":")
+        marrow.core.buf_push_str(mut b, if c.ok { "true" } else { "false" })
+        marrow.core.buf_push_str(mut b, ",\"detail\":")
+        marrow.core.buf_push_str(mut b, marrow.core.json_str(c.detail))
+        marrow.core.buf_push_byte(mut b, '}')
     }
-    b.push_str("]}\n")
+    marrow.core.buf_push_str(mut b, "]}\n")
     b.to_str() ?? "{}\n"
 }
 

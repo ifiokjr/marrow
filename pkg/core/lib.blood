@@ -20,3 +20,17 @@ pub fn CoreError.message(e: CoreError) -> str {
         .UnknownTemplate { name } => "unknown template '$name' (expected rust, deno, pnpm, or minimal)",
     }
 }
+
+/// Appends `s` to `buf` out-of-line so cold formatting and serialization paths
+/// share one `std.bytes.Bytes.push_str` expansion instead of inlining per call.
+@inline(never)
+pub fn buf_push_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_str(s)
+}
+
+/// Appends byte `b` to `buf` out-of-line for cold formatting and serialization
+/// paths. Keep hot per-byte scanning and escaping loops calling `Bytes.push_byte`.
+@inline(never)
+pub fn buf_push_byte(mut buf: std.bytes.Bytes, b: u8) {
+    buf.push_byte(b)
+}
