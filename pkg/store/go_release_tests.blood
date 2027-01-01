@@ -1,0 +1,103 @@
+namespace marrow.store
+
+priv const GO_TAG_API: str = "https://api.github.com/repos/org/project/releases/tags/v2.3.4"
+priv const GO_TEST_SHA: str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+priv fn go_release_test_spec() -> marrow.core.ToolSpec {
+    marrow.core.ToolSpec { provider: .Go, name: "github.com/org/project/v2/cmd/tool", version: "v2.3.4" }
+}
+
+priv fn go_test_asset(name: str) -> str {
+    """
+{"name":"$name","state":"uploaded","digest":"sha256:$GO_TEST_SHA",
+"browser_download_url":"https://github.com/org/project/releases/download/v2.3.4/$name"}
+"""
+}
+
+priv fn go_test_release(assets: str) -> str {
+    """
+{"tag_name":"v2.3.4","draft":false,"html_url":"https://github.com/org/project/releases/tag/v2.3.4",
+"assets":[$assets]}
+"""
+}
+
+test "go_release_selects_one_exact_archive_per_target_without_downloading_it" {
+    let spec = go_release_test_spec()
+    let assets = Vec.new<str>()
+    let cases: Vec<(marrow.core.Target, str)> = [
+        (.DarwinArm64, "tool_2.3.4_Darwin_arm64.tar.gz"),
+        (.DarwinX86_64, "tool-v2.3.4-macOS-amd64.zip"),
+        (.LinuxArm64, "tool_linux_aarch64.tar.gz"),
+        (.LinuxX86_64, "tool.Linux.x86_64.zip"),
+    ]
+    for (_, name) in cases { assets.push(go_test_asset(name)) }
+    for other in ["tool_Darwin_arm64", "tool_Darwin_arm64.tar.gz.sig", "other_Darwin_arm64.zip", "tool_linux_386.zip"] {
+        assets.push(go_test_asset(other))
+    }
+    let body = go_test_release(std.text.join(assets, ","))
+    provide { std.sys.Host } {
+        provide { ChecksumOnlyCurlRunner(GO_TAG_API, 0u8, body, false, "") } {
+            for (target, name) in cases {
+                let selection = resolve_go_release(spec, target, .None)?
+                assert selection.request == marrow.core.go_release_request(spec, target)?
+                assert selection.asset_name == name
+                assert selection.url == "https://github.com/org/project/releases/download/v2.3.4/$name"
+                assert selection.sha256 == std.text.ascii_lower_str(GO_TEST_SHA)
+            }
+        }
+        provide { ChecksumOnlyCurlRunner(GO_TAG_API, 22u8, "", false, "") } {
+            let result = try resolve_go_release(spec, .DarwinArm64, .None)
+            assert result == .Err(StoreError.DownloadFailed { url: GO_TAG_API, detail: "curl failed (exit 22)" })
+        }
+    }
+}
+
+test "go_release_refuses_invalid_requests_before_fetching_metadata" {
+    provide { CommandRunner.Noop } {
+        let spec = go_release_test_spec()
+        let unsupported = try resolve_go_release(spec, .WindowsX86_64, .None)
+        assert unsupported is .Err(StoreError.Core { .. })
+        spec.from_source = true
+        let source = try resolve_go_release(spec, .LinuxArm64, .None)
+        assert source is .Err(StoreError.Core { .. })
+    }
+}
+
+test "go_release_does_not_guess_between_archives_or_partial_tokens" {
+    let request = marrow.core.go_release_request(go_release_test_spec(), .DarwinArm64)?
+    let first = go_test_asset("tool_darwin_arm64.zip")
+    let second = go_test_asset("tool-arm64-macOS.tar.gz")
+    assert select_go_release(go_test_release(second), request).is_some()
+    for other in [first.clone(), second.clone(), second.replace("digest", "missing"), second.replace("uploaded", "new")] {
+        assert select_go_release(go_test_release("$first,$other"), request).is_none()
+    }
+    for bad in ["tool_darwin_arm64", "tool_darwin_arm64.tgz", "tool_darwin_arm64.zip.sig", "tool_darwin_arm64.tar.gz.zip",
+        "tool_linux_arm64.zip", "tool_darwin_amd64.zip", "tool_notdarwin_arm64.zip", "tool_darwin_arm64e.zip",
+        "tool_darwinarm64.zip", "tool_darwin_arm64_amd64.zip", "tool_linux_darwin_arm64.zip",
+        "tool_2.3.40_darwin_arm64.zip", "toolX_darwin_arm64.zip", "other-tool_darwin_arm64.zip",
+        "../tool_darwin_arm64.zip", "tool/-darwin-arm64.zip", "tool_darwin_arm64?x.zip", "tool.zip"] {
+        assert select_go_release(go_test_release(go_test_asset(bad)), request).is_none()
+    }
+}
+
+test "go_release_verifies_the_original_metadata_including_escaped_duplicate_keys" {
+    let request = marrow.core.go_release_request(go_release_test_spec(), .DarwinArm64)?
+    let body = go_test_release(go_test_asset("tool_darwin_arm64.zip"))
+    assert select_go_release(body.replace("name", "na\\u006de").replace("arm64", "ar\\u006d64"), request).is_some()
+    for bad in [
+        "{", "{}", "$body{}", body.replace("false", "true"), body.replace("false", "false,\"dr\\u0061ft\":false"),
+        body.replace("\"tag_name\"", "\"tag_name\":\"v2.3.4\",\"tag_na\\u006de\""),
+        body.replace("\"html_url\"", "\"html_url\":null,\"html_ur\\u006c\""),
+        body.replace("]}", "],\"a\\u0073sets\":[]}"),
+        body.replace("\"name\"", "\"na\\u006de\":\"other\",\"name\""),
+        body.replace("\"state\"", "\"st\\u0061te\":\"uploaded\",\"state\""),
+        body.replace("\"browser_download_url\"", "\"browser_download_ur\\u006c\":null,\"browser_download_url\""),
+        body.replace("\"digest\"", "\"dig\\u0065st\":null,\"digest\""),
+        body.replace("\"v2.3.4\"", "\"v2.3.5\""), body.replace("project/releases/tag", "other/releases/tag"),
+        body.replace("download/v2.3.4", "download/v2.3.5"), body.replace("download/v2.3.4/tool", "download/v2.3.4/other"),
+        body.replace("uploaded", "new"), body.replace("digest", "missing"), body.replace("\"sha256:$GO_TEST_SHA\"", "null"),
+        body.replace("sha256:", "sha512:"), body.replace(GO_TEST_SHA, "abc"), body.replace("B", "Z"),
+    ] {
+        assert select_go_release(bad, request).is_none()
+    }
+}
