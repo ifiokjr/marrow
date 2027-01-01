@@ -566,6 +566,7 @@ test "rust_corpus_shapes_lock_exactly_the_named_channel_profile_components_and_t
                 std.sys.write_text("$root/rust-toolchain.toml", shape.input)?
                 let base = if shape.profile == "minimal" { "rustc cargo rust-std" } else { "rustc cargo rust-std rust-docs rustfmt-preview clippy-preview" }
                 let named = if shape.added.is_empty() { base.clone() } else { "$base ${shape.added}" }
+                let tag = if shape.channel.starts_with("nightly-") { "nightly" } else { shape.channel.clone() }
                 for target in [marrow.core.Target.DarwinArm64, .DarwinX86_64, .LinuxArm64, .LinuxX86_64] {
                     let lock = lock_project(root, true, target)?
                     let text = std.sys.Fs.read_text("$root/marrow.lock")?
@@ -579,7 +580,6 @@ test "rust_corpus_shapes_lock_exactly_the_named_channel_profile_components_and_t
                         if id != "rust-std-${pin.host_triple}" { expected.push(id.clone()) }
                     }
                     assert pin.components().len == expected.len()
-                    let tag = if shape.channel.starts_with("nightly-") { "nightly" } else { shape.channel.clone() }
                     for i in 0u64..expected.len() {
                         let c = pin.components()[i]
                         assert c.name == expected[i]
