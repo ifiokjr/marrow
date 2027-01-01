@@ -35,6 +35,7 @@ COMMANDS:
   hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
   exec -- <cmd...>                           Run a command inside the isolated env
   run <script> [args...]                     Run a named [scripts] entry in the env
+  setup [--check | --force] [name...]        Prepare a fresh checkout by running due [setup] steps
   up [name...]                               Start project processes and their dependencies
   which <tool>                               Resolve a binary inside the isolated env
   status [--json]                            Show current project and env status
@@ -516,6 +517,42 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let target: marrow.core.Target = marrow.core.Target.detect()
     try {
         marrow.store.run_script(cwd, target, script_name, extra)?
+    } catch {
+        e => {
+            write_stderr("error: ${e.message()}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_setup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, marrow.store.CommandRunner } {
+    let check: bool = false
+    let force: bool = false
+    let names: Vec<str> = Vec.new<str>()
+    for a in args {
+        if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow setup [--check | --force] [name...]\n")
+            return 0u8
+        } else if a == "--check" {
+            check = true
+        } else if a == "--force" {
+            force = true
+        } else if a.starts_with("-") {
+            write_stderr("error: unexpected option '$a' for `marrow setup`")
+            return 2u8
+        } else {
+            names.push(a.clone())
+        }
+    }
+    if check && force {
+        write_stderr("error: --check cannot be combined with --force")
+        return 2u8
+    }
+    let cwd: str = marrow.store.current_dir()
+    let target: marrow.core.Target = marrow.core.Target.detect()
+    let opts = marrow.store.SetupOptions { check, force, names: move names }
+    try {
+        marrow.store.run_setup(cwd, target, opts)?
     } catch {
         e => {
             write_stderr("error: ${e.message()}")

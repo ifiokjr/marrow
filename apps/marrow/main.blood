@@ -19,6 +19,21 @@ pub fn main() -> u8 {
                 },
             }
         }
-        dispatch(args)
+        if !args.is_empty() && args[0] == "setup" {
+            return cmd_setup(slice_args(args.view_of(), 1u64).view_of())
+        }
+        let rc = dispatch(args)
+        if rc == 0u8 && !args.is_empty() && args[0] == "sync" {
+            let is_help = for a in args {
+                if a == "-h" || a == "--help" { break true }
+            } else { false }
+            if !is_help {
+                if marrow.store.find_project_root(marrow.store.current_dir()) is .Some(root) {
+                    let due_line = marrow.store.sync_setup_due_line(root)
+                    if !due_line.is_empty() { write_stdout(due_line) }
+                }
+            }
+        }
+        rc
     }
 }

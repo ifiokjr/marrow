@@ -1,0 +1,253 @@
+namespace marrow.core
+
+@derive(Eq, Show)
+pub struct SetupSpec {
+    pub name: str,
+    pub run: str,
+    pub inputs: Vec<str> = Vec.new<str>(),
+    pub outputs: Vec<str> = Vec.new<str>(),
+    pub depends_on: Vec<str> = Vec.new<str>(),
+}
+
+pub fn pattern_has_wildcard(pattern: str) -> bool {
+    for i in 0u64..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '*' || b == '?' { return true }
+    }
+    false
+}
+
+pub fn validate_setup_pattern(step: str, pattern: str, allow_wildcards: bool) fails { CoreError } {
+    if pattern.is_empty() {
+        fail CoreError.InvalidManifest { message: "setup step '$step' has empty pattern" }
+    }
+    if pattern.starts_with("/") {
+        fail CoreError.InvalidManifest { message: "setup step '$step' pattern '$pattern' must be relative" }
+    }
+    if pattern.ends_with("/") {
+        fail CoreError.InvalidManifest { message: "setup step '$step' pattern '$pattern' must not end with '/'" }
+    }
+    if !is_representable_env_value(pattern) {
+        fail CoreError.InvalidManifest { message: "setup step '$step' pattern '$pattern' contains invalid characters" }
+    }
+    let start: u64 = 0u64
+    let n: u64 = pattern.len()
+    for i in 0u64..=n {
+        if i == n || pattern.byte(i) == '/' {
+            let seg = pattern[start..i]
+            if seg.is_empty() || seg == "." || seg == ".." {
+                fail CoreError.InvalidManifest { message: "setup step '$step' pattern '$pattern' has invalid segment" }
+            }
+            if !allow_wildcards && pattern_has_wildcard(seg) {
+                fail CoreError.InvalidManifest { message: "setup step '$step' output '$pattern' must not contain wildcards" }
+            }
+            start = i + 1u64
+        }
+    }
+}
+
+priv fn split_segments(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if path.is_empty() { return out }
+    let start: u64 = 0u64
+    let n: u64 = path.len()
+    for i in 0u64..=n {
+        if i == n || path.byte(i) == '/' {
+            if i > start { out.push(path[start..i].clone()) }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn pattern_literal_prefix(pattern: str) -> str {
+    let segs = split_segments(pattern)
+    let out = Vec.new<str>()
+    for seg in segs {
+        if pattern_has_wildcard(seg) { break }
+        out.push(seg.clone())
+    }
+    std.text.join(out, "/")
+}
+
+priv fn match_segment(pat: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: u64 = 0u64
+    let star_t: u64 = 0u64
+    let has_star = false
+    while ti < text.len() {
+        if pi < pat.len() && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(ti)) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pat.len() && pat.byte(pi) == '*' {
+            star_p = pi
+            star_t = ti
+            has_star = true
+            pi += 1u64
+        } else if has_star {
+            pi = star_p + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == '*' {
+        pi += 1u64
+    }
+    pi == pat.len()
+}
+
+pub fn match_setup_pattern(pattern: str, rel_path: str) -> bool {
+    let p_segs = split_segments(pattern)
+    let t_segs = split_segments(rel_path)
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: u64 = 0u64
+    let star_t: u64 = 0u64
+    let has_star = false
+    while ti < t_segs.len() {
+        if pi < p_segs.len() && p_segs[pi] == "**" {
+            star_p = pi
+            star_t = ti
+            has_star = true
+            pi += 1u64
+        } else if pi < p_segs.len() && match_segment(p_segs[pi], t_segs[ti]) {
+            pi += 1u64
+            ti += 1u64
+        } else if has_star {
+            pi = star_p + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p_segs.len() && p_segs[pi] == "**" {
+        pi += 1u64
+    }
+    pi == p_segs.len()
+}
+
+priv fn parse_setup_step(section: TomlSection) -> SetupSpec fails { CoreError } {
+    let name = section.name[6..section.name.len()].clone()
+    if !valid_process_name(name) {
+        fail CoreError.InvalidManifest { message: "invalid setup step name '$name'" }
+    }
+    let spec = SetupSpec { name, run: "" }
+    for entry in section.entries {
+        match entry.key {
+            "run" => {
+                let .Some(cmd) = entry_str(section.entries.view_of(), "run") else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] run must be a string" }
+                }
+                spec.run = cmd
+            },
+            "inputs" => {
+                let .Some(vals) = entry_str_array(section.entries.view_of(), "inputs") else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] inputs must be a string array" }
+                }
+                for v in vals { validate_setup_pattern(spec.name, v, true)? }
+                spec.inputs = move vals
+            },
+            "outputs" => {
+                let .Some(vals) = entry_str_array(section.entries.view_of(), "outputs") else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] outputs must be a string array" }
+                }
+                for v in vals { validate_setup_pattern(spec.name, v, false)? }
+                spec.outputs = move vals
+            },
+            "depends_on" => {
+                let .Some(deps) = entry_str_array(section.entries.view_of(), "depends_on") else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] depends_on must be a string array" }
+                }
+                spec.depends_on = move deps
+            },
+            _ => fail CoreError.InvalidManifest { message: "unknown [${section.name}] key '${entry.key}'" },
+        }
+    }
+    if spec.run.trim().is_empty() || !is_representable_env_value(spec.run) {
+        fail CoreError.InvalidManifest { message: "[${section.name}] requires a non-empty run string" }
+    }
+    spec
+}
+
+priv fn parse_setup_steps(doc: TomlDoc) -> Vec<SetupSpec> fails { CoreError } {
+    let specs = Vec.new<SetupSpec>()
+    if doc.get_root("setup").is_some() {
+        fail CoreError.InvalidManifest { message: "expected [setup.<name>]" }
+    }
+    for section in doc.sections {
+        if section.name == "setup" && !section.entries.is_empty() {
+            fail CoreError.InvalidManifest { message: "expected [setup.<name>]" }
+        }
+        if section.name.starts_with("setup.") { specs.push(parse_setup_step(section)?) }
+    }
+    if specs.is_empty() { return specs }
+    let ordered = Vec.new<SetupSpec>()
+    let done = Set.new<str>()
+    while ordered.len() < specs.len() {
+        let before = ordered.len()
+        for spec in specs {
+            if done.contains(spec.name) { continue }
+            let ready = for dep in spec.depends_on {
+                if !done.contains(dep) { break false }
+            } else { true }
+            if ready {
+                let _ = done.insert(spec.name.clone())
+                ordered.push(spec.clone())
+            }
+        }
+        if before == ordered.len() {
+            let all = Set.new<str>()
+            for spec in specs { let _ = all.insert(spec.name.clone()) }
+            for spec in specs {
+                for dep in spec.depends_on {
+                    if !all.contains(dep) {
+                        fail CoreError.InvalidManifest { message: "setup step '${spec.name}' depends on unknown step '$dep'" }
+                    }
+                }
+            }
+            let cycle_names = Vec.new<str>()
+            for spec in specs {
+                if !done.contains(spec.name) { cycle_names.push(spec.name.clone()) }
+            }
+            fail CoreError.InvalidManifest { message: "setup dependency cycle involving: ${std.text.join(cycle_names, ", ")}" }
+        }
+    }
+    ordered
+}
+
+pub fn setup_root_key(project_root: str) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    sha256_update_len_field(mut h, "marrow:setup-root:v1\nroot=", ":", project_root)
+    finish_short_hash(mut h)
+}
+
+pub fn setup_fingerprint(
+    patterns: [str],
+    paths: [str],
+    kinds: [u8],
+    content_hashes: [str],
+) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update("marrow:setup-fp:v1\np=")
+    sha256_update_u64_dec(mut h, patterns.len)
+    h.update("\n")
+    for p in patterns {
+        sha256_update_len_field(mut h, "pat=", ":", p)
+        h.update("\n")
+    }
+    h.update("n=")
+    sha256_update_u64_dec(mut h, paths.len)
+    h.update("\n")
+    for i in 0u64..paths.len {
+        sha256_update_len_field(mut h, "f=", ":", paths[i])
+        let k: [u8; 1] = [kinds[i]]
+        h.update(k)
+        sha256_update_len_field(mut h, ":", ":", content_hashes[i])
+        h.update("\n")
+    }
+    std.enc.hex_32(h.finish())
+}

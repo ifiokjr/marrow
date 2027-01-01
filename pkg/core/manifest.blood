@@ -99,6 +99,7 @@ pub struct Manifest {
     pub env: Vec<EnvVar>,
     pub scripts: Vec<ScriptSpec>,
     pub processes: Vec<ProcessSpec> = Vec.new<ProcessSpec>(),
+    pub setup: Vec<SetupSpec> = Vec.new<SetupSpec>(),
     pub hooks: Vec<HookSpec>,
 }
 
@@ -312,6 +313,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         env: move env_vars,
         scripts: move scripts,
         processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
+        setup: if processes { parse_setup_steps(doc)? } else { Vec.new<SetupSpec>() },
         hooks: move hooks,
     }
 }

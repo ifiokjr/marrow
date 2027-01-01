@@ -1,0 +1,148 @@
+namespace marrow.store
+
+test "setup_globs_skip_git_do_not_follow_symlinks_and_reject_plain_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-glob-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("proj")?
+        std.sys.Fs.make_dir_all("$root/src/sub")?
+        std.sys.Fs.make_dir_all("$root/.git")?
+        std.sys.Fs.make_dir_all("$root/outside")?
+        std.sys.write_text("$root/src/b.txt", "b")?
+        std.sys.write_text("$root/src/sub/a.txt", "a")?
+        std.sys.write_text("$root/.git/ignored.txt", "g")?
+        std.sys.write_text("$root/outside/secret.txt", "s")?
+        std.sys.Fs.symlink("$root/outside", "$root/src/linkdir")?
+        std.sys.Fs.symlink("target-val", "$root/src/link.txt")?
+
+        let (paths, missing) = collect_step_inputs(root, "s", ["src/**/*.txt", "src/b.txt", "none/*.zzz"])?
+        assert missing.is_none()
+        assert paths.len() == 3u64
+        assert paths[0] == "src/b.txt"
+        assert paths[1] == "src/link.txt"
+        assert paths[2] == "src/sub/a.txt"
+
+        let dir_err = try collect_step_inputs(root, "s", ["src"])
+        match dir_err {
+            .Err(e) => assert e.message().contains("src/**"),
+            .Ok(_) => assert false,
+        }
+
+        let (_, miss_plain) = collect_step_inputs(root, "s", ["missing.txt"])?
+        assert miss_plain == .Some("missing.txt")
+    }
+}
+
+test "setup_racy_entry_rule_and_separate_root_records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-setup-racy-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let store = tmp.join("store")?
+        let proj_a = tmp.join("a")?
+        let proj_b = tmp.join("b")?
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.make_dir_all(proj_a)?
+        std.sys.Fs.make_dir_all(proj_b)?
+        std.sys.write_text("$proj_a/in.txt", "hello")?
+
+        let dir_a = setup_record_dir(store, proj_a)
+        let dir_b = setup_record_dir(store, proj_b)
+        assert dir_a != dir_b
+
+        let now_ns = std.sys.Clock.wall().ns
+        let (fp1, _, cache1, _, dirty1) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .None)?
+        assert dirty1
+        assert cache1.len() == 1u64
+
+        // Snapshot taken right now: entry mtime is within the 2s racy window, so it must be re-read.
+        let racy_rec = SetupRecord {
+            token: "t1",
+            shell: "sh",
+            cmd: "echo hi",
+            fp: fp1.clone(),
+            snap_ns: now_ns,
+            deps: Vec.new<SetupDepToken>(),
+            inputs: cache1.clone(),
+        }
+        let (fp2, _, _, _, dirty2) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(racy_rec))?
+        assert fp2 == fp1
+        assert dirty2
+
+        // Snapshot 10 seconds in the future: entry is old enough to reuse cached hash without re-read.
+        let old_rec = SetupRecord {
+            token: "t1",
+            shell: "sh",
+            cmd: "echo hi",
+            fp: fp1.clone(),
+            snap_ns: now_ns + 10000000000i64,
+            deps: Vec.new<SetupDepToken>(),
+            inputs: cache1,
+        }
+        let (fp3, _, _, _, dirty3) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(old_rec))?
+        assert fp3 == fp1
+        assert !dirty3
+    }
+}
+
+test "setup_due_reasons_tokens_failure_missing_output_and_sync_line" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-setup-flow-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.write_text("$root/a.txt", "1")?
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "t"
+
+[setup.first]
+run = "touch out-first"
+inputs = ["a.txt"]
+outputs = ["out-first"]
+
+[setup.second]
+run = "touch out-second"
+depends_on = ["first"]
+outputs = ["out-second"]
+
+[setup.noout]
+run = "true"
+outputs = ["never-created"]
+""")?
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+
+            let due_before = sync_setup_due_line(root)
+            assert due_before == "setup due: first, second, noout (run `marrow setup`)\n"
+
+            // --check reports never run and writes nothing
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["first", "second"] })? == 1u8
+            assert !std.sys.Fs.exists("$root/out-first")?
+
+            // Run first and second: both succeed
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: false, force: false, names: ["second"] })? == 0u8
+            assert std.sys.Fs.exists("$root/out-first")?
+            assert std.sys.Fs.exists("$root/out-second")?
+
+            // No-op check passes
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["second"] })? == 0u8
+
+            // Delete output -> first due, second due because dependency 'first' is due
+            std.sys.Fs.remove("$root/out-first")?
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["second"] })? == 1u8
+
+            // Missing output after exit 0 fails and leaves nothing recorded
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: false, force: false, names: ["noout"] })? == 1u8
+            assert run_setup(root, marrow.core.Target.detect(), SetupOptions { check: true, force: false, names: ["noout"] })? == 1u8
+        }
+    }
+}
