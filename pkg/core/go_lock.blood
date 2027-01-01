@@ -1,0 +1,91 @@
+namespace marrow.core
+
+/// One prebuilt archive. The digest pins bytes, not the provenance of the
+/// embedded binary. Repository, executable and URL are never lockfile inputs.
+@derive(Eq, Show)
+pub struct GoReleasePin {
+    priv request: GoReleaseRequest,
+    priv asset_name: str,
+    priv sha256: str,
+}
+
+pub fn GoReleasePin.request(pin: GoReleasePin) -> view GoReleaseRequest { pin.request }
+pub fn GoReleasePin.asset_name(pin: GoReleasePin) -> view str { pin.asset_name }
+pub fn GoReleasePin.sha256(pin: GoReleasePin) -> view str { pin.sha256 }
+pub fn GoReleasePin.url(pin: GoReleasePin) -> str { pin.request.archive_url(pin.asset_name) }
+
+pub fn GoReleasePin.from_archive(
+    spec: ToolSpec, target: Target, asset_name: str, sha256: str,
+) -> GoReleasePin fails { CoreError } {
+    let request = try { go_release_request(spec, target)? } catch {
+        CoreError.InvalidManifest { message } => fail CoreError.InvalidLockfile { message: message.clone() },
+        _ => ?,
+    }
+    if !request.matches_archive(asset_name) || !is_valid_sha256_hex(sha256) {
+        fail CoreError.InvalidLockfile { message: "invalid archive or SHA-256 for Go tool '${spec.name}'" }
+    }
+    GoReleasePin { request: move request, asset_name: asset_name.clone(), sha256: std.text.ascii_lower_str(sha256) }
+}
+
+priv fn go_pin_matches(pin: GoReleasePin, spec: ToolSpec, target: Target) -> bool {
+    let .Ok(request) = try go_release_request(spec, target) else { return false }
+    request == pin.request && request.matches_archive(pin.asset_name)
+        && pin.sha256.len() == 64u64 && is_lower_hex(pin.sha256)
+}
+
+pub fn Lockfile.find_go_tool(lock: Lockfile, name: str) -> Option<view GoReleasePin> {
+    for i in 0u64..lock.go_tools.len() {
+        if lock.go_tools[i].request.spec.name == name {
+            return lock.go_tools.get_view(i)
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn sort_go_pins(mut pins: Vec<GoReleasePin>) {
+    for i in 1u64..pins.len() {
+        let j = i
+        while j > 0u64 && std.text.cmp(pins[j - 1u64].request.spec.name, pins[j].request.spec.name) == Ordering.Greater {
+            pins.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+priv fn parse_go_locks(section: TomlSection, target: str) -> Vec<GoReleasePin> fails { CoreError } {
+    if section.entries.is_empty() { fail CoreError.InvalidLockfile { message: "empty [tools.go]" } }
+    let platform = Target.parse(target)?
+    let pins = Vec.new<GoReleasePin>()
+    for entry in section.entries {
+        let .Table(record) = entry.value else {
+            fail CoreError.InvalidLockfile { message: "expected a pin in [tools.go]" }
+        }
+        let fields = record.view_of()
+        if fields.len != 4u64 || (entry_str(fields, "target") ?? "") != target {
+            fail CoreError.InvalidLockfile { message: "invalid fields or target in [tools.go]" }
+        }
+        let spec = ToolSpec { provider: .Go, name: entry.key.clone(), version: entry_str(fields, "version") ?? "" }
+        let asset_name = entry_str(fields, "asset_name") ?? ""
+        let sha256 = entry_str(fields, "sha256") ?? ""
+        pins.push(GoReleasePin.from_archive(spec, platform, asset_name, sha256)?)
+    }
+    sort_go_pins(mut pins)
+    move pins
+}
+
+priv fn write_go_locks(mut out: std.bytes.Bytes, pins: [GoReleasePin]) {
+    let sorted = pins.to_vec()
+    sort_go_pins(mut sorted)
+    buf_push_str(mut out, "\n[tools.go]\n")
+    for pin in sorted {
+        buf_push_byte(mut out, '"')
+        buf_push_str(mut out, pin.request.spec.name)
+        buf_push_str(mut out, "\" = { ")
+        write_lock_string(mut out, "version", pin.request.spec.version)
+        write_lock_string(mut out, ", target", pin.request.target.as_str())
+        write_lock_string(mut out, ", asset_name", pin.asset_name)
+        write_lock_string(mut out, ", sha256", pin.sha256)
+        buf_push_str(mut out, " }\n")
+    }
+}

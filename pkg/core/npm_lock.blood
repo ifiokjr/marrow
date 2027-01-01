@@ -63,24 +63,6 @@ priv fn sort_npm_pins(mut pins: Vec<NpmToolPin>) {
     }
 }
 
-// The general TOML reader merges duplicate root keys. For npm pins, check
-// just the header so two targets cannot silently resolve to the last one.
-priv fn check_npm_lock_header(text: str, expected: u64) fails { CoreError } {
-    let pos = 0u64
-    let line = 1u64
-    let count = 0u64
-    loop {
-        skip_ws_and_comments(text, mut pos, mut line)
-        if pos == text.len() || text.byte(pos) == '[' { break }
-        let _ = parse_key(text, mut pos, line)?
-        skip_inline_ws(text, mut pos)
-        pos += 1u64
-        let _ = parse_value(text, mut pos, mut line, false)?
-        count += 1u64
-    }
-    if count != expected { fail bad_npm_lock("duplicate lockfile header field") }
-}
-
 priv fn parse_npm_locks(section: TomlSection, target: str) -> Vec<NpmToolPin> fails { CoreError } {
     if section.entries.is_empty() { fail bad_npm_lock("empty [tools.npm]") }
     let platform = Target.parse(target)?

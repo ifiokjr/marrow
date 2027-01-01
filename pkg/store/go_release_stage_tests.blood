@@ -11,7 +11,7 @@ test "go_release_stage_live_task" {
         ]
         for (target, name) in cases {
             let request = marrow.core.go_release_request(spec, target)?
-            assert go_archive_matches(name, request)
+            assert request.matches_archive(name)
             let .Some(root) = std.sys.Env.var("MARROW_TEST_TASK_RELEASE") else { continue }
             let body = std.sys.Fs.read_text("$root/release.json")?
             let .Some(release) = select_go_release(body, request) else { assert false; return }
