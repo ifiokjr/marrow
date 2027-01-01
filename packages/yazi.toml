@@ -1,0 +1,23 @@
+name = "yazi"
+version = "26.9.1"
+tag = "v26.9.1"
+description = "Fast terminal file manager based on async I/O"
+homepage = "https://yazi-rs.github.io"
+license = "MIT"
+repo = "sxyazi/yazi"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["yazi", "ya"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "yazi-aarch64-apple-darwin.zip"
+linux-x86_64 = "yazi-x86_64-unknown-linux-musl.zip"
+linux-arm64 = "yazi-aarch64-unknown-linux-musl.zip"
+
+[sha256]
+darwin-arm64 = "3921182a21cceb0a505e5dac578e1487d48104caa5f114e9f8adf40b5a7289a9"
+linux-x86_64 = "9b9c39decccf8cb0ff53a7d637d38f8a79d93bbd0099f4ea9c619ef6bb392f5d"
+linux-arm64 = "dd569daecaae914185f295634109295ccd25c1b42b02eb89a74f651970024f2e"

@@ -1,0 +1,23 @@
+name = "doctl"
+version = "2.20.0"
+tag = "v2.20.0"
+description = "Official command-line interface for the DigitalOcean API"
+homepage = "https://docs.digitalocean.com/reference/doctl/"
+license = "Apache-2.0"
+repo = "digitalocean/doctl"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "doctl-{version}-checksums.sha256"
+bins = ["doctl"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "doctl-{version}-darwin-arm64.tar.gz"
+linux-x86_64 = "doctl-{version}-linux-amd64.tar.gz"
+linux-arm64 = "doctl-{version}-linux-arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "64b3e30daac9bf4ed04afe84d6ec6ed345349bb567baf9acd2319214304c002e"
+linux-x86_64 = "02dead5a1aa0322ab2404530d8ec1288c37b95bf88376b27cfe5d0981143b415"
+linux-arm64 = "08addff99fa25677b3ea5a88e08da3d67e8f2dfc690bd95997cb5f762b06d85d"

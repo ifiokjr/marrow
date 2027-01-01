@@ -1,0 +1,19 @@
+name = "tuckr"
+version = "0.13.0"
+tag = "0.13.0"
+description = "Dotfile manager that symlinks and tracks groups of dotfiles"
+homepage = "https://raphgl.github.io/Tuckr/"
+license = "GPL-3.0-or-later"
+repo = "RaphGL/Tuckr"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["tuckr"]
+strip_components = 0
+mirrors = []
+
+[assets]
+linux-x86_64 = "tuckr-x86_64-linux"
+
+[sha256]
+linux-x86_64 = "f8a2057bf766c723c90b808146a5b17ec037575e3e4c9163492dce9678e5eaea"

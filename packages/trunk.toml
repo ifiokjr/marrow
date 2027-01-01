@@ -1,0 +1,23 @@
+name = "trunk"
+version = "0.22.3"
+tag = "v0.22.3"
+description = "Build, bundle and ship Rust WASM applications to the web"
+homepage = "https://trunk-rs.github.io/trunk/"
+license = "MIT OR Apache-2.0"
+repo = "trunk-rs/trunk"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["trunk"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "trunk-aarch64-apple-darwin.tar.gz"
+linux-x86_64 = "trunk-x86_64-unknown-linux-musl.tar.gz"
+linux-arm64 = "trunk-aarch64-unknown-linux-musl.tar.gz"
+
+[sha256]
+darwin-arm64 = "776623d7dc86ee370eac8314d5ff1a09a63386cedd19005f768be20df34330b6"
+linux-x86_64 = "8c2ace46d7aac385096fee7e6905047a6b449b7917031f2b91e9a1caf437b827"
+linux-arm64 = "019e6cf750622bdf6c3e56da1d0913ac63cf0a303a532aa46ad9d61c1b9252a0"

@@ -124,14 +124,14 @@ For an older npm snapshot without the command record, run `marrow sync --offline
 
 Standalone tools need no `package.json`, `pyproject.toml` or native lockfile and leave project dependencies alone. Use `[ecosystems.npm]` and `marrow deps npm` separately for a project's own locked npm dependencies.
 
-#### Standalone Go tools (lock only)
+#### Standalone Go tools
 
 ```toml
 [tools.go]
 "github.com/google/yamlfmt/cmd/yamlfmt" = "v0.21.0"
 ```
 
-`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the native Linux or macOS target. `from_source = true` is unsupported. A project containing a Go tool cannot sync or activate, even alongside npm or Python tools. Keep this declaration separate from the runnable example.
+`marrow lock` accepts a quoted GitHub command import path and an exact `v`-prefixed release tag. It pins a unique matching prebuilt archive and its GitHub SHA-256 for the native Linux or macOS target. `marrow sync` verifies the archive and embedded Go build info, caches the executable in the store, and links the command onto the project `PATH`; activation checks the link and metadata offline alongside npm and Python tools. `from_source = true` and `--from-source` are unsupported.
 
 #### `[ecosystems.<name>]`
 Controls language-ecosystem binary exposure and dependency management. Supported ecosystems: `pnpm`, `npm`, `deno`, `go`, `rust`.
@@ -228,7 +228,59 @@ Cross-machine reuse requires a separately configured [trusted remote](https://gi
 Activation never probes the remote. Marrow leaves inherited cache settings out of snapshots and passes them through to `exec`, `run` and `deps`. This check is not a sandbox. Project code can read inherited credentials and change its own environment. Only expose credentials to trusted code.
 
 #### `[env]`
-Marrow exports strings, integers and booleans as text. With `isolation.restore = true`, the shell hook restores previous values or unsets variables that were absent on entry.
+Marrow exports strings, integers and booleans as text. With `isolation.restore = true`, the shell hook restores previous values or unsets variables that were absent on entry. No value passes through a shell, so `$HOME`, backticks and `~` stay literal.
+
+##### References
+
+A value can point at the project or at an installed package.
+
+| Reference | Resolves to |
+| --- | --- |
+| `{root}` | The project root, the directory that holds `marrow.toml`. Same path as `MARROW_PROJECT_ROOT`. |
+| `{package:<name>}` | The install root of a package declared in `[packages]`: its directory in the Marrow store, laid out like the upstream archive after `strip_components`. |
+
+```toml
+[packages]
+protoc = "29.3"
+
+[env]
+PROTOC = "{package:protoc}/bin/protoc"
+PROTO_PATH = "{package:protoc}/include:{root}/proto"
+TOOL_DIR = "{root}/tool"
+FLAGS = '{{"strict":true}}'
+```
+
+- Write `{{` and `}}` for literal braces. Every other brace must belong to a reference, so `FLAGS` above exports `{"strict":true}` and the text `${HOME}` is written `${{HOME}}`.
+- `marrow lock` and `marrow sync` stop on an unknown reference such as `{rooot}` or `${HOME}`, on an unclosed `{` or unmatched `}`, and on a `{package:<name>}` whose package is missing from `[packages]`.
+- References stay unresolved in `marrow.toml`, and `marrow.lock` never stores a path. `marrow sync` resolves them on each machine and writes the results into the environment's shell snapshots. Entering the directory reads the finished snapshot. Projects with an explicit Rust toolchain or standalone tools also render it again in memory to verify it. `marrow exec`, `marrow run`, `marrow up` and Git hooks resolve references from `marrow.lock` at startup.
+- Only `[env]` values take references. Script commands and a process's own `env` table can read the exported variables instead.
+- The environment key covers `marrow.toml`, `marrow.lock`, the target and the project root. Editing a reference, locking another version of a referenced package or moving the project produces a new key. Run `marrow sync` again. Until then the shell hook leaves the project inactive.
+
+##### Project directories on `PATH`
+
+`PATH` is the one key that takes an array. Each entry is `{root}/<directory inside the project>`.
+
+```toml
+[env]
+PATH = ["{root}/node_modules/.bin", "{root}/.bin"]
+```
+
+Marrow adds the directories after `<env-key>/bin` and the enabled ecosystem bin directories, in both isolation modes, so pinned tools keep winning. Entries outside the project, and entries with a `.`, `..`, `:` or empty segment, are rejected when the manifest is read. An enabled `[ecosystems.npm]` or `[ecosystems.pnpm]` with `expose_bins = true` already adds `node_modules/.bin`.
+
+##### Variables Marrow sets
+
+| Variable | Value |
+| --- | --- |
+| `MARROW_PROJECT_ROOT` | Absolute path of the project root. |
+| `MARROW_ENV_DIR` | Absolute path of the active environment directory in the store. `$MARROW_ENV_DIR/bin` holds the package binaries and script wrappers and comes first on `PATH`. |
+| `MARROW_ACTIVE_ENV` | The environment key, the last component of `MARROW_ENV_DIR`. |
+| `MARROW_ISOLATION_MODE` | `overlay` or `strict`. |
+
+The activated shell, `marrow exec`, `marrow run`, `marrow up` and the Git hooks Marrow installs set all four. A script therefore reads `$MARROW_PROJECT_ROOT` from any subdirectory. A script wrapper started by its absolute path from a process that never activated the environment does not get them.
+
+Marrow owns these names along with `PATH`, `PWD`, `OLDPWD`, `MARROW_MANAGED_VARS` and every `MARROW_PREV_*` name. Shell activation skips an `[env]` entry that uses one.
+
+Snapshots written before `MARROW_ENV_DIR` existed are no longer served. After upgrading, run `marrow sync` once in each project.
 
 #### `[scripts]`
 Declares zero-prefix project commands materialized as executables directly inside `<env-key>/bin/<script-name>`.
@@ -443,6 +495,7 @@ cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag 
 ### Field Rules
 
 - **Template placeholders** in `[assets]`, `checksum_asset`, and `[source_build].cmd` use `{version}` for the requested version and `{tag}` for the corresponding release tag. A source build can override the recipe version only if its command includes `{version}` or `{tag}`. In source commands, substituted versions (including overrides used to derive tags) and names must start with an ASCII letter or digit and may then include ASCII letters, digits, `.`, `_`, `+`, and `-`. Tags also allow `@` anywhere and `/` after the first character, as in `@biomejs/biome@2.6.12`.
+- **Version-specific binaries** — An optional `[bins_by_version]` table replaces `bins` for an exact prebuilt version, for example `"2.0.0" = ["tool", "tool-fmt"]`. Other versions and source builds use the top-level `bins`. Marrow records the selected list in the lockfile.
 - **Supported archive/binary formats**:
   - Marrow extracts `.tar.gz` / `.tgz`, `.tar.xz` / `.txz` and `.tar.bz2` / `.tbz2` with tar. It passes `strip_components` when set and retries without stripping if that command fails.
   - ZIP extraction preserves the archive layout and ignores `strip_components`.

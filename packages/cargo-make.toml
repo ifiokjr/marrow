@@ -1,0 +1,23 @@
+name = "cargo-make"
+version = "0.39.0"
+tag = "0.39.0"
+description = "Rust task runner and build tool"
+homepage = "https://sagiegurari.github.io/cargo-make/"
+license = "Apache-2.0"
+repo = "sagiegurari/cargo-make"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["cargo-make", "makers"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "cargo-make-v{version}-aarch64-apple-darwin.zip"
+linux-x86_64 = "cargo-make-v{version}-x86_64-unknown-linux-musl.zip"
+linux-arm64 = "cargo-make-v{version}-aarch64-unknown-linux-gnu.zip"
+
+[sha256]
+darwin-arm64 = "c58347b5ee7cbd6276b71aa1ad5eb2f9a94b23ea80d6025519de419ca1043283"
+linux-x86_64 = "73e1a1d9ea55b6f80181ea8af44ca406c9d0eb4d2a8574708eac0e9952e4a53f"
+linux-arm64 = "52b8e39acbd60e47a4139b8aa28abdc2d739141e3ef33d7d2689851acbe14a3e"
