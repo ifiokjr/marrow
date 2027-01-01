@@ -1,0 +1,127 @@
+namespace marrow.registry
+
+pub const ATTESTATION_GITHUB_PROVENANCE: str = "github-provenance"
+
+/// The signer a recipe pins for its GitHub build provenance. `marrow lock`
+/// verifies every field against the signing certificate before recording a
+/// digest, so a typo here fails the lock instead of weakening the check.
+@derive(Eq, Show)
+pub struct Provenance {
+    /// Immutable numeric ID of `repo`. A renamed or recreated repository
+    /// keeps its name but not this.
+    pub repository_id: str,
+    /// Repository holding the signing workflow. Differs from `repo` only for
+    /// reusable workflows.
+    pub signer_repository: str,
+    /// Workflow path inside `signer_repository`.
+    pub workflow: str,
+    /// Source ref template, such as `refs/tags/{tag}`.
+    pub source_ref: str,
+    /// `github-hosted` or `self-hosted`, exactly as the certificate states it.
+    pub runner: str,
+}
+
+/// The ref a release of `version` must have been built from.
+pub fn Recipe.provenance_ref(r: Recipe, p: Provenance, target: marrow.core.Target, version: str) -> Option<str> {
+    let expanded = expand_template(p.source_ref, r, target, version, "")
+    if valid_source_ref(expanded) { .Some(expanded) } else { .None }
+}
+
+priv fn provenance_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+}
+
+priv fn has_byte(set: str, b: u8) -> bool {
+    for i in 0u64..set.len() {
+        if set.byte(i) == b { return true }
+    }
+    false
+}
+
+// A path of plain segments. Rejects empty, `.` and `..` segments, so the
+// value cannot leave its prefix or smuggle an option or a second URL part.
+priv fn plain_path(s: str, extra: str) -> bool {
+    let start = 0u64
+    for i in 0u64..(s.len() + 1u64) {
+        if i < s.len() && s.byte(i) != '/' {
+            if !provenance_char(s.byte(i)) && !has_byte(extra, s.byte(i)) { return false }
+            continue
+        }
+        let segment = s[start..i]
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+        start = i + 1u64
+    }
+    true
+}
+
+priv fn valid_source_ref(s: str) -> bool {
+    (s.starts_with("refs/tags/") || s.starts_with("refs/heads/")) && plain_path(s, "@+")
+}
+
+priv fn valid_repository(s: str) -> bool {
+    let parts = s.split("/")
+    parts.len() == 2u64 && plain_path(s, "")
+}
+
+priv fn valid_workflow(s: str) -> bool {
+    s.starts_with(".github/workflows/") && (s.ends_with(".yml") || s.ends_with(".yaml")) && plain_path(s, "")
+}
+
+priv fn valid_repository_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 20u64 || s.byte(0u64) == '0' { return false }
+    for i in 0u64..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn parse_provenance(
+    doc: marrow.core.TomlDoc,
+    name: str,
+    repo: str,
+    github_provenance: bool,
+) -> Option<Provenance> fails { RegistryError } {
+    let .Some(sec) = doc.get_section("provenance") else { return .None }
+    if !github_provenance || !valid_repository(repo) {
+        fail RegistryError.Parse {
+            name: name.clone(),
+            message: "[provenance] requires attestation = \"github-provenance\", source_kind = \"github-release\" and an owner/name repo",
+        }
+    }
+    let entries: [marrow.core.TomlEntry] = sec.entries.view_of()
+    for i in 0u64..entries.len {
+        let key = entries[i].key
+        let known = key == "repository_id" || key == "signer_repository" || key == "workflow" || key == "ref" || key == "runner"
+        let is_str = match entries[i].value {
+            .Str(_) => true,
+            _ => false,
+        }
+        if !known || !is_str {
+            fail RegistryError.Parse { name: name.clone(), message: "[provenance] has an unknown or non-string key '$key'" }
+        }
+    }
+    let p = Provenance {
+        repository_id: marrow.core.entry_str(entries, "repository_id") ?? "",
+        signer_repository: marrow.core.entry_str(entries, "signer_repository") ?? repo.clone(),
+        workflow: marrow.core.entry_str(entries, "workflow") ?? "",
+        source_ref: marrow.core.entry_str(entries, "ref") ?? "",
+        runner: marrow.core.entry_str(entries, "runner") ?? "github-hosted",
+    }
+    let bad = if !valid_repository_id(p.repository_id) {
+        "repository_id must be the repository's numeric ID"
+    } else if !valid_repository(p.signer_repository) {
+        "signer_repository must be owner/name"
+    } else if !valid_workflow(p.workflow) {
+        "workflow must be a .github/workflows/*.yml path"
+    } else if !valid_source_ref(p.source_ref.replace("{tag}", "t").replace("{version}", "v")) {
+        "ref must be refs/tags/... or refs/heads/..., with only {tag} or {version} as placeholders"
+    } else if p.runner != "github-hosted" && p.runner != "self-hosted" {
+        "runner must be \"github-hosted\" or \"self-hosted\""
+    } else {
+        ""
+    }
+    if !bad.is_empty() {
+        fail RegistryError.Parse { name: name.clone(), message: "[provenance] $bad" }
+    }
+    .Some(p)
+}

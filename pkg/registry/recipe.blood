@@ -30,6 +30,7 @@ pub struct Recipe {
     pub assets: Vec<TargetEntry>,
     pub sha256: Vec<TargetEntry>,
     pub source_build: Option<SourceBuild>,
+    pub provenance: Option<Provenance> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -157,6 +158,13 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         }
     }
 
+    let provenance = parse_provenance(
+        doc,
+        name,
+        repo,
+        attestation == ATTESTATION_GITHUB_PROVENANCE && source_kind == "github-release",
+    )?
+
     Recipe {
         name,
         version,
@@ -174,6 +182,7 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         assets: move assets,
         sha256: move sha256,
         source_build: move source_build,
+        provenance: move provenance,
     }
 }
 

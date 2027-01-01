@@ -6,7 +6,7 @@ homepage = "https://mr-boxington.jdx.dev"
 license = "MIT"
 repo = "jdx/mr-boxington"
 source_kind = "github-release"
-attestation = "checksum"
+attestation = "github-provenance"
 checksum_asset = "SHA256SUMS"
 bins = ["mbx"]
 strip_components = 0
@@ -21,3 +21,9 @@ linux-arm64 = "mbx-aarch64-unknown-linux-musl.tar.gz"
 darwin-arm64 = "417a77cbc04ad9f10eb24821d1a8f0dce092b093880c4b792d82a4248575b460"
 linux-x86_64 = "c92c574c788a48c0d7322b94f1e2379d1d8ea47b58b5dfc6eab4a92b24cd0521"
 linux-arm64 = "5edbd0d0b2371023d10d4ae76775eb5a39b71433a79822a18bf94dbc89ff7a40"
+
+[provenance]
+repository_id = "1340721957"
+workflow = ".github/workflows/release.yml"
+ref = "refs/heads/main"
+runner = "self-hosted"

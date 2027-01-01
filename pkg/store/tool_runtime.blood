@@ -23,6 +23,8 @@ priv fn runtime_recipe(name: str) -> marrow.registry.Recipe needs { std.sys.Fs, 
         "python3" => "cde17f049ebc8e9e01530fb8e7709e5c6c8c1ec3ea167a4a27f397c9912ca7f9",
         "node" => "c7d53453caf720b012c501da96147d6f5e72953c7ad5799c73538b8ca8849972",
         "go" => "9eaf0ea56933c9da04532f4e32fc16b08118c896b20012c55767171c7ac0439a",
+        // Verifies attestations during `marrow lock`. See attestation.blood.
+        "gh" => "329b30f76f1f87e4ceed947d3c0f4c53efad088e84b37925a91c388a07ba978b",
         _ => fail StoreError.Registry { detail: "unknown tool runtime '$name'" },
     }
     let exe = CommandRunner.self_path()

@@ -27,3 +27,8 @@ linux-x86_64 = "11018234b92d9b96bd07425913da3c9b8356bc291bd7e29c4eaaeb2fc4543138
 [source_build]
 kind = "cargo"
 cmd = "cargo install --locked --version =1.7.5 cargo-run-bin"
+
+[provenance]
+repository_id = "1519113648"
+workflow = ".github/workflows/prebuilt-cargo-run-bin.yml"
+ref = "refs/heads/main"

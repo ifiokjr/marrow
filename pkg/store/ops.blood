@@ -302,12 +302,24 @@ priv struct LockOptions {
     offline: bool,
     cli_from_source: bool,
     reuse_matching_pins: bool,
+    attestations: AttestationPolicy,
 }
 
 pub fn lock_project(
     project_root: str,
     offline: bool,
     target: marrow.core.Target,
+) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    lock_project_with(project_root, offline, target, .Verify)?
+}
+
+/// Lock with an explicit attestation policy. `.Skip` is the CLI opt-out and is
+/// recorded per package in the lock.
+pub fn lock_project_with(
+    project_root: str,
+    offline: bool,
+    target: marrow.core.Target,
+    attestations: AttestationPolicy,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
     let (_, manifest, _, existing_lock) = read_project_files(project_root, .ExplicitLock)?
     if !manifest.tools.is_empty() && (!is_unix_target() || target != marrow.core.Target.detect()) {
@@ -345,6 +357,7 @@ pub fn lock_project(
             offline,
             cli_from_source: false,
             reuse_matching_pins: false,
+            attestations,
         },
     )?
     write_lockfile_text(project_root, serialized)?
@@ -372,6 +385,7 @@ priv fn resolve_project_lock(
     let exe_path: str = CommandRunner.self_path()
     let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
     let github_token: Option<str> = if opts.offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
+    let verifier: Option<AttestationVerifier> = .None
 
     for i in 0u64..manifest.packages.len() {
         let spec: marrow.core.PackageSpec = manifest.packages[i].clone()
@@ -453,6 +467,18 @@ priv fn resolve_project_lock(
                     store_root,
                     github_token,
                 )?
+                let verified = lock_attestation(
+                    store_root,
+                    recipe,
+                    effective_version,
+                    target,
+                    digest,
+                    resolved.urls.view_of(),
+                    matching_record(existing_lock, recipe, effective_version, target, primary_url, digest),
+                    opts,
+                    github_token,
+                    mut verifier,
+                )?
                 let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), digest)
                 lock.packages.push(marrow.core.LockPackage {
                     name: recipe.name.clone(),
@@ -465,13 +491,84 @@ priv fn resolve_project_lock(
                     bins: recipe.bins.clone(),
                     strip_components: recipe.strip_components,
                     store_key: skey,
+                    verified: move verified,
                 })
             },
         }
     }
 
+    if manifest.require_attestations {
+        for pkg in lock.packages {
+            let verified = match pkg.verified {
+                .Some(record) => record.is_verified(),
+                .None => false,
+            }
+            if !verified {
+                fail StoreError.Core {
+                    detail: "package '${pkg.name}' has no verified attestation, which [project] require_attestations = true demands",
+                }
+            }
+        }
+    }
+
     let serialized: str = marrow.core.serialize_lockfile(lock)
     (move lock, serialized)
+}
+
+// The attestation record of an existing entry for this exact artifact.
+priv fn matching_record(
+    existing_lock: Option<marrow.core.Lockfile>,
+    recipe: marrow.registry.Recipe,
+    effective_version: str,
+    target: marrow.core.Target,
+    primary_url: str,
+    digest: str,
+) -> Option<marrow.core.LockAttestation> {
+    let pinned = find_matching_prebuilt_sha(existing_lock, recipe, effective_version, target, primary_url)
+    if pinned != .Some(digest.clone()) { return .None }
+    let .Some(prev_lock) = existing_lock else { return .None }
+    find_unique_lock_package(prev_lock, recipe.name)?.verified
+}
+
+// Decide what the lock records for a package whose recipe pins a signer.
+// An earlier verification of the same digest and signer is kept. A skipped
+// record is never kept: each lock must ask for the opt-out again.
+@inline(never)
+priv fn lock_attestation(
+    store_root: str,
+    recipe: marrow.registry.Recipe,
+    version: str,
+    target: marrow.core.Target,
+    digest: str,
+    urls: [str],
+    previous: Option<marrow.core.LockAttestation>,
+    opts: LockOptions,
+    github_token: Option<str>,
+    mut verifier: Option<AttestationVerifier>,
+) -> Option<marrow.core.LockAttestation> needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let .Some(expected) = expected_signer(recipe, target, version)? else { return .None }
+    if previous is .Some(record) {
+        if record_matches_signer(record, expected) { return .Some(record.clone()) }
+    }
+    let name = recipe.name
+    match opts.attestations {
+        .Skip => .Some(marrow.core.LockAttestation { method: marrow.core.ATTESTATION_SKIPPED }),
+        .Refuse => fail StoreError.Core {
+            detail: "package '$name' pins an attestation signer that marrow.lock has not verified; run `marrow lock` before `marrow sync`",
+        },
+        .Verify => {
+            if opts.offline {
+                fail StoreError.Core {
+                    detail: "cannot verify the attestation for '$name' offline and marrow.lock holds no verified record for this digest and signer; run `marrow lock` online, or pass $SKIP_ATTESTATION_FLAG to record it as skipped",
+                }
+            }
+            if verifier.is_none() {
+                verifier = .Some(prepare_attestation_verifier(store_root)?)
+            }
+            let .Some(gh) = verifier else { return .None }
+            .Some(verify_package_attestation(store_root, gh, name, expected, digest, urls, github_token)?)
+        },
+    }
 }
 
 priv fn find_unique_lock_package(lock: marrow.core.Lockfile, name: str) -> Option<marrow.core.LockPackage> {
@@ -1100,6 +1197,7 @@ priv fn sync_project_with_mode(
                     offline,
                     cli_from_source: from_source,
                     reuse_matching_pins: true,
+                    attestations: .Refuse,
                 },
             )?
         },

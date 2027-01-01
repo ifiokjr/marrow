@@ -29,3 +29,8 @@ windows-x86_64 = "a470ac1098ca90c0e6de13ae00ebdde1827a00b6a20db44aae9f4f89c3dcfb
 [source_build]
 kind = "cargo"
 cmd = "cargo install --locked --git https://github.com/ifiokjr/mdt --tag {tag}"
+
+[provenance]
+repository_id = "627049685"
+workflow = ".github/workflows/publish.yml"
+ref = "refs/heads/main"

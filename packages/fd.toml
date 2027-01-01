@@ -29,3 +29,8 @@ windows-x86_64 = "7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153
 [source_build]
 kind = "cargo"
 cmd = "cargo install --locked --git https://github.com/sharkdp/fd --tag {tag}"
+
+[provenance]
+repository_id = "90793418"
+workflow = ".github/workflows/CICD.yml"
+ref = "refs/tags/{tag}"

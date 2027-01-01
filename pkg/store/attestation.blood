@@ -1,0 +1,444 @@
+namespace marrow.store
+
+pub const SLSA_PROVENANCE_V1: str = "https://slsa.dev/provenance/v1"
+priv const ACTIONS_ISSUER: str = "https://token.actions.githubusercontent.com"
+priv const MAX_ATTESTATION_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const SKIP_ATTESTATION_FLAG: str = "--dangerously-skip-attestation-verification"
+
+/// What a lock does with a package whose recipe pins a signer.
+@derive(Copy, Eq, Show)
+pub enum AttestationPolicy {
+    /// Verify, or fail the lock.
+    Verify,
+    /// Record the package as skipped. Only the explicit CLI opt-out selects this.
+    Skip,
+    /// Never verify and never write an unverified entry. `marrow sync` uses
+    /// this, so it stays free of attestation work.
+    Refuse,
+}
+
+/// The signer a recipe pins, resolved for one release.
+@derive(Eq, Show)
+pub struct ExpectedSigner {
+    pub repository: str,
+    pub repository_id: str,
+    /// `owner/name/.github/workflows/file.yml`
+    pub signer_workflow: str,
+    pub source_ref: str,
+    pub runner: str,
+}
+
+/// The pinned GitHub CLI and the label a lock records for it.
+@derive(Eq, Show)
+pub struct AttestationVerifier {
+    pub gh: str,
+    pub label: str,
+}
+
+pub fn expected_signer(
+    recipe: marrow.registry.Recipe,
+    target: marrow.core.Target,
+    version: str,
+) -> Option<ExpectedSigner> fails { StoreError } {
+    let .Some(p) = recipe.provenance else { return .None }
+    let .Some(source_ref) = recipe.provenance_ref(p, target, version) else {
+        fail StoreError.Core { detail: "unsafe provenance ref for '${recipe.name}' at version '$version'" }
+    }
+    .Some(ExpectedSigner {
+        repository: recipe.repo.clone(),
+        repository_id: p.repository_id.clone(),
+        signer_workflow: "${p.signer_repository}/${p.workflow}",
+        source_ref,
+        runner: p.runner.clone(),
+    })
+}
+
+priv fn signer_uri_prefix(expected: ExpectedSigner) -> str {
+    "https://github.com/${expected.signer_workflow}@"
+}
+
+/// True when an earlier lock already verified this exact signer. The caller
+/// has matched the artifact digest.
+pub fn record_matches_signer(record: marrow.core.LockAttestation, expected: ExpectedSigner) -> bool {
+    record.is_verified()
+        && record.predicate == SLSA_PROVENANCE_V1
+        && record.repository == expected.repository
+        && record.repository_id == expected.repository_id
+        && record.signer.starts_with(signer_uri_prefix(expected))
+        && record.source_ref == expected.source_ref
+        && record.runner == expected.runner
+}
+
+// Turn the API response into the JSON Lines file `gh --bundle` reads. JSON
+// strings cannot hold a raw line break, so dropping them keeps each bundle
+// intact on one line. `.None` means the response was not the expected shape.
+// `by_url` counts attestations GitHub serves only through `bundle_url`.
+priv fn attestation_bundle_lines(body: str, mut by_url: u64) -> Option<str> {
+    let bytes: [u8] = body
+    let p = std.json.Pull.new(bytes)
+    let out = std.bytes.Bytes.new()
+    try {
+        p.enter_object()?
+        let seen = false
+        while pull_next_key(mut p)? is .Some(key) {
+            if !key_is(key, "attestations") {
+                p.skip_value()?
+                continue
+            }
+            if seen { return .None }
+            seen = true
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(kind) {
+                if !(kind is .Object) { return .None }
+                p.enter_object()?
+                let has_bundle = false
+                while pull_next_key(mut p)? is .Some(field) {
+                    if !key_is(field, "bundle") {
+                        p.skip_value()?
+                        continue
+                    }
+                    if has_bundle { return .None }
+                    has_bundle = true
+                    let raw = pull_raw(mut p)?
+                    if raw.len == 0u64 || raw[0] != '{' {
+                        by_url += 1u64
+                        continue
+                    }
+                    for i in 0u64..raw.len {
+                        if raw[i] != '\n' && raw[i] != '\r' { out.push_byte(raw[i]) }
+                    }
+                    out.push_byte('\n')
+                }
+            }
+        }
+        if !seen || !p.at_end() { return .None }
+        .Some(out.to_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// The bundles GitHub holds for one artifact digest, as JSON Lines.
+pub fn attestation_bundles(body: str, pkg_name: str, digest: str) -> str fails { StoreError } {
+    let by_url = 0u64
+    let .Some(lines) = attestation_bundle_lines(body, mut by_url) else {
+        fail StoreError.Core { detail: "GitHub returned an unreadable attestation list for '$pkg_name' (sha256:$digest)" }
+    }
+    if lines.is_empty() {
+        let why = if by_url > 0u64 {
+            "GitHub serves the attestation for '$pkg_name' (sha256:$digest) only by bundle URL, which Marrow cannot read yet"
+        } else {
+            "GitHub holds no attestation for '$pkg_name' (sha256:$digest)"
+        }
+        fail StoreError.Core { detail: why }
+    }
+    lines
+}
+
+// The certificate fields gh reports after it has verified the bundle. GitHub
+// and Fulcio set them from the workflow's OIDC token; the workflow cannot.
+priv struct VerifiedIdentity {
+    issuer: str = "",
+    repository_uri: str = "",
+    repository_id: str = "",
+    signer: str = "",
+    signer_digest: str = "",
+    source_ref: str = "",
+    source_digest: str = "",
+    runner: str = "",
+    predicate: str = "",
+    logged_at: str = "",
+    has_digest: bool = false,
+}
+
+// Reading one field twice means the output is not what gh writes. Fail.
+priv fn read_once(mut p: std.json.Pull, mut slot: str) -> bool fails { std.json.Bad } {
+    let value = p.read_str()?
+    if !slot.is_empty() || value.is_empty() { return false }
+    slot = value
+    true
+}
+
+priv fn read_certificate(mut p: std.json.Pull, mut id: VerifiedIdentity) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    while pull_next_key(mut p)? is .Some(key) {
+        let ok = if key_is(key, "issuer") { read_once(mut p, mut id.issuer)? }
+            else if key_is(key, "sourceRepositoryURI") { read_once(mut p, mut id.repository_uri)? }
+            else if key_is(key, "sourceRepositoryIdentifier") { read_once(mut p, mut id.repository_id)? }
+            else if key_is(key, "buildSignerURI") { read_once(mut p, mut id.signer)? }
+            else if key_is(key, "buildSignerDigest") { read_once(mut p, mut id.signer_digest)? }
+            else if key_is(key, "sourceRepositoryRef") { read_once(mut p, mut id.source_ref)? }
+            else if key_is(key, "sourceRepositoryDigest") { read_once(mut p, mut id.source_digest)? }
+            else if key_is(key, "runnerEnvironment") { read_once(mut p, mut id.runner)? }
+            else {
+                p.skip_value()?
+                true
+            }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn read_subjects(mut p: std.json.Pull, digest: str, mut id: VerifiedIdentity) fails { std.json.Bad } {
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        p.enter_object()?
+        while pull_next_key(mut p)? is .Some(key) {
+            if !key_is(key, "digest") {
+                p.skip_value()?
+                continue
+            }
+            p.enter_object()?
+            while pull_next_key(mut p)? is .Some(alg) {
+                if key_is(alg, "sha256") {
+                    if p.read_str()? == digest { id.has_digest = true }
+                } else {
+                    p.skip_value()?
+                }
+            }
+        }
+    }
+}
+
+priv fn read_result(mut p: std.json.Pull, digest: str, mut id: VerifiedIdentity) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    while pull_next_key(mut p)? is .Some(key) {
+        if key_is(key, "signature") {
+            p.enter_object()?
+            while pull_next_key(mut p)? is .Some(field) {
+                if key_is(field, "certificate") {
+                    if !read_certificate(mut p, mut id)? { return false }
+                } else {
+                    p.skip_value()?
+                }
+            }
+        } else if key_is(key, "statement") {
+            p.enter_object()?
+            while pull_next_key(mut p)? is .Some(field) {
+                if key_is(field, "predicateType") {
+                    if !read_once(mut p, mut id.predicate)? { return false }
+                } else if key_is(field, "subject") {
+                    read_subjects(mut p, digest, mut id)?
+                } else {
+                    p.skip_value()?
+                }
+            }
+        } else if key_is(key, "verifiedTimestamps") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_object()?
+                while pull_next_key(mut p)? is .Some(field) {
+                    // Keep the earliest witness time so the record is stable.
+                    if key_is(field, "timestamp") {
+                        let at = p.read_str()?
+                        if id.logged_at.is_empty() || std.text.cmp(at, id.logged_at) == Ordering.Less {
+                            id.logged_at = at
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    true
+}
+
+priv fn identity_mismatch(id: VerifiedIdentity, expected: ExpectedSigner) -> str {
+    if id.issuer != ACTIONS_ISSUER { return "token issuer '${id.issuer}'" }
+    if !std.text.eq_ignore_ascii_case(id.repository_uri, "https://github.com/${expected.repository}") {
+        return "source repository '${id.repository_uri}'"
+    }
+    if id.repository_id != expected.repository_id { return "source repository ID '${id.repository_id}'" }
+    if !id.signer.starts_with(signer_uri_prefix(expected)) { return "signer workflow '${id.signer}'" }
+    if id.source_ref != expected.source_ref { return "source ref '${id.source_ref}'" }
+    if id.runner != expected.runner { return "runner environment '${id.runner}'" }
+    if id.predicate != SLSA_PROVENANCE_V1 { return "predicate type '${id.predicate}'" }
+    if !id.has_digest { return "attested subjects, which omit this digest" }
+    if id.signer_digest.is_empty() || id.source_digest.is_empty() || id.logged_at.is_empty() {
+        return "certificate, which lacks a commit or a signed timestamp"
+    }
+    ""
+}
+
+priv fn earlier(a: marrow.core.LockAttestation, b: marrow.core.LockAttestation) -> bool {
+    let by_time = std.text.cmp(a.logged_at, b.logged_at)
+    if by_time != Ordering.Equal { return by_time == Ordering.Less }
+    std.text.cmp(a.signer_digest, b.signer_digest) == Ordering.Less
+}
+
+/// Check what the pinned GitHub CLI verified against the recipe's signer and
+/// the digest being locked. gh enforces most of this itself. Marrow repeats
+/// it because the lock records these values, and because gh does not compare
+/// the repository ID when it reads bundles from a file.
+pub fn verified_attestation(
+    gh_json: str,
+    expected: ExpectedSigner,
+    pkg_name: str,
+    digest: str,
+    verifier: str,
+) -> marrow.core.LockAttestation fails { StoreError } {
+    let bytes: [u8] = gh_json
+    let p = std.json.Pull.new(bytes)
+    let best: Option<marrow.core.LockAttestation> = .None
+    let rejected = ""
+    let readable = try {
+        p.enter_array()?
+        let ok = true
+        while p.next_elem_kind()? is .Some(kind) {
+            if !(kind is .Object) {
+                ok = false
+                break
+            }
+            p.enter_object()?
+            while pull_next_key(mut p)? is .Some(key) {
+                if !key_is(key, "verificationResult") {
+                    p.skip_value()?
+                    continue
+                }
+                let id = VerifiedIdentity {}
+                if !read_result(mut p, digest, mut id)? {
+                    ok = false
+                    break
+                }
+                let mismatch = identity_mismatch(id, expected)
+                if !mismatch.is_empty() {
+                    rejected = mismatch
+                    continue
+                }
+                let record = marrow.core.LockAttestation {
+                    method: marrow.core.ATTESTATION_VERIFIED,
+                    verifier: verifier.clone(),
+                    predicate: id.predicate,
+                    repository: expected.repository.clone(),
+                    repository_id: id.repository_id,
+                    signer: id.signer,
+                    signer_digest: id.signer_digest,
+                    source_ref: id.source_ref,
+                    source_digest: id.source_digest,
+                    runner: id.runner,
+                    logged_at: id.logged_at,
+                }
+                let replace = match best {
+                    .Some(current) => earlier(record, current),
+                    .None => true,
+                }
+                if replace { best = .Some(move record) }
+            }
+            if !ok { break }
+        }
+        ok && p.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !readable {
+        fail StoreError.Core { detail: "the GitHub CLI returned an unreadable verification result for '$pkg_name'" }
+    }
+    if best is .Some(record) { return record }
+    let found = if rejected.is_empty() { "no verified attestation" } else { "an attestation with unexpected $rejected" }
+    fail StoreError.Core {
+        detail: "attestation for '$pkg_name' (sha256:$digest) does not match the recipe's signer: expected ${signer_uri_prefix(expected)}${expected.source_ref} from repository ID ${expected.repository_id} on a ${expected.runner} runner, found $found",
+    }
+}
+
+/// Install the GitHub CLI that Marrow's own catalog pins by digest, for
+/// Marrow's private use. It never reaches a project's PATH.
+pub fn prepare_attestation_verifier(store_root: str) -> AttestationVerifier needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let prepared: Result<AttestationVerifier, StoreError> = try {
+        if !is_unix_target() || !store_root.starts_with("/") {
+            fail StoreError.Core { detail: "it needs Linux or macOS and an absolute store path" }
+        }
+        let pkg = runtime_package("gh", marrow.core.Target.detect())?
+        let _ = prepare_prebuilt_package(store_root, pkg, [pkg.url.clone()], false, .None)?
+        AttestationVerifier {
+            gh: runtime_executable(pkg_store_dir(store_root, pkg), "bin/gh", "")?,
+            label: "gh ${pkg.version} sha256:${pkg.sha256}",
+        }
+    }
+    match prepared {
+        .Ok(verifier) => verifier,
+        .Err(e) => fail StoreError.Core {
+            detail: "cannot prepare the pinned GitHub CLI that verifies attestations: ${e.message()}",
+        },
+    }
+}
+
+// gh sees none of the caller's environment: no token, host override or
+// config. It keeps its Sigstore trust root cache under the store.
+priv fn gh_verify_args(
+    verifier: AttestationVerifier,
+    home: str,
+    blob: str,
+    bundles: str,
+    expected: ExpectedSigner,
+) -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = ["-i", "HOME=$home", "GH_CONFIG_DIR=$home/config", "PATH=/usr/bin:/bin", "GH_NO_UPDATE_NOTIFIER=1"]
+    for name in ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if std.sys.Env.var(name) is .Some(value) {
+            if !value.is_empty() { args.push("$name=$value") }
+        }
+    }
+    for arg in [
+        verifier.gh.clone(), "attestation", "verify", blob.clone(), "--bundle", bundles.clone(),
+        "--repo", expected.repository.clone(), "--signer-workflow", expected.signer_workflow.clone(),
+        "--source-ref", expected.source_ref.clone(), "--predicate-type", SLSA_PROVENANCE_V1,
+        "--cert-oidc-issuer", ACTIONS_ISSUER, "--format", "json",
+    ] {
+        args.push(arg.clone())
+    }
+    if expected.runner == "github-hosted" { args.push("--deny-self-hosted-runners") }
+    args
+}
+
+priv fn last_line(text: str) -> str {
+    let lines = text.trim().lines()
+    if lines.is_empty() { return "" }
+    let line: str = lines[lines.len() - 1u64].trim()
+    if line.len() > 300u64 { line[0..line.floor_char_boundary(300u64)].clone() } else { line }
+}
+
+/// Verify the GitHub build provenance of the artifact with this digest and
+/// return the record for the lock. The artifact is fetched into the blob
+/// cache first, so the check covers the bytes `sync` will later extract.
+pub fn verify_package_attestation(
+    store_root: str,
+    verifier: AttestationVerifier,
+    pkg_name: str,
+    expected: ExpectedSigner,
+    digest: str,
+    urls: [str],
+    github_token: Option<str>,
+) -> marrow.core.LockAttestation needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let (blob, _) = fetch_and_verify_blob(store_root, pkg_name, urls, digest, github_token)?
+    let api = "https://api.github.com/repos/${expected.repository}/attestations/sha256:$digest?per_page=100"
+    let body: str = try {
+        run_curl(api, .None, false, github_token, .Some(MAX_ATTESTATION_BYTES))?.stdout
+    } catch {
+        e => fail StoreError.Core {
+            detail: "cannot fetch the attestation for '$pkg_name' (sha256:$digest) from ${expected.repository}: ${e.message()}",
+        },
+    }
+    let lines = attestation_bundles(body, pkg_name, digest)?
+
+    let dir = std.path.join(store_root, "attestations")
+    let home = std.path.join(dir, "gh")
+    ensure_dir(home)?
+    let bundles = std.path.join(dir, ".bundles-$pkg_name-${CommandRunner.pid()}.jsonl")
+    try {
+        std.sys.write_text(bundles, lines)?
+    } catch {
+        e => fail io_err(e),
+    }
+    defer remove_file_if_exists(bundles)
+
+    let out = CommandRunner.run_capture("/usr/bin/env", gh_verify_args(verifier, home, blob, bundles, expected), "")?
+    if out.exit_code != 0u8 {
+        fail StoreError.Core {
+            detail: "the pinned GitHub CLI rejected the attestation for '$pkg_name' (sha256:$digest), expected signer ${signer_uri_prefix(expected)}${expected.source_ref}: ${last_line(out.stderr)}",
+        }
+    }
+    verified_attestation(out.stdout, expected, pkg_name, digest, verifier.label)?
+}

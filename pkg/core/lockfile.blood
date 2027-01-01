@@ -12,6 +12,7 @@ pub struct LockPackage {
     pub bins: Vec<str>,
     pub strip_components: u64,
     pub store_key: str,
+    pub verified: Option<LockAttestation> = .None,
 }
 
 @derive(Eq, Show)
@@ -137,6 +138,7 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { CoreError } {
                 bins: move bins,
                 strip_components,
                 store_key: expected_key,
+                verified: parse_lock_attestation(entries, sname)?,
             })
         }
     }
@@ -217,6 +219,9 @@ pub fn serialize_lockfile(lock: Lockfile) -> str {
         buf_push_str(mut out, "]\nstrip_components = ")
         out.push_u64(p.strip_components)
         write_lock_string(mut out, "\nstore_key", p.store_key)
+        if p.verified is .Some(record) {
+            write_lock_attestation(mut out, record)
+        }
         buf_push_byte(mut out, '\n')
     }
 
