@@ -299,8 +299,8 @@ pub fn lock_project(
     target: marrow.core.Target,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let (_, manifest, _, existing_lock) = read_project_files(project_root, .ExplicitLock)?
-    if !manifest.tools.is_empty() && (target != .DarwinArm64 || target != marrow.core.Target.detect()) {
-        fail StoreError.Core { detail: "locking [tools.python] requires a native darwin-arm64 target" }
+    if !manifest.tools.is_empty() && (!is_unix_target() || target != marrow.core.Target.detect()) {
+        fail StoreError.Core { detail: "locking [tools.python] requires the native Linux or macOS target" }
     }
     let rust = resolve_project_rust_lock(project_root, manifest, target)?
     let (lock, serialized) = resolve_project_lock(

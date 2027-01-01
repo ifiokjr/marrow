@@ -5,20 +5,24 @@ test "tool_lock_preflights_all_providers_before_reading_lock_or_bootstrapping" {
         let tmp = std.r#test.TempDir.with_prefix("marrow-tool-preflight-")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
+        let host = marrow.core.Target.detect()
         std.sys.write_text("$root/marrow.lock", "invalid lock")?
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("MARROW_HOME", "$root/store")
             for other in ["[tools.npm]\ncheck = '1.2.3'", "[tools.go]\n'example.org/check' = { version = 'v1.0.0', from_source = true }"] {
                 std.sys.write_text("$root/marrow.toml", "[tools.python]\ncowsay = '6.1'\n$other")?
-                let result = try lock_project(root, false, .DarwinArm64)
+                let result = try lock_project(root, false, host)
                 let .Err(e) = result else { assert false; return }
                 assert e.message().contains("unsupported tool provider") && e.message().contains("check")
             }
             assert std.sys.Fs.read_text("$root/marrow.lock")? == "invalid lock"
             std.sys.Fs.remove("$root/marrow.lock")?
             std.sys.write_text("$root/marrow.toml", "[tools.python]\ncowsay = '6.1'")?
-            let cross = try lock_project(root, false, .LinuxArm64)
-            assert cross is .Err(.Core { detail }) && detail.contains("native darwin-arm64")
+            let other: marrow.core.Target = if host == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
+            for target in [other, marrow.core.Target.WindowsX86_64] {
+                let cross = try lock_project(root, false, target)
+                assert cross is .Err(.Core { detail }) && detail.contains("native Linux or macOS")
+            }
             assert !std.sys.Fs.exists("$root/store")? && !std.sys.Fs.exists("$root/marrow.lock")?
         }
     }
@@ -31,7 +35,7 @@ test "tool_lock_reuses_exact_catalog_pins_without_runtime_and_preserves_lock_on_
         let root = std.sys.Fs.resolve(tmp.path())?
         let exe = runtime_fixture(root)?
         let store = "$root/cache"
-        let target = marrow.core.Target.DarwinArm64
+        let target = marrow.core.Target.detect()
         let manifest = "[tools.python]\nCowsay = '6.1'\n"
         let tools = marrow.core.parse_manifest(manifest)?.tools
         let graph = provide { PythonCompileRunner(false, 0u8) } {
@@ -56,7 +60,6 @@ test "tool_lock_reuses_exact_catalog_pins_without_runtime_and_preserves_lock_on_
             assert refused is .Err(.Core { detail }) && detail.contains("stale")
             assert !std.sys.Fs.exists(store)?
 
-            if marrow.core.Target.detect() != target { return }
             let text = marrow.core.serialize_lockfile(lock)
             std.sys.write_text("$root/marrow.toml", manifest)?
             std.sys.write_text("$root/marrow.lock", text)?
