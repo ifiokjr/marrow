@@ -302,7 +302,7 @@ test "parallel_batch_bounds_concurrency_to_four_and_overlaps_downloads" {
         let started_dir: str = std.path.join(state_dir, "started")
         let peaks_dir: str = std.path.join(state_dir, "peaks")
         let calls_dir: str = std.path.join(state_dir, "calls")
-        let barrier_fifo: str = std.path.join(state_dir, "barrier.fifo")
+        let tokens_dir: str = std.path.join(state_dir, "tokens")
         let bdir: str = blobs_dir(cache_dir)
 
         std.sys.Fs.make_dir_all(reg_dir)?
@@ -310,8 +310,16 @@ test "parallel_batch_bounds_concurrency_to_four_and_overlaps_downloads" {
         std.sys.Fs.make_dir_all(started_dir)?
         std.sys.Fs.make_dir_all(peaks_dir)?
         std.sys.Fs.make_dir_all(calls_dir)?
+        std.sys.Fs.make_dir_all(tokens_dir)?
         std.sys.Fs.make_dir_all(bdir)?
-        dl_test_make_fifo(barrier_fifo)?
+        let rel1_anchor: std.os.Fd = dl_test_open_fifo(std.path.join(state_dir, "release-tool-01.fifo"))?
+        defer std.sys.Fs.close_quiet(move rel1_anchor)
+        let rel2_anchor: std.os.Fd = dl_test_open_fifo(std.path.join(state_dir, "release-tool-02.fifo"))?
+        defer std.sys.Fs.close_quiet(move rel2_anchor)
+        let rel3_anchor: std.os.Fd = dl_test_open_fifo(std.path.join(state_dir, "release-tool-03.fifo"))?
+        defer std.sys.Fs.close_quiet(move rel3_anchor)
+        let rel4_anchor: std.os.Fd = dl_test_open_fifo(std.path.join(state_dir, "release-tool-04.fifo"))?
+        defer std.sys.Fs.close_quiet(move rel4_anchor)
 
         // Plant both a bystander temp file and the exact legacy collision filename;
         // our sync must NEVER delete or overwrite either.
@@ -366,28 +374,61 @@ while [[ $$# -gt 0 ]]; do
 done
 asset="$${url##*/}"
 name="$${asset%.bin}"
+
+count_active() {
+  local n=0 p
+  for p in "$$STATE/active"/*; do
+    if [[ -e "$$p" ]]; then
+      n=$$((n + 1))
+    fi
+  done
+  printf '%s\n' "$$n"
+}
+
+active_file="$$STATE/active/$$name-$$$$"
+trap 'rm -f "$$active_file"' EXIT
+
 : > "$$STATE/calls/$$name-$$$$"
-: > "$$STATE/active/$$$$"
-: > "$$STATE/started/$$name"
-count=$$(ls -1 "$$STATE/active" | wc -l | tr -d ' ')
-printf '%s\n' "$$count" > "$$STATE/peaks/$$$$"
+: > "$$active_file"
+
 case "$$name" in
   tool-01|tool-02|tool-03|tool-04)
-    exec 3<>"$$STATE/barrier.fifo"
+    # Open this worker's dedicated single-reader release FIFO before announcing started.
+    exec 3<>"$$STATE/release-$$name.fifo"
+    : > "$$STATE/started/$$name"
+    count=$$(count_active)
+    printf '%s\n' "$$count" > "$$STATE/peaks/$$name-$$$$"
     w1=0
     for f in tool-01 tool-02 tool-03 tool-04; do
-      [[ -e "$$STATE/started/$$f" ]] && w1=$$((w1 + 1))
+      if [[ -e "$$STATE/started/$$f" ]]; then
+        w1=$$((w1 + 1))
+      fi
     done
     if [[ "$$w1" -ge 4 ]] && mkdir "$$STATE/wave1-released" 2>/dev/null; then
-      c2=$$(ls -1 "$$STATE/active" | wc -l | tr -d ' ')
+      c2=$$(count_active)
       printf '%s\n' "$$c2" > "$$STATE/peaks/wave1-peak"
-      printf 'go\ngo\ngo\ngo\n' >&3
+      for f in tool-01 tool-02 tool-03 tool-04; do
+        exec 4<>"$$STATE/release-$$f.fifo"
+        printf 'go-%s\n' "$$f" >&4 || exit 93
+        exec 4>&-
+      done
     fi
-    read -t 5 _ <&3 || exit 91
+    token=""
+    read -r -t 5 token <&3 || exit 91
+    if [[ "$$token" != "go-$$name" ]]; then
+      exit 92
+    fi
+    printf '%s\n' "$$token" > "$$STATE/tokens/$$name"
+    exec 3>&-
+    ;;
+  *)
+    : > "$$STATE/started/$$name"
+    count=$$(count_active)
+    printf '%s\n' "$$count" > "$$STATE/peaks/$$name-$$$$"
     ;;
 esac
 printf '#!/bin/sh\necho %s-ok\n' "$$name" > "$$dest"
-rm -f "$$STATE/active/$$$$"
+rm -f "$$active_file"
 """
         write_executable_file(fake_curl, script)?
 
@@ -395,15 +436,32 @@ rm -f "$$STATE/active/$$$$"
             std.sys.Env.Test.set("MARROW_HOME", cache_dir)
             std.sys.Env.Test.set("HOME", root)
 
-            let rep1: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            let rep1: SyncReport = match try sync_project(root, false, marrow.core.Target.DarwinArm64) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("parallel_batch cold sync_project failed: ${e.message()}")
+                    fail e
+                },
+            }
             assert rep1.total_packages == 8u64
             assert rep1.downloaded == 8u64
             assert rep1.cache_hits == 0u64
             assert rep1.source_built == 0u64
             assert rep1.linked_bins == 8u64
 
-            // Verify peak concurrency reached 4 and NEVER exceeded 4.
+            // Verify wave-1 barrier fired with all 4 workers simultaneously active
+            // and every wave-1 worker received its exact readiness token.
+            assert std.sys.Fs.exists(std.path.join(state_dir, "wave1-released"))?
+            assert dl_test_parse_u64(std.sys.Fs.read_text(std.path.join(peaks_dir, "wave1-peak"))?) == 4u64
+            for i in 0u64..4u64 {
+                let wname: str = names[i]
+                assert std.sys.Fs.exists(std.path.join(started_dir, wname))?
+                assert std.sys.Fs.read_text(std.path.join(tokens_dir, wname))?.trim() == "go-$wname"
+            }
+
+            // Verify peak concurrency reached 4 and NEVER exceeded 4 across all samples.
             let peak_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(peaks_dir)?
+            assert peak_entries.len() == 9u64
             let max_seen: u64 = 0u64
             for i in 0u64..peak_entries.len() {
                 let txt: str = std.sys.Fs.read_text(std.path.join(peaks_dir, peak_entries[i].name))?
@@ -413,6 +471,7 @@ rm -f "$$STATE/active/$$$$"
                 }
             }
             assert max_seen == 4u64
+            assert std.sys.Fs.list(active_dir)?.is_empty()
 
             // Owned per-sync stage dirs cleaned; bystander and exact legacy collision file preserved.
             assert dl_test_count_owned_temps(bdir) == 0u64
@@ -424,7 +483,13 @@ rm -f "$$STATE/active/$$$$"
             assert call_entries1.len() == 8u64
 
             // Warm sync hits store cache with ZERO additional curl calls.
-            let rep2: SyncReport = sync_project(root, false, marrow.core.Target.DarwinArm64)?
+            let rep2: SyncReport = match try sync_project(root, false, marrow.core.Target.DarwinArm64) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("parallel_batch warm sync_project failed: ${e.message()}")
+                    fail e
+                },
+            }
             assert rep2.total_packages == 8u64
             assert rep2.downloaded == 0u64
             assert rep2.cache_hits == 8u64
