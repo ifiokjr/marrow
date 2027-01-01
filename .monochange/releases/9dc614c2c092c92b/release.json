@@ -1,0 +1,538 @@
+{
+  "schema_version": "0.12",
+  "kind": "monochange.releaseRecord",
+  "created_at": "2027-01-01T11:14:21Z",
+  "command": "release-pr",
+  "version": "0.1.0",
+  "versions": {
+    "marrow": "0.1.0"
+  },
+  "release_targets": [
+    {
+      "id": "marrow",
+      "kind": "package",
+      "version": "0.1.0",
+      "version_format": "primary",
+      "tag": true,
+      "release": true,
+      "tag_name": "v0.1.0",
+      "rendered_title": "v0.1.0 (2027-01-01)",
+      "rendered_changelog_title": "[0.1.0](https://github.com/ifiokjr/marrow/releases/tag/v0.1.0) (2027-01-01)",
+      "members": [
+        "marrow"
+      ],
+      "floating_tags": [
+        "marrow-latest"
+      ]
+    }
+  ],
+  "released_packages": [
+    "marrow"
+  ],
+  "changed_files": [
+    "CHANGELOG.md",
+    "apps/marrow/package.blood",
+    "pkg/core/lib.blood"
+  ],
+  "package_publications": [],
+  "updated_changelogs": [
+    "CHANGELOG.md"
+  ],
+  "deleted_changesets": [
+    ".changeset/git-hooks.md",
+    ".changeset/initial-release.md",
+    ".changeset/profile-env-shell-init.md",
+    ".changeset/project-processes.md"
+  ],
+  "changesets": [
+    {
+      "path": ".changeset/git-hooks.md",
+      "summary": "Install Git hooks safely and run ordered checks",
+      "details": "`marrow hooks install` now writes its hooks where Git reads them, so it works from a linked worktree and with `core.hooksPath` set, and the hooks run in the project's pinned environment without `marrow` on `PATH`.\nA hook in `[hooks]` can list several checks that run in order and stop at the first failure, and a `pre-commit` check can take `files` to receive only the staged files that match.\n`marrow hooks install` now refuses to replace a hook it did not write: pass `--force` to save that hook, and run `marrow hooks uninstall` to remove Marrow's hooks and restore it.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": null
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "05de6cc834830e6b9559eac77dd88106cdb249cb",
+            "short_sha": "05de6cc",
+            "url": "https://github.com/ifiokjr/marrow/commit/05de6cc834830e6b9559eac77dd88106cdb249cb",
+            "authored_at": "2027-01-01T11:08:58Z",
+            "committed_at": "2027-01-01T11:08:58Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#139",
+            "title": "feat(hooks): install git hooks correctly in worktrees and run several checks per stage",
+            "url": "https://github.com/ifiokjr/marrow/pull/139",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "05de6cc834830e6b9559eac77dd88106cdb249cb",
+            "short_sha": "05de6cc",
+            "url": "https://github.com/ifiokjr/marrow/commit/05de6cc834830e6b9559eac77dd88106cdb249cb",
+            "authored_at": "2027-01-01T11:08:58Z",
+            "committed_at": "2027-01-01T11:08:58Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#139",
+            "title": "feat(hooks): install git hooks correctly in worktrees and run several checks per stage",
+            "url": "https://github.com/ifiokjr/marrow/pull/139",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".changeset/initial-release.md",
+      "summary": "Install Marrow with its package catalog",
+      "details": "Prebuilt archives support Linux (x86_64 and arm64) and macOS (Apple silicon).\nThe installer checks SHA-256 and verifies build provenance when GitHub CLI is available.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": null
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "68b6cf230f21ad425fc08f42a1fb0727c1fe03bf",
+            "short_sha": "68b6cf2",
+            "url": "https://github.com/ifiokjr/marrow/commit/68b6cf230f21ad425fc08f42a1fb0727c1fe03bf",
+            "authored_at": "2027-01-01T10:40:27Z",
+            "committed_at": "2027-01-01T10:40:27Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#138",
+            "title": "ci(release): release marrow binaries through GitHub Releases with monochange",
+            "url": "https://github.com/ifiokjr/marrow/pull/138",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "68b6cf230f21ad425fc08f42a1fb0727c1fe03bf",
+            "short_sha": "68b6cf2",
+            "url": "https://github.com/ifiokjr/marrow/commit/68b6cf230f21ad425fc08f42a1fb0727c1fe03bf",
+            "authored_at": "2027-01-01T10:40:27Z",
+            "committed_at": "2027-01-01T10:40:27Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#138",
+            "title": "ci(release): release marrow binaries through GitHub Releases with monochange",
+            "url": "https://github.com/ifiokjr/marrow/pull/138",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".changeset/profile-env-shell-init.md",
+      "summary": "Configure shell startup in your Marrow profile",
+      "details": "Use `[env]` and `[shell.init]` in `marrow.profile.toml` to set variables and run startup commands in zsh, bash, fish, and Nushell.\nRun `marrow profile sync` and `marrow profile switch`, then open a new shell with the Marrow hook enabled.\nUse `marrow profile rollback` to restore the previous settings for new shells.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": null
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "3d595a00908c0a5e1a6fa92ad75caf33ddb0b6d4",
+            "short_sha": "3d595a0",
+            "url": "https://github.com/ifiokjr/marrow/commit/3d595a00908c0a5e1a6fa92ad75caf33ddb0b6d4",
+            "authored_at": "2027-01-01T11:14:02Z",
+            "committed_at": "2027-01-01T11:14:02Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#140",
+            "title": "feat(profile): apply environment variables and shell init from the user profile",
+            "url": "https://github.com/ifiokjr/marrow/pull/140",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "3d595a00908c0a5e1a6fa92ad75caf33ddb0b6d4",
+            "short_sha": "3d595a0",
+            "url": "https://github.com/ifiokjr/marrow/commit/3d595a00908c0a5e1a6fa92ad75caf33ddb0b6d4",
+            "authored_at": "2027-01-01T11:14:02Z",
+            "committed_at": "2027-01-01T11:14:02Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#140",
+            "title": "feat(profile): apply environment variables and shell init from the user profile",
+            "url": "https://github.com/ifiokjr/marrow/pull/140",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".changeset/project-processes.md",
+      "summary": "Start project processes with marrow up",
+      "details": "Declare processes in `marrow.toml` and run `marrow up` to start them in the project's pinned environment.\nName a process to start it with its dependencies. Each output line shows the process name, and Ctrl-C stops the whole group.",
+      "targets": [
+        {
+          "id": "marrow",
+          "kind": "package",
+          "bump": "minor",
+          "origin": "direct-change",
+          "evidence_refs": [],
+          "change_type": null
+        }
+      ],
+      "context": {
+        "provider": "github",
+        "host": "github.com",
+        "capabilities": {
+          "commit_web_urls": true,
+          "actor_profiles": true,
+          "review_request_lookup": true,
+          "related_issues": true,
+          "issue_comments": true
+        },
+        "introduced": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "5ec02129e9c3bfde198a7af4149c4388a71688c3",
+            "short_sha": "5ec0212",
+            "url": "https://github.com/ifiokjr/marrow/commit/5ec02129e9c3bfde198a7af4149c4388a71688c3",
+            "authored_at": "2027-01-01T10:46:22Z",
+            "committed_at": "2027-01-01T10:46:22Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#136",
+            "title": "feat(cli): run project processes with marrow up",
+            "url": "https://github.com/ifiokjr/marrow/pull/136",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "last_updated": {
+          "actor": {
+            "provider": "github",
+            "host": "github.com",
+            "id": null,
+            "login": "ifiokjr",
+            "display_name": "ifiokjr",
+            "url": "https://github.com/ifiokjr",
+            "source": "review_request_author"
+          },
+          "commit": {
+            "provider": "github",
+            "host": "github.com",
+            "sha": "5ec02129e9c3bfde198a7af4149c4388a71688c3",
+            "short_sha": "5ec0212",
+            "url": "https://github.com/ifiokjr/marrow/commit/5ec02129e9c3bfde198a7af4149c4388a71688c3",
+            "authored_at": "2027-01-01T10:46:22Z",
+            "committed_at": "2027-01-01T10:46:22Z",
+            "author_name": "Ifiok Jr.",
+            "author_email": "1160934+ifiokjr@users.noreply.github.com"
+          },
+          "review_request": {
+            "provider": "github",
+            "host": "github.com",
+            "kind": "pull_request",
+            "id": "#136",
+            "title": "feat(cli): run project processes with marrow up",
+            "url": "https://github.com/ifiokjr/marrow/pull/136",
+            "author": {
+              "provider": "github",
+              "host": "github.com",
+              "id": null,
+              "login": "ifiokjr",
+              "display_name": "ifiokjr",
+              "url": "https://github.com/ifiokjr",
+              "source": "review_request_author"
+            }
+          }
+        },
+        "related_issues": [
+          {
+            "provider": "github",
+            "host": "github.com",
+            "id": "#135",
+            "title": "Roadmap: replace Nix and DevEnv across all projects and dotfiles",
+            "url": "https://github.com/ifiokjr/marrow/issues/135",
+            "relationship": "referenced_by_review_request"
+          }
+        ]
+      }
+    }
+  ],
+  "changelogs": [
+    {
+      "owner_id": "marrow",
+      "owner_kind": "package",
+      "output": "default",
+      "stream": "default",
+      "path": "CHANGELOG.md",
+      "format": "monochange",
+      "notes": {
+        "title": "[0.1.0](https://github.com/ifiokjr/marrow/releases/tag/v0.1.0) (2027-01-01)",
+        "summary": [],
+        "sections": [
+          {
+            "title": "Changed",
+            "collapsed": false,
+            "entries": [
+              "#### Install Git hooks safely and run ordered checks\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #139](https://github.com/ifiokjr/marrow/pull/139) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\n`marrow hooks install` now writes its hooks where Git reads them, so it works from a linked worktree and with `core.hooksPath` set, and the hooks run in the project's pinned environment without `marrow` on `PATH`.\nA hook in `[hooks]` can list several checks that run in order and stop at the first failure, and a `pre-commit` check can take `files` to receive only the staged files that match.\n`marrow hooks install` now refuses to replace a hook it did not write: pass `--force` to save that hook, and run `marrow hooks uninstall` to remove Marrow's hooks and restore it.",
+              "#### Install Marrow with its package catalog\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #138](https://github.com/ifiokjr/marrow/pull/138) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nPrebuilt archives support Linux (x86_64 and arm64) and macOS (Apple silicon).\nThe installer checks SHA-256 and verifies build provenance when GitHub CLI is available.",
+              "#### Configure shell startup in your Marrow profile\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #140](https://github.com/ifiokjr/marrow/pull/140) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nUse `[env]` and `[shell.init]` in `marrow.profile.toml` to set variables and run startup commands in zsh, bash, fish, and Nushell.\nRun `marrow profile sync` and `marrow profile switch`, then open a new shell with the Marrow hook enabled.\nUse `marrow profile rollback` to restore the previous settings for new shells.",
+              "#### Start project processes with marrow up\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #136](https://github.com/ifiokjr/marrow/pull/136) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nDeclare processes in `marrow.toml` and run `marrow up` to start them in the project's pinned environment.\nName a process to start it with its dependencies. Each output line shows the process name, and Ctrl-C stops the whole group."
+            ]
+          }
+        ]
+      },
+      "rendered": "## [0.1.0](https://github.com/ifiokjr/marrow/releases/tag/v0.1.0) (2027-01-01)\n\n### Changed\n\n#### Install Git hooks safely and run ordered checks\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #139](https://github.com/ifiokjr/marrow/pull/139) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\n`marrow hooks install` now writes its hooks where Git reads them, so it works from a linked worktree and with `core.hooksPath` set, and the hooks run in the project's pinned environment without `marrow` on `PATH`.\nA hook in `[hooks]` can list several checks that run in order and stop at the first failure, and a `pre-commit` check can take `files` to receive only the staged files that match.\n`marrow hooks install` now refuses to replace a hook it did not write: pass `--force` to save that hook, and run `marrow hooks uninstall` to remove Marrow's hooks and restore it.\n\n#### Install Marrow with its package catalog\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #138](https://github.com/ifiokjr/marrow/pull/138) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nPrebuilt archives support Linux (x86_64 and arm64) and macOS (Apple silicon).\nThe installer checks SHA-256 and verifies build provenance when GitHub CLI is available.\n\n#### Configure shell startup in your Marrow profile\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #140](https://github.com/ifiokjr/marrow/pull/140) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nUse `[env]` and `[shell.init]` in `marrow.profile.toml` to set variables and run startup commands in zsh, bash, fish, and Nushell.\nRun `marrow profile sync` and `marrow profile switch`, then open a new shell with the Marrow hook enabled.\nUse `marrow profile rollback` to restore the previous settings for new shells.\n\n#### Start project processes with marrow up\n\n_Owner:_ [@ifiokjr](https://github.com/ifiokjr) · _Review:_ [PR #136](https://github.com/ifiokjr/marrow/pull/136) · _Related issues:_ [#135](https://github.com/ifiokjr/marrow/issues/135)\n\nDeclare processes in `marrow.toml` and run `marrow up` to start them in the project's pinned environment.\nName a process to start it with its dependencies. Each output line shows the process name, and Ctrl-C stops the whole group."
+    }
+  ],
+  "provider": {
+    "kind": "github",
+    "owner": "ifiokjr",
+    "repo": "marrow",
+    "host": null
+  }
+}

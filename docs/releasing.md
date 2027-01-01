@@ -2,7 +2,9 @@
 
 Describe each user-facing change with `mc create --package marrow --bump patch --reason "…"` and commit the resulting file in `.changeset/`. Review the plan with `mc run release-pr --dry-run --diff`.
 
-On pushes to `main`, monochange opens or refreshes the `chore/release-pr` pull request. GitHub Actions must be allowed to create pull requests. The release tag supplies the version baseline. Monochange stamps the CLI constant and app manifest together, updates `CHANGELOG.md`, consumes the changesets and records the release under `.monochange/releases/`.
+On pushes to `main`, monochange opens or refreshes the `chore/release-pr` pull request. Under **Settings → Actions → General → Workflow permissions**, **Allow GitHub Actions to create and approve pull requests** lets the workflow open the PR with `GITHUB_TOKEN`. The release tag supplies the version baseline. Monochange stamps the CLI constant and app manifest together, updates `CHANGELOG.md`, consumes the changesets and records the release under `.monochange/releases/`.
+
+Both a squash merge and a merge commit work because `monochange step release-record --from HEAD --sha` identifies the commit that introduced the record on `main`, regardless of its message.
 
 Merge that pull request to build all three native archives. After they pass verification, the workflow attests them, creates the `vX.Y.Z` tag, moves `marrow-latest` and publishes the archives and SHA-256 files together from a draft. The separate `cargo-run-bin-v*` releases keep their own workflow.
 

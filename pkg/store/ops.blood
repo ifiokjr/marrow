@@ -470,7 +470,7 @@ priv fn resolve_project_lock(
                     sha256: digest,
                     source_kind: recipe.source_kind.clone(),
                     attestation: recipe.attestation.clone(),
-                    bins: recipe.bins.clone(),
+                    bins: recipe.prebuilt_bins(effective_version),
                     strip_components: recipe.strip_components,
                     store_key: skey,
                 })

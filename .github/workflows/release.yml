@@ -35,8 +35,22 @@ jobs:
           set -euo pipefail
           export PATH="$RUNNER_TEMP/release-tool:$PATH"
           monochange check
-          record=$(git diff-tree -r --no-commit-id --name-only --diff-filter=A HEAD^1 HEAD -- '.monochange/releases/*/release.json')
-          if [[ -n "$record" ]]; then
+          if [[ -n "$(git ls-files .monochange/local/)" ]]; then
+            echo "::error::A local monochange cache was committed. Regenerate the release branch."
+            exit 1
+          fi
+          # release-record walks first-parent history. Only publish the commit
+          # that introduced the record, never an ordinary descendant.
+          error="$RUNNER_TEMP/release-record.err"
+          if ! record=$(monochange step release-record --from HEAD --sha 2>"$error"); then
+            # Before the first release there is no record to resolve.
+            if ! grep -Fq 'no monochange release record found in first-parent ancestry' "$error"; then
+              cat "$error" >&2
+              exit 1
+            fi
+            record=
+          fi
+          if [[ "$record" == "$GITHUB_SHA" ]]; then
             tag=$(monochange step tag-release --from HEAD --dry-run --format json --jq '.tags.marrow')
             [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
             echo "tag=$tag" >> "$GITHUB_OUTPUT"

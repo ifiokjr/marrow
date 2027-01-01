@@ -87,7 +87,7 @@ priv const COMMANDS: [CommandDoc; 40] = [
     CommandDoc { name: "hooks uninstall", args: "", summary: "Remove the shims and restore the hooks --force saved" },
     CommandDoc { name: "hooks run", args: "<hook> [args...]", summary: "Run the checks of one hook now, as the shim does on commit" },
     CommandDoc { name: "migrate", args: "devenv [path] [--write] [--target <triple>]", summary: "Convert another tool's configuration into marrow.toml" },
-    CommandDoc { name: "migrate devenv", args: "[path] [--write] [--target <triple>]", summary: "Convert devenv.nix; what cannot be translated goes to stderr" },
+    CommandDoc { name: "migrate devenv", args: "[path] [--write] [--target <triple>]", summary: "Convert devenv.nix; services and git-hooks are dropped silently, so compare by hand" },
     CommandDoc { name: "bench", args: "[--iterations N] [--json]", summary: "Benchmark manifest and lock parsing plus activation" },
     CommandDoc { name: "doctor", args: "[--json]", summary: "Check host tools, project state and cache; failed checks name a fix" },
 ]
@@ -174,14 +174,14 @@ priv const EXITS: [ExitDoc; 13] = [
     ExitDoc { cmd: "env", code: "0", meaning: "Also when nothing is synced; --synced-only then prints nothing" },
     ExitDoc { cmd: "hooks run", code: "check", meaning: "The exit code of the first check that failed; 0 when the hook has no checks" },
     ExitDoc { cmd: "doctor", code: "1", meaning: "A check failed; its fix is the command to run" },
-    ExitDoc { cmd: "migrate devenv", code: "1", meaning: "Incomplete; the manifest is still produced and stderr lists what was left out" },
+    ExitDoc { cmd: "migrate devenv", code: "1", meaning: "Some packages did not translate; the manifest is still produced and stderr lists them" },
     ExitDoc { cmd: "cache verify", code: "1", meaning: "A cached blob is corrupt; run marrow cache gc" },
 ]
 
 priv const SECTIONS: [SectionDoc; 12] = [
     SectionDoc { name: "project", example: "name = \"my-app\"", summary: "Project name and description" },
     SectionDoc { name: "isolation", example: "mode = \"overlay\"", summary: "overlay puts tools ahead of PATH; strict replaces PATH" },
-    SectionDoc { name: "registries", example: "default = \"packages\"", summary: "Catalog directory and download mirrors" },
+    SectionDoc { name: "registries", example: "default = \"packages\"", summary: "Where recipes live; a recipe in packages/<name>.toml adds a package of your own" },
     SectionDoc { name: "packages", example: "jq = \"1.8.2\"", summary: "Catalog packages at exact versions; see marrow pkg list" },
     SectionDoc { name: "tools.npm", example: "cowsay = \"1.6.0\"", summary: "Standalone npm commands at exact versions" },
     SectionDoc { name: "tools.python", example: "httpie = \"3.2.4\"", summary: "Standalone PyPI commands at exact versions" },
@@ -190,7 +190,7 @@ priv const SECTIONS: [SectionDoc; 12] = [
     SectionDoc { name: "env", example: "APP_ENV = \"development\"", summary: "Variables exported while the environment is active" },
     SectionDoc { name: "scripts", example: "test = \"cargo test\"", summary: "Commands on PATH by name inside the project; also marrow run" },
     SectionDoc { name: "processes.*", example: "cmd = \"pnpm dev\"", summary: "Long-running commands that marrow up starts; cwd, env, depends_on" },
-    SectionDoc { name: "hooks", example: "\"pre-commit\" = \"test\"", summary: "Git hook to one check or an array: script, command, or { run, files, always }" },
+    SectionDoc { name: "hooks", example: "\"pre-commit\" = { run = 'shellcheck \"$$@\"', files = \"*.sh\" }", summary: "Checks per git hook: a script, a command or an array; files passes matching staged names as $$@" },
 ]
 
 priv const USAGE_COLUMN: u64 = 44u64
