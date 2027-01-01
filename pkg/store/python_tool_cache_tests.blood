@@ -238,7 +238,8 @@ test "python_tool_cache_stamp_and_marker_bytes_match_legacy_format" {
 
         // Exact diagnostic strings remain unchanged.
         let bad_parent = "$root/open-dir"
-        std.sys.Fs.create_dir_mode(bad_parent, 493u32)?
+        std.sys.Fs.create_dir_mode(bad_parent, 448u32)?
+        test_set_path_mode(bad_parent, 493u32)?
         assert (try python_tool_parent(bad_parent, false))
             == .Err(StoreError.Core { detail: "expected a private Python tool directory at '$bad_parent' (0700)" })
         let bad_tree = std.bytes.Bytes.new()
