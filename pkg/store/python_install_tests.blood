@@ -1,0 +1,124 @@
+namespace marrow.store
+
+priv fn install_fixture_pin() -> marrow.core.PythonToolLock fails { marrow.core.CoreError } {
+    let runtimes: Vec<marrow.core.LockPackage> = [
+        test_pkg("uv", "https://example.invalid/uv", ["uv"], "uv"),
+        test_pkg("python3", "https://example.invalid/python3", ["python3"], "python3"),
+    ]
+    marrow.core.PythonToolLock.from_graph(fixture_python_graph(), .DarwinArm64, runtimes.view_of())?
+}
+
+priv layer PythonInstallRunner(root: str, fault: str): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, cwd: str) -> RunnerOutput fails { StoreError } {
+        let python = "$root/python 3"
+        let base = "-i\nHOME=$cwd\nTMPDIR=$cwd\nUV_CONCURRENT_INSTALLS=2\n$root/uv\n--offline\n--no-config\n--no-cache\n--no-python-downloads\n--no-managed-python\n--color\nnever"
+        let command = std.text.join(args, "\n")
+        if program != "/usr/bin/env" || !cwd.starts_with("$root/work space/") {
+            fail StoreError.Core { detail: "unexpected install process or working directory" }
+        }
+        try {
+            let marker = "$cwd/stage"
+            if !std.sys.Fs.exists(marker)? {
+                let stage = args[args.len() - 1u64]
+                if command != "$base\nvenv\n--no-project\n--no-index\n--relocatable\n--python\n$python\n$stage"
+                    || !stage.starts_with("$root/work space/") || !std.sys.Fs.list(stage)?.is_empty()
+                    || (std.sys.Fs.lstat(stage)?.mode & 511u16) != 448u16 {
+                    fail StoreError.Core { detail: "unexpected venv invocation" }
+                }
+                std.sys.write_text(marker, stage)?
+                std.sys.Fs.make_dir_all("$stage/bin")?
+                if fault == "create" { return RunnerOutput { exit_code: 7u8, stdout: "", stderr: "create failed" } }
+                std.sys.write_text("$stage/pyvenv.cfg", "relocatable = true\n")?
+                std.sys.Fs.symlink(if fault == "redirect" { "/bad" } else { python.clone() }, "$stage/bin/python")?
+            } else {
+                let stage = std.sys.Fs.read_text(marker)?
+                if command != "$base\npip\nsync\n--python\n$stage/bin/python\n--no-index\n--no-sources\n--no-build\n--require-hashes\n--strict\n--link-mode\ncopy\n--find-links\n$cwd/wheels\n$cwd/requirements.txt"
+                    || std.sys.Fs.list("$cwd/wheels")?.len() != 2u64 || !std.sys.Fs.exists("$cwd/requirements.txt")? {
+                    fail StoreError.Core { detail: "unexpected sync invocation" }
+                }
+                std.sys.write_text("$stage/installed", "synced")?
+                if fault == "sync" { return RunnerOutput { exit_code: 8u8, stdout: "", stderr: "sync failed" } }
+                if fault == "warning" { return RunnerOutput { exit_code: 0u8, stdout: "", stderr: "Installed\nwarning: missing dependency\n" } }
+                if fault == "overwrite" { std.sys.Fs.remove("$stage/bin/python")? }
+            }
+        } catch {
+            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+            std.Malformed { .. } => fail StoreError.Core { detail: "invalid fixture marker" },
+            e => fail e,
+        }
+        RunnerOutput { exit_code: 0u8, stdout: "", stderr: "" }
+    }
+
+    fn run_capture_stdin(_program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected stdin" }
+    }
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected subprocess" }
+    }
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected download" }
+    }
+    fn self_path() -> str { "/bin/marrow" }
+    fn pid() -> u32 { 1u32 }
+}
+
+test "python_install_stages_only_the_venv_and_cleans_every_failed_step" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-install-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/work space"
+        let store = "$root/store"
+        let pin = install_fixture_pin()?
+        let wheels = pin.graph().packages[0].wheels
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        std.sys.write_text("$scratch/keep", "bystander")?
+        write_executable_file("$root/uv", "uv")?
+        write_executable_file("$root/python 3", "python")?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.write_text(blob_path(store, wheels[0].sha256), "native")?
+        std.sys.write_text(blob_path(store, wheels[1].sha256), "portable")?
+        for fault in ["create", "redirect", "sync", "warning", "overwrite", ""] {
+            provide { PythonInstallRunner(root, fault) } {
+                let result = try stage_python_tool("$root/uv", "$root/python 3", pin, scratch, store, true)
+                match fault {
+                    "create" => assert result is .Err(.CommandFailed { code: 7u8, .. }),
+                    "sync" => assert result is .Err(.CommandFailed { code: 8u8, .. }),
+                    "warning" => assert result is .Err(.Core { detail: "warning: missing dependency" }),
+                    "" => {
+                        let .Ok(stage) = result else { assert false; return }
+                        assert std.sys.Fs.list(scratch)?.len() == 2u64
+                        std.sys.Fs.rename(stage, "$root/renamed")?
+                        assert std.sys.Fs.read_text("$root/renamed/installed")? == "synced"
+                    },
+                    _ => assert result is .Err(.Core { detail: "invalid staged Python environment" }),
+                }
+                assert std.sys.Fs.list(scratch)?.len() == 1u64 && std.sys.Fs.read_text("$scratch/keep")? == "bystander"
+            }
+        }
+    }
+}
+
+test "python_install_rejects_invalid_executables_before_acquiring_wheels" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-install-invalid-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let pin = install_fixture_pin()?
+        let uv = "$root/uv"
+        let python = "$root/python"
+        write_executable_file(uv, "uv")?
+        write_executable_file(python, "python")?
+        std.sys.Fs.symlink(python, "$root/link")?
+        std.sys.write_text("$root/plain", "not executable")?
+        std.sys.Fs.create_dir_mode("$root/work", 448u32)?
+        for path in ["relative", "/", "$root/./uv", "$root/../uv", "$root/uv\n", "$root/link", "$root/plain", root.clone()] {
+            let bad_uv = try stage_python_tool(path, python, pin, "$root/work", "$root/store", false)
+            let bad_py = try stage_python_tool(uv, path, pin, "$root/work", "$root/store", false)
+            assert bad_uv is .Err(.Core { .. }) && bad_py is .Err(.Core { .. })
+        }
+        let assignment = try stage_python_tool("$root/uv=x", python, pin, "$root/work", "$root/store", false)
+        assert assignment is .Err(.Core { .. })
+        assert !std.sys.Fs.exists("$root/store")? && std.sys.Fs.list("$root/work")?.is_empty()
+    }
+}
