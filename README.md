@@ -84,7 +84,7 @@ eval "$(marrow hook bash)"
 jq --version
 ```
 
-The templates use older versions than the bundled recipes. The Rust template also references `just`, which needs a separate recipe or removal before locking. The pnpm template exposes `node_modules/.bin` and defines scripts that call pnpm. Add `pnpm` to `[packages]` to pin the manager itself. For an existing DevEnv project, see [migration](docs/migration-from-devenv.md) before creating a manifest.
+The templates pin versions matching the bundled recipes, declare the tools their scripts call (including `pnpm` in the pnpm template), and each include a `check` script that runs in an empty project right after `marrow sync`. For an existing DevEnv project, see [migration](docs/migration-from-devenv.md) before creating a manifest.
 
 ### Run npm and Python commands in an empty folder
 
