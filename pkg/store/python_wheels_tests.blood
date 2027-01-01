@@ -204,3 +204,56 @@ test "python_wheels_failed_checksum_and_interrupt_remove_only_owned_staging" {
         assert std.sys.Fs.read_text(native)? == "native"
     }
 }
+
+test "python_wheels_requirements_bytes_and_offline_error_match_prior_format" {
+    assert python_blob_tmp("/tmp/café stage", 0u64) == "/tmp/café stage/blob-0"
+    assert python_blob_tmp("/tmp/café stage", 42u64) == "/tmp/café stage/blob-42"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-wheels-exact-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/café work"
+        let store = "$root/café store"
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+
+        let demo_native = fixture_wheel("Demo__tool-1-cp313-cp313-macosx_11_0_arm64.whl", "demo-native")
+        let demo_plain = fixture_wheel("demo_tool-1-py3-none-any.whl", "demo-plain")
+        let dep_plain = fixture_wheel("alpha_dep-2.0rc1-py3-none-any.whl", "dep-plain")
+        let dep_arm = fixture_wheel("alpha_dep-2.0rc1-cp313-cp313-macosx_11_0_arm64.whl", "dep-arm")
+        let graph = marrow.core.PythonToolGraph {
+            root: marrow.core.ToolSpec { provider: .Python, name: "demo-tool", version: "1.0" },
+            packages: [
+                marrow.core.PythonPackage { name: "demo-tool", version: "1", wheels: [demo_plain.clone(), demo_native.clone()] },
+                marrow.core.PythonPackage { name: "alpha-dep", version: "2.0rc1", wheels: [dep_plain.clone(), dep_arm.clone()] },
+            ],
+        }
+        std.sys.write_text(blob_path(store, dep_arm.sha256), "dep-arm")?
+        std.sys.write_text(blob_path(store, dep_plain.sha256), "dep-plain")?
+        std.sys.write_text(blob_path(store, demo_native.sha256), "demo-native")?
+
+        // Exact offline missing wheel error text (demo_plain is missing).
+        provide { CountingModeRunner("$root/log", "demo-plain") } {
+            let offline_err = try prepare_python_wheels(graph, scratch, store, true)
+            assert offline_err == .Err(StoreError.Core {
+                detail: "missing offline wheel '${demo_plain.filename}' (SHA-256 ${demo_plain.sha256})",
+            })
+            let house = prepare_python_wheels(graph, scratch, store, false)?
+            defer cleanup_exclusive_download_dir(house.dir)
+            let checked = marrow.core.checked_python_graph(graph.root, graph.packages.clone())?
+            let expected = std.bytes.Bytes.new()
+            for pkg in checked.packages {
+                expected.push_str("${pkg.name}==${pkg.version}")
+                for wheel in pkg.wheels {
+                    expected.push_str(" --hash=sha256:${wheel.sha256}")
+                }
+                expected.push_byte('\n')
+            }
+            let actual_bytes = std.sys.Fs.read(house.requirements)?
+            assert actual_bytes.view_of() == expected.view_of()
+            assert std.sys.Fs.read_text(house.requirements)?
+                == "alpha-dep==2.0rc1 --hash=sha256:${dep_arm.sha256} --hash=sha256:${dep_plain.sha256}\ndemo-tool==1 --hash=sha256:${demo_native.sha256} --hash=sha256:${demo_plain.sha256}\n"
+        }
+    }
+}

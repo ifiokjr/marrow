@@ -43,7 +43,16 @@ priv fn copy_python_wheel(task: BlobDownloadTask, wheels: str) needs { std.sys.F
     if actual != task.expected_lower {
         fail StoreError.ChecksumMismatch { pkg: task.pkg_name.clone(), expected: task.expected_lower.clone(), actual }
     }
-    write_wheel_input("$wheels/${task.pkg_name}", bytes.view_of())?
+    write_wheel_input(python_join3(wheels, "/", task.pkg_name), bytes.view_of())?
+}
+
+@inline(never)
+priv fn python_blob_tmp(stage: str, idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    marrow.core.buf_push_str(mut out, stage)
+    marrow.core.buf_push_str(mut out, "/blob-")
+    out.push_u64(idx)
+    out.to_str() ?? ""
 }
 
 /// Prepare all candidates of one validated target-specific graph. scratch must
@@ -70,15 +79,18 @@ pub fn prepare_python_wheels(
     check_wheel_path(blobs)?
     let dir = create_exclusive_download_dir(scratch)?
     errdefer cleanup_exclusive_download_dir(dir)
-    let wheels = "$dir/wheels"
+    let wheels = python_join3(dir, "/wheels", "")
     try { std.sys.Fs.create_dir_mode(wheels, 448u32)? } catch { e => fail io_err(e), }
 
     let missing = Vec.new<BlobDownloadTask>()
     let requirements = std.bytes.Bytes.new()
     for pkg in checked.packages {
-        requirements.push_str("${pkg.name}==${pkg.version}")
+        marrow.core.buf_push_str(mut requirements, pkg.name)
+        marrow.core.buf_push_str(mut requirements, "==")
+        marrow.core.buf_push_str(mut requirements, pkg.version)
         for wheel in pkg.wheels {
-            requirements.push_str(" --hash=sha256:${wheel.sha256}")
+            marrow.core.buf_push_str(mut requirements, " --hash=sha256:")
+            marrow.core.buf_push_str(mut requirements, wheel.sha256)
             let task = BlobDownloadTask {
                 pkg_name: wheel.filename.clone(),
                 expected_sha256: wheel.sha256.clone(),
@@ -97,26 +109,26 @@ pub fn prepare_python_wheels(
             if cached {
                 copy_python_wheel(task, wheels)?
             } else if offline {
-                fail StoreError.Core { detail: "missing offline wheel '${wheel.filename}' (SHA-256 ${wheel.sha256})" }
+                fail python_store_err("missing offline wheel '", python_join3(wheel.filename, "' (SHA-256 ", wheel.sha256), ")")
             } else {
                 missing.push(move task)
             }
         }
-        requirements.push_byte('\n')
+        marrow.core.buf_push_byte(mut requirements, '\n')
     }
 
     if !missing.is_empty() {
         // Use the interrupt-aware batch runner even for a single wheel.
         let stage = create_exclusive_download_dir(blobs)?
         defer cleanup_exclusive_download_dir(stage)
-        for i in 0u64..missing.len() { missing[i].tmp_file = "$stage/blob-$i" }
+        for i in 0u64..missing.len() { missing[i].tmp_file = python_blob_tmp(stage, i) }
         if !CommandRunner.download_blobs_batch(missing, .None, MAX_CONCURRENT_DOWNLOADS)? {
             for task in missing { download_single_blob_task(task, .None)? }
         }
         check_wheel_path(blobs)?
         for task in missing { copy_python_wheel(task, wheels)? }
     }
-    let path = "$dir/requirements.txt"
+    let path = python_join3(dir, "/requirements.txt", "")
     write_wheel_input(path, requirements.view_of())?
     PythonWheelhouse { dir, wheels, requirements: path }
 }
