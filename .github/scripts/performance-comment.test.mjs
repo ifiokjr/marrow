@@ -161,15 +161,18 @@ test('fork without associations publishes one safe comment before success and up
 test('the workflow and publisher require both exact transfer budgets', () => {
   const workflow = readFileSync(new URL('../workflows/benchmark.yml', import.meta.url), 'utf8');
   const [, filter] = workflow.match(/jq -e '([^']+)' benchmark-results\/compare\.json/);
-  const report = comparisonV1();
-  const [cold, warm] = report.transfer_metrics;
+  const reportV2 = comparisonV2();
+  const reportV1 = comparisonV1();
+  const [cold, warm] = reportV2.transfer_metrics;
   function verify(rows, passed) {
-    report.transfer_metrics = rows;
-    const input = JSON.stringify(report);
+    reportV2.transfer_metrics = rows;
+    reportV1.transfer_metrics = rows;
+    const input = JSON.stringify(reportV2);
     const result = spawnSync('jq', ['-e', filter], { input, encoding: 'utf8', timeout: 5000 });
     const message = JSON.stringify(rows) ?? 'missing transfer_metrics';
     assert.equal(result.status, passed ? 0 : 1, result.stderr || message);
-    assert.equal(render(report, base, head).passed, passed, message);
+    assert.equal(render(reportV2, base, head).passed, passed, message);
+    assert.equal(render(reportV1, base, head).passed, passed, message);
   }
   verify([cold, warm], true);
   verify([warm, metric('cold_sync', 8, 1234)], true);
@@ -422,5 +425,37 @@ test('schema 1 and schema 2 fail closed on mismatched counts, dropped metrics, u
     assert.match(f.comments[0].body, /Report missing or invalid/);
     assert.ok(!f.comments[0].body.includes(hostile));
     assert.equal(f.writes.at(-1).state, 'failure');
+  }
+});
+
+test('the workflow validator requires schema 2 with all nine scenarios including warm_mixed_tools_env_json', () => {
+  const workflow = readFileSync(new URL('../workflows/benchmark.yml', import.meta.url), 'utf8');
+  const [, filter] = workflow.match(/jq -e '([^']+)' benchmark-results\/compare\.json/);
+  const checkWorkflow = (report, expectedOk, label) => {
+    const result = spawnSync('jq', ['-e', filter], {
+      input: JSON.stringify(report), encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(result.status, expectedOk ? 0 : 1, `${label}: ${result.stderr}`);
+  };
+
+  checkWorkflow(comparisonV2(), true, 'valid schema 2 report');
+  checkWorkflow(comparisonV1(), false, 'schema 1 report rejected by v2 workflow validator');
+
+  for (const [label, mutate] of [
+    ['wrong schema_version 1', r => { r.schema_version = 1; }],
+    ['wrong schema_version 3', r => { r.schema_version = 3; }],
+    ['missing ninth scenario', r => { r.scenarios.pop(); r.summary.scenario_count = 8; }],
+    ['mismatched scenario_count 8', r => { r.summary.scenario_count = 8; }],
+    ['extra tenth scenario', r => { r.scenarios.push(scenarioRow('extra')); r.summary.scenario_count = 10; }],
+    ['unknown ninth scenario name', r => { r.scenarios[8].name = 'warm_unknown_env_json'; }],
+    ['duplicate scenario name', r => { r.scenarios[8].name = 'warm_rust_env_json'; }],
+    ['empty base samples in ninth scenario', r => { r.scenarios[8].base.samples_us = []; }],
+    ['empty head samples in ninth scenario', r => { r.scenarios[8].head.samples_us = []; }],
+    ['verification_ok false', r => { r.verification_ok = false; }],
+    ['regression status', r => { r.status = 'regression'; r.summary.total_regressions = 1; }],
+  ]) {
+    const report = comparisonV2();
+    mutate(report);
+    checkWorkflow(report, false, label);
   }
 });

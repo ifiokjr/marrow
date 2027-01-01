@@ -278,13 +278,14 @@ jobs:
               and .base_bytes == $bytes and .head_bytes == $bytes
               and .delta_requests == 0 and .delta_bytes == 0 and .delta_bytes_pct_x100 == 0;
 
-            .schema_version == 1
+            .schema_version == 2
             and .status == "ok"
             and .verification_ok == true
-            and .summary.scenario_count == 8
+            and .summary.scenario_count == 9
             and ([.scenarios[].name] | sort) == ([
               "warm_env_zsh", "warm_env_json", "cached_tool_exec", "cached_script_run",
-              "shell_activate_and_exec", "warm_sync_noop", "cold_sync", "warm_rust_env_json"
+              "shell_activate_and_exec", "warm_sync_noop", "cold_sync", "warm_rust_env_json",
+              "warm_mixed_tools_env_json"
             ] | sort)
             and .summary.size_metric_count == 2
             and .summary.total_regressions == 0
