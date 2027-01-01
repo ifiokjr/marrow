@@ -1,0 +1,247 @@
+namespace marrow.store
+
+// A reverse pass closes the selection over dependencies because the manifest
+// stores them before their dependents. Resolve every cwd before starting any job.
+priv fn process_plan(
+    root: str,
+    specs: [marrow.core.ProcessSpec],
+    names: [str],
+) -> Vec<marrow.core.ProcessSpec> needs { std.sys.Fs } fails { StoreError } {
+    let selected = Set.new<str>()
+    for name in names {
+        let found = for spec in specs {
+            if spec.name == name { break true }
+        } else { false }
+        if !found { fail StoreError.Core { detail: "unknown process '$name'" } }
+        let _ = selected.insert(name.clone())
+    }
+    for i in 0u64..specs.len {
+        let spec = specs[specs.len - 1u64 - i]
+        if selected.contains(spec.name) {
+            for dep in spec.depends_on { let _ = selected.insert(dep.clone()) }
+        }
+    }
+    let plan = Vec.new<marrow.core.ProcessSpec>()
+    try {
+        let base = std.sys.Fs.resolve(root)?
+        for spec in specs {
+            if names.len > 0u64 && !selected.contains(spec.name) { continue }
+            let dir = std.sys.Fs.resolve(std.path.join(base, spec.cwd))?
+            if (dir != base && base != "/" && !dir.starts_with("$base/")) || std.sys.Fs.stat(dir)?.kind != .Dir {
+                fail StoreError.Core { detail: "invalid project directory for process '${spec.name}'" }
+            }
+            let job = spec.clone()
+            job.cwd = dir
+            plan.push(move job)
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        e => fail e,
+    }
+    if plan.is_empty() { fail StoreError.Core { detail: "no processes declared" } }
+    plan
+}
+
+pub fn up(cwd: str, target: marrow.core.Target, names: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.os.Libc, CommandRunner } fails { StoreError } {
+    if !is_unix_target() || !std.sys.allows_native_spawn() {
+        fail StoreError.Core { detail: "marrow up requires native POSIX processes" }
+    }
+    let .Some(root) = find_project_root(cwd) else {
+        fail StoreError.NoProject { start_dir: cwd.clone() }
+    }
+    let (text, manifest, lock_text, lock) = load_project_files(root)?
+    let plan = process_plan(root, manifest.processes.view_of(), names)?
+    let store = resolve_store_root()
+    let key = marrow.core.env_key(text, lock_text, target.as_str(), root)
+    require_project_environment(root, manifest, lock, target, store, key)?
+    if (!manifest.packages.is_empty() || !manifest.scripts.is_empty())
+        && verify_regular_file_exact(env_ready_path(store, key), "env_key=$key\nproject_root=$root\n", .EnvPrivate).is_none() {
+        fail StoreError.Core { detail: "project environment is not synced; run `marrow sync` first" }
+    }
+    let env = build_child_env(root, key, manifest, store)?
+    supervise(plan.view_of(), env, "/bin/sh")?
+}
+
+priv struct Job {
+    pid: i32,
+    output: i32,
+    prefix: str,
+    line: std.bytes.Bytes,
+    eof: bool = false,
+    reaped: bool = false,
+}
+
+priv fn start_job(spec: marrow.core.ProcessSpec, env: std.sys.EnvMap, shell: str) -> Job
+    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno, std.Malformed, StoreError } {
+    let vars = env.clone()
+    for entry in spec.env { vars = set_env_var(move vars, entry.key, entry.value)? }
+    let envp = Vec.new<str>()
+    for entry in vars.entries_bytes() {
+        let key = entry.key.to_str()?
+        let value = entry.value.to_str()?
+        envp.push("$key=$value")
+    }
+
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut pair)?
+    defer { std.os.close_quiet(std.os.from_raw(pair.write)) }
+    let started = false
+    defer { if !started { std.os.close_quiet(std.os.from_raw(pair.read)) } }
+    if pair.read < 3 || pair.write < 3 { fail std.os.Errno { code: std.os.EINVAL } }
+    for fd in [pair.read, pair.write] {
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    }
+    std.os.fcntl_nonblocking(pair.read, true)?
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    check_tar_action(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    check_tar_action(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0u16))?
+    check_tar_action(std.sys.ProcSys.actions_dup(mut actions, pair.write, 1))?
+    check_tar_action(std.sys.ProcSys.actions_dup(mut actions, pair.write, 2))?
+
+    // Watchers ignore signals on Darwin and block them on Linux. Undo both in
+    // the child and make it a group leader atomically, before any user code.
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    check_tar_action(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let mask = std.sys.SigSet { words: [0u64; 16] }
+    check_tar_action(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF))?
+    check_tar_action(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+    check_tar_action(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+    for sig in [std.os.SIGINT, std.os.SIGTERM, std.sys.SIGPIPE] {
+        mask.words[0] |= 1u64 << (sig - 1).to_u64()
+    }
+    check_tar_action(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut mask))?
+    // Blood's spawn chdir action is Darwin-only. Pass the resolved absolute path
+    // as data and consume it before running the command with its original $0.
+    let command = "cd -P \"$$1\" || exit 1\nshift\n${spec.cmd}"
+    let argv: Vec<str> = [shell.clone(), "-c", command, spec.name.clone(), spec.cwd.clone()]
+    let pid = std.sys.SpawnPid { value: 0 }
+    check_tar_action(std.sys.ProcSys.spawn_attrs(mut pid, shell, .Some(actions), .Some(attrs), argv, envp)?)?
+    if pid.value <= 0 { fail std.os.Errno { code: std.os.ECHILD } }
+    started = true
+    Job { pid: pid.value, output: pair.read, prefix: "[${spec.name}] ", line: std.bytes.Bytes.new() }
+}
+
+priv fn emit_line(mut job: Job) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    job.line.push_byte('\n')
+    std.sys.Stdio.write_out(job.line.view_of())?
+    job.line.clear()
+}
+
+// One bounded read per turn keeps a noisy child from starving signals or peers.
+priv fn drain_job(mut job: Job) -> bool needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let chunk = [0u8; 8192]
+    let n = try {
+        std.os.Libc.read(job.output, mut chunk)?
+    } catch {
+        std.os.Errno { code } if code == std.os.EAGAIN || code == std.os.EINTR => return false,
+        e => fail e,
+    }
+    job.eof = n == 0
+    for i in 0u64..n.to_u64() {
+        if job.line.is_empty() { job.line.push_str(job.prefix) }
+        if chunk[i] == '\n' {
+            emit_line(mut job)?
+        } else {
+            job.line.push_byte(chunk[i])
+        }
+    }
+    n > 0
+}
+
+priv fn close_jobs(jobs: Vec<Job>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    for job in jobs {
+        if !job.reaped {
+            let _ = std.sys.ProcSys.kill(-job.pid, std.sys.SIGKILL)
+            let waited = try wait_rust_tar(job.pid)
+            if waited.is_err() { std.sys.Stdio.eprintln("error: could not reap process ${job.pid}") }
+        }
+        std.os.close_quiet(std.os.from_raw(job.output))
+    }
+}
+
+priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: str) -> u8
+    needs { std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock } fails { StoreError } {
+    let jobs = Vec.new<Job>()
+    try {
+        let guard = std.sys.ignore_sigpipe_scoped()?
+        defer { guard.restore() }
+        let watcher = std.sys.Signals.open([.Int, .Term])?
+        defer { close_interrupt_watcher(.Some(move watcher)) }
+        defer { close_jobs(jobs) }
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let events = Vec.new<std.sys.PollEvent>()
+        let readable = std.sys.Interest.of(.Readable)
+        let .Some(fd) = std.sys.Signals.poll_fd(watcher) else {
+            fail StoreError.Core { detail: "signal watcher is not pollable" }
+        }
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, readable)?
+        let pending: Option<std.sys.Signal> = .None
+        for spec in plan {
+            pending = std.sys.Signals.try_recv(watcher)?
+            if pending.is_some() { break }
+            jobs.push(start_job(spec, env, shell)?)
+            let output = jobs[jobs.len() - 1u64].output
+            std.sys.Poll.register(mut poller, output, std.sys.Token { raw: jobs.len() }, readable)?
+        }
+        let result = 0u8
+        let deadline = 0u64
+        loop {
+            let alive = false
+            let just_closed = false
+            for i in 0u64..jobs.len() {
+                if jobs[i].reaped { continue }
+                if !jobs[i].eof {
+                    let _ = drain_job(mut jobs[i])?
+                    if jobs[i].eof {
+                        std.sys.Poll.deregister(mut poller, jobs[i].output)?
+                        just_closed = true
+                    }
+                }
+                if try_wait_rust_tar(jobs[i].pid)? is .Exited { code } {
+                    jobs[i].reaped = true
+                    // The shell can exit with descendants still holding its pipe.
+                    let _ = std.sys.ProcSys.kill(-jobs[i].pid, std.sys.SIGKILL)
+                    if !jobs[i].eof { std.sys.Poll.deregister(mut poller, jobs[i].output)? }
+                    while drain_job(mut jobs[i])? {}
+                    if !jobs[i].line.is_empty() { emit_line(mut jobs[i])? }
+                    if result == 0u8 { result = code }
+                } else {
+                    alive = true
+                }
+            }
+            if !alive && pending.is_none() { break result }
+            if pending.is_none() && (result == 0u8 || deadline != 0u64) {
+                // SIGCHLD isn't watchable. Bound the wait for a leader that exits
+                // after closing stdout or leaves a descendant holding the pipe.
+                let now = std.sys.Clock.now()
+                if deadline != 0u64 && now >= deadline { break result }
+                // On Linux pipe EOF can precede waitpid readiness by a few microseconds.
+                let limit = if just_closed { 1000000u64 } else { 500000000u64 }
+                if deadline != 0u64 && deadline - now < limit { limit = deadline - now }
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(limit))?
+                pending = std.sys.Signals.try_recv(watcher)?
+            }
+            let signal = pending
+            pending = .None
+            if deadline != 0u64 {
+                if signal.is_some() || std.sys.Clock.now() >= deadline { break result }
+            } else if result != 0u8 || signal.is_some() {
+                let sig = signal ?? std.sys.Signal.Term
+                if result == 0u8 { result = if sig is .Int { 130u8 } else { 143u8 } }
+                for job in jobs {
+                    if !job.reaped { let _ = std.sys.ProcSys.kill(-job.pid, sig.number()) }
+                }
+                deadline = std.sys.Clock.now() + 1000000000u64
+            }
+        }
+    } catch {
+        std.Malformed { .. } => fail StoreError.Core { detail: "invalid process environment" },
+        std.os.Errno { code } => fail io_err(std.sys.io_of(code, "marrow up")),
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        e => fail e,
+    }
+}

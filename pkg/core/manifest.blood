@@ -85,6 +85,7 @@ pub struct Manifest {
     pub rust_toolchain: Option<str> = .None,
     pub env: Vec<EnvVar>,
     pub scripts: Vec<ScriptSpec>,
+    pub processes: Vec<ProcessSpec> = Vec.new<ProcessSpec>(),
     pub hooks: Vec<HookSpec>,
 }
 
@@ -125,7 +126,16 @@ pub fn is_valid_path_component(value: str) -> bool {
 }
 
 pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
-    let doc: TomlDoc = parse_toml_with_strict_tables(text, "tools")?
+    parse_manifest_sections(text, true)?
+}
+
+/// Activation reads only environment inputs. The snapshot key still covers the entire manifest.
+pub fn parse_activation_manifest(text: str) -> Manifest fails { CoreError } {
+    parse_manifest_sections(text, false)?
+}
+
+priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { CoreError } {
+    let doc: TomlDoc = parse_toml_with_strict_tables(text, "tools", processes)?
     let tools = parse_tools(doc)?
 
     let project_name: str = ""
@@ -276,6 +286,7 @@ pub fn parse_manifest(text: str) -> Manifest fails { CoreError } {
         rust_toolchain,
         env: move env_vars,
         scripts: move scripts,
+        processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
         hooks: move hooks,
     }
 }

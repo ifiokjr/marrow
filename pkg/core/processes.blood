@@ -1,0 +1,111 @@
+namespace marrow.core
+
+@derive(Eq, Show)
+pub struct ProcessSpec {
+    pub name: str,
+    pub cmd: str,
+    pub cwd: str = ".",
+    pub env: Vec<EnvVar> = Vec.new<EnvVar>(),
+    pub depends_on: Vec<str> = Vec.new<str>(),
+}
+
+priv fn valid_process_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 || name.starts_with("-") { return false }
+    for i in 0u64..name.len() {
+        if !is_bare_key_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_process(section: TomlSection) -> ProcessSpec fails { CoreError } {
+    let name = section.name[10..section.name.len()].clone()
+    if !valid_process_name(name) {
+        fail CoreError.InvalidManifest { message: "invalid process name '$name'" }
+    }
+    let spec = ProcessSpec { name, cmd: "" }
+    for entry in section.entries {
+        match entry.key {
+            "cmd" => {
+                spec.cmd = entry_str(section.entries.view_of(), "cmd") ?? ""
+            },
+            "cwd" => {
+                let dir = entry_str(section.entries.view_of(), "cwd") ?? ""
+                if dir.is_empty() || dir.starts_with("/") || dir.contains("\\") || !is_representable_env_value(dir)
+                    || "/$dir/".contains("/../") {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] cwd must be a relative project directory" }
+                }
+                spec.cwd = dir
+            },
+            "env" => {
+                let .Table(fields) = entry.value else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] env must be an inline table" }
+                }
+                for field in fields {
+                    let .Str(value) = field.value else {
+                        fail CoreError.InvalidManifest { message: "[${section.name}] env values must be strings" }
+                    }
+                    if !is_safe_env_key(field.key) || !is_representable_env_value(value) {
+                        fail CoreError.InvalidManifest { message: "[${section.name}] invalid process environment" }
+                    }
+                    spec.env.push(EnvVar { key: field.key.clone(), value: value.clone() })
+                }
+            },
+            "depends_on" => {
+                let .Some(deps) = entry_str_array(section.entries.view_of(), "depends_on") else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] depends_on must be a string array" }
+                }
+                spec.depends_on = move deps
+            },
+            _ => fail CoreError.InvalidManifest { message: "unknown [${section.name}] key '${entry.key}'" },
+        }
+    }
+    if spec.cmd.trim().is_empty() || !is_representable_env_value(spec.cmd) {
+        fail CoreError.InvalidManifest { message: "[${section.name}] requires a non-empty cmd string" }
+    }
+    spec
+}
+
+// Keep dependencies before dependents, including forward references. An iterative
+// pass avoids unbounded recursion on a manifest supplied by a project.
+priv fn parse_processes(doc: TomlDoc) -> Vec<ProcessSpec> fails { CoreError } {
+    let specs = Vec.new<ProcessSpec>()
+    if doc.get_root("processes").is_some() {
+        fail CoreError.InvalidManifest { message: "expected [processes.<name>]" }
+    }
+    for section in doc.sections {
+        if section.name == "processes" && !section.entries.is_empty() {
+            fail CoreError.InvalidManifest { message: "expected [processes.<name>]" }
+        }
+        if section.name.starts_with("processes.") { specs.push(parse_process(section)?) }
+    }
+    if specs.is_empty() { return specs }
+    let ordered = Vec.new<ProcessSpec>()
+    let done = Set.new<str>()
+    while ordered.len() < specs.len() {
+        let before = ordered.len()
+        for spec in specs {
+            if done.contains(spec.name) { continue }
+            let ready = for dep in spec.depends_on {
+                if !done.contains(dep) { break false }
+            } else { true }
+            if ready {
+                let _ = done.insert(spec.name.clone())
+                ordered.push(spec.clone())
+            }
+        }
+        if before == ordered.len() {
+            for spec in specs {
+                let _ = done.insert(spec.name.clone())
+            }
+            for spec in specs {
+                for dep in spec.depends_on {
+                    if !done.contains(dep) {
+                        fail CoreError.InvalidManifest { message: "process '${spec.name}' depends on unknown process '$dep'" }
+                    }
+                }
+            }
+            fail CoreError.InvalidManifest { message: "process dependency cycle" }
+        }
+    }
+    ordered
+}

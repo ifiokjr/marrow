@@ -257,6 +257,27 @@ Two forms are supported:
 
 > **Script naming** — Colons (e.g., `lint:format`, `test:unit`) and hyphens are valid executable names on POSIX filesystems. Windows script support is planned. Use `marrow run test` if the shell’s `test` builtin takes precedence.
 
+#### `[processes.<name>]`
+
+Run `marrow sync` after editing the manifest. On macOS and Linux, `marrow up` runs all declared processes in the foreground. With the following manifest, `marrow up web` starts `api` first, then `web`. Each runs once, even if you request both by name.
+
+```toml
+[processes.web]
+cmd = "pnpm dev"
+cwd = "apps/web"
+env = { PORT = "3000" }
+depends_on = ["api"]
+
+[processes.api]
+cmd = "pnpm serve"
+```
+
+Only `cmd` is required. Marrow runs it with `/bin/sh -c`, the project's environment and standard input connected to `/dev/null`. The working directory defaults to the project root. Supply a relative `cwd` without `..` components. Symlinks must resolve inside the project. The inline `env` table overrides variables for that process only. Use string values and shell variable names. Marrow reserves `PATH`, working directory variables and its activation state.
+
+Names use ASCII letters, digits, underscores and hyphens, up to 255 characters, with no leading hyphen. Unknown fields, missing dependencies and cycles are errors. `depends_on` controls launch order only. A server may still be starting when its dependents run.
+
+Marrow prefixes each line of combined stdout and stderr with `[name]`. A successful exit leaves peers running. A failure stops the remaining groups and returns a nonzero status. Ctrl-C and SIGTERM reach each process group. Marrow allows up to one second for shutdown before forcing termination. Keep commands in the foreground so descendants stay in their group.
+
 #### `[hooks]`
 Maps Git hook names (`"pre-commit"`, `"commit-msg"`, `"pre-push"`, `"post-checkout"`, etc.) to either a `[scripts]` key or an inline shell command:
 

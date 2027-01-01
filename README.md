@@ -174,6 +174,7 @@ dev = "pnpm run dev"
 | `marrow hook <zsh\|bash\|fish\|nu>` | Print the shell’s directory hook. |
 | `marrow exec -- <cmd...>` | Run a command in the project environment from the current directory. |
 | `marrow run <script> [args...]` | Run a declared script from the project root. |
+| `marrow up [name...]` | Start all [project processes](docs/manifest-spec.md#processesname) or the named processes and their dependencies in the foreground. |
 | `marrow which <tool>` | Search project bin directories, then the system paths allowed by the isolation mode. |
 | `marrow status [--json]` | Show project, environment key and readiness. |
 | `marrow pkg <list\|info <name>\|search <query>> [--json]` | Inspect local package recipes. |
