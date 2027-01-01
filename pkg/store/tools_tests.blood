@@ -8,7 +8,7 @@ test "standalone_tools_refuse_execution_before_reusing_or_writing_environment" {
         let store = tmp.join("cache")?
         let manifest = tmp.join("marrow.toml")?
         let lock = tmp.join("marrow.lock")?
-        let target = marrow.core.Target.DarwinArm64
+        let target = marrow.core.Target.detect()
         provide { std.sys.Env.Test, FakeDownloadRunner("") } {
             std.sys.Env.Test.set("MARROW_HOME", store)
             std.sys.Env.Test.set("HOME", root)
@@ -16,8 +16,13 @@ test "standalone_tools_refuse_execution_before_reusing_or_writing_environment" {
                 std.sys.write_text(manifest, "[isolation]\nmode = 'strict'\n[scripts]\nrun = 'true'\n$request")?
                 let sync = try sync_project(root, false, target)
                 let .Err(e) = sync else { assert false; return }
-                assert e.message().contains("standalone tool execution is not supported")
-                assert e.message().contains("check") && !std.sys.Fs.exists(lock)?
+                if request.starts_with("[tools.python]") {
+                    assert e.message().contains("marrow lock")
+                } else {
+                    assert e.message().contains("standalone tool execution is not supported")
+                    assert e.message().contains("check")
+                }
+                assert !std.sys.Fs.exists(lock)?
                 let manual = try activate_env(root, "bash", target)
                 assert manual.is_err()
                 assert activate_env_synced_only(root, "bash", target)? == ""
@@ -33,6 +38,118 @@ test "standalone_tools_refuse_execution_before_reusing_or_writing_environment" {
             assert !std.sys.Fs.exists(store)?
             std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "previous")
             assert activate_env_synced_only(root, "bash", target)?.contains("unset MARROW_MANAGED_VARS")
+        }
+    }
+}
+
+test "python_sync_checks_all_declarations_and_runtime_pins_before_installing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-sync-pins-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let target = marrow.core.Target.detect()
+        let manifest = "[tools.python]\ndemo-tool = '1.0'\nmy-tool = '1'\n"
+        provide { std.sys.Env.Test, RuntimeRunner(exe) } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/store")
+            std.sys.write_text("$root/marrow.toml", "${manifest}[tools.go]\n'example.org/check' = { version = 'v1.0.0', from_source = true }")?
+            let unsupported = try sync_project_offline(root, target)
+            assert unsupported is .Err(.Core { detail }) && detail.contains("example.org/check")
+            std.sys.write_text("$root/marrow.toml", manifest)?
+            let other: marrow.core.Target = if target == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
+            let cross = try sync_project(root, false, other)
+            assert cross is .Err(.Core { detail }) && detail.contains("native Linux or macOS")
+            let graph = fixture_python_graph()
+            let catalog = tool_runtime_packages(graph.root, target)?
+            let first = marrow.core.PythonToolLock.from_graph(graph, target, catalog.view_of())?
+            let lock = marrow.core.Lockfile { target: target.as_str(), python_tools: [move first] }
+            for reason in ["missing", "catalog"] {
+                if reason == "catalog" {
+                    catalog[1].sha256 = marrow.core.sha256_str("old python")
+                    lock.python_tools.push(marrow.core.PythonToolLock.from_graph(cache_graph(), target, catalog.view_of())?)
+                }
+                let text = marrow.core.serialize_lockfile(lock)
+                std.sys.write_text("$root/marrow.lock", text)?
+                let online = try sync_project(root, false, target)
+                let offline = try sync_project_offline(root, target)
+                for result in [move online, move offline] {
+                    let .Err(e) = result else { assert false; return }
+                    assert e.message().contains(reason) && e.message().contains("marrow lock")
+                }
+                assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+                assert !std.sys.Fs.exists("$root/store")?
+            }
+        }
+    }
+}
+
+test "python_sync_publishes_verified_commands_with_packages_without_admitting_execution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-sync-python-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let manifest = "${RUST_PROJECT}[tools.python]\nmy-tool = '1'\n[packages]\nhelper = '1'\n[scripts]\nprobe = 'true'\n"
+        std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT)?
+        let rust = resolve_project_rust_lock(root, marrow.core.parse_manifest(manifest)?, target)?
+        let dist = marrow.registry.resolve_rust_dist("nightly-2023-10-22", "default", target)?
+        let key = rust_sysroot_key(dist)
+        let sysroot = "$store/rust-sysroots/$key"
+        make_rust_layout(sysroot, dist.host_triple)?
+        std.sys.write_text("$sysroot/.marrow-complete", "$key\n")?
+        let graph = cache_graph()
+        let catalog = provide { RuntimeRunner(exe) } { tool_runtime_packages(graph.root, target)? }
+        let pin = marrow.core.PythonToolLock.from_graph(graph, target, catalog.view_of())?
+        let lock = marrow.core.Lockfile { target: target.as_str(), rust: move rust, python_tools: [move pin] }
+        let sha = marrow.core.sha256_str("fixture")
+        let text = "${marrow.core.serialize_lockfile(lock)}\n[package.helper]\nversion = '1'\nsha256 = '$sha'\nbins = ['helper']\n"
+        std.sys.write_text("$root/marrow.toml", manifest)?
+        std.sys.write_text("$root/marrow.lock", text)?
+        let dir = pkg_store_dir(store, marrow.core.parse_lockfile(text)?.packages[0])
+        let uv = pkg_store_dir(store, catalog[0])
+        let base = pkg_store_dir(store, catalog[1])
+        std.sys.Fs.make_dir_all(dir)?
+        write_executable_file("$dir/helper", "fixture")?
+        std.sys.Fs.make_dir_all(uv)?
+        std.sys.Fs.make_dir_all("$base/bin")?
+        write_executable_file("$uv/uv", "uv")?
+        write_executable_file("$base/bin/python3.13", "cpython")?
+        std.sys.Fs.symlink("python3.13", "$base/bin/python3")?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.write_text(blob_path(store, graph.packages[0].wheels[0].sha256), "wheel")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            provide { CacheInstallRunner(exe, true) } {
+                let bad = try sync_project_offline(root, target)
+                assert bad is .Err(.Core { detail }) && detail.contains("ownership")
+                assert !std.sys.Fs.exists(envs_dir(store))?
+            }
+            provide { CacheInstallRunner(exe, false) } {
+                std.sys.write_text("$root/marrow.toml", "${manifest}run = 'true'\n")?
+                let collision = try sync_project_offline(root, target)
+                assert collision is .Err(.Core { detail }) && detail.contains("case-colliding")
+                assert !std.sys.Fs.exists(envs_dir(store))?
+            }
+            std.sys.write_text("$root/marrow.toml", manifest)?
+            provide { RuntimeRunner(exe) } {
+                let report = sync_project_offline(root, target)?
+                assert report.total_tools == 1u64 && report.total_packages == 1u64 && report.cache_hits == 1u64
+                assert report.linked_bins == 8u64 && report.script_wrappers == 2u64
+                let bin = "${report.env_dir}/bin"
+                assert std.sys.Fs.list(bin)?.len() == 10u64 && std.sys.Fs.exists("$bin/probe")?
+                assert std.sys.Fs.read_link("$bin/rustc")? == "$sysroot/bin/rustc"
+                assert std.sys.Fs.read_link("$bin/helper")? == "$dir/helper"
+                assert std.sys.Fs.read_text("$bin/Run")?.contains(" -I -B ")
+                assert sync_project(root, false, target)? == report
+                assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+                assert (try activate_env(root, "bash", target)).is_err()
+                assert activate_env_synced_only(root, "bash", target)? == ""
+                assert (try which_tool(root, target, "Run")).is_err()
+                assert (try exec_in_env(root, target, "Run", Vec.new<str>())).is_err()
+                assert (try run_script(root, target, "probe", Vec.new<str>())).is_err()
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ pub struct SyncReport {
     pub env_key: str,
     pub env_dir: str,
     pub total_packages: u64,
+    pub total_tools: u64,
     pub downloaded: u64,
     pub cache_hits: u64,
     pub source_built: u64,
@@ -84,9 +85,10 @@ pub struct DoctorReport {
 priv enum ProjectUse {
     Environment,
     ExplicitLock,
+    ExplicitSync,
 }
 
-// Only explicit lock can accept tools before environment publication is ready.
+// A synced tool is not yet trusted for activation or execution.
 priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Manifest fails { StoreError } {
     let manifest = try {
         marrow.core.parse_manifest(text)?
@@ -94,6 +96,7 @@ priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Mani
         e => fail StoreError.Core { detail: e.message() },
     }
     for tool in manifest.tools {
+        if usage is .ExplicitSync && tool.provider == .Python { continue }
         if usage is .ExplicitLock {
             if tool.provider == .Python { continue }
             fail StoreError.Core { detail: "[tools.${tool.provider.as_str()}] '${tool.name}' cannot be locked: unsupported tool provider" }
@@ -953,6 +956,8 @@ priv fn run_blob_download_tasks(
     }
 }
 
+// Sync runs once per invocation. Favor code size for this installation path.
+@cold
 priv fn sync_project_with_mode(
     project_root: str,
     mode: SyncMode,
@@ -963,9 +968,26 @@ priv fn sync_project_with_mode(
     let store_root: str = resolve_store_root()
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
 
-    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
-    let resolved = resolve_project_rust_lock_and_dist(project_root, manifest, target)?
+    let (manifest_text, manifest, lock_text, maybe_lock) = read_project_files(project_root, .ExplicitSync)?
     let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
+    if !manifest.tools.is_empty() {
+        if !is_unix_target() || target != marrow.core.Target.detect() {
+            fail StoreError.Core { detail: "syncing [tools.python] requires the native Linux or macOS target" }
+        }
+        // Check every tool before preparing even the first runtime or sysroot.
+        if matches && maybe_lock is .Some(existing) {
+            let catalog = tool_runtime_packages(manifest.tools[0], target)?
+            for pin in existing.python_tools {
+                if !pin.matches_runtime(target, catalog.view_of()) {
+                    fail StoreError.Core { detail: "stale runtime catalog pin for [tools.python] '${pin.graph().root.name}'; run `marrow lock`" }
+                }
+            }
+        } else {
+            fail StoreError.Core { detail: "missing or stale marrow.lock for [tools.python]; run `marrow lock`" }
+        }
+        check_wheel_path(store_root)?
+    }
+    let resolved = resolve_project_rust_lock_and_dist(project_root, manifest, target)?
     if resolved is .Some((pin, _)) {
         verify_rust_lock(maybe_lock, target, pin)?
         if !offline && !matches {
@@ -1141,17 +1163,22 @@ priv fn sync_project_with_mode(
         }
     }
 
+    let python_tools = Vec.new<PythonToolInstallation>()
+    for pin in lock.python_tools {
+        python_tools.push(prepare_python_tool(store_root, pin, target, offline)?)
+    }
     if need_write_lock {
         write_lockfile_text(project_root, final_lock_text)?
     }
 
     let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
-    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared)?
+    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools)?
 
     SyncReport {
         env_key: mat.env_key,
         env_dir: mat.env_dir,
         total_packages: lock.packages.len(),
+        total_tools: python_tools.len(),
         downloaded,
         cache_hits,
         source_built,
