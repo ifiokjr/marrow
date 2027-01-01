@@ -1,0 +1,195 @@
+namespace marrow.store
+
+// A public lock can be constructed or edited by a caller. Trust only the
+// projection derived from the original bytes, including their SHA-256.
+priv fn verified_npm_manifest(pin: marrow.core.NpmToolLock) -> str fails { StoreError } {
+    let (parsed, manifest) = try {
+        (marrow.core.NpmToolLock.parse(pin.spec, pin.target, pin.package_lock)?,
+         marrow.core.npm_tool_package_json(pin.spec, pin.target)?)
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+    if parsed != pin {
+        fail StoreError.Core { detail: "inconsistent npm tool lock for ${pin.spec.name}" }
+    }
+    manifest
+}
+
+priv fn npm_path(path: str, kind: std.sys.FileKind) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    if !path.starts_with("/") || path.contains("\0") || std.path.normalize(path) != path {
+        fail StoreError.Core { detail: "expected an absolute normalized npm path" }
+    }
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != kind || std.sys.Fs.resolve(path)? != path {
+        fail StoreError.Core { detail: "unexpected npm path or symlink at '$path'" }
+    }
+    if kind == .Dir && (st.mode & 0x0fffu16) != 448u16 {
+        fail StoreError.Core { detail: "expected private npm directory '$path' (0700)" }
+    }
+}
+
+// Check each component before descending. Exact spelling matters on
+// case-insensitive volumes, even when lstat would find the requested name.
+priv fn npm_child(parent: str, relative: str, kind: std.sys.FileKind) -> str needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let path = parent.clone()
+    let parts = std.text.split_views(relative, "/")
+    for i in 0u64..parts.len() {
+        let name = parts[i].to_owned()
+        let expected = if i + 1u64 == parts.len() { kind } else { std.sys.FileKind.Dir }
+        let entries = std.sys.Fs.list(path)?
+        path = "$path/$name"
+        if !dir_listing_has_exact_name(entries.view_of(), name) || std.sys.Fs.lstat(path)?.kind != expected {
+            fail StoreError.Core { detail: "missing or unsafe npm entry '$path'" }
+        }
+    }
+    path
+}
+
+priv fn npm_file(root: str, relative: str) -> str needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let path = npm_child(root, relative, .File)?
+    let bytes = read_regular_download_nofollow(path, relative)?
+    try {
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.Malformed { at } => fail StoreError.Core { detail: "invalid UTF-8 in '$path' at byte $at" },
+    }
+}
+
+priv fn matches_npm_bin(path: str, expected: str) -> bool {
+    path == expected || path == "./$expected"
+}
+
+priv fn matches_npm_package(pkg: std.json.Value, pin: marrow.core.NpmToolLock) -> bool {
+    let .Object { keys, .. } = pkg else { return false }
+    let seen = Set.new<str>()
+    for i in 0u64..keys.len() {
+        if !seen.insert(keys.get(i).clone()) { return false }
+    }
+    let .Some(name) = pkg.get_view("name") else { return false }
+    let .Some(version) = pkg.get_view("version") else { return false }
+    if (name.as_str() ?? "") != pin.spec.name || (version.as_str() ?? "") != pin.spec.version { return false }
+    let .Some(bin) = pkg.get_view("bin") else { return false }
+    if bin is .Str { value } {
+        let parts = std.text.split_views(pin.spec.name, "/")
+        return pin.bins.len() == 1u64 && pin.bins[0].name == parts[parts.len() - 1u64]
+            && matches_npm_bin(value, pin.bins[0].path)
+    }
+    let .Object { .. } = bin else { return false }
+    if bin.len() != pin.bins.len() { return false }
+    // The lock has unique names. Equal cardinality + exact lookup also
+    // rejects duplicate JSON members without depending on their order.
+    for command in pin.bins {
+        let .Some(field) = bin.get_view(command.name) else { return false }
+        let .Some(path) = field.as_str() else { return false }
+        if !matches_npm_bin(path, command.path) { return false }
+    }
+    true
+}
+
+priv fn check_npm_entry(pkg: str, relative: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let path = npm_child(pkg, relative, .File)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.nlink > 1u64 {
+        fail StoreError.Core { detail: "expected a regular npm entrypoint at '$path'" }
+    }
+    // Only launch plain Node scripts. Interpreter flags would be lost when
+    // invoking the verified Node directly, and a shell shim is not JavaScript.
+    let header = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0u64, 32u64, mut header)?
+    let bytes = header.view_of()
+    let end = std.bytes.find_byte(bytes, 0u64, bytes.len, '\n')
+    let line = bytes[0u64..end]
+    if !bytes_eq_str(line, "#!/usr/bin/env node") && !bytes_eq_str(line, "#!/usr/bin/node") {
+        fail StoreError.Core { detail: "unsupported npm launcher at '$path'" }
+    }
+}
+
+priv fn npm_install_tree(
+    pin: marrow.core.NpmToolLock, manifest: str, root: str, create_aliases: bool,
+) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    npm_path(root, .Dir)?
+    if npm_file(root, "package.json")? != manifest || npm_file(root, "package-lock.json")? != pin.package_lock {
+        fail StoreError.Core { detail: "npm project or lock was rewritten" }
+    }
+    let package = "node_modules/${pin.spec.name}"
+    let pkg = npm_child(root, package, .Dir)?
+    let input = npm_file(pkg, "package.json")?
+    let doc = try { std.json.Value.parse(input)? } catch {
+        std.json.Bad { at, .. } => fail StoreError.Core { detail: "invalid installed package.json at byte $at" },
+    }
+    if !matches_npm_package(doc, pin) {
+        fail StoreError.Core { detail: "installed npm package identity or bins disagree with lock for ${pin.spec.name}" }
+    }
+
+    let aliases = "$root/aliases"
+    if create_aliases { std.sys.Fs.create_dir_mode(aliases, 448u32)? }
+    npm_path(aliases, .Dir)?
+    for bin in pin.bins {
+        check_npm_entry(pkg, bin.path)?
+        let target = "../$package/${bin.path}"
+        if create_aliases { std.sys.Fs.symlink(target, "$aliases/${bin.name}")? }
+        let link = npm_child(aliases, bin.name, .Symlink)?
+        if std.sys.Fs.read_link(link)? != target {
+            fail StoreError.Core { detail: "unexpected npm alias '$link'" }
+        }
+    }
+    let listing = std.sys.Fs.list_lossless(aliases)?
+    if !listing.invalid.is_empty() || listing.entries.len() != pin.bins.len() {
+        fail StoreError.Core { detail: "unexpected npm aliases in '$aliases'" }
+    }
+}
+
+/// Check the project, direct launchers and aliases against a trusted lock
+/// after relocation. Tarball integrity is checked by npm at install time.
+pub fn validate_npm_install(pin: marrow.core.NpmToolLock, root: str) needs { std.sys.Fs } fails { StoreError } {
+    let manifest = verified_npm_manifest(pin)?
+    try {
+        npm_install_tree(pin, manifest, root, false)?
+    } catch {
+        std.sys.IoError { path, kind, .. } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+}
+
+/// Install into a new child of a trusted 0700 scratch parent using a separate
+/// private 0700 npm cache. All inputs must use real absolute Unix paths.
+/// On success rename the entire tree or call cleanup_exclusive_download_dir.
+/// Run runtime.node with "$root/aliases/<bin.name>" as its first argument
+/// for each pin.bins entry. The relative symlinks preserve process.argv[1].
+pub fn install_npm_tool(
+    pin: marrow.core.NpmToolLock,
+    runtime: NpmRuntime,
+    scratch_parent: str,
+    cache: str,
+    offline: bool,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
+    let manifest = verified_npm_manifest(pin)?
+    try {
+        npm_path(runtime.node, .File)?
+        npm_path(runtime.npm_cli, .File)?
+        npm_path(scratch_parent, .Dir)?
+        npm_path(cache, .Dir)?
+    } catch {
+        std.sys.IoError { path, kind, .. } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+    let stage = create_exclusive_download_dir(scratch_parent)?
+    try {
+        std.sys.write_text("$stage/package.json", manifest)?
+        std.sys.write_text("$stage/package-lock.json", pin.package_lock)?
+        run_npm_tool(pin.spec, pin.target, runtime, stage, .Install { cache: cache.clone(), offline })?
+        npm_install_tree(pin, manifest, stage, true)?
+    } catch {
+        std.sys.IoError { path, kind, .. } => {
+            cleanup_exclusive_download_dir(stage)
+            fail StoreError.Io { path, detail: kind.message() }
+        },
+        e => {
+            cleanup_exclusive_download_dir(stage)
+            fail e
+        },
+    }
+    stage
+}

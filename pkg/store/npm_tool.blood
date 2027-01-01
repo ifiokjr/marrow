@@ -29,17 +29,58 @@ pub fn resolve_npm_tool(
     defer cleanup_exclusive_download_dir(stage)
     let input = try {
         std.sys.write_text("$stage/package.json", manifest)?
+        run_npm_tool(spec, target, runtime, stage, .Resolve)?
+        std.sys.Fs.read_text("$stage/package-lock.json")?
+    } catch {
+        std.sys.IoError { path, kind, .. } => fail StoreError.Io { path, detail: kind.message() },
+        std.Malformed { at } => fail StoreError.Core { detail: "invalid npm lock UTF-8 at byte $at" },
+        _ => ?,
+    }
+    try {
+        marrow.core.NpmToolLock.parse(spec, target, input)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+}
+
+priv enum NpmAction {
+    Resolve,
+    Install { cache: str, offline: bool },
+}
+
+priv fn run_npm_tool(
+    spec: marrow.core.ToolSpec,
+    target: marrow.core.Target,
+    runtime: NpmRuntime,
+    stage: str,
+    action: NpmAction,
+) needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
+    try {
         std.sys.write_text("$stage/userrc", "")?
         std.sys.write_text("$stage/globalrc", "")?
         let args = Vec.new<str>()
         args.push(runtime.npm_cli.clone())
+        let operation = match action {
+            .Resolve => {
+                args.push("install")
+                args.push("--package-lock-only")
+                args.push("--cache=$stage/cache")
+                "lock"
+            },
+            .Install { cache, offline } => {
+                args.push("ci")
+                args.push("--cache=$cache")
+                if offline { args.push("--offline") }
+                "ci"
+            },
+        }
         for arg in [
-            "install", "--package-lock-only", "--lockfile-version=3", "--ignore-scripts",
+            "--lockfile-version=3", "--ignore-scripts",
             "--no-bin-links", "--no-audit", "--no-fund", "--no-update-notifier",
             "--allow-git=none", "--allow-file=none", "--allow-directory=none", "--allow-remote=none",
             "--registry=https://registry.npmjs.org/", "--user-agent=marrow", "--workspaces=false",
             "--os=${target.npm_os()}", "--cpu=${target.npm_cpu()}", "--prefix=$stage",
-            "--userconfig=$stage/userrc", "--globalconfig=$stage/globalrc", "--cache=$stage/cache",
+            "--userconfig=$stage/userrc", "--globalconfig=$stage/globalrc",
         ] { args.push(arg.clone()) }
         let env = Vec.new<str>()
         env.push("HOME=$stage")
@@ -57,17 +98,10 @@ pub fn resolve_npm_tool(
         let result = std.sys.Process.run_status(cmd)?
         let code = exit_to_u8(result.status)
         if code != 0u8 {
-            fail StoreError.CommandFailed { program: "npm lock ${spec.name}", code, stderr: result.stderr }
+            fail StoreError.CommandFailed { program: "npm $operation ${spec.name}", code, stderr: result.stderr }
         }
-        std.sys.Fs.read_text("$stage/package-lock.json")?
     } catch {
         std.sys.IoError { path, kind, .. } => fail StoreError.Io { path, detail: kind.message() },
-        std.Malformed { at } => fail StoreError.Core { detail: "invalid npm lock UTF-8 at byte $at" },
         _ => ?,
-    }
-    try {
-        marrow.core.NpmToolLock.parse(spec, target, input)?
-    } catch {
-        e => fail StoreError.Core { detail: e.message() },
     }
 }
