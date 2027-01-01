@@ -1,0 +1,281 @@
+namespace marrow.store
+
+// Opt in with a private temporary root containing the GitHub tag response
+// in release.json. Reuse the root under network denial with offline=1.
+test "go_release_stage_live_task" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        let offline = std.sys.Env.var("MARROW_TEST_TASK_OFFLINE") == .Some("1")
+        let spec = marrow.core.ToolSpec { provider: .Go, name: "github.com/go-task/task/v3/cmd/task", version: "v3.55.0" }
+        let cases: Vec<(marrow.core.Target, str)> = [
+            (.DarwinArm64, "task_darwin_arm64.tar.gz"), (.LinuxX86_64, "task_linux_amd64.tar.gz"),
+        ]
+        for (target, name) in cases {
+            let request = marrow.core.go_release_request(spec, target)?
+            assert go_archive_matches(name, request)
+            let .Some(root) = std.sys.Env.var("MARROW_TEST_TASK_RELEASE") else { continue }
+            let body = std.sys.Fs.read_text("$root/release.json")?
+            let .Some(release) = select_go_release(body, request) else { assert false; return }
+            assert release.asset_name == name
+            let blob = blob_path("$root/cache", release.sha256)
+            assert std.sys.Fs.exists(blob)? == offline
+            let start = std.perf.now_ns()
+            let path = stage_go_release(release, root, "$root/cache", offline)?
+            let elapsed = (std.perf.now_ns() - start) / 1000000u64
+            defer cleanup_exclusive_download_dir(std.path.parent(path)?)
+            let size = std.sys.Fs.lstat(path)?.len
+            assert path.ends_with("/task") && size > 0u64
+            std.sys.Stdio.eprintln("${release.asset_name} ${release.sha256} offline=$offline ${std.sys.Fs.lstat(blob)?.len} -> $size bytes ${elapsed}ms")
+            if offline {
+                let wrong = release.clone()
+                wrong.request.spec.name = "github.com/go-task/task/v3/other/task"
+                let mismatch = try stage_go_release(wrong, root, "$root/cache", true)
+                let .Err(.Core { detail }) = mismatch else { assert false; return }
+                assert detail.contains("unexpected Go command import path")
+                std.sys.Stdio.eprintln("$name rejected wrong command: $detail")
+            }
+        }
+    }
+}
+
+priv fn fixture_go_release(ext: str, data: [u8]) -> GoRelease fails { marrow.core.CoreError } {
+    let spec = marrow.core.ToolSpec { provider: .Go, name: "github.com/aa/b/cmd/run", version: "v1.2.3" }
+    let name = "run_linux_amd64.$ext"
+    GoRelease {
+        request: marrow.core.go_release_request(spec, .LinuxX86_64)?,
+        asset_name: name.clone(), url: "https://github.com/aa/b/releases/download/v1.2.3/$name",
+        sha256: marrow.core.sha256_bytes(data),
+    }
+}
+
+// Keep the mapped section sizes intact while changing the fixture module.
+priv fn release_binary() -> std.bytes.Bytes {
+    let b = go_fixture_binary(.LinuxX86_64, false)
+    let records = go_fixture_records(.LinuxX86_64)
+    let pos = std.bytes.find(b.view_of(), 0, b.len(), records)
+    let changed = records.replace("example.org/app", "github.com/aa/b")
+    assert changed.len() == records.len() && pos < b.len()
+    b.copy_from_slice(pos, changed, 0, changed.len())
+    b
+}
+
+priv fn fixture_tar_number(mut header: std.bytes.Bytes, start: u64, len: u64, number: u64) {
+    let value = number
+    for i in 0u64..len {
+        header.set(start + len - i - 1u64, '0' + (value % 8u64).to_u8())
+        value /= 8u64
+    }
+    assert value == 0u64
+}
+
+priv fn fixture_tar_file(mut tar: std.bytes.Bytes, name: str, kind: u8, data: [u8]) {
+    let h = std.bytes.Bytes.zeroed(512)
+    h.copy_from_slice(0, name, 0, name.len())
+    h.copy_from_slice(100, "0000755", 0, 7)
+    fixture_tar_number(mut h, 124, 11, data.len)
+    h.set(156, kind)
+    h.copy_from_slice(257, "ustar\000", 0, 8)
+    let sum = 256u64
+    for b in h.view_of() { sum += b.to_u64() }
+    fixture_tar_number(mut h, 148, 6, sum)
+    h.set(155, ' ')
+    tar.push_bytes(h.view_of())
+    tar.push_bytes(data)
+    tar.resize(((tar.len() + 511u64) / 512u64) * 512u64, 0u8)
+}
+
+priv fn fixture_go_zip(data: [u8], deflated: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(30)
+    b.put_u32_le(0, 0x04034b50u32)
+    b.set(4, 20)
+    b.put_u32_le(14, std.hash.crc32(data))
+    b.put_u32_le(22, data.len.to_u32())
+    b.set(26, 3)
+    b.push_str("run")
+    if deflated {
+        b.set(8, 8)
+        b.push_bytes(std.compress.deflate.deflate(data).view_of())
+    } else {
+        b.push_bytes(data)
+    }
+    let dir = b.len()
+    b.put_u32_le(18, (dir - 33u64).to_u32())
+    let central = std.bytes.Bytes.zeroed(46)
+    central.put_u32_le(0, 0x02014b50u32)
+    central.set(4, 20)
+    central.set(5, 3)
+    central.copy_from_slice(6, b.view_of(), 4, 26)
+    central.put_u16_le(40, 0x81edu16)
+    b.push_bytes(central.view_of())
+    b.push_str("run")
+    b.push_str("PK\x05\x06\0\0\0\0\x01\0\x01\0")
+    b.push_u32_le(49)
+    b.push_u32_le(dir.to_u32())
+    b.push_u16_le(0)
+    b
+}
+
+test "go_release_stage_offline_exact_identity_and_private_output" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("go-stage-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/private"
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        std.sys.Fs.make_dir_all(blobs_dir(root))?
+        let b = release_binary()
+        let tar = std.bytes.Bytes.new()
+        fixture_tar_file(mut tar, "README", '0', "docs")
+        fixture_tar_file(mut tar, "bin/run", '0', b.view_of())
+        tar.resize(tar.len() + 1024u64, 0u8)
+        let archives = [
+            ("tar.gz", std.bytes.Bytes.from_vec(std.compress.gzip.compress(tar.view_of()))),
+            ("zip", fixture_go_zip(b.view_of(), false)),
+            ("zip", fixture_go_zip(b.view_of(), true)),
+        ]
+        for (ext, bytes) in archives {
+            let release = fixture_go_release(ext, bytes.view_of())?
+            let blob = blob_path(root, release.sha256)
+            std.sys.Fs.write_atomic(blob, bytes.view_of())?
+            let path = stage_go_release(release, scratch, root, true)?
+            let dir = std.path.parent(path)?
+            assert path == "$dir/run" && dir.starts_with("$scratch/")
+            assert (std.sys.Fs.lstat(dir)?.mode & 511u16) == 448u16 && std.sys.Fs.list(dir)?.len() == 1u64
+            assert (std.sys.Fs.lstat(path)?.mode & 511u16) == 448u16 && std.sys.Fs.lstat(path)?.nlink == 1u64
+            assert std.sys.Fs.read(path)? == b.view_of().to_vec()
+            cleanup_exclusive_download_dir(dir)
+            let wrong = release.clone()
+            wrong.request.spec.version = "v1.2.4"
+            wrong.url = wrong.url.replace("v1.2.3", "v1.2.4")
+            let result = try stage_go_release(wrong, scratch, root, true)
+            let .Err(.Core { detail }) = result else { assert false; return }
+            assert detail.contains("unexpected Go module or release version")
+            assert std.sys.Fs.list(scratch)?.is_empty()
+        }
+    }
+}
+
+test "go_release_stage_rejects_untrusted_coordinates_and_missing_corrupt_or_linked_cache" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("go-cache-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/private"
+        let store = "$root/cache"
+        let log = "$root/log"
+        let release = fixture_go_release("tar.gz", "archive")?
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        provide { CountingModeRunner(log, "corrupt") } {
+            for i in 0u64..7u64 {
+                let bad = release.clone()
+                match i {
+                    0u64 => bad.request.executable = "../run",
+                    1u64 => bad.request.repo = "aa/else",
+                    2u64 => bad.request.module_path = "github.com/aa/c",
+                    3u64 => bad.url = "https://example.invalid/run.tar.gz",
+                    4u64 => bad.sha256 = GO_TEST_SHA,
+                    5u64 => bad.sha256 = "../invalid",
+                    _ => {
+                        bad.asset_name = "run_linux_arm64.tar.gz"
+                        bad.url = bad.url.replace("amd64", "arm64")
+                    },
+                }
+                let result = try stage_go_release(bad, scratch, store, false)
+                assert result is .Err(.Core { .. })
+            }
+            let missing = try stage_go_release(release, scratch, store, true)
+            let .Err(.Core { detail }) = missing else { assert false; return }
+            assert detail.contains("missing offline Go archive")
+            assert !std.sys.Fs.exists(store)? && !std.sys.Fs.exists(log)?
+            let downloaded = try stage_go_release(release, scratch, store, false)
+            assert downloaded is .Err(.ChecksumMismatch { .. }) && std.sys.Fs.list(blobs_dir(store))?.is_empty()
+            let blob = blob_path(store, release.sha256)
+            std.sys.write_text(blob, "corrupt")?
+            for offline in [true, false] {
+                let corrupt = try stage_go_release(release, scratch, store, offline)
+                assert corrupt is .Err(.ChecksumMismatch { .. })
+            }
+            std.sys.Fs.rename(blob, "$root/other")?
+            std.sys.write_text("$root/other", "archive")?
+            std.sys.Fs.symlink("$root/other", blob)?
+            let linked = try stage_go_release(release, scratch, store, true)
+            assert linked is .Err(.Core { .. })
+            std.sys.Fs.rename(blob, "$root/symlink")?
+            std.os.link("$root/other", blob)?
+            let hard = try stage_go_release(release, scratch, store, true)
+            assert hard is .Err(.Core { .. })
+            std.sys.Fs.symlink(store, "$root/link")?
+            let redirected = try stage_go_release(release, scratch, "$root/link", false)
+            assert redirected is .Err(.Core { .. })
+            assert std.sys.Fs.read_text(log)? == "serial:curl\n" && std.sys.Fs.list(scratch)?.is_empty()
+        }
+    }
+}
+
+test "go_release_stage_refuses_links_traversal_and_duplicate_tar_candidates_even_after_a_valid_file" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("go-tar-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/private"
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        std.sys.Fs.make_dir_all(blobs_dir(root))?
+        let b = release_binary()
+        let cases: Vec<(str, u8)> = [
+            ("run", '1'), ("run", '2'), ("link", '2'), ("run", '5'), ("PaxHeaders/run", 'x'),
+            ("../escape", '0'), ("/run", '0'), ("dir/../run", '0'), ("dir\\run", '0'), ("dir//file", '0'),
+            ("run", '0'), ("other/run", '0'), ("RUN", '0'), ("missing", '0'),
+        ]
+        for (name, kind) in cases {
+            let tar = std.bytes.Bytes.new()
+            if name != "missing" { fixture_tar_file(mut tar, "run", '0', b.view_of()) }
+            fixture_tar_file(mut tar, name, kind, "bad")
+            tar.resize(tar.len() + 1024u64, 0u8)
+            let bytes = std.compress.gzip.compress(tar.view_of())
+            let release = fixture_go_release("tar.gz", bytes.view_of())?
+            std.sys.Fs.write_atomic(blob_path(root, release.sha256), bytes.view_of())?
+            let result = try stage_go_release(release, scratch, root, true)
+            let .Err(.Core { detail }) = result else { assert false; return }
+            assert detail.starts_with("invalid or unsupported Go release archive:")
+            assert std.sys.Fs.list(scratch)?.is_empty() && !std.sys.Fs.exists("$root/escape")?
+        }
+    }
+}
+
+test "go_release_stage_rejects_corrupt_headers_truncation_and_ambiguous_zip" {
+    let tar = std.bytes.Bytes.new()
+    fixture_tar_file(mut tar, "run", '0', "content")
+    tar.resize(tar.len() + 1024u64, 0u8)
+    assert go_tar_member(tar.view_of(), "run")? == (512u64, 7u64)
+    for limit in [0u64, 511u64, 512u64, 518u64, 1024u64, 1536u64] {
+        let short = try go_tar_member(tar.view_of()[0..limit], "run")
+        assert short.is_err()
+    }
+    tar.set(2047, 1)
+    let trailing = try go_tar_member(tar.view_of(), "run")
+    assert trailing.is_err()
+    tar.set(2047, 0)
+    tar.set(100, '1')
+    let checksum = try go_tar_member(tar.view_of(), "run")
+    assert checksum.is_err()
+
+    let zip = fixture_go_zip("content", false)
+    let dir = 40u64
+    let end = dir + 49u64
+    // Symlink, non-executable, mismatched names, duplicate count, offset,
+    // descriptor flag, CRC, declared size and compressed length.
+    let changes: Vec<(u64, u8)> = [
+        (dir + 41u64, 0xa1u8), (dir + 40u64, 0xa4u8), (30, '/'), (dir + 46u64, '.'),
+        (end + 10u64, 2), (dir + 42u64, 1), (6, 8), (14, 0), (22, 6), (18, 0),
+    ]
+    for (offset, value) in changes {
+        let bad = zip.clone()
+        bad.set(offset, value)
+        if offset >= 4u64 && offset < 30u64 { bad.set(dir + offset + 2u64, value) }
+        let result = try go_zip_member(bad.view_of(), "run")
+        assert result.is_err()
+    }
+    for i in 0u64..zip.len() {
+        let short = try go_zip_member(zip.view_of()[0..i], "run")
+        assert short.is_err()
+    }
+}

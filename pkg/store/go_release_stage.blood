@@ -1,0 +1,220 @@
+namespace marrow.store
+
+priv const GO_ARCHIVE_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+priv const GO_EXPANDED_LIMIT: u64 = 128u64 * 1024u64 * 1024u64
+
+priv fn bad_go_archive(detail: str) -> StoreError {
+    StoreError.Core { detail: "invalid or unsupported Go release archive: $detail" }
+}
+
+priv fn check_go_release_paths(scratch: str, root: str) needs { std.sys.Fs } fails { StoreError } {
+    if !go_private_path(scratch) || !go_private_path(root) {
+        fail StoreError.Core { detail: "expected absolute normalized Go scratch and store paths" }
+    }
+    for path in [scratch.clone(), blobs_dir(root)] {
+        let current = "/"
+        for part in path.split("/") {
+            if part.is_empty() { continue }
+            current = std.path.join(current, part)
+            if !check_store_pkg_dir_hit(current, "Go releases")? { break }
+        }
+    }
+    let st = try { std.sys.Fs.lstat(scratch)? } catch { e => fail io_err(e), }
+    if st.kind != .Dir || (st.mode & 511u16) != 448u16 {
+        fail StoreError.Core { detail: "expected an existing private Go scratch directory (0700)" }
+    }
+}
+
+// Only decode the exact bytes hashed here, even after a verified download.
+priv fn go_release_bytes(
+    release: GoRelease, root: str, offline: bool,
+) -> std.bytes.Bytes needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let digest = release.sha256
+    let path = blob_path(root, digest)
+    let name = release.asset_name
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if offline { fail StoreError.Core { detail: "missing offline Go archive '$name' (SHA-256 $digest)" } }
+            let tasks: Vec<BlobDownloadTask> = [BlobDownloadTask {
+                pkg_name: name.clone(), expected_sha256: digest.clone(), expected_lower: digest.clone(),
+                dest_blob: path.clone(), tmp_file: "", urls: [release.url.clone()],
+            }]
+            run_blob_download_tasks(blobs_dir(root), mut tasks, .None)?
+            try { std.sys.Fs.lstat(path)? } catch { e => fail io_err(e), }
+        },
+        e => fail io_err(e),
+    }
+    if st.len > GO_ARCHIVE_LIMIT { fail bad_go_archive("archive exceeds 64 MiB") }
+    let bytes = read_regular_download_nofollow(path, name)?
+    if bytes.len() != st.len { fail bad_go_archive("archive changed during read") }
+    let actual = marrow.core.sha256_bytes(bytes.view_of())
+    if actual != digest {
+        fail StoreError.ChecksumMismatch { pkg: name.clone(), expected: digest.clone(), actual }
+    }
+    bytes
+}
+
+priv fn go_tar_octal(field: [u8]) -> u64 fails { StoreError } {
+    let value = 0u64
+    let i = 0u64
+    while i < field.len && field[i] >= '0' && field[i] <= '7' {
+        value = value * 8u64 + (field[i] - '0').to_u64()
+        i += 1u64
+    }
+    if i == 0u64 { fail bad_go_archive("missing tar number") }
+    while i < field.len {
+        if field[i] != 0u8 && field[i] != ' ' { fail bad_go_archive("invalid tar number") }
+        i += 1u64
+    }
+    value
+}
+
+priv fn go_zero_bytes(data: [u8]) -> bool {
+    for b in data { if b != 0u8 { return false } }
+    true
+}
+
+// Plain ustar files only. Reject extension headers (including PAX overrides),
+// links and nonzero tails. Names are selectors, never output paths.
+priv fn go_tar_member(data: [u8], executable: str) -> (u64, u64) fails { StoreError } {
+    let candidate: Option<(u64, u64)> = .None
+    let pos = 0u64
+    for index in 0u64..1025u64 {
+        if pos + 512u64 > data.len { break }
+        let h = data[pos..pos + 512u64]
+        if h[0] == 0u8 {
+            if data.len % 512u64 != 0u64 || data.len - pos < 1024u64 || !go_zero_bytes(data[pos..data.len]) {
+                fail bad_go_archive("invalid tar terminator")
+            }
+            let .Some(range) = candidate else { fail bad_go_archive("missing executable") }
+            return range
+        }
+        if index == 1024u64 || !bytes_eq_str(h[257..265], "ustar\000")
+            || h[156] != '0' || !go_zero_bytes(h[157..257]) || !go_zero_bytes(h[345..512]) {
+            fail bad_go_archive("expected at most 1024 plain ustar files")
+        }
+        let checksum = 0u64
+        for i in 0u64..512u64 {
+            checksum += if i >= 148u64 && i < 156u64 { 32u64 } else { h[i].to_u64() }
+        }
+        if checksum != go_tar_octal(h[148..156])? { fail bad_go_archive("tar checksum mismatch") }
+        let end = std.bytes.find_byte(h, 0u64, 100u64, 0u8)
+        let name = std.text.from_utf8_slice(h[0..end]) ?? ""
+        if name.is_empty() || !go_zero_bytes(h[end..100]) { fail bad_go_archive("ambiguous tar name") }
+        let parts = name.split("/")
+        for part in parts {
+            if !release_segment(part) { fail bad_go_archive("unsafe tar path") }
+        }
+        let size = go_tar_octal(h[124..136])?
+        pos += 512u64
+        if size > data.len - pos { fail bad_go_archive("truncated tar member") }
+        let file = parts[parts.len() - 1u64]
+        if std.text.eq_ignore_ascii_case(file, executable) {
+            let mode = go_tar_octal(h[100..108])?
+            if file != executable || candidate.is_some() || mode > 511u64 || !is_valid_script_wrapper_mode(mode.to_u16()) {
+                fail bad_go_archive("ambiguous or non-executable tar member")
+            }
+            candidate = .Some((pos, size))
+        }
+        pos += ((size + 511u64) / 512u64) * 512u64
+    }
+    fail bad_go_archive("incomplete tar archive")
+}
+
+// A single Unix ZIP entry with no extensions, descriptor, comments, or gaps.
+// Cross-check the directory and local header before decoding the payload.
+priv fn go_zip_member(data: [u8], executable: str) -> Vec<u8> fails { StoreError } {
+    let n = executable.len()
+    if data.len < 98u64 + 2u64 * n { fail bad_go_archive("short zip") }
+    let end = data.len - 22u64
+    let dir = end - 46u64 - n
+    let e = data[end..data.len]
+    let c = data[dir..end]
+    let mode = std.bytes.load_u16_le(c, 40)
+    if !bytes_eq_str(e[0..12], "PK\x05\x06\0\0\0\0\x01\0\x01\0")
+        || std.bytes.load_u32_le(e, 12).to_u64() != 46u64 + n || std.bytes.load_u32_le(e, 16).to_u64() != dir
+        || !go_zero_bytes(e[20..22]) || !bytes_eq_str(c[0..4], "PK\x01\x02") || c[5] != 3u8
+        || !go_zero_bytes(c[30..40]) || !go_zero_bytes(c[42..46]) || !bytes_eq_str(c[46..c.len], executable)
+        || (mode & 0xf000u16) != 0x8000u16 || !is_valid_script_wrapper_mode(mode)
+        || !bytes_eq_str(data[0..4], "PK\x03\x04") || std.bytes.common_prefix_len(data[4..30], c[6..32]) != 26u64
+        || std.bytes.load_u16_le(data, 6) != 0u16 || std.bytes.load_u16_le(data, 26).to_u64() != n
+        || !bytes_eq_str(data[30..30u64 + n], executable) {
+        fail bad_go_archive("expected one plain executable Unix zip entry")
+    }
+    let payload = data[30u64 + n..dir]
+    let size = std.bytes.load_u32_le(data, 22).to_u64()
+    if std.bytes.load_u32_le(data, 18).to_u64() != payload.len || size > GO_EXPANDED_LIMIT {
+        fail bad_go_archive("invalid zip size")
+    }
+    let bytes = match std.bytes.load_u16_le(data, 8) {
+        0u16 => payload.to_vec(),
+        8u16 => {
+            let options = std.compress.deflate.Options { max_out: size }
+            let inflated = try { std.compress.deflate.inflate_consumed(payload, options, 32768u64)? } catch {
+                _ => fail bad_go_archive("invalid zip deflate stream"),
+            }
+            if inflated.consumed != payload.len { fail bad_go_archive("trailing zip data") }
+            inflated.bytes
+        },
+        _ => fail bad_go_archive("unsupported zip compression"),
+    }
+    if bytes.len() != size || std.hash.crc32(bytes.view_of()) != std.bytes.load_u32_le(data, 14) {
+        fail bad_go_archive("zip size or CRC mismatch")
+    }
+    bytes
+}
+
+priv fn write_go_member(path: str, data: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448u32)?
+        let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, data)
+        std.sys.Fs.close(move fd)?
+        if written is .Err(e) { fail e }
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+/// Stage one inspected executable from a selected GitHub release. The caller
+/// trusts the selected digest, supplies link-free absolute paths and owns
+/// scratch exclusively. Offline requires the verified blob in the store.
+/// Accept plain ustar files or a single Unix ZIP entry (stored or deflated).
+/// Remove the returned path's parent with cleanup_exclusive_download_dir.
+pub fn stage_go_release(
+    release: GoRelease, scratch: str, store_root: str, offline: bool,
+) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let request = try { marrow.core.go_release_request(release.request.spec, release.request.target)? } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+    if request != release.request || !go_archive_matches(release.asset_name, request)
+        || release.url != "https://github.com/${request.repo}/releases/download/${request.spec.version}/${release.asset_name}"
+        || !marrow.core.is_valid_sha256_hex(release.sha256) || std.text.ascii_lower_str(release.sha256) != release.sha256 {
+        fail StoreError.Core { detail: "invalid Go release coordinates or SHA-256" }
+    }
+    check_go_release_paths(scratch, store_root)?
+    let archive = go_release_bytes(release, store_root, offline)?
+    let dir = create_exclusive_download_dir(scratch)?
+    errdefer cleanup_exclusive_download_dir(dir)
+    let path = "$dir/${request.executable}"
+    if release.asset_name.ends_with(".tar.gz") {
+        let tar = try { std.compress.gzip.decompress(archive.view_of(), GO_EXPANDED_LIMIT)? } catch {
+            _ => fail bad_go_archive("invalid or oversized gzip stream"),
+        }
+        let (start, size) = go_tar_member(tar.view_of(), request.executable)?
+        write_go_member(path, tar.view_of()[start..start + size])?
+    } else {
+        let bytes = go_zip_member(archive.view_of(), request.executable)?
+        write_go_member(path, bytes.view_of())?
+    }
+    try { check_go_output(dir, request.executable)? } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path: path.clone(), detail: kind.message() },
+        _ => ?,
+    }
+    let _ = inspect_go_binary(path, GoBinaryIdentity {
+        command: request.spec.name.clone(), module: request.module_path.clone(),
+        version: request.spec.version.clone(), target: request.target,
+    })?
+    path
+}
