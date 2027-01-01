@@ -448,7 +448,7 @@ priv fn detect_default_shell() -> str needs { std.sys.Env } {
     }
 }
 
-priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio } {
+priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env } {
     if args.len != 1u64 {
         write_stderr("usage: marrow hook <zsh|bash|fish|nu>")
         return 2u8
@@ -466,6 +466,9 @@ priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio } {
             return 2u8
         },
     }
+    // The profile snapshot loads once, before the per-directory hook, so
+    // project activation still layers over (and restores to) profile values.
+    write_stdout(marrow.render_profile_hook_source(sh))
     write_stdout(body)
     0u8
 }

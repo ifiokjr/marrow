@@ -5,6 +5,10 @@ pub struct ProfileManifest {
     pub shell: str,
     pub registries: marrow.core.RegistriesConfig,
     pub packages: Vec<marrow.core.PackageSpec>,
+    // Literal `[env]` exports, sorted by name.
+    pub env: Vec<marrow.core.EnvVar>,
+    // `[shell.init]` snippets: key is the shell (zsh|bash|fish|nu), value is trusted code.
+    pub shell_init: Vec<marrow.core.EnvVar>,
 }
 
 pub struct ProfilePlan {
@@ -276,6 +280,8 @@ pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
     let reg_default: str = "packages"
     let reg_mirrors: Vec<str> = Vec.new<str>()
     let packages: Vec<marrow.core.PackageSpec> = Vec.new<marrow.core.PackageSpec>()
+    let env: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>()
+    let shell_init: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>()
 
     for i in 0u64..doc.sections.len() {
         let sname: str = doc.sections[i].name
@@ -286,13 +292,17 @@ pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
             parse_registries_section(entries, mut reg_default, mut reg_mirrors)
         } else if sname == "packages" {
             parse_packages_section(entries, mut packages)
+        } else if sname == "env" {
+            parse_env_section(entries, mut env)
+        } else if sname == "shell.init" {
+            parse_shell_init_section(entries, mut shell_init)
         } else {
-            let suffix: str = if sname == "env" || sname.starts_with("env.") {
-                "]' in marrow.profile.toml: [env] is not supported yet"
+            let suffix: str = if sname.starts_with("env.") {
+                "]' in marrow.profile.toml: [env] values must be plain strings"
             } else if sname == "files" || sname.starts_with("files.") {
                 "]' in marrow.profile.toml: [files] is not supported yet"
             } else if sname == "shell" || sname.starts_with("shell.") {
-                "]' in marrow.profile.toml: [shell.init] is not supported yet"
+                "]' in marrow.profile.toml: only [shell.init] is supported"
             } else {
                 "]' in marrow.profile.toml"
             }
@@ -304,13 +314,78 @@ pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
     }
 
     sort_packages(mut packages)
+    sort_env_vars(mut env)
 
     .Ok(ProfileManifest {
         name,
         shell,
         registries: marrow.core.RegistriesConfig { default: reg_default, mirrors: move reg_mirrors },
         packages: move packages,
+        env: move env,
+        shell_init: move shell_init,
     })
+}
+
+// Names are literal POSIX identifiers. PATH/PWD/OLDPWD/_ and MARROW_* are
+// owned by the shell or by project activation, so they are rejected.
+@inline(never)
+priv fn parse_env_section(
+    entries: [marrow.core.TomlEntry],
+    mut env: Vec<marrow.core.EnvVar>,
+) -> Option<str> {
+    for j in 0u64..entries.len {
+        let k: str = entries[j].key
+        if !is_env_var_name(k) {
+            return .Some(cat3("invalid environment variable name '", k, "' in [env]"))
+        }
+        if k == "PATH" || k == "PWD" || k == "OLDPWD" || k == "_" || k.starts_with("MARROW_") {
+            return .Some(cat3("reserved environment variable name '", k, "' in [env]"))
+        }
+        for e in 0u64..env.len() {
+            if env[e].key == k {
+                return .Some(cat3("duplicate environment variable '", k, "' in [env]"))
+            }
+        }
+        match entries[j].value {
+            .Str(v) => {
+                // Never echo the value: it may be a secret.
+                if has_meta_line_break(v) {
+                    return .Some(cat3("value of [env].", k, " must not contain NUL or line breaks"))
+                }
+                env.push(marrow.core.EnvVar { key: k.clone(), value: v.clone() })
+            },
+            _ => return .Some(cat3("value of [env].", k, " must be a string")),
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn parse_shell_init_section(
+    entries: [marrow.core.TomlEntry],
+    mut shell_init: Vec<marrow.core.EnvVar>,
+) -> Option<str> {
+    for j in 0u64..entries.len {
+        let k: str = entries[j].key
+        if k != "zsh" && k != "bash" && k != "fish" && k != "nu" {
+            return .Some(cat3("unsupported shell '", k, "' in [shell.init] (supported: zsh, bash, fish, nu)"))
+        }
+        for e in 0u64..shell_init.len() {
+            if shell_init[e].key == k {
+                return .Some(cat3("duplicate shell '", k, "' in [shell.init]"))
+            }
+        }
+        match entries[j].value {
+            .Str(v) => {
+                if has_nul(v) {
+                    return .Some(cat3("[shell.init].", k, " must not contain NUL bytes"))
+                }
+                shell_init.push(marrow.core.EnvVar { key: k.clone(), value: v.clone() })
+            },
+            _ => return .Some(cat3("[shell.init].", k, " must be a string")),
+        }
+    }
+    .None
 }
 
 @inline(never)
@@ -501,6 +576,14 @@ pub fn build_profile_plan(
     if !profile.shell.is_empty() {
         push3(mut out, "shell:      ", profile.shell, "\n")
     }
+    if !profile.env.is_empty() {
+        push_s(mut out, "env:        ")
+        push_env_keys(mut out, profile.env.view_of())
+    }
+    if !profile.shell_init.is_empty() {
+        push_s(mut out, "shell.init: ")
+        push_env_keys(mut out, profile.shell_init.view_of())
+    }
     push3(mut out, "target:     ", ctx.target_str, "\nstore:      ")
     push3(mut out, ctx.store_root, "\npackages:   ", "")
     push_u(mut out, profile.packages.len())
@@ -604,6 +687,10 @@ pub fn sync_profile(
         marrow.store.CommandRunner.self_path(),
     )
     let ctx: ProfileStoreCtx = build_store_ctx(target)
+    // Package-only profiles never touch profile state. With [env]/[shell.init],
+    // resolve the state dir before any network so bad config fails early.
+    let snapshots: Vec<str> = render_profile_snapshots(profile)
+    let state_dir: str = if snapshots.is_empty() { "" } else { resolve_profile_state_dir()? }
 
     let planned: Vec<PlannedSyncPkg> = preflight_profile_sync(profile, reg_dirs.view_of(), ctx, target)?
     let verified_blobs: Vec<Option<str>> = preflight_sync_blobs(planned.view_of(), ctx, offline)?
@@ -645,8 +732,52 @@ pub fn sync_profile(
             .Downloaded => downloaded += 1u64,
         }
     }
+    let prepared: str = if snapshots.is_empty() {
+        ""
+    } else {
+        prepare_profile_generation(state_dir, profile, reg_dirs.view_of(), ctx, target, snapshots.view_of())?
+    }
+    .Ok(format_sync_result(ctx.target_str, planned.len(), cached_store, restored_blob, downloaded, prepared))
+}
 
-    .Ok(format_sync_result(ctx.target_str, planned.len(), cached_store, restored_blob, downloaded))
+// Stage (never activate) a generation carrying the pre-rendered shell
+// snapshots, reusing the switch planning, validation, lock and commit path.
+@inline(never)
+priv fn prepare_profile_generation(
+    state_dir: str,
+    profile: ProfileManifest,
+    reg_dirs: [str],
+    ctx: ProfileStoreCtx,
+    target: marrow.core.Target,
+    snapshots: [str],
+) -> Result<str, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
+    let (planned_bins, fingerprint) = plan_profile_bins(profile, reg_dirs, ctx, target, snapshots)?
+    let lock: ProfileWriteLock = try {
+        acquire_profile_lock(state_dir, true)?
+    } catch {
+        ProfileLockError { msg } => return .Err(msg),
+    }
+    defer release_profile_lock(move lock)
+
+    let check_ctx: GenCheckCtx = GenCheckCtx {
+        state_dir: state_dir.clone(),
+        target_str: ctx.target_str.clone(),
+        store_pkgs_dir: ctx.store_pkgs_dir.clone(),
+    }
+    let active: ActiveGenState = check_active_state(check_ctx, fingerprint, planned_bins.view_of(), snapshots)?
+    if active.unchanged {
+        return .Ok(cat3("profile: shell snapshots already active (", active.name, ")\n"))
+    }
+    if find_prepared_generation(check_ctx, active.name, active.num, fingerprint, planned_bins.view_of(), snapshots) is .Some(prep) {
+        return .Ok(cat3("profile: prepared ", prep, " (existing; current unchanged, run `marrow profile switch` to activate)\n"))
+    }
+    let spec: StageSpec = StageSpec {
+        target_str: ctx.target_str.clone(),
+        fingerprint,
+        prev_gen: active.name.clone(),
+    }
+    let gen_name: str = commit_profile_generation(state_dir, active.num, spec, planned_bins.view_of(), snapshots, false)?
+    .Ok(cat3("profile: prepared ", gen_name, " with zsh/bash/fish/nu snapshots (current unchanged, run `marrow profile switch` to activate)\n"))
 }
 
 @inline(never)
@@ -773,6 +904,7 @@ priv fn format_sync_result(
     cached_store: u64,
     restored_blob: u64,
     downloaded: u64,
+    prepared: str,
 ) -> ProfileSyncResult {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     push_s(mut out, "profile: synced ")
@@ -783,7 +915,7 @@ priv fn format_sync_result(
     push_u(mut out, restored_blob)
     push_s(mut out, ", downloaded: ")
     push_u(mut out, downloaded)
-    push_s(mut out, ")\n")
+    push3(mut out, ")\n", prepared, "")
     ProfileSyncResult {
         total_packages: total,
         cached_store,
@@ -806,8 +938,9 @@ pub fn switch_profile(
         marrow.store.CommandRunner.self_path(),
     )
     let ctx: ProfileStoreCtx = build_store_ctx(target)
+    let snapshots: Vec<str> = render_profile_snapshots(profile)
 
-    let (planned_bins, fingerprint) = plan_profile_bins(profile, reg_dirs.view_of(), ctx, target)?
+    let (planned_bins, fingerprint) = plan_profile_bins(profile, reg_dirs.view_of(), ctx, target, snapshots.view_of())?
 
     let lock: ProfileWriteLock = try {
         acquire_profile_lock(state_dir, true)?
@@ -821,9 +954,18 @@ pub fn switch_profile(
         target_str: ctx.target_str.clone(),
         store_pkgs_dir: ctx.store_pkgs_dir.clone(),
     }
-    let active: ActiveGenState = check_active_state(check_ctx, fingerprint, planned_bins.view_of())?
+    let active: ActiveGenState = check_active_state(check_ctx, fingerprint, planned_bins.view_of(), snapshots.view_of())?
     if active.unchanged {
         return .Ok(format_switch_result(active.name, planned_bins.len(), false, "profile: unchanged (", ""))
+    }
+    let from_label: str = if active.name.is_empty() { "none" } else { active.name.clone() }
+
+    if !snapshots.is_empty() {
+        if find_prepared_generation(check_ctx, active.name, active.num, fingerprint, planned_bins.view_of(), snapshots.view_of()) is .Some(prep) {
+            let current_link: str = std.path.join(state_dir, "current")
+            atomic_replace_current_symlink(state_dir, current_link, prep, marrow.store.CommandRunner.pid())?
+            return .Ok(format_switch_result(prep, planned_bins.len(), true, "profile: switched ", from_label))
+        }
     }
 
     let spec: StageSpec = StageSpec {
@@ -831,8 +973,7 @@ pub fn switch_profile(
         fingerprint,
         prev_gen: active.name.clone(),
     }
-    let gen_name: str = commit_profile_generation(state_dir, active.num, spec, planned_bins.view_of())?
-    let from_label: str = if active.name.is_empty() { "none" } else { active.name }
+    let gen_name: str = commit_profile_generation(state_dir, active.num, spec, planned_bins.view_of(), snapshots.view_of(), true)?
     .Ok(format_switch_result(gen_name, planned_bins.len(), true, "profile: switched ", from_label))
 }
 
@@ -842,6 +983,7 @@ priv fn plan_profile_bins(
     reg_dirs: [str],
     ctx: ProfileStoreCtx,
     target: marrow.core.Target,
+    snapshots: [str],
 ) -> Result<(Vec<PlannedProfileBin>, str), str> needs { std.sys.Fs, marrow.store.CommandRunner } {
     let resolved_store_pkgs: Option<str> = resolve_path(ctx.store_pkgs_dir)
     let missing: Vec<str> = Vec.new<str>()
@@ -871,6 +1013,10 @@ priv fn plan_profile_bins(
     sort_planned_bins(mut planned_bins)
     for i in 0u64..planned_bins.len() {
         append_bin_meta(mut fp_buf, planned_bins[i])
+    }
+    for i in 0u64..snapshots.len {
+        push3(mut fp_buf, "shell.", profile_shell_name(i), "=")
+        push3(mut fp_buf, marrow.core.sha256_str(snapshots[i]), "\n", "")
     }
     let fingerprint: str = marrow.core.sha256_str(finish_s(move fp_buf))
     .Ok((move planned_bins, fingerprint))
@@ -982,6 +1128,7 @@ priv fn check_active_state(
     ctx: GenCheckCtx,
     fingerprint: str,
     planned_bins: [PlannedProfileBin],
+    snapshots: [str],
 ) -> Result<ActiveGenState, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
     if stat_path(ctx.state_dir).is_none() {
         return .Ok(ActiveGenState { name: "", num: 0u64, unchanged: false })
@@ -1002,9 +1149,55 @@ priv fn check_active_state(
         if !planned_bins_match(cur_meta.bins.view_of(), planned_bins) {
             return .Err(gen_err(cur_name, "fingerprint matches target profile but metadata bin list does not match"))
         }
+        if !snapshots_match(std.path.join(ctx.state_dir, cur_name), snapshots) {
+            return .Err(gen_err(cur_name, "fingerprint matches target profile but shell snapshots are missing or modified"))
+        }
         return .Ok(ActiveGenState { name: cur_name, num: cnum, unchanged: true })
     }
     .Ok(ActiveGenState { name: cur_name, num: cnum, unchanged: false })
+}
+
+// A generation staged by `profile sync` after the active one, for exactly this
+// plan, with intact snapshots and recorded against the same active generation.
+// Anything else is ignored and a fresh generation is staged instead.
+@inline(never)
+priv fn find_prepared_generation(
+    ctx: GenCheckCtx,
+    active_name: str,
+    active_num: u64,
+    fingerprint: str,
+    planned_bins: [PlannedProfileBin],
+    snapshots: [str],
+) -> Option<str> needs { std.sys.Fs, marrow.store.CommandRunner } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(ctx.state_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let best: u64 = 0u64
+    let best_name: str = ""
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name
+        let .Some(n) = parse_gen_number(name) else {
+            continue
+        }
+        if n <= active_num || n <= best {
+            continue
+        }
+        let meta: GenerationMeta = match load_and_validate_generation(ctx, name) {
+            .Ok(m) => m,
+            .Err(_) => continue,
+        }
+        if meta.fingerprint == fingerprint
+            && meta.prev == active_name
+            && planned_bins_match(meta.bins.view_of(), planned_bins)
+            && snapshots_match(std.path.join(ctx.state_dir, name), snapshots)
+        {
+            best = n
+            best_name = name.clone()
+        }
+    }
+    if best_name.is_empty() { .None } else { .Some(best_name) }
 }
 
 @inline(never)
@@ -1013,6 +1206,8 @@ priv fn commit_profile_generation(
     cur_gen_num: u64,
     spec: StageSpec,
     planned_bins: [PlannedProfileBin],
+    snapshots: [str],
+    activate: bool,
 ) -> Result<str, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
     let max_num: u64 = max_gen_number_in_dir(state_dir, cur_gen_num)
     if max_num == 18446744073709551615u64 {
@@ -1027,7 +1222,7 @@ priv fn commit_profile_generation(
     let pid: u32 = marrow.store.CommandRunner.pid()
     let stage_dir: str = create_unique_stage_dir(state_dir, gen_name, pid)?
 
-    if stage_generation(stage_dir, spec, planned_bins) is .Err(msg) {
+    if stage_generation(stage_dir, spec, planned_bins, snapshots) is .Err(msg) {
         marrow.store.remove_if_exists(stage_dir)
         return .Err(msg)
     }
@@ -1039,6 +1234,9 @@ priv fn commit_profile_generation(
             marrow.store.remove_if_exists(stage_dir)
             return .Err(cat3("failed to commit profile generation '", gen_name, cat2("': ", e.kind.message())))
         },
+    }
+    if !activate {
+        return .Ok(gen_name)
     }
 
     let current_link: str = std.path.join(state_dir, "current")
@@ -1256,6 +1454,7 @@ priv fn stage_generation(
     stage_dir: str,
     spec: StageSpec,
     bins: [PlannedProfileBin],
+    snapshots: [str],
 ) -> Result<(), str> needs { std.sys.Fs } {
     let stage_bin: str = std.path.join(stage_dir, "bin")
     try {
@@ -1288,6 +1487,145 @@ priv fn stage_generation(
         std.sys.write_text(meta_path, finish_s(move meta))?
     } catch {
         e => return .Err(cat3("failed to write generation metadata '", meta_path, cat2("': ", e.kind.message()))),
+    }
+    for i in 0u64..snapshots.len {
+        write_private_file(std.path.join(stage_dir, cat2("shell.", profile_shell_name(i))), snapshots[i])?
+    }
+    .Ok(())
+}
+
+// Snapshot order is fixed: zsh, bash, fish, nu.
+priv fn profile_shell_name(i: u64) -> str {
+    if i == 0u64 {
+        "zsh"
+    } else if i == 1u64 {
+        "bash"
+    } else if i == 2u64 {
+        "fish"
+    } else {
+        "nu"
+    }
+}
+
+// Empty when the profile has no [env] or [shell.init], keeping package-only
+// generations byte-for-byte what they were before.
+@inline(never)
+priv fn render_profile_snapshots(profile: ProfileManifest) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if profile.env.is_empty() && profile.shell_init.is_empty() {
+        return move out
+    }
+    for i in 0u64..4u64 {
+        out.push(render_profile_snapshot(profile_shell_name(i), profile.env.view_of(), profile.shell_init.view_of()))
+    }
+    move out
+}
+
+// Literal exports (single-quoted for POSIX/fish, escaped double quotes for nu)
+// followed by the shell's trusted init code, verbatim. Nothing is expanded.
+@inline(never)
+pub fn render_profile_snapshot(shell: str, env: [marrow.core.EnvVar], shell_init: [marrow.core.EnvVar]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push3(mut b, "# marrow profile snapshot (", shell, "); generated by `marrow profile`, do not edit\n")
+    for i in 0u64..env.len {
+        if shell == "fish" {
+            push3(mut b, "set -gx ", env[i].key, " ")
+            push_s(mut b, marrow.store.fish_single_quote(env[i].value))
+        } else if shell == "nu" {
+            push3(mut b, r"$env.", env[i].key, " = ")
+            push_s(mut b, marrow.store.nu_double_quote(env[i].value))
+        } else {
+            push3(mut b, "export ", env[i].key, "=")
+            push_s(mut b, marrow.store.sh_single_quote(env[i].value))
+        }
+        push_s(mut b, "\n")
+    }
+    for i in 0u64..shell_init.len {
+        let code: str = shell_init[i].value
+        if shell_init[i].key == shell && !code.is_empty() {
+            push_s(mut b, code)
+            if code.byte(code.len() - 1u64) != '\n' {
+                push_s(mut b, "\n")
+            }
+        }
+    }
+    finish_s(move b)
+}
+
+// One guarded, builtin-only line that loads the active generation's snapshot
+// once at shell startup; a missing snapshot (no profile, or an older
+// package-only generation) is a silent no-op. Nushell resolves `source` at
+// parse time, so the path is a const and a missing file becomes `null`.
+@inline(never)
+pub fn render_profile_hook_source(shell: str) -> str needs { std.sys.Env } {
+    let state_dir: str = match resolve_profile_state_dir() {
+        .Ok(d) => d,
+        .Err(_) => return "",
+    }
+    let path: str = std.path.join(state_dir, cat2("current/shell.", shell))
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_s(mut b, "# marrow profile snapshot (loaded once at startup)\n")
+    if shell == "zsh" || shell == "bash" {
+        let q: str = marrow.store.sh_single_quote(path)
+        push3(mut b, "if [ -r ", q, " ]; then . ")
+        push3(mut b, q, "; fi\n", "")
+    } else if shell == "fish" {
+        let q: str = marrow.store.fish_single_quote(path)
+        push3(mut b, "if test -r ", q, "; source ")
+        push3(mut b, q, "; end\n", "")
+    } else if shell == "nu" {
+        let q: str = marrow.store.nu_double_quote(path)
+        push3(mut b, "const _marrow_profile_snapshot = if (", q, " | path exists) { ")
+        push3(mut b, q, r" } else { null }
+source $_marrow_profile_snapshot
+", "")
+    } else {
+        return ""
+    }
+    finish_s(move b)
+}
+
+@inline(never)
+priv fn snapshots_match(gen_dir: str, snapshots: [str]) -> bool needs { std.sys.Fs } {
+    for i in 0u64..snapshots.len {
+        let p: str = std.path.join(gen_dir, cat2("shell.", profile_shell_name(i)))
+        if !is_regular_file(p) {
+            return false
+        }
+        let text: str = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+            std.Malformed { .. } => return false,
+        }
+        if text != snapshots[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Snapshots may hold secrets: owner-only, and never over an existing path.
+@inline(never)
+priv fn write_private_file(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    // 0o600 == 384
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)?
+    } catch {
+        e => return .Err(cat3("failed to create shell snapshot '", path, cat2("': ", e.kind.message()))),
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        return .Err(cat3("failed to write shell snapshot '", path, cat2("': ", e.kind.message())))
+    }
+    if close_res is .Err(e) {
+        return .Err(cat3("failed to write shell snapshot '", path, cat2("': ", e.kind.message())))
     }
     .Ok(())
 }
@@ -1778,6 +2116,53 @@ priv fn sort_packages(mut packages: Vec<marrow.core.PackageSpec>) {
         }
         i += 1u64
     }
+}
+
+priv fn sort_env_vars(mut vars: Vec<marrow.core.EnvVar>) {
+    let i: u64 = 1u64
+    while i < vars.len() {
+        let j: u64 = i
+        while j > 0u64 && std.text.cmp(vars[j - 1u64].key, vars[j].key) == Ordering.Greater {
+            vars.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+// Lists keys only; values may be secrets and are never printed.
+@inline(never)
+priv fn push_env_keys(mut b: std.bytes.Bytes, vars: [marrow.core.EnvVar]) {
+    for i in 0u64..vars.len {
+        if i > 0u64 {
+            push_s(mut b, ", ")
+        }
+        push_s(mut b, vars[i].key)
+    }
+    push_s(mut b, "\n")
+}
+
+priv fn is_env_var_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let alpha: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !alpha && (i == 0u64 || c < '0' || c > '9') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn manifest_parent_dir(profile_path: str) -> str {
