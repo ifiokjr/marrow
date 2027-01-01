@@ -6,7 +6,7 @@ pub fn sh_single_quote(s: str) -> str {
     for i in 0u64..s.len() {
         let b: u8 = s.byte(i)
         if b == '\'' {
-            out.push_str(r"'\''")
+            marrow.core.buf_push_str(mut out, r"'\''")
         } else {
             out.push_byte(b)
         }
@@ -21,9 +21,9 @@ pub fn fish_single_quote(s: str) -> str {
     for i in 0u64..s.len() {
         let b: u8 = s.byte(i)
         if b == '\'' {
-            out.push_str(r"\'")
+            marrow.core.buf_push_str(mut out, r"\'")
         } else if b == '\\' {
-            out.push_str(r"\\")
+            marrow.core.buf_push_str(mut out, r"\\")
         } else {
             out.push_byte(b)
         }
@@ -39,24 +39,24 @@ pub fn nu_double_quote(s: str) -> str {
     for i in 0u64..n {
         let b: u8 = s.byte(i)
         if b == '"' {
-            out.push_str("\\\"")
+            marrow.core.buf_push_str(mut out, "\\\"")
         } else if b == '\\' {
-            out.push_str("\\\\")
+            marrow.core.buf_push_str(mut out, "\\\\")
         } else if b == '\n' {
-            out.push_str("\\n")
+            marrow.core.buf_push_str(mut out, "\\n")
         } else if b == '\r' {
-            out.push_str("\\r")
+            marrow.core.buf_push_str(mut out, "\\r")
         } else if b == '\t' {
-            out.push_str("\\t")
+            marrow.core.buf_push_str(mut out, "\\t")
         } else if b == 8u8 {
-            out.push_str("\\b")
+            marrow.core.buf_push_str(mut out, "\\b")
         } else if b == 12u8 {
-            out.push_str("\\f")
+            marrow.core.buf_push_str(mut out, "\\f")
         } else if b < 32u8 {
-            out.push_str("\\u{")
-            out.push_byte(hex_lower_nibble(b >> 4u8))
-            out.push_byte(hex_lower_nibble(b & 15u8))
-            out.push_byte('}')
+            marrow.core.buf_push_str(mut out, "\\u{")
+            marrow.core.buf_push_byte(mut out, hex_lower_nibble(b >> 4u8))
+            marrow.core.buf_push_byte(mut out, hex_lower_nibble(b & 15u8))
+            marrow.core.buf_push_byte(mut out, '}')
         } else {
             out.push_byte(b)
         }
@@ -287,15 +287,15 @@ priv fn join_paths_colon(dirs: [str]) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0u64..dirs.len {
         if i > 0u64 {
-            out.push_byte(':')
+            marrow.core.buf_push_byte(mut out, ':')
         }
-        out.push_str(dirs[i])
+        marrow.core.buf_push_str(mut out, dirs[i])
     }
     out.to_str() ?? ""
 }
 
 priv fn emit_posix_restore_managed(mut out: std.bytes.Bytes, shell: str) {
-    out.push_str(r#"if [ -n "${MARROW_MANAGED_VARS:-}" ]; then
+    marrow.core.buf_push_str(mut out, r#"if [ -n "${MARROW_MANAGED_VARS:-}" ]; then
   _m_rest="${MARROW_MANAGED_VARS} "
   while [ -n "$_m_rest" ]; do
     _mk="${_m_rest%% *}"
@@ -305,7 +305,7 @@ priv fn emit_posix_restore_managed(mut out: std.bytes.Bytes, shell: str) {
     esac
 "#)
     if shell == "zsh" {
-        out.push_str(r#"    _m_flag="MARROW_PREV_SET_${_mk}"
+        marrow.core.buf_push_str(mut out, r#"    _m_flag="MARROW_PREV_SET_${_mk}"
     _m_val="MARROW_PREV_VAR_${_mk}"
     if [ "${(P)_m_flag:-0}" = "1" ]; then
       export "${_mk}=${(P)_m_val-}"
@@ -315,7 +315,7 @@ priv fn emit_posix_restore_managed(mut out: std.bytes.Bytes, shell: str) {
     unset "$_m_flag" "$_m_val"
 "#)
     } else if shell == "bash" {
-        out.push_str(r#"    _m_flag="MARROW_PREV_SET_${_mk}"
+        marrow.core.buf_push_str(mut out, r#"    _m_flag="MARROW_PREV_SET_${_mk}"
     _m_val="MARROW_PREV_VAR_${_mk}"
     if [ "${!_m_flag:-0}" = "1" ]; then
       export "${_mk}=${!_m_val-}"
@@ -325,7 +325,7 @@ priv fn emit_posix_restore_managed(mut out: std.bytes.Bytes, shell: str) {
     unset "$_m_flag" "$_m_val"
 "#)
     } else {
-        out.push_str(r#"    eval "_m_was=\${MARROW_PREV_SET_${_mk}:-0}"
+        marrow.core.buf_push_str(mut out, r#"    eval "_m_was=\${MARROW_PREV_SET_${_mk}:-0}"
     if [ "$_m_was" = "1" ]; then
       eval "export ${_mk}=\"\${MARROW_PREV_VAR_${_mk}-}\""
     else
@@ -334,7 +334,7 @@ priv fn emit_posix_restore_managed(mut out: std.bytes.Bytes, shell: str) {
     unset "MARROW_PREV_SET_${_mk}" "MARROW_PREV_VAR_${_mk}"
 "#)
     }
-    out.push_str(r#"  done
+    marrow.core.buf_push_str(mut out, r#"  done
   unset _m_rest _mk _m_flag _m_val _m_was
 fi
 unset MARROW_MANAGED_VARS
@@ -342,7 +342,7 @@ unset MARROW_MANAGED_VARS
 }
 
 priv fn emit_posix_restore_path(mut out: std.bytes.Bytes) {
-    out.push_str(r#"if [ "${MARROW_PREV_PATH_SET:-}" = "0" ]; then
+    marrow.core.buf_push_str(mut out, r#"if [ "${MARROW_PREV_PATH_SET:-}" = "0" ]; then
   unset PATH
 elif [ -n "${MARROW_PREV_PATH+x}" ]; then
   export PATH="$MARROW_PREV_PATH"
@@ -361,19 +361,19 @@ priv fn render_posix_activate(
     managed: [ManagedVar],
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("# marrow env activation (posix)\n")
+    marrow.core.buf_push_str(mut out, "# marrow env activation (posix)\n")
 
-    out.push_str(r#"if [ -n "${MARROW_ACTIVE_ENV:-}" ] && [ "${MARROW_ACTIVE_ENV}" != "#)
-    out.push_str(sh_single_quote(env_key))
-    out.push_str(" ]; then\n")
+    marrow.core.buf_push_str(mut out, r#"if [ -n "${MARROW_ACTIVE_ENV:-}" ] && [ "${MARROW_ACTIVE_ENV}" != "#)
+    marrow.core.buf_push_str(mut out, sh_single_quote(env_key))
+    marrow.core.buf_push_str(mut out, " ]; then\n")
     emit_posix_restore_managed(mut out, shell)
     if !isolation.restore {
         emit_posix_restore_path(mut out)
     }
-    out.push_str("fi\n")
+    marrow.core.buf_push_str(mut out, "fi\n")
 
     if isolation.restore {
-        out.push_str(r#"if [ -z "${MARROW_PREV_PATH_SET+x}" ] && [ -z "${MARROW_PREV_PATH+x}" ]; then
+        marrow.core.buf_push_str(mut out, r#"if [ -z "${MARROW_PREV_PATH_SET+x}" ] && [ -z "${MARROW_PREV_PATH+x}" ]; then
   if [ -n "${PATH+x}" ]; then
     export MARROW_PREV_PATH="$PATH"
     export MARROW_PREV_PATH_SET=1
@@ -389,33 +389,33 @@ fi
         .Overlay => {
             if isolation.restore {
                 if joined.is_empty() {
-                    out.push_str(r#"if [ -n "${MARROW_PREV_PATH+x}" ]; then
+                    marrow.core.buf_push_str(mut out, r#"if [ -n "${MARROW_PREV_PATH+x}" ]; then
   export PATH="$MARROW_PREV_PATH"
 else
   unset PATH
 fi
 "#)
                 } else {
-                    out.push_str(r#"if [ -n "${MARROW_PREV_PATH:-}" ]; then
+                    marrow.core.buf_push_str(mut out, r#"if [ -n "${MARROW_PREV_PATH:-}" ]; then
   export PATH="#)
-                    out.push_str(sh_single_quote(joined))
-                    out.push_str(r#":"$MARROW_PREV_PATH"
+                    marrow.core.buf_push_str(mut out, sh_single_quote(joined))
+                    marrow.core.buf_push_str(mut out, r#":"$MARROW_PREV_PATH"
 else
   export PATH="#)
-                    out.push_str(sh_single_quote(joined))
-                    out.push_str("\nfi\n")
+                    marrow.core.buf_push_str(mut out, sh_single_quote(joined))
+                    marrow.core.buf_push_str(mut out, "\nfi\n")
                 }
             } else if joined.is_empty() {
                 // Keep PATH as-is when overlaying empty bin_dirs without restore.
             } else {
-                out.push_str(r#"if [ -n "${PATH:-}" ]; then
+                marrow.core.buf_push_str(mut out, r#"if [ -n "${PATH:-}" ]; then
   export PATH="#)
-                out.push_str(sh_single_quote(joined))
-                out.push_str(r#":"$PATH"
+                marrow.core.buf_push_str(mut out, sh_single_quote(joined))
+                marrow.core.buf_push_str(mut out, r#":"$PATH"
 else
   export PATH="#)
-                out.push_str(sh_single_quote(joined))
-                out.push_str("\nfi\n")
+                marrow.core.buf_push_str(mut out, sh_single_quote(joined))
+                marrow.core.buf_push_str(mut out, "\nfi\n")
             }
         },
         .Strict => {
@@ -424,69 +424,69 @@ else
             } else {
                 "$joined:/usr/bin:/bin"
             }
-            out.push_str("export PATH=")
-            out.push_str(sh_single_quote(strict_path))
-            out.push_byte('\n')
+            marrow.core.buf_push_str(mut out, "export PATH=")
+            marrow.core.buf_push_str(mut out, sh_single_quote(strict_path))
+            marrow.core.buf_push_byte(mut out, '\n')
         },
     }
 
-    out.push_str("export MARROW_ACTIVE_ENV=")
-    out.push_str(sh_single_quote(env_key))
-    out.push_str("\nexport MARROW_PROJECT_ROOT=")
-    out.push_str(sh_single_quote(project_root))
-    out.push_str("\nexport MARROW_ISOLATION_MODE=")
-    out.push_str(sh_single_quote(isolation.mode.as_str()))
-    out.push_byte('\n')
+    marrow.core.buf_push_str(mut out, "export MARROW_ACTIVE_ENV=")
+    marrow.core.buf_push_str(mut out, sh_single_quote(env_key))
+    marrow.core.buf_push_str(mut out, "\nexport MARROW_PROJECT_ROOT=")
+    marrow.core.buf_push_str(mut out, sh_single_quote(project_root))
+    marrow.core.buf_push_str(mut out, "\nexport MARROW_ISOLATION_MODE=")
+    marrow.core.buf_push_str(mut out, sh_single_quote(isolation.mode.as_str()))
+    marrow.core.buf_push_byte(mut out, '\n')
 
     let managed_keys: Vec<str> = Vec.new<str>()
     for i in 0u64..managed.len {
         let k: str = managed[i].key.clone()
         managed_keys.push(k.clone())
         if isolation.restore {
-            out.push_str(r#"if [ -z "${MARROW_PREV_SET_"#)
-            out.push_str(k)
-            out.push_str(r#"+x}" ]; then"#)
-            out.push_byte('\n')
-            out.push_str(r#"  if [ -n "${"#)
-            out.push_str(k)
-            out.push_str(r#"+x}" ]; then"#)
-            out.push_byte('\n')
-            out.push_str("    export MARROW_PREV_SET_")
-            out.push_str(k)
-            out.push_str("=1\n    export MARROW_PREV_VAR_")
-            out.push_str(k)
-            out.push_str(r#"="$"#)
-            out.push_str(k)
-            out.push_str("\"\n  else\n    export MARROW_PREV_SET_")
-            out.push_str(k)
-            out.push_str("=0\n  fi\nfi\n")
+            marrow.core.buf_push_str(mut out, r#"if [ -z "${MARROW_PREV_SET_"#)
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, r#"+x}" ]; then"#)
+            marrow.core.buf_push_byte(mut out, '\n')
+            marrow.core.buf_push_str(mut out, r#"  if [ -n "${"#)
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, r#"+x}" ]; then"#)
+            marrow.core.buf_push_byte(mut out, '\n')
+            marrow.core.buf_push_str(mut out, "    export MARROW_PREV_SET_")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, "=1\n    export MARROW_PREV_VAR_")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, r#"="$"#)
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, "\"\n  else\n    export MARROW_PREV_SET_")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, "=0\n  fi\nfi\n")
         }
         if managed[i].value is .Some(v) {
-            out.push_str("export ")
-            out.push_str(k)
-            out.push_byte('=')
-            out.push_str(sh_single_quote(v))
+            marrow.core.buf_push_str(mut out, "export ")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_byte(mut out, '=')
+            marrow.core.buf_push_str(mut out, sh_single_quote(v))
         } else {
-            out.push_str("unset -v ")
-            out.push_str(k)
+            marrow.core.buf_push_str(mut out, "unset -v ")
+            marrow.core.buf_push_str(mut out, k)
         }
-        out.push_byte('\n')
+        marrow.core.buf_push_byte(mut out, '\n')
     }
 
     if isolation.restore {
         if managed_keys.is_empty() {
-            out.push_str("unset MARROW_MANAGED_VARS\n")
+            marrow.core.buf_push_str(mut out, "unset MARROW_MANAGED_VARS\n")
         } else {
-            out.push_str("export MARROW_MANAGED_VARS=")
-            out.push_str(sh_single_quote(std.text.join(managed_keys, " ")))
-            out.push_byte('\n')
+            marrow.core.buf_push_str(mut out, "export MARROW_MANAGED_VARS=")
+            marrow.core.buf_push_str(mut out, sh_single_quote(std.text.join(managed_keys, " ")))
+            marrow.core.buf_push_byte(mut out, '\n')
         }
     }
 
     if shell == "zsh" {
-        out.push_str("rehash 2>/dev/null || true\n")
+        marrow.core.buf_push_str(mut out, "rehash 2>/dev/null || true\n")
     } else {
-        out.push_str("hash -r 2>/dev/null || true\n")
+        marrow.core.buf_push_str(mut out, "hash -r 2>/dev/null || true\n")
     }
 
     out.to_str() ?? ""
@@ -494,20 +494,20 @@ else
 
 priv fn render_posix_deactivate(shell: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("# marrow env deactivation (posix)\n")
+    marrow.core.buf_push_str(mut out, "# marrow env deactivation (posix)\n")
     emit_posix_restore_path(mut out)
     emit_posix_restore_managed(mut out, shell)
-    out.push_str("unset MARROW_MANAGED_VARS MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE\n")
+    marrow.core.buf_push_str(mut out, "unset MARROW_MANAGED_VARS MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE\n")
     if shell == "zsh" {
-        out.push_str("rehash 2>/dev/null || true\n")
+        marrow.core.buf_push_str(mut out, "rehash 2>/dev/null || true\n")
     } else {
-        out.push_str("hash -r 2>/dev/null || true\n")
+        marrow.core.buf_push_str(mut out, "hash -r 2>/dev/null || true\n")
     }
     out.to_str() ?? ""
 }
 
 priv fn emit_fish_restore_managed(mut out: std.bytes.Bytes) {
-    out.push_str(r#"if set -q MARROW_MANAGED_VARS
+    marrow.core.buf_push_str(mut out, r#"if set -q MARROW_MANAGED_VARS
   for _mk in $MARROW_MANAGED_VARS
     if not string match -rq '^[A-Za-z_][A-Za-z0-9_]*$' -- $_mk
       continue
@@ -536,7 +536,7 @@ end
 }
 
 priv fn emit_fish_restore_path(mut out: std.bytes.Bytes) {
-    out.push_str(r#"if set -q MARROW_PREV_PATH_SET; and test "$MARROW_PREV_PATH_SET" = "0"
+    marrow.core.buf_push_str(mut out, r#"if set -q MARROW_PREV_PATH_SET; and test "$MARROW_PREV_PATH_SET" = "0"
   set -e PATH
 else if set -q MARROW_PREV_PATH
   set -gx PATH $MARROW_PREV_PATH
@@ -554,18 +554,18 @@ priv fn render_fish_activate(
     managed: [ManagedVar],
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("# marrow env activation (fish)\n")
-    out.push_str(r#"if set -q MARROW_ACTIVE_ENV; and test "$MARROW_ACTIVE_ENV" != "#)
-    out.push_str(fish_single_quote(env_key))
-    out.push_byte('\n')
+    marrow.core.buf_push_str(mut out, "# marrow env activation (fish)\n")
+    marrow.core.buf_push_str(mut out, r#"if set -q MARROW_ACTIVE_ENV; and test "$MARROW_ACTIVE_ENV" != "#)
+    marrow.core.buf_push_str(mut out, fish_single_quote(env_key))
+    marrow.core.buf_push_byte(mut out, '\n')
     emit_fish_restore_managed(mut out)
     if !isolation.restore {
         emit_fish_restore_path(mut out)
     }
-    out.push_str("end\n")
+    marrow.core.buf_push_str(mut out, "end\n")
 
     if isolation.restore {
-        out.push_str(r#"if not set -q MARROW_PREV_PATH_SET; and not set -q MARROW_PREV_PATH
+        marrow.core.buf_push_str(mut out, r#"if not set -q MARROW_PREV_PATH_SET; and not set -q MARROW_PREV_PATH
   if set -q PATH
     set -gx MARROW_PREV_PATH $PATH
     set -gx MARROW_PREV_PATH_SET 1
@@ -580,101 +580,101 @@ end
         .Overlay => {
             if isolation.restore {
                 if bin_dirs.len == 0u64 {
-                    out.push_str(r#"if set -q MARROW_PREV_PATH
+                    marrow.core.buf_push_str(mut out, r#"if set -q MARROW_PREV_PATH
   set -gx PATH $MARROW_PREV_PATH
 else
   set -e PATH
 end
 "#)
                 } else {
-                    out.push_str("if set -q MARROW_PREV_PATH\n  set -gx PATH")
+                    marrow.core.buf_push_str(mut out, "if set -q MARROW_PREV_PATH\n  set -gx PATH")
                     for i in 0u64..bin_dirs.len {
-                        out.push_byte(' ')
-                        out.push_str(fish_single_quote(bin_dirs[i]))
+                        marrow.core.buf_push_byte(mut out, ' ')
+                        marrow.core.buf_push_str(mut out, fish_single_quote(bin_dirs[i]))
                     }
-                    out.push_str(r#" $MARROW_PREV_PATH
+                    marrow.core.buf_push_str(mut out, r#" $MARROW_PREV_PATH
 else
   set -gx PATH"#)
                     for i in 0u64..bin_dirs.len {
-                        out.push_byte(' ')
-                        out.push_str(fish_single_quote(bin_dirs[i]))
+                        marrow.core.buf_push_byte(mut out, ' ')
+                        marrow.core.buf_push_str(mut out, fish_single_quote(bin_dirs[i]))
                     }
-                    out.push_str("\nend\n")
+                    marrow.core.buf_push_str(mut out, "\nend\n")
                 }
             } else if bin_dirs.len > 0u64 {
-                out.push_str("if set -q PATH\n  set -gx PATH")
+                marrow.core.buf_push_str(mut out, "if set -q PATH\n  set -gx PATH")
                 for i in 0u64..bin_dirs.len {
-                    out.push_byte(' ')
-                    out.push_str(fish_single_quote(bin_dirs[i]))
+                    marrow.core.buf_push_byte(mut out, ' ')
+                    marrow.core.buf_push_str(mut out, fish_single_quote(bin_dirs[i]))
                 }
-                out.push_str(r#" $PATH
+                marrow.core.buf_push_str(mut out, r#" $PATH
 else
   set -gx PATH"#)
                 for i in 0u64..bin_dirs.len {
-                    out.push_byte(' ')
-                    out.push_str(fish_single_quote(bin_dirs[i]))
+                    marrow.core.buf_push_byte(mut out, ' ')
+                    marrow.core.buf_push_str(mut out, fish_single_quote(bin_dirs[i]))
                 }
-                out.push_str("\nend\n")
+                marrow.core.buf_push_str(mut out, "\nend\n")
             }
         },
         .Strict => {
-            out.push_str("set -gx PATH")
+            marrow.core.buf_push_str(mut out, "set -gx PATH")
             for i in 0u64..bin_dirs.len {
-                out.push_byte(' ')
-                out.push_str(fish_single_quote(bin_dirs[i]))
+                marrow.core.buf_push_byte(mut out, ' ')
+                marrow.core.buf_push_str(mut out, fish_single_quote(bin_dirs[i]))
             }
-            out.push_str(" /usr/bin /bin\n")
+            marrow.core.buf_push_str(mut out, " /usr/bin /bin\n")
         },
     }
 
-    out.push_str("set -gx MARROW_ACTIVE_ENV ")
-    out.push_str(fish_single_quote(env_key))
-    out.push_str("\nset -gx MARROW_PROJECT_ROOT ")
-    out.push_str(fish_single_quote(project_root))
-    out.push_str("\nset -gx MARROW_ISOLATION_MODE ")
-    out.push_str(fish_single_quote(isolation.mode.as_str()))
-    out.push_byte('\n')
+    marrow.core.buf_push_str(mut out, "set -gx MARROW_ACTIVE_ENV ")
+    marrow.core.buf_push_str(mut out, fish_single_quote(env_key))
+    marrow.core.buf_push_str(mut out, "\nset -gx MARROW_PROJECT_ROOT ")
+    marrow.core.buf_push_str(mut out, fish_single_quote(project_root))
+    marrow.core.buf_push_str(mut out, "\nset -gx MARROW_ISOLATION_MODE ")
+    marrow.core.buf_push_str(mut out, fish_single_quote(isolation.mode.as_str()))
+    marrow.core.buf_push_byte(mut out, '\n')
 
     let managed_keys: Vec<str> = Vec.new<str>()
     for i in 0u64..managed.len {
         let k: str = managed[i].key.clone()
         managed_keys.push(k.clone())
         if isolation.restore {
-            out.push_str("if not set -q MARROW_PREV_SET_")
-            out.push_str(k)
-            out.push_str("\n  if set -q ")
-            out.push_str(k)
-            out.push_str("\n    set -gx MARROW_PREV_SET_")
-            out.push_str(k)
-            out.push_str(" 1\n    set -gx MARROW_PREV_VAR_")
-            out.push_str(k)
-            out.push_str(r#" $"#)
-            out.push_str(k)
-            out.push_str("\n  else\n    set -gx MARROW_PREV_SET_")
-            out.push_str(k)
-            out.push_str(" 0\n  end\nend\n")
+            marrow.core.buf_push_str(mut out, "if not set -q MARROW_PREV_SET_")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, "\n  if set -q ")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, "\n    set -gx MARROW_PREV_SET_")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, " 1\n    set -gx MARROW_PREV_VAR_")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, r#" $"#)
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, "\n  else\n    set -gx MARROW_PREV_SET_")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, " 0\n  end\nend\n")
         }
         if managed[i].value is .Some(v) {
-            out.push_str("set -gx ")
-            out.push_str(k)
-            out.push_byte(' ')
-            out.push_str(fish_single_quote(v))
+            marrow.core.buf_push_str(mut out, "set -gx ")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_byte(mut out, ' ')
+            marrow.core.buf_push_str(mut out, fish_single_quote(v))
         } else {
-            out.push_str("if set -qg $k; set -eg $k; end")
+            marrow.core.buf_push_str(mut out, "if set -qg $k; set -eg $k; end")
         }
-        out.push_byte('\n')
+        marrow.core.buf_push_byte(mut out, '\n')
     }
 
     if isolation.restore {
         if managed_keys.is_empty() {
-            out.push_str("set -e MARROW_MANAGED_VARS\n")
+            marrow.core.buf_push_str(mut out, "set -e MARROW_MANAGED_VARS\n")
         } else {
-            out.push_str("set -gx MARROW_MANAGED_VARS")
+            marrow.core.buf_push_str(mut out, "set -gx MARROW_MANAGED_VARS")
             for i in 0u64..managed_keys.len() {
-                out.push_byte(' ')
-                out.push_str(fish_single_quote(managed_keys[i]))
+                marrow.core.buf_push_byte(mut out, ' ')
+                marrow.core.buf_push_str(mut out, fish_single_quote(managed_keys[i]))
             }
-            out.push_byte('\n')
+            marrow.core.buf_push_byte(mut out, '\n')
         }
     }
 
@@ -683,15 +683,15 @@ else
 
 priv fn render_fish_deactivate() -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("# marrow env deactivation (fish)\n")
+    marrow.core.buf_push_str(mut out, "# marrow env deactivation (fish)\n")
     emit_fish_restore_path(mut out)
     emit_fish_restore_managed(mut out)
-    out.push_str("set -e MARROW_ACTIVE_ENV\nset -e MARROW_PROJECT_ROOT\nset -e MARROW_ISOLATION_MODE\n")
+    marrow.core.buf_push_str(mut out, "set -e MARROW_ACTIVE_ENV\nset -e MARROW_PROJECT_ROOT\nset -e MARROW_ISOLATION_MODE\n")
     out.to_str() ?? ""
 }
 
 priv fn emit_nu_restore_managed(mut out: std.bytes.Bytes) {
-    out.push_str(r#"let _m_reserved = ["PATH", "PWD", "OLDPWD", "MARROW_ACTIVE_ENV", "MARROW_PROJECT_ROOT", "MARROW_ISOLATION_MODE", "MARROW_PREV_PATH", "MARROW_PREV_PATH_SET", "MARROW_MANAGED_VARS", "MARROW_PREV_VARS"]
+    marrow.core.buf_push_str(mut out, r#"let _m_reserved = ["PATH", "PWD", "OLDPWD", "MARROW_ACTIVE_ENV", "MARROW_PROJECT_ROOT", "MARROW_ISOLATION_MODE", "MARROW_PREV_PATH", "MARROW_PREV_PATH_SET", "MARROW_MANAGED_VARS", "MARROW_PREV_VARS"]
 for _m in (($env.MARROW_PREV_VARS? | default {}) | transpose key entry) {
   if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
     if ($_m.entry.set? == true) {
@@ -706,7 +706,7 @@ if ("MARROW_PREV_VARS" in $env) { hide-env MARROW_PREV_VARS }
 }
 
 priv fn emit_nu_restore_path(mut out: std.bytes.Bytes) {
-    out.push_str(r#"if (($env.MARROW_PREV_PATH_SET? | default null) == false) {
+    marrow.core.buf_push_str(mut out, r#"if (($env.MARROW_PREV_PATH_SET? | default null) == false) {
   if ("PATH" in $env) { hide-env PATH }
 } else if ("MARROW_PREV_PATH" in $env) {
   $env.PATH = $env.MARROW_PREV_PATH
@@ -724,18 +724,18 @@ priv fn render_nu_activate(
     managed: [ManagedVar],
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("# marrow env activation (nushell)\n")
-    out.push_str(r#"if ((($env.MARROW_ACTIVE_ENV? | default "") != "") and (($env.MARROW_ACTIVE_ENV? | default "") != "#)
-    out.push_str(nu_double_quote(env_key))
-    out.push_str(")) {\n")
+    marrow.core.buf_push_str(mut out, "# marrow env activation (nushell)\n")
+    marrow.core.buf_push_str(mut out, r#"if ((($env.MARROW_ACTIVE_ENV? | default "") != "") and (($env.MARROW_ACTIVE_ENV? | default "") != "#)
+    marrow.core.buf_push_str(mut out, nu_double_quote(env_key))
+    marrow.core.buf_push_str(mut out, ")) {\n")
     emit_nu_restore_managed(mut out)
     if !isolation.restore {
         emit_nu_restore_path(mut out)
     }
-    out.push_str("}\n")
+    marrow.core.buf_push_str(mut out, "}\n")
 
     if isolation.restore {
-        out.push_str(r#"if (not ("MARROW_PREV_PATH_SET" in $env)) and (not ("MARROW_PREV_PATH" in $env)) {
+        marrow.core.buf_push_str(mut out, r#"if (not ("MARROW_PREV_PATH_SET" in $env)) and (not ("MARROW_PREV_PATH" in $env)) {
   if ("PATH" in $env) {
     $env.MARROW_PREV_PATH = $env.PATH
     $env.MARROW_PREV_PATH_SET = true
@@ -745,87 +745,87 @@ priv fn render_nu_activate(
 }
 "#)
     }
-    out.push_str(r#"$env.PATH = (["#)
+    marrow.core.buf_push_str(mut out, r#"$env.PATH = (["#)
     for i in 0u64..bin_dirs.len {
         if i > 0u64 {
-            out.push_str(", ")
+            marrow.core.buf_push_str(mut out, ", ")
         }
-        out.push_str(nu_double_quote(bin_dirs[i]))
+        marrow.core.buf_push_str(mut out, nu_double_quote(bin_dirs[i]))
     }
     match isolation.mode {
         .Overlay => {
             if isolation.restore {
-                out.push_str(r#"] | append ($env.MARROW_PREV_PATH? | default []))"#)
-                out.push_byte('\n')
+                marrow.core.buf_push_str(mut out, r#"] | append ($env.MARROW_PREV_PATH? | default []))"#)
+                marrow.core.buf_push_byte(mut out, '\n')
             } else {
-                out.push_str(r#"] | append ($env.PATH? | default []))"#)
-                out.push_byte('\n')
+                marrow.core.buf_push_str(mut out, r#"] | append ($env.PATH? | default []))"#)
+                marrow.core.buf_push_byte(mut out, '\n')
             }
         },
         .Strict => {
-            out.push_str(r#"] | append ["/usr/bin", "/bin"])"#)
-            out.push_byte('\n')
+            marrow.core.buf_push_str(mut out, r#"] | append ["/usr/bin", "/bin"])"#)
+            marrow.core.buf_push_byte(mut out, '\n')
         },
     }
-    out.push_str(r#"$env.MARROW_ACTIVE_ENV = "#)
-    out.push_str(nu_double_quote(env_key))
-    out.push_str(r#"
+    marrow.core.buf_push_str(mut out, r#"$env.MARROW_ACTIVE_ENV = "#)
+    marrow.core.buf_push_str(mut out, nu_double_quote(env_key))
+    marrow.core.buf_push_str(mut out, r#"
 $env.MARROW_PROJECT_ROOT = "#)
-    out.push_str(nu_double_quote(project_root))
-    out.push_str(r#"
+    marrow.core.buf_push_str(mut out, nu_double_quote(project_root))
+    marrow.core.buf_push_str(mut out, r#"
 $env.MARROW_ISOLATION_MODE = "#)
-    out.push_str(nu_double_quote(isolation.mode.as_str()))
-    out.push_byte('\n')
+    marrow.core.buf_push_str(mut out, nu_double_quote(isolation.mode.as_str()))
+    marrow.core.buf_push_byte(mut out, '\n')
 
     if isolation.restore && managed.len == 0u64 {
-        out.push_str("if (\"MARROW_PREV_VARS\" in $$env) { hide-env MARROW_PREV_VARS }\n")
+        marrow.core.buf_push_str(mut out, "if (\"MARROW_PREV_VARS\" in $$env) { hide-env MARROW_PREV_VARS }\n")
     }
     if isolation.restore && managed.len > 0u64 {
-        out.push_str(r#"mut _m_prev = ($env.MARROW_PREV_VARS? | default {})"#)
-        out.push_byte('\n')
+        marrow.core.buf_push_str(mut out, r#"mut _m_prev = ($env.MARROW_PREV_VARS? | default {})"#)
+        marrow.core.buf_push_byte(mut out, '\n')
     }
     for i in 0u64..managed.len {
         let kq: str = nu_double_quote(managed[i].key)
         if isolation.restore {
-            out.push_str("if not (")
-            out.push_str(kq)
-            out.push_str(r#" in $_m_prev) {
+            marrow.core.buf_push_str(mut out, "if not (")
+            marrow.core.buf_push_str(mut out, kq)
+            marrow.core.buf_push_str(mut out, r#" in $_m_prev) {
   if ("#)
-            out.push_str(kq)
-            out.push_str(r#" in $env) {
+            marrow.core.buf_push_str(mut out, kq)
+            marrow.core.buf_push_str(mut out, r#" in $env) {
     $_m_prev = ($_m_prev | upsert "#)
-            out.push_str(kq)
-            out.push_str(r#" { set: true, val: ($env | get "#)
-            out.push_str(kq)
-            out.push_str(r#") })
+            marrow.core.buf_push_str(mut out, kq)
+            marrow.core.buf_push_str(mut out, r#" { set: true, val: ($env | get "#)
+            marrow.core.buf_push_str(mut out, kq)
+            marrow.core.buf_push_str(mut out, r#") })
   } else {
     $_m_prev = ($_m_prev | upsert "#)
-            out.push_str(kq)
-            out.push_str(" { set: false, val: \"\" })\n  }\n}\n")
+            marrow.core.buf_push_str(mut out, kq)
+            marrow.core.buf_push_str(mut out, " { set: false, val: \"\" })\n  }\n}\n")
         }
         if managed[i].value is .Some(v) {
-            out.push_str("load-env { ")
-            out.push_str(kq)
-            out.push_str(": ")
-            out.push_str(nu_double_quote(v))
-            out.push_str(" }\n")
+            marrow.core.buf_push_str(mut out, "load-env { ")
+            marrow.core.buf_push_str(mut out, kq)
+            marrow.core.buf_push_str(mut out, ": ")
+            marrow.core.buf_push_str(mut out, nu_double_quote(v))
+            marrow.core.buf_push_str(mut out, " }\n")
         } else {
-            out.push_str("if ($kq in $$env) { hide-env $kq }\n")
+            marrow.core.buf_push_str(mut out, "if ($kq in $$env) { hide-env $kq }\n")
         }
     }
     if isolation.restore && managed.len > 0u64 {
-        out.push_str(r#"$env.MARROW_PREV_VARS = $_m_prev"#)
-        out.push_byte('\n')
+        marrow.core.buf_push_str(mut out, r#"$env.MARROW_PREV_VARS = $_m_prev"#)
+        marrow.core.buf_push_byte(mut out, '\n')
     }
     out.to_str() ?? ""
 }
 
 priv fn render_nu_deactivate() -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("# marrow env deactivation (nushell)\n")
+    marrow.core.buf_push_str(mut out, "# marrow env deactivation (nushell)\n")
     emit_nu_restore_path(mut out)
     emit_nu_restore_managed(mut out)
-    out.push_str(r#"if ("MARROW_ACTIVE_ENV" in $env) { hide-env MARROW_ACTIVE_ENV }
+    marrow.core.buf_push_str(mut out, r#"if ("MARROW_ACTIVE_ENV" in $env) { hide-env MARROW_ACTIVE_ENV }
 if ("MARROW_PROJECT_ROOT" in $env) { hide-env MARROW_PROJECT_ROOT }
 if ("MARROW_ISOLATION_MODE" in $env) { hide-env MARROW_ISOLATION_MODE }
 "#)
@@ -840,38 +840,38 @@ priv fn render_json_activate(
     managed: [ManagedVar],
 ) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("{\"active\":true,\"env_key\":")
-    out.push_str(marrow.core.json_str(env_key))
-    out.push_str(",\"project_root\":")
-    out.push_str(marrow.core.json_str(project_root))
-    out.push_str(",\"mode\":")
-    out.push_str(marrow.core.json_str(isolation.mode.as_str()))
-    out.push_str(",\"restore\":")
-    out.push_str(if isolation.restore { "true" } else { "false" })
-    out.push_str(",\"path_entries\":")
-    out.push_str(marrow.core.json_str_array(bin_dirs))
-    out.push_str(",\"env\":{")
+    marrow.core.buf_push_str(mut out, "{\"active\":true,\"env_key\":")
+    marrow.core.buf_push_str(mut out, marrow.core.json_str(env_key))
+    marrow.core.buf_push_str(mut out, ",\"project_root\":")
+    marrow.core.buf_push_str(mut out, marrow.core.json_str(project_root))
+    marrow.core.buf_push_str(mut out, ",\"mode\":")
+    marrow.core.buf_push_str(mut out, marrow.core.json_str(isolation.mode.as_str()))
+    marrow.core.buf_push_str(mut out, ",\"restore\":")
+    marrow.core.buf_push_str(mut out, if isolation.restore { "true" } else { "false" })
+    marrow.core.buf_push_str(mut out, ",\"path_entries\":")
+    marrow.core.buf_push_str(mut out, marrow.core.json_str_array(bin_dirs))
+    marrow.core.buf_push_str(mut out, ",\"env\":{")
     let unsets = Vec.new<str>()
     let first = true
     for i in 0u64..managed.len {
         if managed[i].value is .Some(v) {
             if !first {
-                out.push_byte(',')
+                marrow.core.buf_push_byte(mut out, ',')
             }
             first = false
-            out.push_str(marrow.core.json_str(managed[i].key))
-            out.push_byte(':')
-            out.push_str(marrow.core.json_str(v))
+            marrow.core.buf_push_str(mut out, marrow.core.json_str(managed[i].key))
+            marrow.core.buf_push_byte(mut out, ':')
+            marrow.core.buf_push_str(mut out, marrow.core.json_str(v))
         } else {
             unsets.push(managed[i].key.clone())
         }
     }
-    out.push_byte('}')
+    marrow.core.buf_push_byte(mut out, '}')
     if !unsets.is_empty() {
-        out.push_str(",\"unset\":")
-        out.push_str(marrow.core.json_str_array(unsets.view_of()))
+        marrow.core.buf_push_str(mut out, ",\"unset\":")
+        marrow.core.buf_push_str(mut out, marrow.core.json_str_array(unsets.view_of()))
     }
-    out.push_str("}\n")
+    marrow.core.buf_push_str(mut out, "}\n")
     out.to_str() ?? "{}\n"
 }
 
