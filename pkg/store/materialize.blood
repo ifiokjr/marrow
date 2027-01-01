@@ -747,12 +747,10 @@ priv fn build_materialize_plan(
     for tool in python_tools {
         let venv = tool.venv
         check_wheel_path(venv)?
-        let python = sh_single_quote("$venv/bin/python")
         for cmd in tool.commands {
-            let launcher = sh_single_quote("$venv/${cmd.launcher}")
             planned_scripts.push(PlannedScript {
                 name: cmd.name.clone(),
-                wrapper: "#!/bin/sh\nexec $python -I -B $launcher \"$@\"\n",
+                wrapper: python_wrapper(venv, cmd),
             })
         }
     }
@@ -779,6 +777,9 @@ priv fn build_materialize_plan(
         })
     }
 
+    if !lock.python_tools.is_empty() {
+        shell_files.push(PlannedFile { name: "python", content: python_activation_record(env_key, python_tools)? })
+    }
     let ready_text: str = "env_key=$env_key\nproject_root=$project_root\n"
 
     MaterializePlan {
@@ -894,7 +895,7 @@ priv fn verify_regular_file_exact(
     }
 
     let is_native_posix: bool = is_unix_target() && std.sys.Fs.native_fd(fd).is_some()
-    if is_native_posix && !file_mode_matches(st.mode, expected_mode) {
+    if is_native_posix && (st.nlink != 1u64 || !file_mode_matches(st.mode, expected_mode)) {
         return .None
     }
 
