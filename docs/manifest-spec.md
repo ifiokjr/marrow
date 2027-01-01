@@ -95,13 +95,14 @@ jq = "1.8.2"
 Each key corresponds to `<registry>/<package-name>.toml`. The version value must match the package manifest version (or resolved catalog version when locking).
 
 #### `[ecosystems.<name>]`
-Controls language-ecosystem binary exposure and integration inside the materialized view. Supported ecosystems: `pnpm`, `npm`, `deno`, `rust`.
+Controls language-ecosystem binary exposure and dependency management. Supported ecosystems: `pnpm`, `npm`, `deno`, `go`, `rust`.
 
 | Table | Keys | Description |
 | --- | --- | --- |
 | `[ecosystems.pnpm]` | `enabled: bool`, `expose_bins: bool` | When `enabled` and `expose_bins` are true, exposes `<project>/node_modules/.bin` and pnpm-managed bins inside the environment view. |
 | `[ecosystems.npm]` | `enabled: bool`, `expose_bins: bool` | Exposes `<project>/node_modules/.bin` for npm workspaces. |
 | `[ecosystems.deno]` | `enabled: bool`, `expose_bins: bool` | Configures Deno cache/environment integration and optional Deno bin exposure. |
+| `[ecosystems.go]` | `enabled: bool` | Enables explicit `marrow deps go [--offline]` with the locked Go SDK. |
 | `[ecosystems.rust]` | `enabled: bool`, `toolchain: string` | Set `enabled = true` and `toolchain = "rust-toolchain.toml"` to select the project's locked Rust toolchain. |
 
 > **Note on the `rustup` catalog package:** `packages/rustup.toml` installs only the standalone `rustup` manager binary (the versioned `static.rust-lang.org` `rustup-init` binary materialized under the name `rustup`, so it runs in manager mode rather than installer mode). It does **not** include `cargo`/`rustc`/`rustfmt`/`clippy` proxy symlinks, Rust toolchains, target SDKs, automatic toolchain installation, or shell config changes. Linux targets pin the official `-gnu` binaries so `rustup`'s compile-time default host triple matches glibc Linux hosts (Alpine/musl hosts are not covered by this recipe). Unpinned version resolution fetches `rustup-init.sha256`, matches its `*./rustup-init` entry by distribution basename without downloading the binary at lock time, and fails visibly instead of falling back to download-and-hash if the upstream checksum is unavailable, invalid, or unmatched.
@@ -117,6 +118,24 @@ For `npm`, `marrow deps` executes the pinned `node` interpreter directly with th
 - `<pinned node> <pinned npm> ci --ignore-scripts --no-audit --no-fund` (requires `package-lock.json` or `npm-shrinkwrap.json`)
 - `<pinned pnpm> install --frozen-lockfile --ignore-scripts` (requires `pnpm-lock.yaml`)
 - `<pinned deno> install --frozen` (requires `deno.lock`, without granting scripts)
+
+#### Go modules
+
+For a single module with public dependencies, declare the SDK and enable Go in `marrow.toml`.
+
+```toml
+[packages]
+go = "1.27.5"
+
+[ecosystems.go]
+enabled = true
+```
+
+Run `marrow lock`, `marrow sync`, then `marrow deps go`. Only the explicit dependency command populates the project cache. It runs `go mod download all` followed by `go mod verify` using private `-modfile` copies of the regular `go.mod` and `go.sum` files at the project root. If Go changes either copy, the command fails and leaves the originals untouched. Review and update the native files separately. Workspaces are ignored and `replace` directives are unsupported.
+
+Online mode uses `https://proxy.golang.org` and `sum.golang.org`. Only use it for module paths you can disclose to those services. Run `marrow deps go --offline` to verify a populated cache without proxy or checksum database access. Missing modules and mismatched hashes fail.
+
+The command uses `GOTOOLCHAIN=local`, `GOENV=off` and `GOWORK=off` and ignores host and project environment overrides. Under `.marrow/go/`, it keeps `GOPATH` in `path/`, `GOMODCACHE` in `mod/` and `GOCACHE` in `cache/`. Keep these directories private (0700) and free of links. No tools are installed.
 
 #### Rust toolchains
 

@@ -1,0 +1,183 @@
+namespace marrow
+
+priv fn pinned_go(root: str, target: marrow.core.Target) -> str needs { std.sys.Fs, std.sys.Env } fails { marrow.store.StoreError } {
+    let (text, manifest, lock_text, maybe_lock) = marrow.store.load_project_files(root)?
+    if !(manifest.ecosystem("go") is .Some(eco) && eco.enabled) {
+        fail marrow.store.StoreError.Core { detail: "`marrow deps go` requires enabled = true in [ecosystems.go]" }
+    }
+    let .Some(lock) = maybe_lock else {
+        fail marrow.store.StoreError.Core { detail: "no marrow.lock found; run `marrow lock && marrow sync` first" }
+    }
+    let .Some(pkg) = lock.find_package("go") else {
+        fail marrow.store.StoreError.Core { detail: "no locked Go SDK; add go to [packages] and run `marrow lock && marrow sync`" }
+    }
+    if !marrow.core.lockfile_matches_manifest(lock, manifest, target, false) {
+        fail marrow.store.StoreError.Core { detail: "missing or stale Go pin in marrow.lock; run `marrow lock && marrow sync`" }
+    }
+    let store = marrow.store.resolve_store_root()
+    if !store.starts_with("/") || !root.starts_with("/") || store.contains(":") || root.contains(":") {
+        fail marrow.store.StoreError.Core { detail: "Go requires absolute store and project paths without ':'" }
+    }
+    let key = marrow.core.env_key(text, lock_text, target.as_str(), root)
+    marrow.store.require_rust_environment(root, manifest, maybe_lock, target, store, key)?
+    let ready = marrow.store.env_ready_path(store, key)
+    let bin = marrow.store.env_bin_dir(store, key)
+    let dir = marrow.store.pkg_store_dir(store, pkg)
+    for path in [store.clone(), marrow.store.store_packages_dir(store), dir.clone(), "$dir/bin",
+        marrow.store.envs_dir(store), marrow.store.env_dir(store, key), bin.clone()] {
+        if !(stat_path(path) is .Some(st) && st.kind == std.sys.FileKind.Dir) {
+            fail marrow.store.StoreError.Core { detail: "expected real directory at '$path' for pinned Go; run `marrow sync` first" }
+        }
+    }
+    if !is_regular_file(ready) || read_go_input(ready)? != "env_key=$key\nproject_root=$root\n" {
+        fail marrow.store.StoreError.Core { detail: "environment '$key' is not synced; run `marrow sync` first" }
+    }
+    let go = match resolve_locked_executable(store, bin, manifest, lock, target, "go") {
+        .Ok(path) => path,
+        .Err(detail) => fail marrow.store.StoreError.Core { detail },
+    }
+    if go != "$dir/bin/go" || !is_regular_file(go) {
+        fail marrow.store.StoreError.Core { detail: "expected pinned Go SDK executable at '$dir/bin/go'" }
+    }
+    go
+}
+
+// Read the checked descriptor so a link or FIFO cannot stand in for a module file.
+priv fn read_go_input(path: str) -> str needs { std.sys.Fs } fails { marrow.store.StoreError } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)?.kind != std.sys.FileKind.File {
+            fail marrow.store.StoreError.Core { detail: "expected regular file '$path'" }
+        }
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut bytes)? != 0u64 {}
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail marrow.store.StoreError.Core { detail: "expected regular file '$path': ${kind.message()}" },
+        std.Malformed { at } => fail marrow.store.StoreError.Core { detail: "invalid UTF-8 in '$path' at byte $at" },
+        _ => ?,
+    }
+}
+
+priv fn ensure_go_dir(path: str, private_dir: bool) needs { std.sys.Fs } fails { std.sys.IoError, marrow.store.StoreError } {
+    let created = try std.sys.Fs.create_dir_mode(path, 448u32) // 0700
+    match created {
+        .Ok(()) | .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {},
+        .Err(e) => fail e,
+    }
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != std.sys.FileKind.Dir || (private_dir && (st.mode & 0x0fffu16) != 0x01c0u16) {
+        fail marrow.store.StoreError.Core { detail: "unsafe Go directory '$path'; expected a real directory with private Go state (0700)" }
+    }
+}
+
+// A pre-existing link under e.g. mod/cache/download can redirect Go's writes
+// even when the cache root itself is a private directory.
+priv fn check_go_cache(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, marrow.store.StoreError } {
+    let pending: Vec<str> = [dir.clone()]
+    loop {
+        let .Ok(parent) = try pending.pop() else { break }
+        let listing = std.sys.Fs.list_lossless(parent)?
+        if !listing.invalid.is_empty() {
+            fail marrow.store.StoreError.Core { detail: "non-UTF-8 entry in Go cache '$parent'" }
+        }
+        for entry in listing.entries {
+            let path = std.path.join(parent, entry.name)
+            let st = std.sys.Fs.lstat(path)?
+            if st.kind == std.sys.FileKind.Dir {
+                pending.push(path)
+            } else if st.kind != std.sys.FileKind.File || st.nlink > 1u64 {
+                fail marrow.store.StoreError.Core { detail: "unsafe entry in Go cache '$path'" }
+            }
+        }
+    }
+}
+
+priv fn go_env(go: str, base: str, scratch: str, offline: bool) -> std.sys.EnvMap fails { std.Malformed } {
+    // Start empty: neither the host nor [env] may redirect the SDK, flags or checksum policy.
+    let env = std.sys.EnvMap.empty()
+    env = env.set("PATH", build_safe_path(parent_or_self(go), .None))?
+    // Leave HOME unset so Go telemetry cannot recreate scratch after cleanup.
+    env = env.set("GOAUTH", "off")?
+    env = env.set("TMPDIR", scratch)?
+    env = env.set("GOTOOLCHAIN", "local")?
+    env = env.set("GOENV", "off")?
+    env = env.set("GOWORK", "off")?
+    env = env.set("GOPATH", "$base/path")?
+    env = env.set("GOMODCACHE", "$base/mod")?
+    env = env.set("GOCACHE", "$base/cache")?
+    env = env.set("GOPROXY", if offline { "off" } else { "https://proxy.golang.org" })?
+    env.set("GOSUMDB", if offline { "off" } else { "sum.golang.org" })?
+}
+
+priv fn fetch_go_deps(
+    root: str,
+    go: str,
+    offline: bool,
+) -> u8 needs { std.sys.Fs, marrow.store.CommandRunner } fails { std.sys.IoError, std.Malformed, marrow.store.StoreError } {
+    let module = read_go_input("$root/go.mod")?
+    let sums = read_go_input("$root/go.sum")?
+    // Go skips local replacements during download and verify. Only accept a
+    // module graph whose dependencies can all be checked against go.sum.
+    for line in module.lines() {
+        if line.split("//")[0].contains("=>") {
+            fail marrow.store.StoreError.Core { detail: "`marrow deps go` does not support replace directives" }
+        }
+    }
+    let base = "$root/.marrow/go"
+    ensure_go_dir("$root/.marrow", false)?
+    ensure_go_dir(base, true)?
+    for dir in ["$base/path", "$base/mod", "$base/cache"] {
+        ensure_go_dir(dir, true)?
+        check_go_cache(dir)?
+    }
+    let scratch = marrow.store.create_exclusive_download_dir(base)?
+    defer marrow.store.cleanup_exclusive_download_dir(scratch)
+    std.sys.write_text("$scratch/go.mod", module)?
+    std.sys.write_text("$scratch/go.sum", sums)?
+    let env = go_env(go, base, scratch, offline)?
+    for command in ["download", "verify"] {
+        let args: Vec<str> = ["mod", command.clone(), "-modfile=$scratch/go.mod"]
+        // Without an explicit selector Go can skip writing missing archive sums.
+        if command == "download" {
+            args.push("all")
+        }
+        let code = marrow.store.CommandRunner.run_inherit(go, args, root, .Some(env.clone()))?
+        if code != 0u8 {
+            return code
+        }
+        if read_go_input("$scratch/go.mod")? != module || read_go_input("$scratch/go.sum")? != sums {
+            fail marrow.store.StoreError.Core { detail: "go mod $command would change go.mod or go.sum; update and review them before retrying" }
+        }
+    }
+    0u8
+}
+
+priv fn run_go_deps(
+    cwd: str,
+    target: marrow.core.Target,
+    offline: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let .Some(root) = marrow.store.find_project_root(cwd) else {
+        write_stderr("error: no marrow.toml found in '$cwd' or parent directories")
+        return 1u8
+    }
+    try {
+        let go = pinned_go(root, target)?
+        fetch_go_deps(root, go, offline)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            write_stderr("error: $path: ${kind.message()}")
+            1u8
+        },
+        std.Malformed { .. } => {
+            write_stderr("error: invalid Go environment")
+            1u8
+        },
+        e => {
+            write_stderr("error: ${e.message()}")
+            1u8
+        },
+    }
+}

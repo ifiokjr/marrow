@@ -300,7 +300,7 @@ enabled = false
         a_help.push("deps")
         a_help.push("--help")
         assert dispatch(a_help) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm|pnpm|deno|cargo [--offline]]")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow deps [npm|pnpm|deno|cargo|go [--offline]]")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_bad: Vec<str> = Vec.new<str>()
@@ -315,7 +315,7 @@ enabled = false
         a_extra.push("npm")
         a_extra.push("--allow-scripts")
         assert dispatch(a_extra) == 2u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: marrow deps [npm|pnpm|deno|cargo [--offline]]")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: marrow deps [npm|pnpm|deno|cargo|go [--offline]]")
     }
 }
 
