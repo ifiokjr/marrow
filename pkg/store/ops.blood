@@ -80,15 +80,24 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
-// Explicit commands and the shell fast path must agree on which manifests
-// can be used, including environments cached by an older Marrow.
-priv fn parse_project_manifest(text: str) -> marrow.core.Manifest fails { StoreError } {
+@derive(Copy)
+priv enum ProjectUse {
+    Environment,
+    ExplicitLock,
+}
+
+// Only explicit lock can accept tools before environment publication is ready.
+priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Manifest fails { StoreError } {
     let manifest = try {
         marrow.core.parse_manifest(text)?
     } catch {
         e => fail StoreError.Core { detail: e.message() },
     }
     for tool in manifest.tools {
+        if usage is .ExplicitLock {
+            if tool.provider == .Python { continue }
+            fail StoreError.Core { detail: "[tools.${tool.provider.as_str()}] '${tool.name}' cannot be locked: unsupported tool provider" }
+        }
         fail StoreError.Core {
             detail: "[tools.${tool.provider.as_str()}] '${tool.name}' version '${tool.version}' cannot be installed: standalone tool execution is not supported in this build of Marrow",
         }
@@ -97,6 +106,10 @@ priv fn parse_project_manifest(text: str) -> marrow.core.Manifest fails { StoreE
 }
 
 pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
+    read_project_files(project_root, .Environment)?
+}
+
+priv fn read_project_files(project_root: str, usage: ProjectUse) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
     let manifest_path: str = std.path.join(project_root, "marrow.toml")
     let manifest_text: str = try {
         std.sys.Fs.read_text(manifest_path)?
@@ -104,7 +117,7 @@ pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str,
         std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
         std.Malformed { at } => fail StoreError.Core { detail: "marrow.toml is not valid UTF-8 at byte $at" },
     }
-    let manifest = parse_project_manifest(manifest_text)?
+    let manifest = parse_project_manifest(manifest_text, usage)?
 
     let lock_path: str = std.path.join(project_root, "marrow.lock")
     let lock_exists: bool = try {
@@ -285,7 +298,10 @@ pub fn lock_project(
     offline: bool,
     target: marrow.core.Target,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
-    let (_, manifest, _, existing_lock) = load_project_files(project_root)?
+    let (_, manifest, _, existing_lock) = read_project_files(project_root, .ExplicitLock)?
+    if !manifest.tools.is_empty() && (target != .DarwinArm64 || target != marrow.core.Target.detect()) {
+        fail StoreError.Core { detail: "locking [tools.python] requires a native darwin-arm64 target" }
+    }
     let rust = resolve_project_rust_lock(project_root, manifest, target)?
     let (lock, serialized) = resolve_project_lock(
         project_root,
@@ -321,6 +337,7 @@ priv fn resolve_project_lock(
     opts: LockOptions,
 ) -> (marrow.core.Lockfile, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let store_root: str = resolve_store_root()
+    let python_tools = resolve_python_locks(manifest.tools.view_of(), existing_lock, target, store_root, opts.offline)?
     let exe_path: str = CommandRunner.self_path()
     let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
     let github_token: Option<str> = if opts.offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
@@ -428,6 +445,7 @@ priv fn resolve_project_lock(
         target: target.as_str(),
         packages: move locked_pkgs,
         rust: move rust,
+        python_tools: move python_tools,
     }
     let serialized: str = marrow.core.serialize_lockfile(lock)
     (move lock, serialized)
@@ -1501,7 +1519,7 @@ priv fn activate_env_with_mode(
     }
 
     let manifest: marrow.core.Manifest = try {
-        parse_project_manifest(manifest_text)?
+        parse_project_manifest(manifest_text, .Environment)?
     } catch {
         e => {
             if synced_only {
