@@ -1,0 +1,23 @@
+name = "z3"
+version = "5.5.0"
+tag = "z3-5.5.0"
+description = "The Z3 theorem prover"
+homepage = "https://github.com/Z3Prover/z3"
+license = "MIT"
+repo = "Z3Prover/z3"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["z3"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "z3-{version}-arm64-osx-13.3.zip"
+linux-x86_64 = "z3-{version}-x64-glibc-2.43.zip"
+linux-arm64 = "z3-{version}-arm64-glibc-2.38.zip"
+
+[sha256]
+darwin-arm64 = "ee0afc8a316653cf3b81a6aeb715d69fe910b761465d2e9f0d8d42de2e6bc44b"
+linux-x86_64 = "fad139a681b8cbf5bb3a26e910238235b4a7a6e4dff592e76dc15321f128740e"
+linux-arm64 = "ea6cab8160d549d7e558f82f3ab0465ce2abb5d3acb53b2b846c44c02f1b9461"

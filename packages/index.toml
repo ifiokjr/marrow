@@ -66,3 +66,13 @@ schema_version = 1
 "maturin" = { version = "1.17.3", manifest = "maturin.toml" }
 "tailwindcss_4" = { version = "4.3.5", manifest = "tailwindcss_4.toml" }
 "leptoskit" = { version = "0.5.2", manifest = "leptoskit.toml" }
+"geckodriver" = { version = "0.37.1", manifest = "geckodriver.toml" }
+"osv-scanner" = { version = "2.8.1", manifest = "osv-scanner.toml" }
+"sops" = { version = "3.13.3", manifest = "sops.toml" }
+"lychee" = { version = "0.24.2", manifest = "lychee.toml" }
+"wait-for-them" = { version = "0.5.1", manifest = "wait-for-them.toml" }
+"bazelisk" = { version = "1.31.0", manifest = "bazelisk.toml" }
+"doctl" = { version = "2.20.0", manifest = "doctl.toml" }
+"nats-server" = { version = "2.15.4", manifest = "nats-server.toml" }
+"cvc5" = { version = "1.5.0", manifest = "cvc5.toml" }
+"z3" = { version = "5.5.0", manifest = "z3.toml" }
