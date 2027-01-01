@@ -64,9 +64,9 @@ pub fn PythonToolLock.from_graph(
     }
 }
 
-// Validate both untrusted TOML and caller-constructed graphs. A wheel's
-// separately recorded basename must agree with the literal PyPI URL.
-priv fn checked_python_graph(root: ToolSpec, move packages: Vec<PythonPackage>) -> PythonToolGraph fails { CoreError } {
+/// Validate and canonicalize a locked or caller-constructed graph. The resolved
+/// root must match the requested pin and each filename must match its PyPI URL.
+pub fn checked_python_graph(root: ToolSpec, move packages: Vec<PythonPackage>) -> PythonToolGraph fails { CoreError } {
     if (try python_tool_requirement(root)).is_err() {
         fail CoreError.InvalidLockfile { message: "invalid Python tool declaration" }
     }
