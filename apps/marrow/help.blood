@@ -49,7 +49,7 @@ priv struct SectionDoc {
 
 priv const SUMMARY: str = "isolated, deterministic project development environments"
 
-priv const COMMANDS: [CommandDoc; 38] = [
+priv const COMMANDS: [CommandDoc; 40] = [
     CommandDoc { name: "help", args: "[command|manifest] [--json]", summary: "Show help for marrow, one command, or marrow.toml" },
     CommandDoc { name: "version", args: "", summary: "Print the marrow version" },
     CommandDoc { name: "init", args: "[--template rust|deno|pnpm|minimal] [--force]", summary: "Create a starter marrow.toml in the current directory" },
@@ -82,8 +82,10 @@ priv const COMMANDS: [CommandDoc; 38] = [
     CommandDoc { name: "profile sync", args: "[path] [--offline]", summary: "Download the profile's pinned packages into the store" },
     CommandDoc { name: "profile switch", args: "[path]", summary: "Activate a new generation of the profile's binaries" },
     CommandDoc { name: "profile rollback", args: "", summary: "Return to the previous profile generation" },
-    CommandDoc { name: "hooks", args: "install", summary: "Install the git hooks declared in [hooks]" },
-    CommandDoc { name: "hooks install", args: "", summary: "Write an executable .git/hooks file for each [hooks] entry" },
+    CommandDoc { name: "hooks", args: "<install [--force] | uninstall | run <hook> [args...]>", summary: "Install, remove or run the git hooks declared in [hooks]" },
+    CommandDoc { name: "hooks install", args: "[--force]", summary: "Write one shim per [hooks] entry where Git reads hooks; worktrees share it" },
+    CommandDoc { name: "hooks uninstall", args: "", summary: "Remove the shims and restore the hooks --force saved" },
+    CommandDoc { name: "hooks run", args: "<hook> [args...]", summary: "Run the checks of one hook now, as the shim does on commit" },
     CommandDoc { name: "migrate", args: "devenv [path] [--write] [--target <triple>]", summary: "Convert another tool's configuration into marrow.toml" },
     CommandDoc { name: "migrate devenv", args: "[path] [--write] [--target <triple>]", summary: "Convert devenv.nix; what cannot be translated goes to stderr" },
     CommandDoc { name: "bench", args: "[--iterations N] [--json]", summary: "Benchmark manifest and lock parsing plus activation" },
@@ -93,7 +95,7 @@ priv const COMMANDS: [CommandDoc; 38] = [
 priv const TARGET_VALUES: str = "<triple>"
 priv const TARGET_SUMMARY: str = "Target such as darwin-arm64 or linux-x86_64 instead of this host"
 
-priv const FLAGS: [FlagDoc; 30] = [
+priv const FLAGS: [FlagDoc; 31] = [
     FlagDoc { cmd: "help", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print the command tree, or one command, as JSON" },
     FlagDoc { cmd: "init", name: "--template", short: "-t", kind: "enum", values: "rust|deno|pnpm|minimal", default: "minimal", summary: "Starter manifest to write" },
     FlagDoc { cmd: "init", name: "--force", short: "-f", kind: "bool", values: "", default: "", summary: "Overwrite an existing marrow.toml" },
@@ -118,6 +120,7 @@ priv const FLAGS: [FlagDoc; 30] = [
     FlagDoc { cmd: "cache gc", name: "--json", short: "", kind: "bool", values: "", default: "", summary: "Print one JSON object" },
     FlagDoc { cmd: "profile plan", name: "--target", short: "", kind: "string", values: TARGET_VALUES, default: "", summary: TARGET_SUMMARY },
     FlagDoc { cmd: "profile sync", name: "--offline", short: "", kind: "bool", values: "", default: "", summary: "Restore from cached blobs only" },
+    FlagDoc { cmd: "hooks install", name: "--force", short: "", kind: "bool", values: "", default: "", summary: "Move a hook Marrow did not write to <name>.marrow-saved instead of stopping" },
     FlagDoc { cmd: "migrate devenv", name: "--write", short: "-w", kind: "bool", values: "", default: "", summary: "Write ./marrow.toml instead of printing the manifest" },
     FlagDoc { cmd: "migrate devenv", name: "--target", short: "", kind: "string", values: TARGET_VALUES, default: "", summary: TARGET_SUMMARY },
     FlagDoc { cmd: "bench", name: "--iterations", short: "-n", kind: "integer", values: "N", default: "50", summary: "Number of timed activations" },
@@ -126,7 +129,7 @@ priv const FLAGS: [FlagDoc; 30] = [
     FlagDoc { cmd: "version", name: "--version", short: "-V", kind: "bool", values: "", default: "", summary: "Same as the version command" },
 ]
 
-priv const EXAMPLES: [ExampleDoc; 27] = [
+priv const EXAMPLES: [ExampleDoc; 29] = [
     ExampleDoc { cmd: "help", run: "marrow help sync" },
     ExampleDoc { cmd: "help", run: "marrow help --json" },
     ExampleDoc { cmd: "init", run: "marrow init --template minimal" },
@@ -150,6 +153,8 @@ priv const EXAMPLES: [ExampleDoc; 27] = [
     ExampleDoc { cmd: "profile plan", run: "marrow profile plan" },
     ExampleDoc { cmd: "profile switch", run: "marrow profile sync && marrow profile switch" },
     ExampleDoc { cmd: "hooks install", run: "marrow hooks install" },
+    ExampleDoc { cmd: "hooks run", run: "marrow hooks run pre-commit" },
+    ExampleDoc { cmd: "hooks uninstall", run: "marrow hooks uninstall" },
     ExampleDoc { cmd: "migrate devenv", run: "marrow migrate devenv devenv.nix --write" },
     ExampleDoc { cmd: "bench", run: "marrow bench --iterations 100 --json" },
     ExampleDoc { cmd: "doctor", run: "marrow doctor --json" },
@@ -157,7 +162,7 @@ priv const EXAMPLES: [ExampleDoc; 27] = [
 ]
 
 /// Exit codes every command shares. `ExitDoc` rows with an empty `cmd`.
-priv const EXITS: [ExitDoc; 12] = [
+priv const EXITS: [ExitDoc; 13] = [
     ExitDoc { cmd: "", code: "0", meaning: "Success" },
     ExitDoc { cmd: "", code: "1", meaning: "Failed; stderr starts with error: and names the command to run next" },
     ExitDoc { cmd: "", code: "2", meaning: "Usage error; stderr shows the usage line" },
@@ -167,6 +172,7 @@ priv const EXITS: [ExitDoc; 12] = [
     ExitDoc { cmd: "which", code: "1", meaning: "The tool is neither in the environment nor on PATH" },
     ExitDoc { cmd: "status", code: "0", meaning: "Also when the environment is not ready; read env_ready and next" },
     ExitDoc { cmd: "env", code: "0", meaning: "Also when nothing is synced; --synced-only then prints nothing" },
+    ExitDoc { cmd: "hooks run", code: "check", meaning: "The exit code of the first check that failed; 0 when the hook has no checks" },
     ExitDoc { cmd: "doctor", code: "1", meaning: "A check failed; its fix is the command to run" },
     ExitDoc { cmd: "migrate devenv", code: "1", meaning: "Incomplete; the manifest is still produced and stderr lists what was left out" },
     ExitDoc { cmd: "cache verify", code: "1", meaning: "A cached blob is corrupt; run marrow cache gc" },
@@ -184,7 +190,7 @@ priv const SECTIONS: [SectionDoc; 12] = [
     SectionDoc { name: "env", example: "APP_ENV = \"development\"", summary: "Variables exported while the environment is active" },
     SectionDoc { name: "scripts", example: "test = \"cargo test\"", summary: "Commands on PATH by name inside the project; also marrow run" },
     SectionDoc { name: "processes.*", example: "cmd = \"pnpm dev\"", summary: "Long-running commands that marrow up starts; cwd, env, depends_on" },
-    SectionDoc { name: "hooks", example: "\"pre-commit\" = \"test\"", summary: "Git hooks that run a script or command; marrow hooks install" },
+    SectionDoc { name: "hooks", example: "\"pre-commit\" = \"test\"", summary: "Git hook to one check or an array: script, command, or { run, files, always }" },
 ]
 
 priv const USAGE_COLUMN: u64 = 44u64

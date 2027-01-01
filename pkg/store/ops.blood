@@ -1934,42 +1934,6 @@ pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus nee
     }
 }
 
-pub fn install_git_hooks(cwd: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
-    let .Some(project_root) = find_project_root(cwd) else {
-        fail StoreError.NoProject { start_dir: cwd.clone() }
-    }
-    let (_, manifest, _, _) = load_project_files(project_root)?
-    let git_dir: str = std.path.join(project_root, ".git")
-    let git_exists: bool = try {
-        std.sys.Fs.exists(git_dir)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !git_exists {
-        fail StoreError.NotGitRepo { root: project_root }
-    }
-    let hooks_dir: str = std.path.join(git_dir, "hooks")
-    ensure_dir(hooks_dir)?
-
-    let installed: Vec<str> = Vec.new<str>()
-    for i in 0u64..manifest.hooks.len() {
-        let h: marrow.core.HookSpec = manifest.hooks[i].clone()
-        if h.name.is_empty() || h.name.contains("/") || h.name.contains("..") {
-            continue
-        }
-        let hook_path: str = std.path.join(hooks_dir, h.name)
-        let is_script: bool = manifest.find_script(h.target).is_some()
-        let body: str = if is_script {
-            "#!/bin/sh\n# Managed by marrow\nset -e\nexec marrow run ${sh_single_quote(h.target)} \"$$@\"\n"
-        } else {
-            "#!/bin/sh\n# Managed by marrow\nset -e\nexec marrow exec -- sh -c ${sh_single_quote(h.target)} \"$$@\"\n"
-        }
-        write_executable_file(hook_path, body)?
-        installed.push(h.name)
-    }
-    installed
-}
-
 pub fn cache_status() -> CacheStatus needs { std.sys.Fs, std.sys.Env } {
     let root: str = resolve_store_root()
     let (blob_count, blob_bytes) = count_files_and_bytes(blobs_dir(root))
@@ -2338,7 +2302,7 @@ pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { 
 
 /// Reports how far a readable project is from a working environment. Unfinished
 /// setup is not a failure: each such check stays `ok` and names its `fix`.
-priv fn push_project_checks(mut checks: Vec<DoctorCheck>, root: str, st: ProjectStatus) needs { std.sys.Fs, std.sys.Env } {
+priv fn push_project_checks(mut checks: Vec<DoctorCheck>, root: str, st: ProjectStatus) needs { std.sys.Fs, std.sys.Env, CommandRunner } {
     checks.push(DoctorCheck { name: "marrow.toml", ok: true, detail: std.path.join(root, "marrow.toml") })
     checks.push(DoctorCheck {
         name: "marrow.lock",
@@ -2388,24 +2352,3 @@ priv fn hook_shell_name(shell_path: str) -> str {
     "bash"
 }
 
-/// Names the `[hooks]` entries without a hook file that Marrow wrote.
-priv fn missing_git_hooks(root: str) -> Vec<str> needs { std.sys.Fs } {
-    let missing: Vec<str> = Vec.new<str>()
-    let loaded: Result<(str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), StoreError> = try load_project_files(root)
-    let .Ok((_, manifest, _, _)) = loaded else {
-        return missing
-    }
-    let hooks_dir: str = std.path.join(std.path.join(root, ".git"), "hooks")
-    for i in 0u64..manifest.hooks.len() {
-        let name: str = manifest.hooks[i].name.clone()
-        let managed: bool = try {
-            std.sys.Fs.read_text(std.path.join(hooks_dir, name))?.contains("# Managed by marrow")
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => false,
-        }
-        if !managed {
-            missing.push(name)
-        }
-    }
-    missing
-}
