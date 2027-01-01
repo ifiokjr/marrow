@@ -1,0 +1,212 @@
+namespace marrow.core
+
+/// One complete, target-specific uv resolution. The requested pin is preserved
+/// even when uv spells the equivalent resolved version differently.
+@derive(Eq, Show)
+pub struct PythonToolGraph {
+    pub root: ToolSpec,
+    pub packages: Vec<PythonPackage>,
+}
+
+@derive(Eq, Show)
+pub struct PythonPackage {
+    pub name: str,
+    pub version: str,
+    pub wheels: Vec<PythonWheel>,
+}
+
+@derive(Eq, Show)
+pub struct PythonWheel {
+    pub filename: str,
+    pub url: str,
+    pub sha256: str,
+}
+
+/// The only input accepted on uv's requirements stream.
+pub fn python_tool_requirement(root: ToolSpec) -> str fails { CoreError } {
+    if root.provider != .Python || root.from_source || root.name.is_empty()
+        || (tool_name(.Python, root.name) ?? "") != root.name
+        || !exact_python_version(std.text.ascii_lower_str(root.version)) {
+        fail CoreError.InvalidManifest { message: "expected a canonical Python tool name and exact version" }
+    }
+    "${root.name}==${root.version}\n"
+}
+
+// PEP 440 compares release components numerically with zero padding. Compare
+// validated versions without converting arbitrary-length components to ints.
+priv fn python_number(s: str, mut pos: u64) -> str {
+    let start = pos
+    let _ = take_digits(s, mut pos)
+    while start < pos && s.byte(start) == '0' { start += 1u64 }
+    if start == pos { "0" } else { s[start..pos].clone() }
+}
+
+priv fn python_version_key(version: str) -> str {
+    let s = std.text.ascii_lower_str(version)
+    let pos = 0u64
+    let _ = take_char(s, mut pos, 'v')
+    let first = python_number(s, mut pos)
+    let epoch: str = "0"
+    if take_char(s, mut pos, '!') {
+        epoch = first.clone()
+        first = python_number(s, mut pos)
+    }
+    let key = std.bytes.Bytes.new()
+    key.push_str("$epoch!$first")
+    let zeros = 0u64
+    while pos + 1u64 < s.len() && s.byte(pos) == '.' && std.text.is_ascii_digit(s.byte(pos + 1u64)) {
+        pos += 1u64
+        let part = python_number(s, mut pos)
+        if part == "0" {
+            zeros += 1u64
+        } else {
+            for _ in 0u64..zeros { key.push_str(".0") }
+            key.push_str(".$part")
+            zeros = 0u64
+        }
+    }
+    while pos < s.len() && s.byte(pos) != '+' {
+        let _ = python_separator(s, mut pos)
+        let start = pos
+        while pos < s.len() && std.text.is_ascii_lower(s.byte(pos)) { pos += 1u64 }
+        let label = match s[start..pos] {
+            "alpha" => "a",
+            "beta" => "b",
+            "preview" | "pre" | "c" => "rc",
+            "" | "r" | "rev" => "post",
+            _ => s[start..pos].clone(),
+        }
+        if pos + 1u64 < s.len() && std.text.is_ascii_digit(s.byte(pos + 1u64)) {
+            let _ = python_separator(s, mut pos)
+        }
+        let number = python_number(s, mut pos)
+        key.push_str(".$label$number")
+    }
+    if take_char(s, mut pos, '+') {
+        key.push_str("+")
+        loop {
+            let start = pos
+            while pos < s.len() && std.text.is_ascii_alnum(s.byte(pos)) { pos += 1u64 }
+            let next = start
+            let digits = python_number(s, mut next)
+            let part = if next == pos { digits } else { s[start..pos].clone() }
+            key.push_str(".$part")
+            if !python_separator(s, mut pos) { break }
+        }
+    }
+    key.to_str() ?? ""
+}
+
+// Recognize the literal PyPI content path and a single wheel basename. No
+// decoding, URL normalization or filename supplied independently of the URL.
+priv fn python_wheel_filename(url: str, name: str, version: str) -> Option<str> {
+    let prefix = "https://files.pythonhosted.org/packages/"
+    if !url.starts_with(prefix) || !url.ends_with(".whl") { return .None }
+    let relative = url[prefix.len()..url.len()].clone()
+    let path = relative.split("/")
+    if path.len() != 4u64 || path[0].len() != 2u64 || path[1].len() != 2u64 || path[2].len() != 60u64 {
+        return .None
+    }
+    let digest = "${path[0]}${path[1]}${path[2]}"
+    if !is_valid_sha256_hex(digest) || std.text.ascii_lower_str(digest) != digest { return .None }
+    let file: str = path[3].clone()
+    if file.len() > 255u64 || file.contains("..") { return .None }
+    let stem = file[0..file.len() - 4u64].clone()
+    let parts = stem.split("-")
+    if (parts.len() != 5u64 && parts.len() != 6u64) || (tool_name(.Python, parts[0]) ?? "") != name
+        || parts[1] != version { return .None }
+    for i in 2u64..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".") { return .None }
+        for j in 0u64..part.len() {
+            let b = part.byte(j)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' { return .None }
+        }
+    }
+    if parts.len() == 6u64 && !std.text.is_ascii_digit(parts[2].byte(0)) { return .None }
+    .Some(move file)
+}
+
+priv fn uv_field(raw: str, prefix: str, suffix: str) -> str fails { CoreError } {
+    if raw.len() <= prefix.len() + suffix.len() || !raw.starts_with(prefix) || !raw.ends_with(suffix) {
+        fail CoreError.InvalidLockfile { message: "unexpected uv pylock field, expected '$prefix'" }
+    }
+    raw[prefix.len()..raw.len() - suffix.len()].clone()
+}
+
+priv fn parse_uv_wheel(raw: str, name: str, version: str) -> PythonWheel fails { CoreError } {
+    let fields = std.text.split_views(raw, ", ")
+    if fields.len() != 4u64 {
+        fail CoreError.InvalidLockfile { message: "expected a hashed PyPI wheel for '$name'" }
+    }
+    let url = uv_field(fields[0], "{ url = \"", "\"")?
+    let .Some(filename) = python_wheel_filename(url, name, version) else {
+        fail CoreError.InvalidLockfile { message: "invalid PyPI wheel URL for '$name==$version'" }
+    }
+    let stamp = uv_field(fields[1], "upload-time = ", "Z")?
+    let size = uv_field(fields[2], "size = ", "")?
+    let sha256 = uv_field(fields[3], "hashes = { sha256 = \"", "\" } }")?
+    let pos = 0u64
+    if !take_digits(size, mut pos) || pos != size.len() || size.starts_with("0") || !is_valid_sha256_hex(sha256) {
+        fail CoreError.InvalidLockfile { message: "invalid size or SHA-256 for '$filename'" }
+    }
+    let pattern = "0000-00-00T00:00:00"
+    for i in 0u64..stamp.len() {
+        if stamp.len() != pattern.len() || (stamp.byte(i) != pattern.byte(i)
+            && (pattern.byte(i) != '0' || !std.text.is_ascii_digit(stamp.byte(i)))) {
+            fail CoreError.InvalidLockfile { message: "invalid upload time for '$filename'" }
+        }
+    }
+    PythonWheel { filename, url, sha256: std.text.ascii_lower_str(sha256) }
+}
+
+/// Read only the wheel-only pylock 1.0 dialect emitted by pinned uv. The
+/// manifest TOML reader merges repeated tables and keys, which would lose
+/// conflicts here. Never replay this text as an installation command.
+pub fn parse_python_tool_graph(root: ToolSpec, input: str) -> PythonToolGraph fails { CoreError } {
+    let _ = python_tool_requirement(root)?
+    let blocks = input.trim().split("\n\n")
+    let python = uv_field(blocks[0], "lock-version = \"1.0\"\ncreated-by = \"uv\"\nrequires-python = \">=", "\"")?
+    if !exact_python_version(python) {
+        fail CoreError.InvalidLockfile { message: "invalid uv Python requirement" }
+    }
+    let packages = Vec.new<PythonPackage>()
+    let names = Set.new<str>()
+    let files = Set.new<str>()
+    let hashes = Set.new<str>()
+    let found = false
+    for i in 1u64..blocks.len() {
+        let lines = std.text.split_views(blocks[i], "\n")
+        if lines.len() < 4u64 || lines[0] != "[[packages]]" {
+            fail CoreError.InvalidLockfile { message: "expected a complete uv package" }
+        }
+        let name = uv_field(lines[1], "name = \"", "\"")?
+        let version = uv_field(lines[2], "version = \"", "\"")?
+        if (tool_name(.Python, name) ?? "") != name || !names.insert(name.clone()) || !exact_python_version(version) {
+            fail CoreError.InvalidLockfile { message: "invalid or duplicate uv package" }
+        }
+        if name == root.name { found = python_version_key(version) == python_version_key(root.version) }
+        let single = lines.len() == 4u64
+        if !single && (lines[3] != "wheels = [" || lines[lines.len() - 1u64] != "]" || lines.len() < 6u64) {
+            fail CoreError.InvalidLockfile { message: "expected only wheels for '$name'" }
+        }
+        let wheels = Vec.new<PythonWheel>()
+        let start = if single { 3u64 } else { 4u64 }
+        let end = if single { 4u64 } else { lines.len() - 1u64 }
+        for j in start..end {
+            let raw = if single { uv_field(lines[j], "wheels = [", "]")? } else { uv_field(lines[j], "    ", ",")? }
+            let wheel = parse_uv_wheel(raw, name, version)?
+            if !files.insert(std.text.ascii_lower_str(wheel.filename)) || !hashes.insert(wheel.sha256.clone()) {
+                fail CoreError.InvalidLockfile { message: "duplicate wheel filename or hash for '$name'" }
+            }
+            wheels.push(move wheel)
+        }
+        wheels.sort_by { a, b => std.text.cmp(a.filename, b.filename) }
+        packages.push(PythonPackage { name, version, wheels: move wheels })
+    }
+    if !found {
+        fail CoreError.InvalidLockfile { message: "uv did not resolve ${root.name}==${root.version}" }
+    }
+    packages.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    PythonToolGraph { root: root.clone(), packages: move packages }
+}

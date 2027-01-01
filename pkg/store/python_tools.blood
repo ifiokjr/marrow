@@ -1,0 +1,57 @@
+namespace marrow.store
+
+/// Resolve one exact tool for the host interpreter. The bootstrap supplies
+/// verified executable paths and an existing private working directory.
+/// Reuse that directory to resolve from uv's cache with networking disabled.
+pub fn resolve_python_tool(
+    root: marrow.core.ToolSpec,
+    uv: str,
+    python: str,
+    scratch: str,
+    offline: bool,
+) -> marrow.core.PythonToolGraph needs { CommandRunner } fails { StoreError } {
+    let requirement = try {
+        marrow.core.python_tool_requirement(root)?
+    } catch {
+        e => fail StoreError.Core { detail: e.message() },
+    }
+    // env treats an argument containing '=' before the command as an assignment.
+    if uv.contains("=") {
+        fail StoreError.Core { detail: "invalid uv executable path" }
+    }
+    for path in [uv.clone(), python.clone(), scratch.clone()] {
+        if !path.starts_with("/") || path == "/" || path.contains("/../") || path.ends_with("/..")
+            || path.contains("/./") || path.ends_with("/.") || path.contains("//") {
+            fail StoreError.Core { detail: "Python resolution requires absolute runtime and scratch paths" }
+        }
+        for i in 0u64..path.len() {
+            if path.byte(i) < 32u8 {
+                fail StoreError.Core { detail: "invalid Python runtime or scratch path" }
+            }
+        }
+    }
+
+    // --no-config alone still honors UV_INDEX, UV_CONSTRAINT, proxies,
+    // Python environment variables and credentials inherited from the caller.
+    let args = Vec.new<str>()
+    for arg in [
+        "-i", "HOME=$scratch", "TMPDIR=$scratch", "UV_CACHE_DIR=$scratch/cache",
+        uv.clone(), "--no-config", "--no-python-downloads", "pip", "compile", "-",
+        "--python", python.clone(), "--default-index", "https://pypi.org/simple",
+        "--keyring-provider", "disabled", "--only-binary", ":all:",
+        "--no-sources", "--no-header", "--format", "pylock.toml",
+    ] {
+        args.push(arg.clone())
+    }
+    if offline { args.push("--offline") }
+    let out = CommandRunner.run_capture_stdin("/usr/bin/env", args, scratch, requirement)?
+    if out.exit_code != 0u8 {
+        fail StoreError.CommandFailed { program: uv.clone(), code: out.exit_code, stderr: out.stderr.clone() }
+    }
+    try {
+        marrow.core.parse_python_tool_graph(root, out.stdout)?
+    } catch {
+        marrow.core.CoreError.InvalidLockfile { message } => fail StoreError.Core { detail: "invalid uv resolution: $message" },
+        e => fail StoreError.Core { detail: e.message() },
+    }
+}
