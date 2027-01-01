@@ -1,0 +1,215 @@
+namespace marrow.store
+
+// Opt in with the disposable shared store and projectB from the resolve
+// and cold phases of npm_tool_cache_live_shared_store, without npm-cache.
+test "materialize_npm_live_offline_aliases" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("MARROW_TEST_NPM_MATERIALIZE")
+        assert dir.is_none() || (dir ?? "").starts_with("/")
+        let .Some(root) = dir else { return }
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-live-bin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let exe = runtime_fixture(std.sys.Fs.resolve(tmp.path())?)?
+        let store = "$root/shared"
+        let project = "$root/projectB"
+        let manifest = marrow.core.parse_manifest("[tools.npm]\ncowsay = '1.6.0'\n")?
+        let lock = marrow.core.parse_lockfile(std.sys.Fs.read_text("$project/cowsay.lock")?)?
+        let target = marrow.core.Target.detect()
+        let key = marrow.core.sha256_str(exe)
+        defer remove_if_exists(env_dir(store, key))
+        let file = std.path.join(env_bin_dir(store, key), "cowthink")
+        provide { RuntimeRunner(exe) } {
+            for phase in ["publish", "reuse"] {
+                let before: Option<std.sys.FileId> = if phase == "reuse" { test_file_id(file)? } else { .None }
+                let start = std.perf.now_ns()
+                let tool = prepare_npm_tool(store, lock.npm_tools[0], target, true)?
+                let prepared = std.perf.now_ns()
+                let mat = materialize_prepared_env(store, key, project, manifest, lock, root, .None, [], [move tool])?
+                let elapsed = std.perf.now_ns() - prepared
+                if phase == "reuse" { assert before.is_some() && before == test_file_id(file)? }
+                assert std.sys.Fs.list(mat.bin_dir)?.len() == 2u64
+                std.sys.Stdio.eprintln("$phase prepare=${prepared - start} ns materialize=$elapsed ns")
+                for (name, expected) in [("cowsay", "< hello world >"), ("cowthink", "( hello world )")] {
+                    let run = std.perf.now_ns()
+                    let out = std.sys.Process.run_status(std.sys.Command {
+                        program: "${mat.bin_dir}/$name", args: ["hello world"], cwd: project.clone(),
+                        env: .Some(["HOME=$project", "PATH="]), stdout: .Capture, stderr: .Capture,
+                        timeout_ns: 10_000_000_000u64,
+                    })?
+                    assert exit_to_u8(out.status) == 0u8 && out.stdout.contains(expected)
+                    std.sys.Stdio.eprintln("$phase $name matched $expected in ${std.perf.now_ns() - run} ns")
+                }
+            }
+        }
+        assert !std.sys.Fs.exists("$store/npm-cache")?
+    }
+}
+
+priv fn materialize_npm_pin(
+    root: str, target: marrow.core.Target, catalog: [marrow.core.LockPackage],
+) -> marrow.core.NpmToolPin needs { std.sys.Fs } fails { marrow.core.CoreError, std.sys.IoError } {
+    let fixture = npm_install_fixture(root)?
+    let input = fixture.pin.package_lock.replace("linux-x86_64", target.as_str())
+        .replace("\"tool\":\"lib/cli.js\"", "\"tool\":\"lib/cli.js\",\"alias\":\"lib/cli.js\"")
+    let graph = marrow.core.NpmToolLock.parse(fixture.pin.spec, target, input)?
+    marrow.core.NpmToolPin.from_lock(graph, catalog)?
+}
+
+test "materialize_npm_private_wrappers_preserve_alias_arguments_status_and_repair" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-bin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store 'quoted'"
+        let exe = runtime_fixture(root)?
+        let target = marrow.core.Target.detect()
+        let manifest = marrow.core.parse_manifest("[tools.npm]\n'@scope/tool' = '1.0.0'\n")?
+        provide { RuntimeRunner(exe) } {
+            let catalog = tool_runtime_packages(manifest.tools[0], target)?
+            let pin = materialize_npm_pin(root, target, catalog.view_of())?
+            let lock = marrow.core.Lockfile { target: target.as_str(), npm_tools: [pin.clone()] }
+            let dir = "$store/npm-tools/${npm_tool_key(pin, target)}"
+            let base = pkg_store_dir(store, catalog[0])
+            std.sys.Fs.make_dir_all("$base/bin")?
+            write_executable_file("$base/bin/node", """
+#!/bin/sh
+test -z "$$PATH" || exit 99
+if test "$$2" = signal; then kill -TERM $$$$; fi
+printf '<%s>\\n' "$$@"
+exit 37
+""")?
+            let lib = "$dir/node_modules/@scope/tool/lib"
+            std.sys.Fs.make_dir_all(lib)?
+            std.sys.write_text("$lib/cli.js", "#!/usr/bin/env node\n")?
+            std.sys.Fs.create_dir_mode("$dir/aliases", 448u32)?
+            let tool = npm_commands(dir, "$base/bin/node", pin.graph())
+            for cmd in tool.commands { std.sys.Fs.symlink("../node_modules/@scope/tool/lib/cli.js", cmd.launcher)? }
+            let tools: Vec<NpmToolInstallation> = [tool.clone()]
+            let mat = materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], tools)?
+            assert mat.linked_bins.is_empty() && std.text.join(mat.script_bins, ",") == "tool,alias"
+            assert mat.bin_dirs.len() == 1u64 && mat.bin_dirs[0] == mat.bin_dir
+            for shell in ["sh", "bash", "zsh", "fish", "nu", "json"] {
+                let text = std.sys.Fs.read_text("${mat.env_dir}/env.$shell")?
+                assert !text.contains("npm-tools") && !text.contains("/store/node-")
+            }
+            for cmd in tool.commands {
+                let path = "${mat.bin_dir}/${cmd.name}"
+                let out = std.sys.Process.run_status(std.sys.Command {
+                    program: path.clone(), args: ["one two", "", "'*'", "--"], cwd: root.clone(),
+                    env: .Some(["PATH="]), stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64,
+                })?
+                assert exit_to_u8(out.status) == 37u8
+                assert out.stdout == "<${cmd.launcher}>\n<one two>\n<>\n<'*'>\n<-->\n"
+                let killed = std.sys.Process.run_status(std.sys.Command {
+                    program: path.clone(), args: ["signal"], cwd: root.clone(),
+                    env: .Some(["PATH="]), stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000u64,
+                })?
+                assert killed.status is .Signal { number: 15u8 }
+            }
+            let file = "${mat.bin_dir}/alias"
+            let expected = std.sys.Fs.read_text(file)?
+            let before = test_file_id(file)?
+            assert materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], tools)? == mat
+            assert before.is_some() && test_file_id(file)? == before
+            write_executable_file(file, "exit 1\n")?
+            write_executable_file("${mat.bin_dir}/npm", "exit 1\n")?
+            assert materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], tools)? == mat
+            assert std.sys.Fs.list(mat.bin_dir)?.len() == 2u64
+            assert verify_regular_file_exact(file, expected, .ScriptWrapper).is_some()
+            let id = test_file_id(file)?
+            for bad in ["relative", "/usr/bin/node", "$base/bin/../bin/node"] {
+                let wrong = tool.clone()
+                wrong.node = bad.clone()
+                assert (try materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], [move wrong])).is_err()
+            }
+            for bad in ["alias", "$lib/cli.js", "$dir/aliases/tool", "$dir/aliases/../aliases/alias"] {
+                let wrong = tool.clone()
+                wrong.commands[1].launcher = bad.clone()
+                assert (try materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], [move wrong])).is_err()
+            }
+            let graph = marrow.core.NpmToolLock.parse(pin.graph().spec, target, "${pin.graph().package_lock}\n")?
+            let other = marrow.core.NpmToolPin.from_lock(graph, catalog.view_of())?
+            let stale = marrow.core.Lockfile { target: target.as_str(), npm_tools: [move other] }
+            assert (try materialize_prepared_env(store, "key", root, manifest, stale, root, .None, [], tools)).is_err()
+            for path in ["$lib/cli.js", "$dir/aliases/alias", "$base/bin/node"] {
+                std.sys.Fs.rename(path, "$root/saved")?
+                assert (try materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], tools)).is_err()
+                std.sys.Fs.symlink("$root/saved", path)?
+                assert (try materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], tools)).is_err()
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.rename("$root/saved", path)?
+            }
+            assert !std.sys.Fs.exists(stage_path_for(store, "key"))?
+            assert test_file_id(file)? == id && std.sys.Fs.read_text(file)? == expected
+        }
+    }
+}
+
+test "materialize_npm_checks_all_owners_and_pins_before_staging" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-claims-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let manifest = marrow.core.parse_manifest("[tools.npm]\n'@scope/tool' = '1.0.0'\n")?
+        provide { RuntimeRunner(exe) } {
+            let catalog = tool_runtime_packages(manifest.tools[0], target)?
+            let pin = materialize_npm_pin(root, target, catalog.view_of())?
+            let lock = marrow.core.Lockfile { target: target.as_str(), npm_tools: [pin.clone()] }
+            let tool = npm_commands("$store/unused", "$store/node", pin.graph())
+            let tools: Vec<NpmToolInstallation> = [tool.clone()]
+            for name in ["alias", "ALIAS"] {
+                for owner in ["package", "script", "Rust toolchain", "Python tool", "npm tool"] {
+                    let file = lock.clone()
+                    let project = manifest.clone()
+                    let rust: Option<PreparedRust> = .None
+                    let python = Vec.new<PythonToolInstallation>()
+                    let npm = tools.clone()
+                    match owner {
+                        "package" => file.packages.push(test_pkg("pkg", "https://example.invalid/pkg", [name.clone()], "abcd")),
+                        "script" => project.scripts.push(marrow.core.ScriptSpec { name: name.clone(), cmd: "true" }),
+                        "Rust toolchain" => rust = .Some(PreparedRust { sysroot: "$root/rust", tools: [name.clone()], mbx_dir: .None }),
+                        "Python tool" => python.push(materialize_python_fixture(root, name)),
+                        _ => {
+                            let spec = marrow.core.ToolSpec { provider: .Npm, name: "@other/tool", version: "1.0.0" }
+                            let input = pin.graph().package_lock.replace("@scope/tool", "@other/tool")
+                                .replace("\"tool\":", "\"other\":").replace("\"alias\":", "\"$name\":")
+                            let graph = marrow.core.NpmToolLock.parse(spec, target, input)?
+                            project.tools.push(spec)
+                            file.npm_tools.push(marrow.core.NpmToolPin.from_lock(graph, catalog.view_of())?)
+                            npm.push(npm_commands("$store/other", "$store/node", graph))
+                        },
+                    }
+                    let failed = try materialize_prepared_env(store, "key", root, project, file, root, rust, python, npm)
+                    assert failed is .Err(.Core { detail }) && detail.contains("conflicts") && detail.contains(owner)
+                }
+            }
+            for name in ["", ".", "..", "../escape", "-c", "a b", "a;b", "a\nb", "a\\b", "tool", "TOOL", "dependency"] {
+                let bad = tool.clone()
+                bad.commands[1].name = name.clone()
+                let failed = try materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], [move bad])
+                assert failed is .Err(.Core { detail }) && detail.contains("unexpected command")
+            }
+            for name in ["node", "NPM"] {
+                let input = pin.graph().package_lock.replace("\"alias\":", "\"$name\":")
+                let graph = marrow.core.NpmToolLock.parse(pin.graph().spec, target, input)?
+                let file = lock.clone()
+                file.npm_tools[0] = marrow.core.NpmToolPin.from_lock(graph, catalog.view_of())?
+                let bad = npm_commands("$store/unused", "$store/node", graph)
+                let failed = try materialize_prepared_env(store, "key", root, manifest, file, root, .None, [], [move bad])
+                assert failed is .Err(.Core { detail }) && detail.contains("reserved command")
+            }
+            let missing = NpmToolInstallation { node: tool.node.clone(), commands: [] }
+            assert (try materialize_prepared_env(store, "key", root, manifest, lock, root, .None, [], [missing])).is_err()
+            assert (try materialize_env(store, "key", root, manifest, lock, root)).is_err()
+            assert (try materialize_env(store, "key", root, manifest, marrow.core.Lockfile {}, root)).is_err()
+            assert (try materialize_prepared_env(store, "key", root, empty_manifest([]), lock, root, .None, [], tools)).is_err()
+            let stale = manifest.clone()
+            stale.tools[0].version = "1.0.1"
+            assert (try materialize_prepared_env(store, "key", root, stale, lock, root, .None, [], tools)).is_err()
+            assert !std.sys.Fs.exists(store)?
+        }
+    }
+}

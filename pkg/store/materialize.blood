@@ -576,8 +576,8 @@ pub fn materialize_env(
     materialize_prepared_env(store_root, env_key, project_root, manifest, lock, home_dir, .None)?
 }
 
-// Pass only verified prepare_python_tool results. Their command lists are
-// authoritative, including when dependencies install additional launchers.
+// Pass verified prepare_python_tool results and one prepare_npm_tool result
+// per npm pin, in lock order. Never discover commands from dependencies.
 priv fn materialize_prepared_env(
     store_root: str,
     env_key: str,
@@ -587,6 +587,7 @@ priv fn materialize_prepared_env(
     home_dir: str,
     prepared: Option<PreparedRust>,
     python_tools: Vec<PythonToolInstallation> = [],
+    npm_tools: Vec<NpmToolInstallation> = [],
 ) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     // 1. Validate all planned tools, script names, collisions, and render artifacts once before touching disk
     let plan: MaterializePlan = build_materialize_plan(
@@ -598,6 +599,7 @@ priv fn materialize_prepared_env(
         home_dir,
         prepared,
         python_tools,
+        npm_tools,
     )?
 
     if prepared.is_some() {
@@ -643,6 +645,7 @@ priv fn claim_env_bins(
     manifest: marrow.core.Manifest,
     lock: marrow.core.Lockfile,
     python_tools: Vec<PythonToolInstallation> = [],
+    npm_tools: Vec<NpmToolInstallation> = [],
 ) -> Vec<ClaimedBin> fails { StoreError } {
     let claimed = Vec.new<ClaimedBin>()
     for tool in tools {
@@ -670,7 +673,88 @@ priv fn claim_env_bins(
             claim_bin_name(mut claimed, cmd.name, owner)?
         }
     }
+    if manifest.tools.is_empty() && lock.npm_tools.is_empty() && npm_tools.is_empty() { return claimed }
+    let requested = Set.new<str>()
+    for spec in manifest.tools {
+        if spec.provider != .Npm { continue }
+        let .Some(pin) = lock.find_npm_tool(spec.name) else {
+            fail StoreError.Core { detail: "missing npm pin for '${spec.name}'" }
+        }
+        if !requested.insert(spec.name.clone()) || pin.graph().spec != spec || pin.graph().target.as_str() != lock.target {
+            fail StoreError.Core { detail: "mismatched npm pin for '${spec.name}'" }
+        }
+    }
+    if requested.len() != lock.npm_tools.len() || npm_tools.len() != lock.npm_tools.len() {
+        fail StoreError.Core { detail: "expected one prepared npm tool per requested pin" }
+    }
+    for i in 0u64..npm_tools.len() {
+        let graph = lock.npm_tools[i].graph()
+        let owner = "npm tool '${graph.spec.name}@${graph.spec.version}'"
+        let commands = npm_tools[i].commands
+        if commands.len() != graph.bins.len() {
+            fail StoreError.Core { detail: "missing or unexpected commands for $owner" }
+        }
+        for j in 0u64..commands.len() {
+            let name = commands[j].name
+            // Only the lock parser can construct a pin. Its bin names have
+            // already passed npm's stricter component checks.
+            if name != graph.bins[j].name {
+                fail StoreError.Core { detail: "unexpected command '$name' for $owner" }
+            }
+            if std.text.eq_ignore_ascii_case(name, "node") || std.text.eq_ignore_ascii_case(name, "npm") {
+                fail StoreError.Core { detail: "reserved command '$name' for $owner" }
+            }
+            claim_bin_name(mut claimed, name, owner)?
+        }
+    }
     claimed
+}
+
+// Preparation verified the complete installation. Bind its public result
+// to this store and pin, checking only the paths the wrappers will use.
+priv fn plan_npm_wrappers(
+    store_root: str,
+    pins: [marrow.core.NpmToolPin],
+    tools: [NpmToolInstallation],
+    mut scripts: Vec<PlannedScript>,
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    if pins.len == 0u64 { return }
+    let target = pins[0].graph().target
+    let packages = tool_runtime_packages(pins[0].graph().spec, target)?
+    let base = pkg_store_dir(store_root, packages[0])
+    let node = runtime_executable(base, "bin/node", "")?
+    if node != "$base/bin/node" {
+        fail StoreError.Core { detail: "expected a private Node runtime at '$base/bin/node'" }
+    }
+    let quoted_node = sh_single_quote(node)
+    for i in 0u64..pins.len {
+        let pin = pins[i]
+        let graph = pin.graph()
+        let tool = tools[i]
+        if !pin.matches_runtime(target, packages.view_of()) || tool.node != node {
+            fail StoreError.Core { detail: "mismatched Node runtime for '${graph.spec.name}'" }
+        }
+        let dir = "$store_root/npm-tools/${npm_tool_key(pin, target)}"
+        try {
+            npm_path("$dir/aliases", .Dir)?
+            for j in 0u64..tool.commands.len() {
+                let cmd = tool.commands[j]
+                let entry = "node_modules/${graph.spec.name}/${graph.bins[j].path}"
+                if cmd.launcher != "$dir/aliases/${cmd.name}" || !link_matches(cmd.launcher, "../$entry") {
+                    fail StoreError.Core { detail: "invalid npm launcher for '${cmd.name}'" }
+                }
+                npm_path("$dir/$entry", .File)?
+                let launcher = sh_single_quote(cmd.launcher)
+                scripts.push(PlannedScript {
+                    name: cmd.name.clone(),
+                    wrapper: "#!/bin/sh\nexec $quoted_node $launcher \"$@\"\n",
+                })
+            }
+        } catch {
+            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+            _ => ?,
+        }
+    }
 }
 
 priv fn build_materialize_plan(
@@ -682,13 +766,14 @@ priv fn build_materialize_plan(
     home_dir: str,
     prepared: Option<PreparedRust>,
     python_tools: Vec<PythonToolInstallation>,
-) -> MaterializePlan needs { std.sys.Fs } fails { StoreError } {
+    npm_tools: Vec<NpmToolInstallation>,
+) -> MaterializePlan needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let empty = Vec.new<str>()
     let tools = match prepared {
         .Some(rust) => rust.tools.view_of(),
         .None => empty.view_of(),
     }
-    let _ = claim_env_bins(tools, manifest, lock, python_tools)?
+    let _ = claim_env_bins(tools, manifest, lock, python_tools, npm_tools)?
     let planned_links: Vec<PlannedLink> = Vec.new<PlannedLink>()
     let planned_scripts: Vec<PlannedScript> = Vec.new<PlannedScript>()
 
@@ -757,6 +842,7 @@ priv fn build_materialize_plan(
         }
     }
 
+    plan_npm_wrappers(store_root, lock.npm_tools.view_of(), npm_tools.view_of(), mut planned_scripts)?
     let bin_dirs: Vec<str> = compute_bin_dirs(store_root, env_key, project_root, manifest, home_dir)
     let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
     let shell_files: Vec<PlannedFile> = Vec.with_capacity<PlannedFile>(6u64)
