@@ -98,7 +98,7 @@ priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Mani
     for tool in manifest.tools {
         if usage is .ExplicitSync && tool.provider == .Python { continue }
         if usage is .ExplicitLock {
-            if tool.provider == .Python { continue }
+            if tool.provider == .Python || tool.provider == .Npm { continue }
             fail StoreError.Core { detail: "[tools.${tool.provider.as_str()}] '${tool.name}' cannot be locked: unsupported tool provider" }
         }
         fail StoreError.Core {
@@ -300,17 +300,32 @@ pub fn lock_project(
     project_root: str,
     offline: bool,
     target: marrow.core.Target,
-) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
     let (_, manifest, _, existing_lock) = read_project_files(project_root, .ExplicitLock)?
     if !manifest.tools.is_empty() && (!is_unix_target() || target != marrow.core.Target.detect()) {
-        fail StoreError.Core { detail: "locking [tools.python] requires the native Linux or macOS target" }
+        fail StoreError.Core { detail: "locking standalone tools requires the native Linux or macOS target" }
     }
     let rust = resolve_project_rust_lock(project_root, manifest, target)?
+    let python = Vec.new<marrow.core.ToolSpec>()
+    let npm = Vec.new<marrow.core.ToolSpec>()
+    for spec in manifest.tools {
+        if spec.provider == .Python { python.push(spec.clone()) }
+        if spec.provider == .Npm { npm.push(spec.clone()) }
+    }
+    let store_root = resolve_store_root()
+    let python_tools = resolve_python_locks(python.view_of(), existing_lock, target, store_root, offline)?
+    let npm_tools = resolve_npm_locks(npm.view_of(), existing_lock, target, store_root, offline)?
     let (lock, serialized) = resolve_project_lock(
         project_root,
+        store_root,
         manifest,
         existing_lock,
-        move rust,
+        marrow.core.Lockfile {
+            target: target.as_str(),
+            rust: move rust,
+            python_tools: move python_tools,
+            npm_tools: move npm_tools,
+        },
         target,
         LockOptions {
             offline,
@@ -333,19 +348,17 @@ priv fn write_lockfile_text(project_root: str, serialized: str) needs { std.sys.
 
 priv fn resolve_project_lock(
     project_root: str,
+    store_root: str,
     manifest: marrow.core.Manifest,
     existing_lock: Option<marrow.core.Lockfile>,
-    move rust: Option<marrow.core.RustLock>,
+    move lock: marrow.core.Lockfile,
     target: marrow.core.Target,
     opts: LockOptions,
 ) -> (marrow.core.Lockfile, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
-    let store_root: str = resolve_store_root()
-    let python_tools = resolve_python_locks(manifest.tools.view_of(), existing_lock, target, store_root, opts.offline)?
     let exe_path: str = CommandRunner.self_path()
     let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
     let github_token: Option<str> = if opts.offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
 
-    let locked_pkgs: Vec<marrow.core.LockPackage> = Vec.new<marrow.core.LockPackage>()
     for i in 0u64..manifest.packages.len() {
         let spec: marrow.core.PackageSpec = manifest.packages[i].clone()
         let wants_source: bool = opts.cli_from_source || spec.from_source
@@ -354,7 +367,7 @@ priv fn resolve_project_lock(
             if existing_lock is .Some(prev_lock) {
                 if find_unique_lock_package(prev_lock, spec.name) is .Some(prev_pkg) {
                     if marrow.core.lock_package_matches_spec(prev_pkg, spec, target, opts.cli_from_source) {
-                        locked_pkgs.push(move prev_pkg)
+                        lock.packages.push(move prev_pkg)
                         continue
                     }
                 }
@@ -390,7 +403,7 @@ priv fn resolve_project_lock(
             .SourceBuild => {
                 let sha: str = marrow.core.sha256_str("source-build:${recipe.name}:$effective_version:${resolved.source_build_cmd}")
                 let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), sha)
-                locked_pkgs.push(marrow.core.LockPackage {
+                lock.packages.push(marrow.core.LockPackage {
                     name: recipe.name.clone(),
                     version: effective_version,
                     target: target.as_str(),
@@ -427,7 +440,7 @@ priv fn resolve_project_lock(
                     github_token,
                 )?
                 let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), digest)
-                locked_pkgs.push(marrow.core.LockPackage {
+                lock.packages.push(marrow.core.LockPackage {
                     name: recipe.name.clone(),
                     version: effective_version,
                     target: target.as_str(),
@@ -443,13 +456,6 @@ priv fn resolve_project_lock(
         }
     }
 
-    let lock: marrow.core.Lockfile = marrow.core.Lockfile {
-        version: 1u64,
-        target: target.as_str(),
-        packages: move locked_pkgs,
-        rust: move rust,
-        python_tools: move python_tools,
-    }
     let serialized: str = marrow.core.serialize_lockfile(lock)
     (move lock, serialized)
 }
@@ -1019,9 +1025,10 @@ priv fn sync_project_with_mode(
             need_write_lock = true
             resolve_project_lock(
                 project_root,
+                store_root,
                 manifest,
                 other_lock,
-                move rust,
+                marrow.core.Lockfile { target: target.as_str(), rust: move rust },
                 target,
                 LockOptions {
                     offline,

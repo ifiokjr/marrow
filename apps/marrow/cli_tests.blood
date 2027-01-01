@@ -8,7 +8,7 @@ test "cli_lock_counts_separate_standalone_tools_from_packages" {
 }
 
 test "cli_version_help_and_usage_exit_codes" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         let a_ver: Vec<str> = Vec.new<str>()
         a_ver.push("--version")
         let rc_ver: u8 = dispatch(a_ver)
@@ -37,7 +37,7 @@ test "cli_version_help_and_usage_exit_codes" {
 }
 
 test "cli_hook_status_cache_and_bench_json" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-cache")
 
         let a_hook: Vec<str> = Vec.new<str>()
@@ -121,7 +121,7 @@ test "cli_status_and_doctor_json_escaping" {
 }
 
 test "cli_env_synced_only_and_manual_cold_fallback" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/marrow-cli-env-cache")
         let cwd: str = marrow.store.current_dir()
         std.sys.write_text(std.path.join(cwd, "marrow.toml"), "[project]\nname = \"cold\"\n[env]\nCOLD_KEY = \"val\"\n")?
@@ -166,7 +166,7 @@ test "cli_env_synced_only_and_manual_cold_fallback" {
 }
 
 test "cli_migrate_devenv_uses_local_registry_and_signals_incomplete" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
         std.sys.Fs.make_dir_all("/reg")?
         std.sys.Fs.make_dir_all("/work")?
@@ -230,7 +230,7 @@ version = "1.8.2"
 }
 
 test "cli_migrate_devenv_repro_and_unsupported_packages_binding" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
         std.sys.Fs.make_dir_all("/reg")?
         std.sys.Fs.make_dir_all("/work")?
@@ -292,7 +292,7 @@ version = "0.1.0"
 }
 
 test "cli_migrate_devenv_target_platform_lists" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
         std.sys.Fs.make_dir_all("/reg")?
         std.sys.Fs.make_dir_all("/work")?
@@ -477,7 +477,7 @@ layer CliOfflineRecordingRunner(log_file: str): marrow.store.CommandRunner needs
 }
 
 test "cli_sync_offline_help_and_from_source_incompatibility" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, CliOfflineRecordingRunner("/cmd.log") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, CliOfflineRecordingRunner("/cmd.log") } {
         let a_help: Vec<str> = Vec.new<str>()
         a_help.push("--help")
         assert dispatch(a_help) == 0u8
@@ -518,7 +518,7 @@ test "cli_sync_offline_miss_corrupt_cached_blob_and_warm_sync" {
     let jq_sha: str = marrow.core.sha256_str(jq_bin)
     let jq_skey: str = marrow.core.store_key("jq", "1.8.2", "darwin-arm64", jq_sha)
 
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, CliOfflineRecordingRunner("/cmd.log") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, CliOfflineRecordingRunner("/cmd.log") } {
         let cwd: str = marrow.store.current_dir()
         let cache_dir: str = "/marrow-cli-offline-cache"
         std.sys.Env.Test.set("MARROW_HOME", cache_dir)
