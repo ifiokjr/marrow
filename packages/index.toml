@@ -101,3 +101,5 @@ schema_version = 1
 "sqld" = { version = "0.24.32", manifest = "sqld.toml" }
 "markdown-oxide" = { version = "0.25.12", manifest = "markdown-oxide.toml" }
 "ltex-ls-plus" = { version = "19.0.0", manifest = "ltex-ls-plus.toml" }
+"solana" = { version = "4.4.2", manifest = "solana.toml" }
+"anchor" = { version = "1.2.2", manifest = "anchor.toml" }
