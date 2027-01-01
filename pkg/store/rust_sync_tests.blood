@@ -140,6 +140,7 @@ test "rust_selection_materializes_and_verifies_only_selected_bins_and_payloads" 
                     make_full_rust_layout(stage, dist.host_triple)?
                 } else {
                     make_rust_layout(stage, dist.host_triple)?
+                    make_darwin_rust_tools(stage, dist.host_triple)?
                     std.sys.Fs.remove_tree("$stage/share")?
                     if !input.contains("rustfmt") {
                         std.sys.Fs.remove("$stage/bin/rustfmt")?
@@ -150,7 +151,6 @@ test "rust_selection_materializes_and_verifies_only_selected_bins_and_payloads" 
                         std.sys.Fs.remove("$stage/bin/clippy-driver")?
                     }
                     if input == RUST_MINIMAL_SELECTION {
-                        make_darwin_rust_lld(stage, dist.host_triple)?
                         make_rust_wasm_std(stage, "wasm32-unknown-unknown")?
                     }
                 }
@@ -179,12 +179,11 @@ test "rust_selection_materializes_and_verifies_only_selected_bins_and_payloads" 
                     assert_rust_activation_refused(root, "lib.rs")?
                 } else {
                     assert !std.sys.Fs.exists("$bin/rust-analyzer")?
-                    if input == RUST_MINIMAL_SELECTION {
-                        let path = "$dest/lib/rustlib/${dist.host_triple}/lib/libLLVM.dylib"
-                        std.sys.Fs.remove(path)?
-                        assert_rust_activation_refused(root, "libLLVM.dylib")?
-                        std.sys.Fs.symlink("../../../libLLVM.dylib", path)?
-                    }
+                    let path = "$dest/lib/rustlib/${dist.host_triple}/lib/libLLVM.dylib"
+                    assert std.sys.Fs.read_link(path)? == "../../../libLLVM.dylib"
+                    std.sys.Fs.remove(path)?
+                    assert_rust_activation_refused(root, "libLLVM.dylib")?
+                    std.sys.Fs.symlink("../../../libLLVM.dylib", path)?
                     std.sys.Fs.symlink("$dest/bin/rustc", "$bin/rust-analyzer")?
                     assert_rust_activation_refused(root, "unexpected entries")?
                 }

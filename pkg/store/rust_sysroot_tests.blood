@@ -1204,17 +1204,24 @@ test "rust_selection_keys_bind_effective_archives_and_keep_legacy_defaults" {
     assert key != rust_sysroot_key(dist)
 }
 
-test "rust_darwin_wasm_upgrades_only_selected_sysroot_keys" {
+test "rust_darwin_objcopy_upgrades_only_affected_sysroot_keys" {
     let base = "[toolchain]\nchannel = '1.98.0'\nprofile = 'minimal'\n"
     let minimal = marrow.core.parse_rust_toolchain(base)?
     let wasm = marrow.core.parse_rust_toolchain("${base}targets = ['wasm32-unknown-unknown']")?
     let native = marrow.registry.resolve_rust_request(minimal, .DarwinArm64)?
+    let intel = marrow.registry.resolve_rust_request(minimal, .DarwinX86_64)?
+    let linux_native = marrow.registry.resolve_rust_request(minimal, .LinuxArm64)?
     let linux = marrow.registry.resolve_rust_request(wasm, .LinuxArm64)?
     let darwin = marrow.registry.resolve_rust_request(wasm, .DarwinArm64)?
-    // Keys from the pre-linker layout for the same pinned archives.
-    assert rust_sysroot_key(native) == "v2-4ce8b82bab92e4287ad4fb8c73fba1f38b2216d5b88206f40fb9bcf923722be5"
+    let tools = marrow.core.parse_rust_toolchain("${base}components = ['llvm-tools-preview']")?
+    let bundled = marrow.registry.resolve_rust_request(tools, .DarwinArm64)?
+    // Only the native layout missing the library needs a new key.
+    assert rust_sysroot_key(native) != "v2-4ce8b82bab92e4287ad4fb8c73fba1f38b2216d5b88206f40fb9bcf923722be5"
+    assert rust_sysroot_key(intel) == "v2-76ccf0513cd909d3eade8dcf0f5d709d0de95356fc5410656719565e0e68b4d5"
+    assert rust_sysroot_key(linux_native) == "v2-58fb44a7dc2770d451e56945b499a7e8ec47616207289af20102c538c09b14dc"
     assert rust_sysroot_key(linux) == "v2-f422872978b6f862dab810d13c7d24583ece8a45953f7dcb2a0f435065c82766"
-    assert rust_sysroot_key(darwin) != "v2-d82987fefed697714e1c692356f938f87775e4a58bfab124d43b9db1de547de9"
+    assert rust_sysroot_key(darwin) == "v2-c17154cbecd2671ad213903137c2febe0d5f574bc099886798818cf1d7c309a4"
+    assert rust_sysroot_key(bundled) == "v2-daab722600016134745b10c32944ce57b539bcd794c2fbadd86e4ca92fe8911c"
 }
 
 priv fn make_rust_wasm_std(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1229,29 +1236,39 @@ priv fn make_rust_wasm_std(dir: str, name: str) needs { std.sys.Fs } fails { std
     }
 }
 
-priv fn make_darwin_rust_lld(dir: str, host: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+priv fn make_darwin_rust_tools(dir: str, host: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
     std.sys.Fs.make_dir_all("$dir/lib/rustlib/$host/bin")?
     write_executable_file("$dir/lib/rustlib/$host/bin/rust-lld", "lld")?
+    write_executable_file("$dir/lib/rustlib/$host/bin/rust-objcopy", "objcopy")?
     std.sys.write_text("$dir/lib/libLLVM.dylib", "llvm")?
 }
 
-test "rust_darwin_wasm_links_only_in_private_stages_and_rechecks_offline" {
+test "rust_darwin_links_llvm_only_in_private_stages_and_rechecks_offline" {
     provide { std.sys.Host, CommandRunner.Noop } {
-        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-lld-")?
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-llvm-")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
         let stage = "$root/stage"
         std.sys.Fs.make_dir_all("$root/rust-sysroots")?
-        for target in [marrow.core.Target.DarwinArm64, marrow.core.Target.DarwinX86_64] {
-            let name = if target == .DarwinX86_64 { "wasm32-wasip1" } else { "wasm32-unknown-unknown" }
-            let input = RUST_MINIMAL_SELECTION.replace("wasm32-unknown-unknown", name)
+        for name in ["native", "wasm32-unknown-unknown", "wasm32-wasip1"] {
+            let target = if name == "wasm32-wasip1" { marrow.core.Target.DarwinX86_64 } else { marrow.core.Target.DarwinArm64 }
+            let input = if name == "native" {
+                "[toolchain]\nchannel = '1.98.0'\nprofile = 'minimal'\n"
+            } else {
+                RUST_MINIMAL_SELECTION.replace("wasm32-unknown-unknown", name)
+            }
             let dist = marrow.registry.resolve_rust_request(marrow.core.parse_rust_toolchain(input)?, target)?
             let dest = "$root/rust-sysroots/${rust_sysroot_key(dist)}"
             let host = "lib/rustlib/${dist.host_triple}"
             let path = "$host/lib/libLLVM.dylib"
             make_rust_layout(stage, dist.host_triple)?
-            make_darwin_rust_lld(stage, dist.host_triple)?
-            make_rust_wasm_std(stage, name)?
+            make_darwin_rust_tools(stage, dist.host_triple)?
+            if name != "native" { make_rust_wasm_std(stage, name)? }
+            let tool = if name == "native" { "rust-objcopy" } else { "rust-lld" }
+            std.sys.Fs.rename("$stage/$host/bin/$tool", "$root/tool")?
+            let incomplete = try publish_rust_sysroot(stage, dest, dist)
+            assert incomplete.is_err()
+            std.sys.Fs.rename("$root/tool", "$stage/$host/bin/$tool")?
 
             std.sys.Fs.rename("$stage/$host/lib", "$root/outside")?
             std.sys.Fs.symlink("$root/outside", "$stage/$host/lib")?
@@ -1292,6 +1309,12 @@ test "rust_darwin_wasm_links_only_in_private_stages_and_rechecks_offline" {
             assert std.sys.Fs.read_link("$dest/$path")? == "$dest/lib/libLLVM.dylib"
             std.sys.Fs.remove("$dest/$path")?
             std.sys.Fs.symlink("../../../libLLVM.dylib", "$dest/$path")?
+            assert prepare_rust_sysroot(root, dist, true)? == dest
+            std.sys.Fs.rename("$dest/$host/bin/$tool", "$root/tool")?
+            write_executable_file("$dest/$host/bin/$tool", "stale")?
+            let stale = try prepare_rust_sysroot(root, dist, true)
+            assert stale.is_err()
+            std.sys.Fs.rename("$root/tool", "$dest/$host/bin/$tool")?
             std.sys.Fs.rename("$dest/lib/libLLVM.dylib", "$dest/real")?
             std.sys.write_text("$dest/lib/libLLVM.dylib", "fake")?
             let replaced = try prepare_rust_sysroot(root, dist, true)
@@ -1304,7 +1327,7 @@ priv fn make_full_rust_layout(dir: str, host: str) needs { std.sys.Fs } fails { 
     make_rust_layout(dir, host)?
     write_executable_file("$dir/bin/rust-analyzer", "analyzer")?
     let lib = "$dir/lib/rustlib"
-    make_darwin_rust_lld(dir, host)?
+    make_darwin_rust_tools(dir, host)?
     std.sys.write_text("$lib/$host/lib/libLLVM.dylib", "bundled")?
     write_executable_file("$lib/$host/bin/llvm-profdata", "llvm")?
     write_executable_file("$lib/$host/bin/llvm-cov", "llvm")?
