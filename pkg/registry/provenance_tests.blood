@@ -99,6 +99,6 @@ test "catalog_provenance_tables_parse" {
             assert recipe.attestation == ATTESTATION_GITHUB_PROVENANCE
             assert recipe.provenance_ref(p, .LinuxX86_64, recipe.version).is_some()
         }
-        assert pinned == 18u64
+        assert pinned == 25u64
     }
 }

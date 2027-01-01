@@ -21,3 +21,8 @@ linux-arm64 = "pina-aarch64-unknown-linux-musl-v{version}.tar.gz"
 darwin-arm64 = "cb9e732088d66658694d60e94caa9e47695af49c1a94182d120cef642adba626"
 linux-x86_64 = "0ac635a60ad3f2f5395f5e71b3a36478e1173dd4dea7fb07175f8dc25bbf7df3"
 linux-arm64 = "41e6944345c0ffa7daa44d64c455160893ee177dd2dde55727bc0718918542a5"
+
+[provenance]
+repository_id = "1083606963"
+workflow = ".github/workflows/publish.yml"
+ref = "refs/heads/main"
