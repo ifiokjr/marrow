@@ -1,0 +1,132 @@
+namespace marrow.store
+
+/// A native command in the private store, ready for a caller to use by path.
+@derive(Eq, Show)
+pub struct GoReleaseCommand {
+    pub name: str,
+    pub path: str,
+}
+
+priv fn go_release_key(pin: marrow.core.GoReleasePin) -> str {
+    let lock = marrow.core.Lockfile { target: pin.request().target.as_str(), go_tools: [pin.clone()] }
+    "v1-${marrow.core.sha256_str(marrow.core.serialize_lockfile(lock))}"
+}
+
+// The pin authenticates the archive, not its unpacked bytes. Bind the
+// inspected file to that pin inside the private store before publication.
+// Renaming its parent preserves the file's identity and change time.
+priv fn go_release_marker(path: str, key: str) -> str needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let (bytes, st) = read_regular_download_up_to(path, "Go executable", GO_EXPANDED_LIMIT)?
+    let digest = marrow.core.sha256_bytes(bytes.view_of())
+    if (st.mode & 0x0fffu16) != 448u16 || st.nlink != 1u64 || std.sys.Fs.lstat(path)? != st {
+        fail StoreError.Core { detail: "expected a stable private Go executable at '$path'" }
+    }
+    "$key\n${st.inode}:${st.changed.ns}:$digest\n"
+}
+
+priv fn check_go_release_dir(dir: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let st = std.sys.Fs.lstat(dir)?
+    if st.kind != .Dir || (st.mode & 0x0fffu16) != 448u16 {
+        fail StoreError.Core { detail: "expected a private Go release directory at '$dir' (0700)" }
+    }
+}
+
+priv fn ensure_go_release_dir(dir: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let created = try std.sys.Fs.create_dir_mode(dir, 448u32)
+    if created is .Err(e) && e.kind != .Exists { fail e }
+    check_go_release_dir(dir)?
+}
+
+priv fn cached_go_release(
+    dir: str, key: str, request: marrow.core.GoReleaseRequest,
+) -> GoReleaseCommand needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    check_go_release_dir(dir)?
+    let files = std.sys.Fs.list_lossless(dir)?
+    let name = request.executable
+    if !files.invalid.is_empty() || files.entries.len() != 2u64
+        || !dir_listing_has_exact_name(files.entries.view_of(), name)
+        || !dir_listing_has_exact_name(files.entries.view_of(), ".marrow-complete") {
+        fail StoreError.Core { detail: "invalid Go release contents at '$dir'" }
+    }
+    let path = "$dir/$name"
+    let marker = "$dir/.marrow-complete"
+    let executable = std.sys.Fs.lstat(path)?
+    let st = std.sys.Fs.lstat(marker)?
+    if st.kind != .File || st.nlink != 1u64
+        || verify_regular_file_exact(marker, go_release_marker(path, key)?, .EnvPrivate).is_none() {
+        fail StoreError.Core { detail: "invalid Go release marker at '$marker'" }
+    }
+    let _ = inspect_go_binary(path, GoBinaryIdentity {
+        command: request.spec.name.clone(), module: request.module_path.clone(),
+        version: request.spec.version.clone(), target: request.target,
+    })?
+    if std.sys.Fs.lstat(path)? != executable || std.sys.Fs.lstat(marker)? != st {
+        fail StoreError.Core { detail: "Go release changed during verification at '$dir'" }
+    }
+    GoReleaseCommand { name: name.clone(), path }
+}
+
+/// Share one verified native executable per pin in a trusted, link-free
+/// absolute store. A complete hit requires neither the archive nor a process.
+/// Existing incomplete or changed entries fail closed, even when online.
+pub fn prepare_go_release(
+    store_root: str, pin: marrow.core.GoReleasePin, target: marrow.core.Target, offline: bool,
+) -> GoReleaseCommand needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let request = pin.request()
+    if target != marrow.core.Target.detect() || request.target != target {
+        fail StoreError.Core { detail: "Go release pin must match the native target" }
+    }
+    prepare_native_go_release(store_root, pin, offline)?
+}
+
+priv fn prepare_native_go_release(
+    store_root: str, pin: marrow.core.GoReleasePin, offline: bool,
+) -> GoReleaseCommand needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let request = pin.request()
+    if !go_private_path(store_root) {
+        fail StoreError.Core { detail: "expected an absolute normalized Go store path" }
+    }
+    check_wheel_path(store_root)?
+    let parent = "$store_root/go-releases"
+    let key = go_release_key(pin)
+    let dest = "$parent/$key"
+    let name = request.executable
+    try {
+        if check_store_pkg_dir_hit(parent, name)? {
+            check_go_release_dir(parent)?
+        } else {
+            ensure_dir(store_root)?
+            ensure_go_release_dir(parent)?
+        }
+        if check_store_pkg_dir_hit(dest, name)? { return cached_go_release(dest, key, request)? }
+
+        // Keep each lock directory permanently so all waiters lock the same
+        // inode, independent of archive transfers and publication renames.
+        let locks = "$store_root/go-release-locks"
+        let lock_dir = "$locks/$key"
+        ensure_go_release_dir(locks)?
+        ensure_go_release_dir(lock_dir)?
+        let lock = lock_rust_stages(lock_dir, .Exclusive)?
+        defer std.sys.Fs.close_quiet(move lock)
+        if check_store_pkg_dir_hit(dest, name)? { return cached_go_release(dest, key, request)? }
+        let release = GoRelease {
+            request: request.to_owned(), asset_name: pin.asset_name().to_owned(),
+            url: pin.url(), sha256: pin.sha256().to_owned(),
+        }
+        let path = stage_go_release(release, parent, store_root, offline)?
+        let stage = try { std.path.parent(path)? } catch {
+            NotFound => fail StoreError.Core { detail: "missing Go release staging directory" },
+        }
+        defer cleanup_exclusive_download_dir(stage)
+        let marker = go_release_marker(path, key)?
+        write_wheel_input("$stage/.marrow-complete", std.bytes.of_str(marker).view_of())?
+        if check_store_pkg_dir_hit(dest, name)? {
+            fail StoreError.Core { detail: "unexpected Go release at '$dest' during publication" }
+        }
+        std.sys.Fs.rename(stage, dest)?
+        GoReleaseCommand { name: name.clone(), path: "$dest/$name" }
+    } catch {
+        std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+        _ => ?,
+    }
+}
