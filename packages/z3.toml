@@ -1,0 +1,24 @@
+name = "z3"
+# Newer releases build linux-x86_64 against glibc 2.43, which Ubuntu 24.04 does not have.
+version = "5.4.1"
+tag = "z3-5.4.1"
+description = "The Z3 theorem prover"
+homepage = "https://github.com/Z3Prover/z3"
+license = "MIT"
+repo = "Z3Prover/z3"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["z3"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "z3-{version}-arm64-osx-13.3.zip"
+linux-x86_64 = "z3-{version}-x64-glibc-2.39.zip"
+linux-arm64 = "z3-{version}-arm64-glibc-2.38.zip"
+
+[sha256]
+darwin-arm64 = "a4a878121e81dfc297d027dd0b51dc4f08feb4296d6ecace42bfbc87a29d6d58"
+linux-x86_64 = "b548bac48ef2452b4e09ea2945cf4b011d5f43fcf39e4799df268ee7e0769d85"
+linux-arm64 = "9e8f781f15a423ede5bd491b665966dbb607d9f9c4f9f9b502116f271d1b050f"

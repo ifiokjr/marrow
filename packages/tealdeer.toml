@@ -1,0 +1,23 @@
+name = "tealdeer"
+version = "1.9.1"
+tag = "v1.9.1"
+description = "Very fast tldr client for simplified, example-based man pages"
+homepage = "https://docs.tealdeer.org"
+license = "Apache-2.0 OR MIT"
+repo = "tealdeer-rs/tealdeer"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["tldr"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "tealdeer-macos-aarch64"
+linux-x86_64 = "tealdeer-linux-x86_64-musl"
+linux-arm64 = "tealdeer-linux-aarch64-musl"
+
+[sha256]
+darwin-arm64 = "5c0a088880d83faf098e2716abbc373a5607addf76a7e1b7ebbe206bde4ebd35"
+linux-x86_64 = "5a9c3f0691b9cf375ee5c99de802885f3d50498cf686a539e2ddda028eb6b4f6"
+linux-arm64 = "247746dd2d18f0135da79b849bb6b49e45262e2fe4318adfc3082dc6ce3ee968"

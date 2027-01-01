@@ -1,0 +1,23 @@
+name = "bazelisk"
+version = "1.31.0"
+tag = "v1.31.0"
+description = "User-friendly launcher for Bazel"
+homepage = "https://github.com/bazelbuild/bazelisk"
+license = "Apache-2.0"
+repo = "bazelbuild/bazelisk"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256"
+bins = ["bazelisk"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "bazelisk-darwin-arm64"
+linux-x86_64 = "bazelisk-linux-amd64"
+linux-arm64 = "bazelisk-linux-arm64"
+
+[sha256]
+darwin-arm64 = "c3e737c6728970d967a9b0a06d1314fe1b829224f13ffc2360b9b97dae8db0d8"
+linux-x86_64 = "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+linux-arm64 = "202bd85dfd6b427187ffa0cf4892dbae7796ddd37a66f69c75519260492c4aaf"

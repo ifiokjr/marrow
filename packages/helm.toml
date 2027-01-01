@@ -1,0 +1,23 @@
+name = "helm"
+version = "4.3.3"
+tag = "v4.3.3"
+description = "The Kubernetes package manager"
+homepage = "https://helm.sh"
+license = "Apache-2.0"
+repo = "helm/helm"
+source_kind = "official-dist"
+attestation = "checksum"
+checksum_asset = "{asset}.sha256sum"
+bins = ["helm"]
+strip_components = 1
+mirrors = []
+
+[assets]
+darwin-arm64 = "https://get.helm.sh/helm-v{version}-darwin-arm64.tar.gz"
+linux-x86_64 = "https://get.helm.sh/helm-v{version}-linux-amd64.tar.gz"
+linux-arm64 = "https://get.helm.sh/helm-v{version}-linux-arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "f9159afca8952e25e7fd4f9b74b07cb402b11a6c38c5366f930cfd2ef27f5462"
+linux-x86_64 = "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656"
+linux-arm64 = "4df87b2eb63600185b960efb3eb16524e4cc50a0165555943639fae4ca462637"

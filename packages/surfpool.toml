@@ -1,0 +1,21 @@
+name = "surfpool"
+version = "1.10.0"
+tag = "v1.10.0"
+description = "Local Solana validator simulator and test environment"
+homepage = "https://surfpool.run"
+license = "Apache-2.0"
+repo = "solana-foundation/surfpool"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["surfpool"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "surfpool-darwin-arm64.tar.gz"
+linux-x86_64 = "surfpool-linux-x64.tar.gz"
+
+[sha256]
+darwin-arm64 = "609a1f0024ec3c65991e6d5432425237087317d61e13ec4c7994a8134965f38f"
+linux-x86_64 = "7176fc4aef3dc5bc04890fb1a1e97521f02a4057e237bfd450c348c632b10d8e"

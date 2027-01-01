@@ -1,0 +1,21 @@
+name = "cmake"
+version = "4.5.2"
+tag = "v4.5.2"
+description = "Cross-platform build system generator with ctest and cpack"
+homepage = "https://cmake.org"
+license = "BSD-3-Clause"
+repo = "Kitware/CMake"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "cmake-{version}-SHA-256.txt"
+bins = ["cmake", "ctest", "cpack", "ccmake"]
+# The macOS archive nests the tools in CMake.app/Contents/bin, so two segments are stripped.
+# Upstream's Linux archives need one, and strip_components is not per target, so they are left out.
+strip_components = 2
+mirrors = []
+
+[assets]
+darwin-arm64 = "cmake-{version}-macos-universal.tar.gz"
+
+[sha256]
+darwin-arm64 = "55d0cc30ab949dfa074a84cce5b90b45554ed035e032cd6470bc8dae09e86778"
