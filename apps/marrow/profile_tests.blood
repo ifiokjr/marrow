@@ -42,7 +42,7 @@ test "profile_resolve_path_precedence" {
 }
 
 test "profile_plan_happy_path_deterministic_and_sorted" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("HOME", "/tmp/profile-home")
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/profile-cache")
 
@@ -135,7 +135,7 @@ alpha = "3.0.0"
 }
 
 test "profile_plan_default_path_via_xdg" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/xdg-cfg")
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/xdg-cache")
 
@@ -160,7 +160,7 @@ test "profile_plan_default_path_via_xdg" {
 }
 
 test "profile_plan_ignores_cwd_packages_fallback" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/iso-xdg")
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/iso-cache")
 
@@ -256,7 +256,7 @@ test "profile_rejects_unsupported_sections_and_invalid_pins" {
 }
 
 test "profile_plan_rejects_missing_version_target_and_sha" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/fail-cache")
         let sha: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -1893,7 +1893,7 @@ $t = "$sha_x"
 }
 
 test "profile_sync_ignores_cwd_registry_and_project_files" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/sync-iso-xdg")
         std.sys.Env.Test.set("XDG_STATE_HOME", "/tmp/sync-iso-state")
         std.sys.Env.Test.set("MARROW_HOME", "/tmp/sync-iso-cache")

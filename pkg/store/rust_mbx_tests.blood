@@ -9,7 +9,7 @@ probe = { cmd = 'cargo --version', shell = '/bin/sh' }
 
 priv fn setup_mbx_project(
     root: str,
-) -> (str, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails {
+) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails {
     StoreError, std.sys.IoError, marrow.core.CoreError, marrow.registry.RustDistError,
 } {
     let store = resolve_store_root()

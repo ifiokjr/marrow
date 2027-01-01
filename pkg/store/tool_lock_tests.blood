@@ -9,15 +9,14 @@ test "tool_lock_preflights_all_providers_before_reading_lock_or_bootstrapping" {
         std.sys.write_text("$root/marrow.lock", "invalid lock")?
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("MARROW_HOME", "$root/store")
-            for other in ["[tools.npm]\ncheck = '1.2.3'", "[tools.go]\n'example.org/check' = { version = 'v1.0.0', from_source = true }"] {
-                std.sys.write_text("$root/marrow.toml", "[tools.python]\ncowsay = '6.1'\n$other")?
-                let result = try lock_project(root, false, host)
-                let .Err(e) = result else { assert false; return }
-                assert e.message().contains("unsupported tool provider") && e.message().contains("check")
-            }
+            let tools = "[tools.python]\ncowsay = '6.1'\n[tools.npm]\ncheck = '1.2.3'\n"
+            std.sys.write_text("$root/marrow.toml", "${tools}[tools.go]\n'example.org/check' = { version = 'v1.0.0', from_source = true }")?
+            let result = try lock_project(root, false, host)
+            let .Err(e) = result else { assert false; return }
+            assert e.message().contains("unsupported tool provider") && e.message().contains("example.org/check")
             assert std.sys.Fs.read_text("$root/marrow.lock")? == "invalid lock"
             std.sys.Fs.remove("$root/marrow.lock")?
-            std.sys.write_text("$root/marrow.toml", "[tools.python]\ncowsay = '6.1'")?
+            std.sys.write_text("$root/marrow.toml", tools)?
             let other: marrow.core.Target = if host == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
             for target in [other, marrow.core.Target.WindowsX86_64] {
                 let cross = try lock_project(root, false, target)
@@ -83,6 +82,80 @@ test "tool_lock_reuses_exact_catalog_pins_without_runtime_and_preserves_lock_on_
             assert failed is .Err(.Core { detail }) && detail.contains("with stdin")
             assert std.sys.Fs.list(store)?.len() == 1u64
             assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+        }
+    }
+}
+
+test "tool_lock_resolves_only_changed_npm_roots_and_preserves_mixed_pins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/cache"
+        let target = marrow.core.Target.detect()
+        let manifest = "[tools.npm]\ncowsay = '1.6.0'\n[tools.python]\ncowsay = '6.1'\n"
+        let tools = marrow.core.parse_manifest(manifest)?.tools
+        let graph = provide { PythonCompileRunner(false, 0u8) } {
+            resolve_python_tool(tools[1], "/verified/uv", "/verified/python 3", "/private work", false)?
+        }
+        provide { std.sys.Env.Test, RuntimeRunner(exe) } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let python = tool_runtime_packages(tools[1], target)?
+            let pin = marrow.core.PythonToolLock.from_graph(graph, target, python.view_of())?
+            let previous = marrow.core.Lockfile { target: target.as_str(), python_tools: [pin.clone()] }
+            let original = marrow.core.serialize_lockfile(previous)
+            std.sys.write_text("$root/marrow.toml", manifest)?
+            std.sys.write_text("$root/marrow.lock", original)?
+            let missing = try lock_project(root, true, target)
+            assert missing is .Err(.Core { detail }) && detail.contains("[tools.npm]")
+            assert !std.sys.Fs.exists(store)? && std.sys.Fs.read_text("$root/marrow.lock")? == original
+
+            let catalog = tool_runtime_packages(tools[0], target)?
+            let dir = pkg_store_dir(store, catalog[0])
+            let cli = "lib/node_modules/npm/bin/npm-cli.js"
+            std.sys.Fs.make_dir_all("$dir/bin")?
+            std.sys.Fs.make_dir_all("$dir/lib/node_modules/npm/bin")?
+            write_executable_file("$dir/bin/node", "#!/bin/sh\nexec /bin/sh \"$$@\"\n")?
+            std.sys.Fs.symlink("../$cli", "$dir/bin/npm")?
+            let project = "marrow-npm-tool-${target.as_str()}"
+            write_executable_file("$dir/$cli", """
+cat >package-lock.json <<'LOCK'
+{"name":"$project","lockfileVersion":3,"requires":true,"packages":{
+  "":{"name":"$project","dependencies":{"cowsay":"1.6.0"}},
+  "node_modules/cowsay":{"version":"1.6.0","resolved":"https://registry.npmjs.org/cowsay/-/cowsay-1.6.0.tgz",
+    "integrity":"sha512-8C4H1jdrgNusTQr3Yu4SCm+ZKsAlDFbpa0KS0Z3im8ueag+9pGOf3CrioruvmeaW/A5oqg9L0ar6qeftAh03jw==",
+    "bin":{"cowsay":"cli.js"}}
+}}
+LOCK
+""")?
+            let mixed = lock_project(root, false, target)?
+            assert mixed.python_tools == previous.python_tools && mixed.npm_tools.len() == 1u64
+            assert mixed.npm_tools[0].graph().spec == tools[0] && mixed.packages.is_empty()
+            let text = std.sys.Fs.read_text("$root/marrow.lock")?
+            assert marrow.core.parse_lockfile(text)? == mixed
+            write_executable_file("$dir/$cli", "exit 42\n")?
+            std.sys.write_text("$root/marrow.toml", manifest.replace("[tools.python]", "other = '1.2.3'\n[tools.python]"))?
+            let failed = try lock_project(root, false, target)
+            assert failed is .Err(.CommandFailed { program, code, .. }) && program == "npm lock other" && code == 42u8
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+
+            std.sys.Fs.remove_tree(store)?
+            std.sys.write_text("$root/marrow.toml", manifest)?
+            for offline in [false, true] {
+                assert lock_project(root, offline, target)? == mixed
+                assert std.sys.Fs.read_text("$root/marrow.lock")? == text && !std.sys.Fs.exists(store)?
+            }
+            std.sys.write_text("$root/marrow.toml", manifest.replace("1.6.0", "1.6.1"))?
+            let changed = try lock_project(root, true, target)
+            assert changed is .Err(.Core { detail }) && detail.contains("1.6.1")
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+            std.sys.write_text("$root/marrow.toml", manifest)?
+            let stale = text.replace(catalog[0].sha256, marrow.core.sha256_str("other node"))
+            std.sys.write_text("$root/marrow.lock", stale)?
+            let refused = try lock_project(root, true, target)
+            assert refused is .Err(.Core { detail }) && detail.contains("stale")
+            assert std.sys.Fs.read_text("$root/marrow.lock")? == stale && !std.sys.Fs.exists(store)?
         }
     }
 }

@@ -20,7 +20,7 @@ priv fn setup_fake_rust_project(
     store: str,
     manifest: str,
     target: marrow.core.Target,
-) -> (marrow.core.Lockfile, str, str) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError, std.sys.IoError, marrow.registry.RustDistError, std.Malformed } {
+) -> (marrow.core.Lockfile, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError, std.sys.IoError, marrow.registry.RustDistError, std.Malformed } {
     std.sys.Fs.make_dir_all(root)?
     std.sys.write_text("$root/marrow.toml", manifest)?
     std.sys.write_text("$root/rust-toolchain.toml", RUST_INPUT)?
