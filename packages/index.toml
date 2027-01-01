@@ -53,3 +53,16 @@ schema_version = 1
 "zoxide" = { version = "0.11.0", manifest = "zoxide.toml" }
 "tmux" = { version = "3.8a", manifest = "tmux.toml" }
 "tuckr" = { version = "0.13.0", manifest = "tuckr.toml" }
+"neovim" = { version = "0.13.0", manifest = "neovim.toml" }
+"lazygit" = { version = "0.69.0", manifest = "lazygit.toml" }
+"direnv" = { version = "2.38.2", manifest = "direnv.toml" }
+"git-lfs" = { version = "3.8.1", manifest = "git-lfs.toml" }
+"lsd" = { version = "1.2.0", manifest = "lsd.toml" }
+"dust" = { version = "1.2.8", manifest = "dust.toml" }
+"bottom" = { version = "0.16.1", manifest = "bottom.toml" }
+"yazi" = { version = "26.9.1", manifest = "yazi.toml" }
+"zellij" = { version = "0.46.2", manifest = "zellij.toml" }
+"carapace" = { version = "1.8.6", manifest = "carapace.toml" }
+"ouch" = { version = "0.8.3", manifest = "ouch.toml" }
+"tealdeer" = { version = "1.9.1", manifest = "tealdeer.toml" }
+"fish" = { version = "4.10.0", manifest = "fish.toml" }
