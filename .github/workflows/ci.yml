@@ -30,6 +30,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Test the installer offline
+        timeout-minutes: 2
+        shell: bash
+        run: sh scripts/test-install.sh
+
       - name: Ensure Clang is available (Linux)
         if: runner.os == 'Linux'
         shell: bash
