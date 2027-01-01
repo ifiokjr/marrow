@@ -9,7 +9,51 @@ enabled = true
 toolchain = "rust-toolchain.toml"
 """
 priv const RUST_TOOLCHAIN: str = "[toolchain]\nchannel = \"1.98.0\"\nprofile = \"default\"\n"
+// Publication order matters for the v2 inode/length stamp.
 priv const RUST_TOOLS: [str; 7] = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"]
+// The reviewed arm64 Darwin 1.98.0 default selection with native objcopy.
+priv const DARWIN_RUST_KEY: str = "v2-ee2e6fbda56ad3afa9b9debb87333cf8d40fd8b501ec33f3bd26d1f6600f3f3c"
+
+@derive(Eq, Show)
+priv struct WarmRustSysroot {
+    dir: str,
+    marker: str,
+}
+
+priv fn seed_warm_rust(home: str, key: str, host: str) -> WarmRustSysroot needs { std.sys.Fs } fails { PerfError } {
+    let dir = "$home/rust-sysroots/$key"
+    let lib = "$dir/lib/rustlib/$host"
+    let stdlib = "$lib/lib/libstd-fixture.rlib"
+    let docs = "$dir/share/doc/rust/html/index.html"
+    ensure_dir("$dir/bin")?
+    for tool in RUST_TOOLS {
+        write_exec_text("$dir/bin/$tool", "#!/bin/sh\nexit 1\n")?
+    }
+    write_text_with_parents(stdlib, "std")?
+    write_text_with_parents(docs, "docs")?
+    let marker = "$key\n"
+    if key == DARWIN_RUST_KEY {
+        let objcopy = "$lib/bin/rust-objcopy"
+        let llvm = "$dir/lib/libLLVM.dylib"
+        ensure_dir("$lib/bin")?
+        write_exec_text(objcopy, "#!/bin/sh\nexit 1\n")?
+        write_text_file(llvm, "llvm")?
+        create_symlink_exclusive("../../../libLLVM.dylib", "$lib/lib/libLLVM.dylib")?
+        let stamp = std.bytes.Bytes.new()
+        for tool in RUST_TOOLS {
+            let st = lstat_checked("$dir/bin/$tool")?
+            stamp.push_str("${st.inode}:${st.len}\n")
+        }
+        for file in [stdlib, docs, objcopy, llvm] {
+            let st = lstat_checked(file)?
+            stamp.push_str("${st.inode}:${st.len}\n")
+        }
+        let bytes = std.bytes.Bytes.into_vec(move stamp)
+        marker = "$key\n${marrow.core.sha256_bytes(bytes.view_of())}\n"
+    }
+    write_text_file("$dir/.marrow-complete", marker)?
+    WarmRustSysroot { dir, marker }
+}
 
 priv fn run_warm_rust(
     cfg: BenchConfig,
@@ -79,23 +123,25 @@ priv fn compare_warm_rust(
         || pin.input_sha256 != marrow.core.sha256_str(RUST_TOOLCHAIN) {
         fail PerfError.VerificationFailed { detail: "unexpected Rust toolchain pin for $target" }
     }
-    let key = "v1-${pin.channel}-${pin.profile}-$target-${pin.manifest_sha256}"
+    let legacy = "v1-${pin.channel}-${pin.profile}-$target-${pin.manifest_sha256}"
+    let key = if target == "darwin-arm64" { DARWIN_RUST_KEY } else { legacy.clone() }
     base_side.env_key = marrow.core.env_key(RUST_MANIFEST, lock, target, project)
     head_side.env_key = base_side.env_key.clone()
     let spec = ScenarioSpec {
         name: "warm_rust_env_json",
         description: "strict `marrow env --synced-only --shell json` with verified Rust 1.98.0 default profile",
-        kind: .WarmRustEnvJson { sysroot_key: key.clone() },
+        kind: .WarmRustEnvJson,
     }
-    for side in [base_side.clone(), head_side.clone()] {
-        let sysroot = "${side.marrow_home}/rust-sysroots/$key"
-        ensure_dir("$sysroot/bin")?
-        for tool in RUST_TOOLS {
-            write_exec_text("$sysroot/bin/$tool", "#!/bin/sh\nexit 1\n")?
+    let sides = [move base_side, move head_side]
+    for side in mut sides {
+        let expected = seed_warm_rust(side.marrow_home, key, pin.host_triple)?
+        // Older baselines still require v1. The candidate must use the current layout.
+        let is_base = side.marrow_home == fixture.home_base
+        let prior: Option<WarmRustSysroot> = if is_base && key != legacy {
+            .Some(seed_warm_rust(side.marrow_home, legacy, pin.host_triple)?)
+        } else {
+            .None
         }
-        write_text_with_parents("$sysroot/lib/rustlib/${pin.host_triple}/lib/libstd-fixture.rlib", "std")?
-        write_text_with_parents("$sysroot/share/doc/rust/html/index.html", "docs")?
-        write_text_file("$sysroot/.marrow-complete", "$key\n")?
 
         // Only the CLI publishes the environment and its activation snapshots.
         let sync = run_checked(ChildSpec {
@@ -106,11 +152,21 @@ priv fn compare_warm_rust(
             || !sync.stdout.contains("env ready: ${side.env_key} (7 bins, 0 scripts)") {
             fail PerfError.VerificationFailed { detail: "[${side.label}] unexpected Rust sync: ${sync.stdout.trim()}" }
         }
+        if prior is .Some(old) {
+            let link = "${side.marrow_home}/envs/${side.env_key}/bin/rustc"
+            let dest = try {
+                std.sys.Fs.read_link(link)?
+            } catch {
+                e => fail PerfError.Io { path: link, detail: e.kind.message() },
+            }
+            if dest == "${old.dir}/bin/rustc" { expected = old.clone() }
+        }
+        side.rust_sysroot = .Some(move expected)
         let cmd = build_scenario_command(spec.kind, fixture, side, timeout_ns)
         verify_missing_rust_link(side, cmd)?
-        verify_warm_rust(side, project, key, run_checked(cmd)?.stdout)?
+        verify_warm_rust(side, project, run_checked(cmd)?.stdout)?
     }
-    run_interleaved_scenario(spec, fixture, base_side, head_side, cfg, timeout_ns)?
+    run_interleaved_scenario(spec, fixture, sides[0], sides[1], cfg, timeout_ns)?
 }
 
 priv fn lock_warm_rust(fixture: FixturePaths, side: VerifiedSide, timeout_ns: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { PerfError } {
@@ -142,7 +198,7 @@ priv fn verify_missing_rust_link(side: VerifiedSide, cmd: ChildSpec) needs { std
     }
 }
 
-priv fn verify_warm_rust(side: VerifiedSide, project: str, key: str, stdout: str) needs { std.sys.Fs } fails { PerfError } {
+priv fn verify_warm_rust(side: VerifiedSide, project: str, stdout: str) needs { std.sys.Fs } fails { PerfError } {
     let env_dir = "${side.marrow_home}/envs/${side.env_key}"
     let homes = "${side.marrow_home}/rust-homes/v1-${marrow.core.sha256_str(project)}"
     let doc = try {
@@ -180,8 +236,11 @@ priv fn verify_warm_rust(side: VerifiedSide, project: str, key: str, stdout: str
             fail PerfError.VerificationFailed { detail: "[${side.label}] Rust activation must unset $name" }
         }
     }
+    let .Some(sysroot) = side.rust_sysroot else {
+        fail PerfError.VerificationFailed { detail: "[${side.label}] missing expected Rust sysroot" }
+    }
     if read_text_checked("$env_dir/env.json")? != stdout
-        || read_text_checked("${side.marrow_home}/rust-sysroots/$key/.marrow-complete")? != "$key\n"
+        || read_text_checked("${sysroot.dir}/.marrow-complete")? != sysroot.marker
         || lstat_checked("$env_dir/ready")?.kind != std.sys.FileKind.File
         || read_text_checked("$env_dir/ready")? != "env_key=${side.env_key}\nproject_root=$project\n"
         || list_dir_checked("$env_dir/bin")?.len() != RUST_TOOLS.len {
@@ -194,7 +253,7 @@ priv fn verify_warm_rust(side: VerifiedSide, project: str, key: str, stdout: str
         } catch {
             e => fail PerfError.Io { path: link, detail: e.kind.message() },
         }
-        if target != "${side.marrow_home}/rust-sysroots/$key/bin/$tool" || lstat_checked(target)?.kind != std.sys.FileKind.File {
+        if target != "${sysroot.dir}/bin/$tool" || lstat_checked(target)?.kind != std.sys.FileKind.File {
             fail PerfError.VerificationFailed { detail: "[${side.label}] wrong pinned Rust tool '$link'" }
         }
     }
