@@ -37,6 +37,11 @@ pub struct Recipe {
     pub assets: Vec<TargetEntry>,
     pub sha256: Vec<TargetEntry>,
     pub source_build: Option<SourceBuild>,
+    pub schema_version: u64 = 1u64,
+    pub target_strips: Vec<TargetEntry> = Vec.new<TargetEntry>(),
+    pub target_bins: Vec<VersionBins> = Vec.new<VersionBins>(),
+    pub has_wrap: bool = false,
+    pub wrap: Vec<str> = Vec.new<str>(),
 }
 
 @derive(Copy, Eq, Show)
@@ -56,15 +61,64 @@ pub struct ResolvedArtifact {
     pub source_build_cmd: str,
 }
 
-pub fn Recipe.prebuilt_bins(r: Recipe, version: str) -> Vec<str> {
-    for entry in r.bins_by_version {
-        if entry.version == version {
-            return entry.bins.clone()
+@inline(never)
+priv fn find_bins_entry(list: [VersionBins], key: str) -> Option<Vec<str>> {
+    for i in 0u64..list.len {
+        if list[i].version == key {
+            return .Some(list[i].bins.clone())
         }
     }
-    r.bins.clone()
+    .None
 }
 
+pub fn Recipe.prebuilt_bins(r: Recipe, version: str) -> Vec<str> {
+    find_bins_entry(r.bins_by_version.view_of(), version) ?? r.bins.clone()
+}
+
+@cold
+pub fn Recipe.prebuilt_bins_for(r: Recipe, target: marrow.core.Target, version: str) -> Vec<str> {
+    find_bins_entry(r.bins_by_version.view_of(), version)
+        ?? find_bins_entry(r.target_bins.view_of(), target.as_str())
+        ?? r.bins.clone()
+}
+
+@cold
+pub fn Recipe.strip_components_for(r: Recipe, target: marrow.core.Target) -> u64 {
+    let key: str = target.as_str()
+    for i in 0u64..r.target_strips.len() {
+        if r.target_strips[i].target == key {
+            let v: str = r.target_strips[i].value
+            let acc: u64 = 0u64
+            for j in 0u64..v.len() {
+                acc = acc * 10u64 + (v.byte(j) - '0').to_u64()
+            }
+            return acc
+        }
+    }
+    r.strip_components
+}
+
+@cold
+pub fn Recipe.command_names(r: Recipe) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    push_command_names(mut out, r.bins.view_of())
+    for i in 0u64..r.target_bins.len() {
+        push_command_names(mut out, r.target_bins[i].bins.view_of())
+    }
+    out
+}
+
+@cold
+priv fn push_command_names(mut out: Vec<str>, bins: [str]) {
+    for i in 0u64..bins.len {
+        let cmd: str = marrow.core.bin_command_name(bins[i])
+        if !out.contains(cmd) {
+            out.push(move cmd)
+        }
+    }
+}
+
+@inline(never)
 pub fn Recipe.asset_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
     let key: str = target.as_str()
     for i in 0u64..r.assets.len() {
@@ -75,6 +129,7 @@ pub fn Recipe.asset_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
     .None
 }
 
+@inline(never)
 pub fn Recipe.sha256_for(r: Recipe, target: marrow.core.Target) -> Option<str> {
     let key: str = target.as_str()
     for i in 0u64..r.sha256.len() {
@@ -96,83 +151,276 @@ pub fn Recipe.supported_targets(r: Recipe) -> Vec<str> {
     out
 }
 
+@cold
+priv fn parse_err(name: str, message: str) -> RegistryError {
+    RegistryError.Parse { name: name.clone(), message: message.clone() }
+}
+
+@cold
+priv fn check_bins_err(bins: [str], schema: u64, require_paths: bool, has_sb: bool) -> str {
+    if marrow.core.validate_bins_list(bins, schema, require_paths) is .Some(err) {
+        return err
+    }
+    if has_sb {
+        for i in 0u64..bins.len {
+            if marrow.core.find_eq(bins[i], true).is_some() {
+                return marrow.core.err_quote("[source_build] disallows bin mapping", bins[i])
+            }
+        }
+    }
+    ""
+}
+
+@inline(never)
+priv fn push_target(mut out: Vec<TargetEntry>, target: str, value: str) {
+    out.push(TargetEntry { target: target.clone(), value: value.clone() })
+}
+
+@cold
+priv fn read_str_table(ents: [marrow.core.TomlEntry], mut out: Vec<TargetEntry>, mode: u8) -> str {
+    for j in 0u64..ents.len {
+        let k: str = ents[j].key
+        match ents[j].value {
+            .Str(v) => {
+                if mode == 1u8 && marrow.core.is_single_file_bz2(v) {
+                    return marrow.core.err_quote("requires schema_version = 2:", v)
+                }
+                if mode == 2u8 {
+                    let trimmed: str = v.trim()
+                    if !trimmed.is_empty() && !marrow.core.is_valid_sha256_hex(trimmed) {
+                        return marrow.core.err_quote("invalid sha256 for", k)
+                    }
+                }
+                push_target(mut out, k, v)
+            },
+            _ => return marrow.core.err_quote("expected string value for", k),
+        }
+    }
+    ""
+}
+
+@cold
+priv fn parse_v2_target_section(
+    sname: str,
+    entries: [marrow.core.TomlEntry],
+    require_paths: bool,
+    has_sb: bool,
+    mut assets: Vec<TargetEntry>,
+    mut sha256: Vec<TargetEntry>,
+    mut target_strips: Vec<TargetEntry>,
+    mut target_bins: Vec<VersionBins>,
+) -> str {
+    let tname: str = sname[7u64..sname.len()].clone()
+    if !marrow.core.is_valid_path_component(tname) || tname.contains(".") {
+        return marrow.core.err_quote("invalid target", sname)
+    }
+    let has_asset: bool = false
+    for j in 0u64..entries.len {
+        let k: str = entries[j].key
+        if k == "asset" {
+            match entries[j].value {
+                .Str(v) if !v.is_empty() => {
+                    push_target(mut assets, tname, v)
+                    has_asset = true
+                },
+                _ => return marrow.core.err_quote("invalid 'asset' in", sname),
+            }
+        } else if k == "sha256" {
+            match entries[j].value {
+                .Str(v) => {
+                    let trimmed: str = v.trim()
+                    if !trimmed.is_empty() && !marrow.core.is_valid_sha256_hex(trimmed) {
+                        return marrow.core.err_quote("invalid sha256", v)
+                    }
+                    push_target(mut sha256, tname, v)
+                },
+                _ => return marrow.core.err_quote("invalid sha256 in", sname),
+            }
+        } else if k == "strip_components" {
+            match entries[j].value {
+                .Int(n) if n >= 0i64 => push_target(mut target_strips, tname, marrow.core.u64_to_str(n.to_u64())),
+                _ => return marrow.core.err_quote("invalid strip_components in", sname),
+            }
+        } else if k == "bins" {
+            match marrow.core.entry_str_array(entries, "bins") {
+                .Some(tb) if !tb.is_empty() => {
+                    let berr: str = check_bins_err(tb.view_of(), 2u64, require_paths, has_sb)
+                    if !berr.is_empty() {
+                        return berr
+                    }
+                    push_version_bins(mut target_bins, tname, move tb)
+                },
+                _ => return marrow.core.err_quote("invalid bins in", sname),
+            }
+        } else {
+            return marrow.core.err_quote("unknown key in [target]", k)
+        }
+    }
+    if !has_asset {
+        return marrow.core.err_quote("missing 'asset' in", sname)
+    }
+    ""
+}
+
+@inline(never)
+priv fn push_version_bins(mut out: Vec<VersionBins>, key: str, move bins: Vec<str>) {
+    out.push(VersionBins { version: key.clone(), bins: move bins })
+}
+
+@cold
+priv fn parse_recipe_sections(
+    doc: marrow.core.TomlDoc,
+    schema: u64,
+    has_wrap: bool,
+    has_sb: bool,
+    mut assets: Vec<TargetEntry>,
+    mut sha256: Vec<TargetEntry>,
+    mut target_strips: Vec<TargetEntry>,
+    mut target_bins: Vec<VersionBins>,
+    mut wrap: Vec<str>,
+) -> str {
+    if doc.get_root("wrap").is_some() {
+        return marrow.core.err_quote(if schema < 2u64 { "requires schema_version = 2:" } else { "must be table" }, "wrap")
+    }
+    if doc.get_root("target").is_some() {
+        return marrow.core.err_quote(if schema < 2u64 { "requires schema_version = 2:" } else { "must be [target.<t>]:" }, "target")
+    }
+    if doc.get_section("wrap") is .Some(sec) {
+        if schema < 2u64 {
+            return marrow.core.err_quote("requires schema_version = 2:", "[wrap]")
+        }
+        if has_sb {
+            return "[wrap] cannot be combined with [source_build]"
+        }
+        for j in 0u64..sec.entries.len() {
+            match sec.entries[j].value {
+                .Str(v) => marrow.core.push_str(mut wrap, marrow.core.join3(sec.entries[j].key, "=", v)),
+                _ => return marrow.core.err_quote("expected string value for", sec.entries[j].key),
+            }
+        }
+        if marrow.core.validate_wrap_entries(wrap.view_of()) is .Some(werr) {
+            return werr
+        }
+    }
+    for i in 0u64..doc.sections.len() {
+        let sname: str = doc.sections[i].name
+        let ents: [marrow.core.TomlEntry] = doc.sections[i].entries.view_of()
+        let err: str = if sname.starts_with("wrap.") {
+            marrow.core.err_quote(if schema < 2u64 { "requires schema_version = 2:" } else { "unexpected section" }, sname)
+        } else if schema >= 2u64 {
+            if sname == "assets" || sname == "sha256" {
+                marrow.core.err_quote("not allowed in schema_version 2:", sname)
+            } else if sname == "target" {
+                "expected [target.<target>]"
+            } else if sname.starts_with("target.") {
+                parse_v2_target_section(sname, ents, has_wrap, has_sb, mut assets, mut sha256, mut target_strips, mut target_bins)
+            } else {
+                ""
+            }
+        } else if sname == "target" || sname.starts_with("target.") {
+            marrow.core.err_quote("requires schema_version = 2:", sname)
+        } else if sname == "assets" {
+            read_str_table(ents, mut assets, 1u8)
+        } else if sname == "sha256" {
+            read_str_table(ents, mut sha256, 2u8)
+        } else {
+            ""
+        }
+        if !err.is_empty() {
+            return err
+        }
+    }
+    ""
+}
+
+@cold
+priv fn parse_recipe_bins(
+    doc: marrow.core.TomlDoc,
+    name: str,
+    schema_version: u64,
+    has_wrap: bool,
+    has_sb: bool,
+    all_targets_have_bins: bool,
+    mut bins: Vec<str>,
+    mut bins_by_version: Vec<VersionBins>,
+) -> str {
+    let root: [marrow.core.TomlEntry] = doc.root.view_of()
+    if doc.get_root("bins").is_some() {
+        let .Some(b) = marrow.core.entry_str_array(root, "bins") else {
+            return "'bins' must be an array of strings"
+        }
+        let berr: str = check_bins_err(b.view_of(), schema_version, has_wrap, has_sb)
+        if !berr.is_empty() {
+            return berr
+        }
+        marrow.core.copy_str_vec(mut bins, b.view_of())
+    } else if !all_targets_have_bins {
+        marrow.core.push_str(mut bins, name)
+        let berr: str = check_bins_err(bins.view_of(), schema_version, has_wrap, has_sb)
+        if !berr.is_empty() {
+            return berr
+        }
+    }
+    if doc.get_section("bins_by_version") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let key: str = sec.entries[i].key.clone()
+            let .Some(names) = marrow.core.entry_str_array(sec.entries.view_of(), key) else {
+                return "[bins_by_version] values must be arrays of binary names"
+            }
+            if names.is_empty() || !marrow.core.is_valid_path_component(key) {
+                return "[bins_by_version] requires a version and at least one binary"
+            }
+            let berr: str = check_bins_err(names.view_of(), schema_version, has_wrap, has_sb)
+            if !berr.is_empty() {
+                return berr
+            }
+            push_version_bins(mut bins_by_version, key, move names)
+        }
+    }
+    ""
+}
+
+@cold
 pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError } {
     let doc: marrow.core.TomlDoc = try {
-        marrow.core.parse_toml(text)?
+        marrow.core.parse_recipe_toml(text)?
     } catch {
-        e => fail RegistryError.Parse { name: hint_name.clone(), message: e.message() },
+        e => fail parse_err(hint_name, e.message()),
     }
 
     let root: [marrow.core.TomlEntry] = doc.root.view_of()
     let name: str = marrow.core.entry_str(root, "name") ?? hint_name.clone()
+    let err_name: str = if name.is_empty() { hint_name.clone() } else { name.clone() }
+    let schema_version: u64 = 1u64
+    let schema_err: str = match doc.get_root("schema_version") {
+        .None => "",
+        .Some(.Int(v)) => if v < 1i64 {
+            "invalid schema_version: must be >= 1"
+        } else if v > marrow.core.MAX_RECIPE_SCHEMA.to_i64() {
+            marrow.core.join3(
+                marrow.core.join3("recipe '", err_name, "' uses schema_version "),
+                marrow.core.u64_to_str(v.to_u64()),
+                ", this marrow reads up to 2, upgrade marrow",
+            )
+        } else {
+            schema_version = v.to_u64()
+            ""
+        },
+        .Some(_) => "schema_version must be an integer",
+    }
+    if !schema_err.is_empty() {
+        fail parse_err(err_name, schema_err)
+    }
+
     let version: str = marrow.core.entry_str(root, "version") ?? ""
     if name.is_empty() || version.is_empty() {
-        fail RegistryError.Parse { name: hint_name.clone(), message: "recipe must define non-empty 'name' and 'version'" }
+        fail parse_err(hint_name, "recipe must define non-empty 'name' and 'version'")
     }
     if !marrow.core.is_valid_path_component(name) {
-        fail RegistryError.Parse {
-            name: hint_name.clone(),
-            message: "invalid package name '$name': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
-        }
+        fail parse_err(hint_name, marrow.core.err_quote("invalid package name", name))
     }
     if !marrow.core.is_valid_path_component(version) {
-        fail RegistryError.Parse {
-            name,
-            message: "invalid package version '$version': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
-        }
-    }
-    let tag: str = marrow.core.entry_str(root, "tag") ?? version.clone()
-    let description: str = marrow.core.entry_str(root, "description") ?? ""
-    let homepage: str = marrow.core.entry_str(root, "homepage") ?? ""
-    let license: str = marrow.core.entry_str(root, "license") ?? ""
-    let repo: str = marrow.core.entry_str(root, "repo") ?? ""
-    let source_kind: str = marrow.core.entry_str(root, "source_kind") ?? "github-release"
-    let attestation: str = marrow.core.entry_str(root, "attestation") ?? "none"
-    let checksum_asset: str = marrow.core.entry_str(root, "checksum_asset") ?? ""
-    let bins: Vec<str> = marrow.core.entry_str_array(root, "bins") ?? default_bins(name)
-    let bins_by_version = Vec.new<VersionBins>()
-    if doc.get_section("bins_by_version") is .Some(sec) {
-        for entry in sec.entries {
-            let .Some(names) = marrow.core.entry_str_array(sec.entries.view_of(), entry.key) else {
-                fail RegistryError.Parse { name, message: "[bins_by_version] values must be arrays of binary names" }
-            }
-            if names.is_empty() || !marrow.core.is_valid_path_component(entry.key) {
-                fail RegistryError.Parse { name, message: "[bins_by_version] requires a version and at least one binary" }
-            }
-            bins_by_version.push(VersionBins { version: entry.key.clone(), bins: move names })
-        }
-    }
-    let strip_i: i64 = marrow.core.entry_i64(root, "strip_components") ?? 0i64
-    let strip_components: u64 = if strip_i < 0i64 { 0u64 } else { strip_i.to_u64() }
-    let mirrors: Vec<str> = marrow.core.entry_str_array(root, "mirrors") ?? Vec.new<str>()
-
-    let assets: Vec<TargetEntry> = Vec.new<TargetEntry>()
-    if doc.get_section("assets") is .Some(sec) {
-        for i in 0u64..sec.entries.len() {
-            match sec.entries[i].value {
-                .Str(v) => assets.push(TargetEntry { target: sec.entries[i].key.clone(), value: v.clone() }),
-                _ => fail RegistryError.Parse { name, message: "[assets] values must be strings" },
-            }
-        }
-    }
-
-    let sha256: Vec<TargetEntry> = Vec.new<TargetEntry>()
-    if doc.get_section("sha256") is .Some(sec) {
-        for i in 0u64..sec.entries.len() {
-            match sec.entries[i].value {
-                .Str(v) => {
-                    let trimmed: str = v.trim()
-                    if !trimmed.is_empty() && !marrow.core.is_valid_sha256_hex(trimmed) {
-                        fail RegistryError.Parse {
-                            name,
-                            message: "invalid sha256 digest for target '${sec.entries[i].key}': expected 64 hex characters",
-                        }
-                    }
-                    sha256.push(TargetEntry { target: sec.entries[i].key.clone(), value: v.clone() })
-                },
-                _ => fail RegistryError.Parse { name, message: "[sha256] values must be hex strings" },
-            }
-        }
+        fail parse_err(name, marrow.core.err_quote("invalid package version", version))
     }
 
     let source_build: Option<SourceBuild> = .None
@@ -184,32 +432,62 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
             source_build = .Some(SourceBuild { kind, cmd })
         }
     }
+    let has_sb: bool = source_build.is_some()
+    let has_wrap: bool = doc.get_section("wrap").is_some()
+    let assets: Vec<TargetEntry> = Vec.new<TargetEntry>()
+    let sha256: Vec<TargetEntry> = Vec.new<TargetEntry>()
+    let target_strips: Vec<TargetEntry> = Vec.new<TargetEntry>()
+    let target_bins: Vec<VersionBins> = Vec.new<VersionBins>()
+    let wrap: Vec<str> = Vec.new<str>()
+    let bins: Vec<str> = Vec.new<str>()
+    let bins_by_version: Vec<VersionBins> = Vec.new<VersionBins>()
+
+    let err: str = parse_recipe_sections(
+        doc,
+        schema_version,
+        has_wrap,
+        has_sb,
+        mut assets,
+        mut sha256,
+        mut target_strips,
+        mut target_bins,
+        mut wrap,
+    )
+    if err.is_empty() {
+        let all_t_bins: bool = has_wrap && !assets.is_empty() && target_bins.len() == assets.len()
+        err = parse_recipe_bins(doc, name, schema_version, has_wrap, has_sb, all_t_bins, mut bins, mut bins_by_version)
+    }
+    if !err.is_empty() {
+        fail parse_err(name, err)
+    }
+
+    let strip_i: i64 = marrow.core.entry_i64(root, "strip_components") ?? 0i64
+    let strip_components: u64 = if strip_i < 0i64 { 0u64 } else { strip_i.to_u64() }
 
     Recipe {
         name,
-        version,
-        tag,
-        description,
-        homepage,
-        license,
-        repo,
-        source_kind,
-        attestation,
-        checksum_asset,
+        version: version.clone(),
+        tag: marrow.core.entry_str(root, "tag") ?? version,
+        description: marrow.core.entry_str(root, "description") ?? "",
+        homepage: marrow.core.entry_str(root, "homepage") ?? "",
+        license: marrow.core.entry_str(root, "license") ?? "",
+        repo: marrow.core.entry_str(root, "repo") ?? "",
+        source_kind: marrow.core.entry_str(root, "source_kind") ?? "github-release",
+        attestation: marrow.core.entry_str(root, "attestation") ?? "none",
+        checksum_asset: marrow.core.entry_str(root, "checksum_asset") ?? "",
         bins: move bins,
         bins_by_version: move bins_by_version,
         strip_components,
-        mirrors: move mirrors,
+        mirrors: marrow.core.entry_str_array(root, "mirrors") ?? Vec.new<str>(),
         assets: move assets,
         sha256: move sha256,
         source_build: move source_build,
+        schema_version,
+        target_strips: move target_strips,
+        target_bins: move target_bins,
+        has_wrap,
+        wrap: move wrap,
     }
-}
-
-priv fn default_bins(name: str) -> Vec<str> {
-    let v: Vec<str> = Vec.new<str>()
-    v.push(name.clone())
-    v
 }
 
 pub fn expand_template(tmpl: str, recipe: Recipe, target: marrow.core.Target, version_override: str, asset_name: str) -> str {

@@ -1,0 +1,219 @@
+namespace marrow.core
+
+pub const MAX_RECIPE_SCHEMA: u64 = 2u64
+
+@cold
+pub fn u64_to_str(n: u64) -> str {
+    if n == 0u64 {
+        return "0"
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let pos: u64 = 20u64
+    let v: u64 = n
+    while v > 0u64 && pos > 0u64 {
+        pos -= 1u64
+        buf[pos] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+    }
+    let out = std.bytes.Bytes.new()
+    for i in pos..20u64 {
+        buf_push_byte(mut out, buf[i])
+    }
+    out.to_str() ?? "0"
+}
+
+@cold
+pub fn err_quote(prefix: str, val: str) -> str {
+    let out = std.bytes.Bytes.new()
+    buf_push_str(mut out, prefix)
+    buf_push_str(mut out, " '")
+    buf_push_str(mut out, val)
+    buf_push_byte(mut out, '\'')
+    out.to_str() ?? ""
+}
+
+@inline(never)
+pub fn push_str(mut dst: Vec<str>, s: str) {
+    dst.push(s.clone())
+}
+
+@inline(never)
+pub fn copy_str_vec(mut dst: Vec<str>, src: [str]) {
+    for i in 0u64..src.len {
+        push_str(mut dst, src[i])
+    }
+}
+
+@inline(never)
+pub fn is_valid_bin_name(name: str, allow_eq: bool = true) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.trim().is_empty() {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if b == '/' || b == '\\' || b < 32u8 || b == 127u8 || (!allow_eq && b == '=') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_command_name(name: str) -> bool {
+    is_valid_bin_name(name, false)
+}
+
+@cold
+pub fn is_valid_rel_path(path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    for i in 0u64..(n + 1u64) {
+        if i == n || path.byte(i) == '/' {
+            let slen: u64 = i - seg_start
+            if slen == 0u64 {
+                return false
+            }
+            if slen == 1u64 && path.byte(seg_start) == '.' {
+                return false
+            }
+            if slen == 2u64 && path.byte(seg_start) == '.' && path.byte(seg_start + 1u64) == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        } else {
+            let b: u8 = path.byte(i)
+            if b == '\\' || b < 32u8 || b == 127u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@cold
+pub fn is_valid_wrap_key(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let c0: u8 = key.byte(0u64)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
+        return false
+    }
+    for i in 1u64..key.len() {
+        let b: u8 = key.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+pub fn is_single_file_bz2(asset: str) -> bool {
+    let end: u64 = for i in 0u64..asset.len() {
+        let b: u8 = asset.byte(i)
+        if b == '?' || b == '#' {
+            break i
+        }
+    } else {
+        asset.len()
+    }
+    if end < 4u64 || !std.text.eq_ignore_ascii_case(asset[(end - 4u64)..end], ".bz2") {
+        return false
+    }
+    end < 8u64 || !std.text.eq_ignore_ascii_case(asset[(end - 8u64)..end], ".tar.bz2")
+}
+
+@inline(never)
+pub fn find_eq(raw: str, last: bool) -> Option<u64> {
+    let eq: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == '=' {
+            eq = .Some(i)
+            if !last {
+                break
+            }
+        }
+    }
+    eq
+}
+
+@inline(never)
+pub fn bin_command_name(raw: str) -> str {
+    match find_eq(raw, true) {
+        .Some(idx) => raw[0..idx].clone(),
+        .None => raw.clone(),
+    }
+}
+
+@cold
+pub fn validate_bins_list(bins: [str], schema_version: u64, require_paths: bool) -> Option<str> {
+    for i in 0u64..bins.len {
+        let raw: str = bins[i]
+        let cmd_len: u64 = raw.len()
+        match find_eq(raw, true) {
+            .Some(idx) => {
+                cmd_len = idx
+                if schema_version < 2u64 {
+                    return .Some(err_quote("requires schema_version = 2:", raw))
+                }
+                if !is_valid_command_name(raw[0..idx]) {
+                    return .Some(err_quote("invalid binary name", raw))
+                }
+                if !is_valid_rel_path(raw[(idx + 1u64)..raw.len()]) {
+                    return .Some(err_quote("invalid path", raw))
+                }
+            },
+            .None => {
+                if !is_valid_command_name(raw) {
+                    return .Some(err_quote("invalid binary name", raw))
+                }
+                if require_paths {
+                    return .Some(err_quote("wrapped bin needs name=path:", raw))
+                }
+            },
+        }
+        let cmd: str = raw[0..cmd_len]
+        for j in 0u64..i {
+            let prev: str = bins[j]
+            let plen: u64 = find_eq(prev, true) ?? prev.len()
+            if prev[0..plen] == cmd {
+                return .Some(err_quote("duplicate binary name", cmd))
+            }
+        }
+    }
+    .None
+}
+
+@cold
+pub fn validate_wrap_entries(entries: [str]) -> Option<str> {
+    for i in 0u64..entries.len {
+        let raw: str = entries[i]
+        let p: str = ""
+        match find_eq(raw, false) {
+            .None => { p = "invalid [wrap]" },
+            .Some(idx) => {
+                let k: str = raw[0..idx]
+                if !is_valid_wrap_key(k) {
+                    p = "invalid [wrap] key"
+                } else if !is_valid_rel_path(raw[(idx + 1u64)..raw.len()]) {
+                    p = "invalid [wrap] path"
+                } else {
+                    for j in 0u64..i {
+                        let prev: str = entries[j]
+                        if find_eq(prev, false) is .Some(pidx) && prev[0..pidx] == k {
+                            p = "duplicate [wrap] key"
+                            break
+                        }
+                    }
+                }
+            },
+        }
+        if !p.is_empty() {
+            return .Some(err_quote(p, raw))
+        }
+    }
+    .None
+}

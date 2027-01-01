@@ -6,6 +6,7 @@ pub enum ArchiveKind {
     TarXz,
     TarBz2,
     Gzip,
+    Bzip2,
     Zip,
     RawBinary,
 }
@@ -20,6 +21,8 @@ pub fn detect_archive_kind(filename: str) -> ArchiveKind {
         .TarBz2
     } else if lower.ends_with(".gz") {
         .Gzip
+    } else if lower.ends_with(".bz2") {
+        .Bzip2
     } else if lower.ends_with(".zip") {
         .Zip
     } else {
@@ -139,27 +142,14 @@ priv struct StageContext {
 }
 
 priv fn is_valid_bin_name(name: str) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
-        return false
-    }
-    if name.trim().is_empty() {
-        return false
-    }
-    let bytes: Vec<u8> = std.bytes.of_str(name)
-    for i in 0u64..bytes.len() {
-        let b: u8 = bytes[i]
-        // Reject path separators ('/', '\\'), NUL, and ASCII control chars (including \r, \n, \t)
-        if b == 47u8 || b == 92u8 || b < 32u8 || b == 127u8 {
-            return false
-        }
-    }
-    true
+    marrow.core.is_valid_bin_name(name)
 }
 
+@inline(never)
 pub fn validate_bin_name(owner: str, name: str) fails { StoreError } {
-    if !is_valid_bin_name(name) {
+    if !marrow.core.is_valid_command_name(name) {
         fail StoreError.Core {
-            detail: "invalid binary name '$name' in $owner: must be a single path component without '/', '\\', '.', '..', or control characters",
+            detail: "invalid binary name '$name' in $owner: must be a single path component without '/', '\\', '=', '.', '..', or control characters",
         }
     }
 }
@@ -172,19 +162,25 @@ priv fn validate_script_name(name: str) fails { StoreError } {
     }
 }
 
+@cold
 priv fn validate_extract_bins(pkg: marrow.core.LockPackage, kind: ArchiveKind) fails { StoreError } {
-    let owner: str = "package '${pkg.name}'"
-    for i in 0u64..pkg.bins.len() {
-        validate_bin_name(owner, pkg.bins[i])?
+    let owner: str = marrow.core.join3("package '", pkg.name, "'")
+    if kind == ArchiveKind.Bzip2 && pkg.schema_version < 2u64 {
+        fail StoreError.Core {
+            detail: marrow.core.join3("single-file .bz2 in ", owner, " requires schema_version = 2"),
+        }
     }
-    if pkg.bins.is_empty() && (kind == ArchiveKind.RawBinary || kind == ArchiveKind.Gzip) {
+    if marrow.core.validate_bins_list(pkg.bins.view_of(), pkg.schema_version, pkg.has_wrap) is .Some(err) {
+        fail StoreError.Core { detail: marrow.core.join3(err, " in ", owner) }
+    }
+    if pkg.bins.is_empty() && (kind == ArchiveKind.RawBinary || kind == ArchiveKind.Gzip || kind == ArchiveKind.Bzip2) {
         validate_bin_name(owner, pkg.name)?
     }
 }
 
 priv fn resolve_single_bin_name(pkg: marrow.core.LockPackage) -> str fails { StoreError } {
     let bin_name: str = if !pkg.bins.is_empty() {
-        pkg.bins[0].clone()
+        marrow.core.bin_command_name(pkg.bins[0])
     } else {
         pkg.name.clone()
     }
@@ -383,10 +379,10 @@ pub fn extract_blob_to_store(
             .TarGz => run_tar_extract(blob_file, stage_dir, "-xzf", pkg.strip_components)?,
             .TarXz => run_tar_extract(blob_file, stage_dir, "-xJf", pkg.strip_components)?,
             .TarBz2 => run_tar_extract(blob_file, stage_dir, "-xjf", pkg.strip_components)?,
-            .Gzip => {
+            .Gzip | .Bzip2 => {
                 let bin_name: str = resolve_single_bin_name(pkg)?
                 let dest_bin: str = std.path.join(stage_dir, bin_name)
-                run_gzip_extract(blob_file, dest_bin)?
+                run_single_file_decompress(if kind == ArchiveKind.Bzip2 { "bzip2" } else { "gzip" }, blob_file, dest_bin)?
             },
             .Zip => run_zip_extract(blob_file, stage_dir)?,
         }
@@ -400,8 +396,7 @@ pub fn extract_blob_to_store(
     // RawBinary already verified or chmod'd its freshly created regular file above.
     if kind != ArchiveKind.RawBinary {
         for i in 0u64..pkg.bins.len() {
-            let bin_name: str = pkg.bins[i].clone()
-            if find_binary_in_dir(stage_dir, bin_name) is .Some(found_path) {
+            if find_package_bin(stage_dir, pkg.bins[i]) is .Some(found_path) {
                 let args: Vec<str> = Vec.new<str>()
                 args.push("+x")
                 args.push(found_path)
@@ -473,11 +468,13 @@ priv fn run_tar_extract(archive: str, dest_dir: str, flag: str, strip_components
     }
 }
 
-priv fn run_gzip_extract(archive: str, dest_bin: str) needs { CommandRunner } fails { StoreError } {
+@cold
+priv fn run_single_file_decompress(program: str, archive: str, dest_bin: str) needs { CommandRunner } fails { StoreError } {
     let args: Vec<str> = Vec.new<str>()
     args.push("-c")
-    args.push("set -C; gzip -dc \"$1\" > \"$2\" && chmod +x \"$2\"")
-    args.push("marrow-gzip")
+    args.push("set -C; \"$1\" -dc \"$2\" > \"$3\" && chmod +x \"$3\"")
+    args.push("marrow-decompress")
+    args.push(program.clone())
     args.push(archive.clone())
     args.push(dest_bin.clone())
     let out: RunnerOutput = CommandRunner.run_capture("sh", args, "")?
@@ -598,6 +595,25 @@ pub fn find_binary_in_dir(dir: str, bin_name: str) -> Option<str> needs { std.sy
     .None
 }
 
+@inline(never)
+pub fn find_package_bin(dir: str, entry: str) -> Option<str> needs { std.sys.Fs } {
+    match marrow.core.find_eq(entry, true) {
+        .Some(idx) => {
+            let rel: str = entry[(idx + 1u64)..entry.len()].clone()
+            if !marrow.core.is_valid_command_name(entry[0..idx]) || !marrow.core.is_valid_rel_path(rel) {
+                return .None
+            }
+            let candidate: str = std.path.join(dir, rel)
+            if is_file_or_link(candidate) {
+                .Some(candidate)
+            } else {
+                .None
+            }
+        },
+        .None => find_binary_in_dir(dir, entry),
+    }
+}
+
 priv fn is_file_or_link(path: str) -> bool needs { std.sys.Fs } {
     let st: Option<std.sys.Stat> = try {
         .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
@@ -674,6 +690,34 @@ pub fn render_script_wrapper(spec: marrow.core.ScriptSpec) -> str {
     marrow.core.buf_push_str(mut out, sh_single_quote(spec.cmd))
     marrow.core.buf_push_byte(mut out, ' ')
     marrow.core.buf_push_str(mut out, sh_single_quote(spec.name))
+    marrow.core.buf_push_str(mut out, " \"$@\"\n")
+    out.to_str() ?? "#!/bin/sh\n"
+}
+
+@cold
+pub fn render_package_wrapper(
+    pkg_root: str,
+    target_path: str,
+    wrap_entries: [str],
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    marrow.core.buf_push_str(mut out, "#!/bin/sh\n")
+    for i in 0u64..wrap_entries.len {
+        let raw: str = wrap_entries[i]
+        if marrow.core.find_eq(raw, false) is .Some(idx) {
+            let k: str = raw[0..idx]
+            let val_path: str = std.path.join(pkg_root, raw[(idx + 1u64)..raw.len()].clone())
+            marrow.core.buf_push_str(mut out, "[ \"$${")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_str(mut out, "+x}\" ] || export ")
+            marrow.core.buf_push_str(mut out, k)
+            marrow.core.buf_push_byte(mut out, '=')
+            marrow.core.buf_push_str(mut out, sh_single_quote(val_path))
+            marrow.core.buf_push_byte(mut out, '\n')
+        }
+    }
+    marrow.core.buf_push_str(mut out, "exec ")
+    marrow.core.buf_push_str(mut out, sh_single_quote(target_path))
     marrow.core.buf_push_str(mut out, " \"$@\"\n")
     out.to_str() ?? "#!/bin/sh\n"
 }
@@ -779,9 +823,15 @@ priv fn claim_env_bins(
     }
     for pkg in lock.packages {
         let owner = "package '${pkg.name}'"
-        for name in pkg.bins {
-            validate_bin_name(owner, name)?
-            claim_bin_name(mut claimed, name, owner)?
+        let perr: Option<str> = match marrow.core.validate_bins_list(pkg.bins.view_of(), pkg.schema_version, pkg.has_wrap) {
+            .Some(e) => .Some(e),
+            .None => if pkg.has_wrap { marrow.core.validate_wrap_entries(pkg.wrap.view_of()) } else { .None },
+        }
+        if perr is .Some(err) {
+            fail StoreError.Core { detail: marrow.core.join3(err, " in ", owner) }
+        }
+        for entry in pkg.bins {
+            claim_bin_name(mut claimed, marrow.core.bin_command_name(entry), owner)?
         }
     }
     for spec in manifest.scripts {
@@ -965,18 +1015,26 @@ priv fn build_materialize_plan(
         let pdir: str = pkg_store_dir(store_root, pkg)
         let owner: str = "package '${pkg.name}'"
         for j in 0u64..pkg.bins.len() {
-            let bin_name: str = pkg.bins[j].clone()
-            match find_binary_in_dir(pdir, bin_name) {
+            let entry: str = pkg.bins[j].clone()
+            let cmd: str = marrow.core.bin_command_name(entry)
+            match find_package_bin(pdir, entry) {
                 .Some(target_path) => {
-                    planned_links.push(PlannedLink {
-                        name: bin_name,
-                        target_path,
-                        owner: owner.clone(),
-                    })
+                    if pkg.has_wrap {
+                        planned_scripts.push(PlannedScript {
+                            name: cmd,
+                            wrapper: render_package_wrapper(pdir, target_path, pkg.wrap.view_of()),
+                        })
+                    } else {
+                        planned_links.push(PlannedLink {
+                            name: cmd,
+                            target_path,
+                            owner: owner.clone(),
+                        })
+                    }
                 },
                 .None => {
                     fail StoreError.Core {
-                        detail: "missing declared binary '$bin_name' for package '${pkg.name}' in store directory '$pdir'",
+                        detail: "missing declared binary '$entry' for package '${pkg.name}' in store directory '$pdir'",
                     }
                 },
             }

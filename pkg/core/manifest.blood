@@ -122,6 +122,7 @@ pub fn Manifest.find_script(m: Manifest, name: str) -> Option<ScriptSpec> {
     .None
 }
 
+@inline(never)
 pub fn is_valid_path_component(value: str) -> bool {
     if value.is_empty() || value == "." || value == ".." {
         return false
