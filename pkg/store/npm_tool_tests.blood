@@ -1,0 +1,110 @@
+namespace marrow.store
+
+// Opt in with both absolute paths from a pinned Node distribution. Ordinary
+// test runs require neither network access nor a host Node installation.
+test "npm_tool_live_public_registry" {
+    provide { std.sys.Host } {
+        let node_path = std.sys.Env.var("MARROW_TEST_NPM_NODE")
+        let cli_path = std.sys.Env.var("MARROW_TEST_NPM_CLI")
+        assert node_path.is_some() == cli_path.is_some()
+        let .Some(node) = node_path else { return }
+        let runtime = NpmRuntime { node, npm_cli: cli_path ?? "" }
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-live-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let target = marrow.core.Target.detect()
+        let spec = marrow.core.ToolSpec { provider: .Npm, name: "cowsay", version: "1.6.0" }
+        let pin = resolve_npm_tool(spec, target, runtime, tmp.path())?
+        assert pin.package_count > 1u64 && pin.bins.len() == 2u64
+        assert pin.bins[0] == marrow.core.NpmBin { name: "cowsay", path: "cli.js" }
+        assert pin.bins[1] == marrow.core.NpmBin { name: "cowthink", path: "cli.js" }
+        assert marrow.core.NpmToolLock.parse(spec, target, pin.package_lock)? == pin
+        let scoped = marrow.core.ToolSpec { provider: .Npm, name: "@babel/parser", version: "7.26.3" }
+        let parser = resolve_npm_tool(scoped, target, runtime, tmp.path())?
+        assert parser.bins.len() == 1u64 && parser.bins[0].name == "parser"
+        std.sys.Stdio.eprintln("cowsay@1.6.0 ${pin.package_count} packages ${pin.sha256}, cowsay + cowthink")
+        std.sys.Stdio.eprintln("@babel/parser@7.26.3 ${parser.package_count} packages ${parser.sha256}, parser")
+        let watcher = marrow.core.ToolSpec { provider: .Npm, name: "nodemon", version: "3.1.9" }
+        let linux = try { resolve_npm_tool(watcher, .LinuxX86_64, runtime, tmp.path())? } catch {
+            e => { std.sys.Stdio.eprintln(e.message()); fail e },
+        }
+        assert linux.bins.len() == 1u64 && linux.bins[0].name == "nodemon"
+        std.sys.Stdio.eprintln("nodemon@3.1.9 linux-x86_64 ${linux.package_count} packages ${linux.sha256}, nodemon")
+        let library = marrow.core.ToolSpec { provider: .Npm, name: "is-number", version: "7.0.0" }
+        let result = try resolve_npm_tool(library, target, runtime, tmp.path())
+        assert result.is_err()
+        if result is .Err(e) { assert e.message().contains("no bin") }
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}
+
+test "npm_tool_private_subprocess_arguments_and_cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let parent = tmp.join("scratch with spaces")?
+        let cli = tmp.join("fake npm-cli.js")?
+        let runtime = NpmRuntime { node: "/bin/sh", npm_cli: cli.clone() }
+        let spec = marrow.core.ToolSpec { provider: .Npm, name: "foo", version: "1.0.0" }
+        let target = marrow.core.Target.LinuxX86_64
+        let manifest = marrow.core.npm_tool_package_json(spec, target)?
+        let lock = """
+{"name":"marrow-npm-tool-linux-x86_64","lockfileVersion":3,"requires":true,"packages":{
+  "":{"name":"marrow-npm-tool-linux-x86_64","dependencies":{"foo":"1.0.0"}},
+  "node_modules/foo":{"version":"1.0.0","resolved":"https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+    "integrity":"sha512-8C4H1jdrgNusTQr3Yu4SCm+ZKsAlDFbpa0KS0Z3im8ueag+9pGOf3CrioruvmeaW/A5oqg9L0ar6qeftAh03jw==",
+    "bin":{"foo":"foo.js"}}
+}}
+"""
+        std.sys.write_text(cli, """
+set -eu
+test "$$HOME" -ef .
+test "$$TMPDIR" -ef .
+test "$$PATH" = /usr/bin:/bin
+test -z "$${USER-}$${NODE_OPTIONS-}$${npm_config_registry-}"
+test -f userrc && test ! -s userrc
+test -f globalrc && test ! -s globalrc
+test "$$(cat package.json)" = '${manifest.trim()}'
+test "$$1" = install
+for expected in --package-lock-only --lockfile-version=3 --ignore-scripts --no-bin-links \\
+  --no-audit --no-fund --no-update-notifier --allow-git=none --allow-file=none \\
+  --allow-directory=none --allow-remote=none --registry=https://registry.npmjs.org/ \\
+  --os=linux --cpu=x64 "--prefix=$$HOME" "--userconfig=$$HOME/userrc" \\
+  "--globalconfig=$$HOME/globalrc" "--cache=$$HOME/cache"; do
+  found=no
+  for arg do
+    if test "$$expected" = "$$arg"; then found=yes; fi
+  done
+  test "$$found" = yes
+done
+cat >package-lock.json <<'LOCK'
+${lock.trim()}
+LOCK
+""")?
+        let pin = resolve_npm_tool(spec, target, runtime, parent)?
+        assert pin.package_lock == "${lock.trim()}\n" && pin.bins[0].name == "foo"
+        assert std.sys.Fs.list(parent)?.is_empty()
+        for script in ["exit 42", "exit 0", "echo invalid > package-lock.json"] {
+            std.sys.write_text(cli, script)?
+            let failed = try resolve_npm_tool(spec, target, runtime, parent)
+            assert failed.is_err() && std.sys.Fs.list(parent)?.is_empty()
+            if script == "exit 42" && failed is .Err(e) { assert e.message().contains("42") }
+        }
+    }
+}
+
+test "npm_tool_rejects_ambient_runtime_before_creating_scratch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-npm-bad-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let parent = tmp.join("scratch")?
+        let spec = marrow.core.ToolSpec { provider: .Npm, name: "foo", version: "1.0.0" }
+        for runtime in [
+            NpmRuntime { node: "node", npm_cli: "/npm-cli.js" },
+            NpmRuntime { node: "/node", npm_cli: "npm-cli.js" },
+            NpmRuntime { node: "/node\0other", npm_cli: "/npm-cli.js" },
+        ] {
+            let result = try resolve_npm_tool(spec, .LinuxX86_64, runtime, parent)
+            assert result.is_err() && !std.sys.Fs.exists(parent)?
+        }
+    }
+}
