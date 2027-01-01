@@ -20,6 +20,8 @@ USAGE:
 OPTIONS:
   --base-bin <path>                      Baseline marrow binary (required)
   --head-bin <path>                      Candidate marrow binary (required)
+  --base-catalog <dir>                   Baseline packages directory (supply both or neither)
+  --head-catalog <dir>                   Candidate packages directory (default: embedded recipes)
   --base-label <label>                   Display label for baseline (default: base)
   --head-label <label>                   Display label for candidate (default: head)
   --blood-version <version>              Pinned Blood toolchain string for reporting

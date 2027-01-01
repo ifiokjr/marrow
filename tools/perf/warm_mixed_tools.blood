@@ -222,6 +222,13 @@ printf '#!/usr/bin/env node\nconsole.log("transitive-npm");\n' > "$dep/bin/dep.j
 "#
 
 @derive(Eq, Show)
+priv struct MixedRuntimeRecipes {
+    uv: str = EMBEDDED_UV_RECIPE,
+    python3: str = EMBEDDED_PYTHON3_RECIPE,
+    node: str = EMBEDDED_NODE_RECIPE,
+}
+
+@derive(Eq, Show)
 priv struct RuntimeCatalogEntry {
     name: str,
     version: str,
@@ -243,6 +250,7 @@ priv struct MixedToolPins {
 
 @derive(Eq, Show)
 priv struct WarmMixedToolsState {
+    project_dir: str,
     install_dir: str,
     node_exe: str,
     python_exe: str,
@@ -265,30 +273,61 @@ priv fn perf_sh_single_quote(s: str) -> str {
     out.to_str() ?? "''"
 }
 
-priv fn parse_embedded_runtime(
+priv fn read_runtime_recipe(path: str) -> str needs { std.sys.Fs } fails { PerfError } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024u64 * 1024u64)?
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.Malformed { .. } => fail PerfError.InvalidData { detail: "invalid UTF-8 in runtime recipe '$path'" },
+        e => fail PerfError.Io { path: path.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn mixed_runtime_recipes(dir: Option<str>) -> MixedRuntimeRecipes needs { std.sys.Fs } fails { PerfError } {
+    let .Some(path) = dir else {
+        return MixedRuntimeRecipes {}
+    }
+    MixedRuntimeRecipes {
+        uv: read_runtime_recipe("$path/uv.toml")?,
+        python3: read_runtime_recipe("$path/python3.toml")?,
+        node: read_runtime_recipe("$path/node.toml")?,
+    }
+}
+
+priv fn mixed_catalogs(cfg: BenchConfig) -> [MixedRuntimeRecipes; 2] needs { std.sys.Fs } fails { PerfError } {
+    // Only the candidate's pins are compiled into the harness. Each staged CLI
+    // checks its own exact recipe bytes during the mandatory offline lock.
+    let head = mixed_runtime_recipes(cfg.head_catalog)?
+    if head != (MixedRuntimeRecipes {})
+        || marrow.core.sha256_str(head.uv) != PINNED_UV_RECIPE_SHA256
+        || marrow.core.sha256_str(head.python3) != PINNED_PYTHON3_RECIPE_SHA256
+        || marrow.core.sha256_str(head.node) != PINNED_NODE_RECIPE_SHA256
+    {
+        fail PerfError.VerificationFailed { detail: "head runtime recipes do not match the embedded pinned catalog" }
+    }
+    [mixed_runtime_recipes(cfg.base_catalog)?, move head]
+}
+
+priv fn parse_runtime(
     name: str,
     recipe_text: str,
-    expected_recipe_sha: str,
     target: marrow.core.Target,
 ) -> RuntimeCatalogEntry fails { PerfError } {
-    if marrow.core.sha256_str(recipe_text) != expected_recipe_sha {
-        fail PerfError.VerificationFailed { detail: "embedded runtime recipe '$name' does not match pinned catalog digest" }
-    }
     let doc: marrow.core.TomlDoc = try {
         marrow.core.parse_toml(recipe_text)?
     } catch {
-        e => fail PerfError.InvalidData { detail: "failed to parse embedded recipe '$name': ${e.message()}" },
+        e => fail PerfError.InvalidData { detail: "failed to parse runtime recipe '$name': ${e.message()}" },
     }
     let version: str = marrow.core.entry_str(doc.root.view_of(), "version") ?? ""
     if version.is_empty() {
-        fail PerfError.InvalidData { detail: "embedded recipe '$name' missing version" }
+        fail PerfError.InvalidData { detail: "runtime recipe '$name' missing version" }
     }
     let .Some(sha_sec) = doc.get_section("sha256") else {
-        fail PerfError.InvalidData { detail: "embedded recipe '$name' missing [sha256]" }
+        fail PerfError.InvalidData { detail: "runtime recipe '$name' missing [sha256]" }
     }
     let sha256: str = marrow.core.entry_str(sha_sec.entries.view_of(), target.as_str()) ?? ""
     if !marrow.core.is_valid_sha256_hex(sha256) {
-        fail PerfError.InvalidData { detail: "embedded recipe '$name' missing sha256 for ${target.as_str()}" }
+        fail PerfError.InvalidData { detail: "runtime recipe '$name' missing sha256 for ${target.as_str()}" }
     }
     let lower_sha: str = std.text.ascii_lower_str(sha256)
     let skey: str = marrow.core.store_key(name, version, target.as_str(), lower_sha)
@@ -327,10 +366,10 @@ priv fn wheel_for_fixture(filename: str, data: str) -> marrow.core.PythonWheel {
     }
 }
 
-priv fn build_mixed_tools_pins(target: marrow.core.Target) -> MixedToolPins fails { PerfError } {
-    let uv = parse_embedded_runtime("uv", EMBEDDED_UV_RECIPE, PINNED_UV_RECIPE_SHA256, target)?
-    let python3 = parse_embedded_runtime("python3", EMBEDDED_PYTHON3_RECIPE, PINNED_PYTHON3_RECIPE_SHA256, target)?
-    let node = parse_embedded_runtime("node", EMBEDDED_NODE_RECIPE, PINNED_NODE_RECIPE_SHA256, target)?
+priv fn build_mixed_tools_pins(recipes: MixedRuntimeRecipes, target: marrow.core.Target) -> MixedToolPins fails { PerfError } {
+    let uv = parse_runtime("uv", recipes.uv, target)?
+    let python3 = parse_runtime("python3", recipes.python3, target)?
+    let node = parse_runtime("node", recipes.node, target)?
 
     let npm_spec = marrow.core.ToolSpec { provider: .Npm, name: MIXED_NPM_NAME, version: MIXED_NPM_VERSION }
     let tstr: str = target.as_str()
@@ -417,7 +456,7 @@ priv fn copy_exec_file_exclusive(src: str, dest: str) needs { std.sys.Fs } fails
     }
 }
 
-priv fn stage_release_cli_with_catalog(install_dir: str, bin_src: str) -> str needs { std.sys.Fs } fails { PerfError } {
+priv fn stage_release_cli_with_catalog(install_dir: str, bin_src: str, recipes: MixedRuntimeRecipes) -> str needs { std.sys.Fs } fails { PerfError } {
     create_dir_exclusive(install_dir)?
     let bin_dir: str = "$install_dir/bin"
     let pkgs_dir: str = "$install_dir/packages"
@@ -425,9 +464,9 @@ priv fn stage_release_cli_with_catalog(install_dir: str, bin_src: str) -> str ne
     create_dir_exclusive(pkgs_dir)?
     let staged_bin: str = "$bin_dir/marrow"
     copy_exec_file_exclusive(bin_src, staged_bin)?
-    write_new_text_exclusive("$pkgs_dir/uv.toml", EMBEDDED_UV_RECIPE)?
-    write_new_text_exclusive("$pkgs_dir/python3.toml", EMBEDDED_PYTHON3_RECIPE)?
-    write_new_text_exclusive("$pkgs_dir/node.toml", EMBEDDED_NODE_RECIPE)?
+    write_new_text_exclusive("$pkgs_dir/uv.toml", recipes.uv)?
+    write_new_text_exclusive("$pkgs_dir/python3.toml", recipes.python3)?
+    write_new_text_exclusive("$pkgs_dir/node.toml", recipes.node)?
     staged_bin
 }
 
@@ -506,6 +545,24 @@ priv fn run_warm_mixed_tools(
     }
 }
 
+priv fn create_mixed_project(project: str, lock_text: str) needs { std.sys.Fs } fails { PerfError } {
+    create_dir_exclusive(project)?
+    write_new_text_exclusive("$project/marrow.toml", MIXED_TOOLS_MANIFEST)?
+    write_new_text_exclusive("$project/marrow.lock", lock_text)?
+    assert_no_native_manifests(project, "setup")?
+}
+
+priv fn mixed_projects(root: str, base: MixedToolPins, head: MixedToolPins) -> [str; 2] needs { std.sys.Fs } fails { PerfError } {
+    let base_dir = "$root/project-base"
+    create_mixed_project(base_dir, base.lock_text)?
+    if base.lock_text == head.lock_text {
+        return [base_dir.clone(), move base_dir]
+    }
+    let head_dir = "$root/project-head"
+    create_mixed_project(head_dir, head.lock_text)?
+    [move base_dir, move head_dir]
+}
+
 priv fn compare_warm_mixed_tools(
     root: str,
     cfg: BenchConfig,
@@ -514,36 +571,19 @@ priv fn compare_warm_mixed_tools(
     head: VerifiedSide,
 ) -> ScenarioResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PerfError } {
     let target: marrow.core.Target = marrow.core.Target.detect()
-    let pins: MixedToolPins = build_mixed_tools_pins(target)?
-
-    let project: str = "$root/project"
+    let catalogs = mixed_catalogs(cfg)?
+    let base_pins = build_mixed_tools_pins(catalogs[0], target)?
+    let head_pins = build_mixed_tools_pins(catalogs[1], target)?
+    let projects = mixed_projects(root, base_pins, head_pins)?
     let fixture = FixturePaths {
         root: root.clone(),
-        project_dir: project.clone(),
+        project_dir: projects[0].clone(),
         outside_dir: root.clone(),
         home_base: "$root/base",
         home_head: "$root/head",
         expected_pkg_count: 0u64,
         expected_script_count: 0u64,
     }
-    create_dir_exclusive(project)?
-    write_new_text_exclusive("$project/marrow.toml", MIXED_TOOLS_MANIFEST)?
-    write_new_text_exclusive("$project/marrow.lock", pins.lock_text)?
-    assert_no_native_manifests(project, "setup")?
-
-    let base_install: str = "$root/install-base"
-    let head_install: str = "$root/install-head"
-    let base_bin: str = stage_release_cli_with_catalog(base_install, base.bin_path)?
-    let head_bin: str = stage_release_cli_with_catalog(head_install, head.bin_path)?
-
-    let base_side = base.clone()
-    let head_side = head.clone()
-    base_side.bin_path = base_bin
-    head_side.bin_path = head_bin
-    base_side.marrow_home = fixture.home_base.clone()
-    head_side.marrow_home = fixture.home_head.clone()
-    base_side.env_key = marrow.core.env_key(MIXED_TOOLS_MANIFEST, pins.lock_text, target.as_str(), project)
-    head_side.env_key = base_side.env_key.clone()
 
     let spec = ScenarioSpec {
         name: WARM_MIXED_TOOLS_SCENARIO_NAME,
@@ -551,13 +591,21 @@ priv fn compare_warm_mixed_tools(
         kind: .WarmMixedToolsEnvJson,
     }
 
-    let sides = [move base_side, move head_side]
-    let installs = [base_install, head_install]
+    let sides = [base.clone(), head.clone()]
+    let installs = ["$root/install-base", "$root/install-head"]
+    let homes = [fixture.home_base.clone(), fixture.home_head.clone()]
+    let side_pins = [move base_pins, move head_pins]
     for idx in 0u64..2u64 {
         let side = sides[idx].clone()
+        let pins = side_pins[idx].clone()
+        let project = projects[idx].clone()
         let install_dir = installs[idx].clone()
+        side.bin_path = stage_release_cli_with_catalog(install_dir, side.bin_path, catalogs[idx])?
+        side.marrow_home = homes[idx].clone()
+        side.env_key = marrow.core.env_key(MIXED_TOOLS_MANIFEST, pins.lock_text, target.as_str(), project)
         let (node_exe, python_exe) = seed_mixed_offline_store(side.marrow_home, pins, target)?
         let state = WarmMixedToolsState {
+            project_dir: project.clone(),
             install_dir,
             node_exe,
             python_exe,
@@ -614,7 +662,7 @@ priv fn compare_warm_mixed_tools(
     // even when ready and env.json stay intact.
     for idx in 0u64..2u64 {
         let cmd = build_scenario_command(spec.kind, fixture, sides[idx], timeout_ns)
-        verify_post_timing_mixed_tampering_denied(sides[idx], project, root, cmd, timeout_ns)?
+        verify_post_timing_mixed_tampering_denied(sides[idx], cmd.cwd, root, cmd, timeout_ns)?
     }
 
     result
