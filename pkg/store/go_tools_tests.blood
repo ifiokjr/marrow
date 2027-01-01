@@ -89,6 +89,8 @@ test "go_resolver_checks_opt_in_and_paths_before_creating_scratch_or_running_go"
             let refused = try resolve_go_tool(bad, "/sdk/go", sdk, target, root)
             assert refused.is_err() && !std.sys.Fs.exists(root)?
         }
+        let assignment = try resolve_go_tool(spec, "/tmp/name=folder/go", sdk, target, root)
+        assert assignment.is_err() && !std.sys.Fs.exists(root)?
         let relative = try resolve_go_tool(spec, "go", sdk, target, root)
         let invalid = try resolve_go_tool(spec, "/sdk/go", marrow.core.GoSdk { version: "1.27.5", archive_sha256: "bad" }, target, root)
         let windows = try resolve_go_tool(spec, "/sdk/go", sdk, .WindowsX86_64, root)

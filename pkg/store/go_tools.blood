@@ -114,6 +114,9 @@ pub fn resolve_go_tool(
     if !marrow.core.valid_go_source_request(spec, sdk) || !go_private_path(go) || !go_private_path(scratch) {
         fail StoreError.Core { detail: "expected an exact Go source request, pinned SDK and absolute private paths" }
     }
+    if go.contains("=") {
+        fail StoreError.Core { detail: "Go executable path cannot contain '=' because /usr/bin/env treats it as an assignment" }
+    }
     if target == .WindowsX86_64 || target != marrow.core.Target.detect() {
         fail StoreError.Core { detail: "Go source tools require a native macOS or Linux target" }
     }
