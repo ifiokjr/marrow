@@ -758,6 +758,56 @@ echo "$MARROW_ENV_DIR/bin/tool"
     assert kept == 8u64
 }
 
+test "migrate_rewrites_profile_tools_only_at_word_terminators" {
+    let refs: Vec<ScriptRef> = Vec.new<ScriptRef>()
+    let body: str = r#".devenv/profile/bin/tool --flag
+.devenv/profile/bin/tool;echo after
+.devenv/profile/bin/solo
+.devenv/profile/bin/and&&echo ok
+.devenv/profile/bin/pipe|cat
+.devenv/profile/bin/read<in
+.devenv/profile/bin/write>out
+(.devenv/profile/bin/subshell)
+.devenv/profile/bin/NAME=value
+.devenv/profile/bin/tool$variant
+.devenv/profile/bin/tool"x"
+.devenv/profile/bin/tool'x'
+.devenv/profile/bin/tool*
+.devenv/profile/bin/tool\ suffix
+.devenv/profile/bin/eof"#
+    let out: str = rewrite_devenv_refs(body, mut refs)
+    assert out == r#"tool --flag
+tool;echo after
+solo
+and&&echo ok
+pipe|cat
+read<in
+write>out
+(subshell)
+.devenv/profile/bin/NAME=value
+.devenv/profile/bin/tool$variant
+.devenv/profile/bin/tool"x"
+.devenv/profile/bin/tool'x'
+.devenv/profile/bin/tool*
+.devenv/profile/bin/tool\ suffix
+eof"#
+    let rewritten: u64 = 0u64
+    let kept: u64 = 0u64
+    for r in refs {
+        if r.becomes.is_empty() {
+            kept += 1u64
+        } else {
+            rewritten += 1u64
+        }
+    }
+    assert rewritten == 9u64
+    assert kept == 6u64
+
+    let tab_refs: Vec<ScriptRef> = Vec.new<ScriptRef>()
+    assert rewrite_devenv_refs(".devenv/profile/bin/tabbed\targ", mut tab_refs) == "tabbed\targ"
+    assert tab_refs.len() == 1u64 && !tab_refs[0].becomes.is_empty()
+}
+
 test "migrate_report_preserves_and_reports_literal_profile_text" {
     let nix: str = r#"
 { pkgs, ... }:
@@ -768,7 +818,16 @@ test "migrate_report_preserves_and_reports_literal_profile_text" {
     .devenv/profile/bin echo
     .devenv/profile/bin;echo
     .devenv/profile/bin/sub/tool
+    .devenv/profile/bin/NAME=value
+    .devenv/profile/bin/tool$variant
+    .devenv/profile/bin/tool"x"
+    .devenv/profile/bin/tool'x'
+    .devenv/profile/bin/tool*
+    .devenv/profile/bin/tool\ suffix
     .devenv/profile/bin/tool --flag
+    .devenv/profile/bin/tool&&echo ok
+    .devenv/profile/bin/tool>out
+    (.devenv/profile/bin/tool)
   '';
 }
 "#
@@ -780,7 +839,16 @@ echo \$DEVENV_PROFILE/bin/tool
 .devenv/profile/bin echo
 .devenv/profile/bin;echo
 .devenv/profile/bin/sub/tool
-tool --flag"#
+.devenv/profile/bin/NAME=value
+.devenv/profile/bin/tool$variant
+.devenv/profile/bin/tool"x"
+.devenv/profile/bin/tool'x'
+.devenv/profile/bin/tool*
+.devenv/profile/bin/tool\ suffix
+tool --flag
+tool&&echo ok
+tool>out
+(tool)"#
     let .Some(script_construct) = construct_of(r, "script", "literal") else { assert false; return }
     assert script_construct.status is .Changed
     assert script_construct.waits_on == ""
@@ -800,8 +868,8 @@ tool --flag"#
             }
         }
     }
-    assert rewritten == 1u64
-    assert path_kept == 3u64
+    assert rewritten == 4u64
+    assert path_kept == 9u64
     let files: Vec<str> = Vec.new<str>()
     let json: str = r.report_json(files.view_of(), "darwin-arm64")
     assert json.contains("\"waits_on\":\"package-root\"")

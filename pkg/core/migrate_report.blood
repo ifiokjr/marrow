@@ -720,8 +720,14 @@ priv fn is_simple_tool_char(b: u8) -> bool {
     is_ascii_ident_char(b) || b == '-' || b == '.' || b == '+'
 }
 
-/// End of a direct tool name after `slash`, or 0 when this is not `/name`.
-/// Nested paths are not tools on PATH, so they stay as written.
+/// Shell bytes that can end a bare command word after a simple tool name.
+priv fn is_tool_word_terminator(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == ';' || b == '&' || b == '|' || b == '<' || b == '>' || b == ')'
+}
+
+/// End of a direct tool name after `slash`, or 0 when this is not `/name`
+/// followed by EOF or a shell word terminator. Nested paths, assignments,
+/// expansions, quoting, globs and escapes stay as written.
 priv fn profile_tool_end(cmd: str, slash: u64) -> u64 {
     let n: u64 = cmd.len()
     if slash >= n || cmd.byte(slash) != '/' {
@@ -735,7 +741,7 @@ priv fn profile_tool_end(cmd: str, slash: u64) -> u64 {
     while end < n && is_simple_tool_char(cmd.byte(end)) {
         end += 1u64
     }
-    if end < n && cmd.byte(end) == '/' {
+    if end < n && !is_tool_word_terminator(cmd.byte(end)) {
         return 0u64
     }
     end
