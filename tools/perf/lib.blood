@@ -57,6 +57,8 @@ pub struct Thresholds {
 pub struct BenchConfig {
     pub base_bin: str = "",
     pub head_bin: str = "",
+    pub base_catalog: Option<str> = .None,
+    pub head_catalog: Option<str> = .None,
     pub base_label: str = "base",
     pub head_label: str = "head",
     pub blood_version: str = "",
@@ -1008,6 +1010,17 @@ pub fn parse_compare_args(args: [str]) -> BenchConfig fails { PerfError } {
         } else if a == "--head-bin" {
             cfg.head_bin = require_next_arg(args, i, "--head-bin")?
             i += 2u64
+        } else if a == "--base-catalog" || a == "--head-catalog" {
+            let dir = require_next_arg(args, i, a)?
+            if dir.trim().is_empty() {
+                fail PerfError.InvalidArg { detail: "$a requires a packages directory" }
+            }
+            if a == "--base-catalog" {
+                cfg.base_catalog = .Some(dir)
+            } else {
+                cfg.head_catalog = .Some(dir)
+            }
+            i += 2u64
         } else if a == "--base-label" {
             cfg.base_label = require_next_arg(args, i, "--base-label")?
             i += 2u64
@@ -1070,6 +1083,9 @@ pub fn parse_compare_args(args: [str]) -> BenchConfig fails { PerfError } {
     }
     if cfg.head_bin.trim().is_empty() {
         fail PerfError.InvalidArg { detail: "--head-bin is required" }
+    }
+    if cfg.base_catalog.is_some() != cfg.head_catalog.is_some() {
+        fail PerfError.InvalidArg { detail: "--base-catalog and --head-catalog must be supplied together" }
     }
     if cfg.iterations == 0u64 {
         fail PerfError.InvalidArg { detail: "--iterations must be >= 1" }
@@ -1751,7 +1767,10 @@ priv fn build_scenario_command(
         .WarmMixedToolsEnvJson => ChildSpec {
             program: side.bin_path.clone(),
             args: ["env", "--synced-only", "--shell", "json"],
-            cwd: fixture.project_dir.clone(),
+            cwd: match side.mixed_tools {
+                .Some(state) => state.project_dir.clone(),
+                .None => fixture.project_dir.clone(),
+            },
             env: move env_vars,
             timeout_ns,
         },

@@ -17,6 +17,8 @@ Options:
   --head-ref <ref>                       Git ref for candidate (default: HEAD)
   --base-bin <path>                      Explicit baseline binary (skips git worktree build)
   --head-bin <path>                      Explicit candidate binary (skips git worktree build)
+  --base-catalog <dir>                   Baseline packages directory for prebuilt binaries
+  --head-catalog <dir>                   Candidate packages directory for prebuilt binaries
   --base-label <label>                   Override baseline display label
   --head-label <label>                   Override candidate display label
   --iterations <n>                       Measured samples per side (default: 21)
@@ -36,6 +38,7 @@ base_ref=""
 head_ref=""
 base_bin=""
 head_bin=""
+catalog_args=()
 base_label=""
 head_label=""
 iterations="21"
@@ -64,6 +67,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --head-bin)
       head_bin="${2:-}"
+      shift 2
+      ;;
+    --base-catalog | --head-catalog)
+      catalog_args+=("$1" "${2:-}")
       shift 2
       ;;
     --base-label)
@@ -166,11 +173,6 @@ trap cleanup EXIT
 mkdir -p "${tmp_root}/bin"
 perf_bin="${tmp_root}/bin/marrow-perf"
 
-(
-  cd "${repo_root}"
-  blood build marrow.perf.main --release -o "${perf_bin}" >&2
-)
-
 if [[ -n "${base_bin}" || -n "${head_bin}" ]]; then
   if [[ -z "${base_bin}" || -z "${head_bin}" ]]; then
     echo "error: --base-bin and --head-bin must both be provided together" >&2
@@ -183,6 +185,10 @@ if [[ -n "${base_bin}" || -n "${head_bin}" ]]; then
     head_label="head:$(basename "${head_bin}")"
   fi
 else
+  if [[ ${#catalog_args[@]} -gt 0 ]]; then
+    echo "error: ref comparisons use the catalogs from their worktrees" >&2
+    exit 2
+  fi
   if [[ -z "${head_ref}" ]]; then
     head_ref="$(git -C "${repo_root}" rev-parse --verify "HEAD^{commit}")"
   else
@@ -204,6 +210,7 @@ else
 
   base_wt="${tmp_root}/wt-base"
   head_wt="${tmp_root}/wt-head"
+  catalog_args=(--base-catalog "${base_wt}/packages" --head-catalog "${head_wt}/packages")
   git -C "${repo_root}" worktree add --detach "${base_wt}" "${base_ref}" >&2
   git -C "${repo_root}" worktree add --detach "${head_wt}" "${head_ref}" >&2
 
@@ -233,6 +240,12 @@ else
   fi
 fi
 
+# The embedded recipes must come from the selected head, even with --head-ref.
+(
+  cd "${head_wt:-${repo_root}}"
+  blood build marrow.perf.main --release -o "${perf_bin}" >&2
+)
+
 cmd=(
   "${perf_bin}" compare
   --base-bin "${base_bin}"
@@ -249,6 +262,9 @@ cmd=(
   --workdir "${tmp_root}/fixture-run"
 )
 
+if [[ ${#catalog_args[@]} -gt 0 ]]; then
+  cmd+=("${catalog_args[@]}")
+fi
 if [[ -n "${json_out}" ]]; then
   cmd+=(--json-out "${json_out}")
 fi

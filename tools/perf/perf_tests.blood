@@ -1817,7 +1817,7 @@ test "warm_mixed_tools_embedded_recipes_match_catalog_and_locks_validate_all_uni
             marrow.core.Target.LinuxX86_64,
             marrow.core.Target.LinuxArm64,
         ] {
-            let pins: MixedToolPins = build_mixed_tools_pins(target)?
+            let pins: MixedToolPins = build_mixed_tools_pins(MixedRuntimeRecipes {}, target)?
             let parsed: marrow.core.Lockfile = marrow.core.parse_lockfile(pins.lock_text)?
             assert parsed.target == target.as_str()
             assert parsed.packages.is_empty()
@@ -1830,6 +1830,59 @@ test "warm_mixed_tools_embedded_recipes_match_catalog_and_locks_validate_all_uni
             assert pins.npm_key.starts_with("v1-")
             assert pins.py_key.starts_with("v1-")
         }
+    }
+}
+
+test "warm_mixed_tools_stages_each_catalog_and_separates_different_locks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mixed-catalogs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let target = marrow.core.Target.DarwinArm64
+        let embedded = mixed_catalogs(BenchConfig {})?
+        assert embedded[0] == embedded[1]
+        let original = build_mixed_tools_pins(embedded[1], target)?
+        let changed = EMBEDDED_UV_RECIPE.replace(original.uv.sha256, marrow.core.sha256_str("other uv artifact"))
+        std.sys.write_text("$root/uv.toml", changed)?
+        std.sys.write_text("$root/python3.toml", EMBEDDED_PYTHON3_RECIPE)?
+        std.sys.write_text("$root/node.toml", EMBEDDED_NODE_RECIPE)?
+        let cfg = parse_compare_args([
+            "--base-bin", "/bin/sh", "--head-bin", "/bin/sh",
+            "--base-catalog", root.clone(), "--head-catalog", "packages",
+        ])?
+        let catalogs = mixed_catalogs(cfg)?
+        let base = build_mixed_tools_pins(catalogs[0], target)?
+        let head = build_mixed_tools_pins(catalogs[1], target)?
+        assert head == original
+        assert base.uv.sha256 == marrow.core.sha256_str("other uv artifact")
+        assert base.py_key != head.py_key
+        assert base.npm_key == head.npm_key
+        let projects = mixed_projects(root, base, head)?
+        assert projects[0] != projects[1]
+        assert read_text_checked("${projects[0]}/marrow.lock")? == base.lock_text
+        assert read_text_checked("${projects[1]}/marrow.lock")? == head.lock_text
+        let _ = stage_release_cli_with_catalog("$root/base", cfg.base_bin, catalogs[0])?
+        let _ = stage_release_cli_with_catalog("$root/head", cfg.head_bin, catalogs[1])?
+        assert read_text_checked("$root/base/packages/uv.toml")? == changed
+        assert read_text_checked("$root/head/packages/uv.toml")? == EMBEDDED_UV_RECIPE
+        let shared = mixed_projects("$root/head", original, head)?
+        assert shared[0] == shared[1]
+    }
+}
+
+test "warm_mixed_tools_rejects_mismatched_head_and_missing_catalogs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-mixed-mismatch-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let cfg = BenchConfig { base_catalog: .Some("packages"), head_catalog: .Some(root.clone()) }
+        assert (try mixed_catalogs(cfg)) is .Err(.Io { .. })
+        std.sys.write_text("$root/uv.toml", "${EMBEDDED_UV_RECIPE}\n")?
+        std.sys.write_text("$root/python3.toml", EMBEDDED_PYTHON3_RECIPE)?
+        std.sys.write_text("$root/node.toml", EMBEDDED_NODE_RECIPE)?
+        assert (try mixed_catalogs(cfg)) is .Err(.VerificationFailed { .. })
+        assert (try parse_compare_args(["--base-bin", "a", "--head-bin", "b", "--base-catalog", root])) is .Err(.InvalidArg { .. })
+        assert (try parse_compare_args(["--base-bin", "a", "--head-bin", "b", "--head-catalog", ""])) is .Err(.InvalidArg { .. })
     }
 }
 
@@ -1886,6 +1939,7 @@ test "warm_mixed_tools_env_json_rejects_inactive_fast_returns_leaks_and_tamperin
             env_key: env_key.clone(),
             version_line: "test",
             mixed_tools: .Some(WarmMixedToolsState {
+                project_dir: project.clone(),
                 install_dir,
                 node_exe: node_exe.clone(),
                 python_exe: python_exe.clone(),

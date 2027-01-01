@@ -232,6 +232,8 @@ jobs:
         shell: bash
         env:
           BENCHMARK_ROOT: ${{ steps.worktrees.outputs.benchmark_root }}
+          BASELINE_DIR: ${{ steps.worktrees.outputs.baseline_dir }}
+          CANDIDATE_DIR: ${{ steps.worktrees.outputs.candidate_dir }}
           BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
           CANDIDATE_REF: ${{ steps.refs.outputs.candidate_ref }}
           BASELINE_BIN: ${{ steps.build.outputs.baseline_bin }}
@@ -246,6 +248,8 @@ jobs:
           "${HARNESS_BIN}" compare \
             --base-bin "${BASELINE_BIN}" \
             --head-bin "${CANDIDATE_BIN}" \
+            --base-catalog "${BASELINE_DIR}/packages" \
+            --head-catalog "${CANDIDATE_DIR}/packages" \
             --base-label "base:${BASELINE_REF:0:12}" \
             --head-label "head:${CANDIDATE_REF:0:12}" \
             --blood-version "${BLOOD_VERSION_LINE}" \
