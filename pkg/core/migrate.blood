@@ -78,6 +78,7 @@ priv fn push_cond_summary(mut out: std.bytes.Bytes, conds: CondSummary, target: 
 
 priv const SCRIPT_NOTE_LEAD: str = "Note: script '"
 
+@inline(never)
 priv fn push_script_note(mut diagnostics: Vec<ScriptDiag>, offset: u64, kind: str, sname: str, body: str) {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     push3(mut out, SCRIPT_NOTE_LEAD, sname, "' ")
@@ -754,6 +755,23 @@ priv fn migrate_devenv_with_pins_opt(
     let input_use: Vec<InputUse> = Vec.filled<InputUse>(inputs.len(), InputUse { resolved: 0u64, missing: 0u64 })
     report_marks(nix_text, pkg_tokens.view_of(), aliases.view_of(), inputs.view_of(), available_pins, target, envs.view_of(), processes.view_of(), eco, mut lines, mut input_use, mut report)
 
+    // A translated process command gets the same treatment as a script body.
+    for p in mut processes {
+        if !p.valid {
+            continue
+        }
+        let found: Vec<ScriptRef> = Vec.new<ScriptRef>()
+        p.value = rewrite_devenv_refs(p.value, mut found)
+        for tok in pkg_tokens {
+            if tok.kind is .Mark && tok.mark is .Process && tok.raw == p.key {
+                let first_line: u64 = lines.line_at(nix_text, tok.offset)
+                for r in found {
+                    report.push(ref_construct(p.key, first_line + r.line, r, true))
+                }
+            }
+        }
+    }
+
     // Decide which scripts run, and rewrite their runtime references, before
     // anything is written: the header counts what the report found.
     let runnable: Vec<MigratedScript> = Vec.new<MigratedScript>()
@@ -793,13 +811,14 @@ priv fn migrate_devenv_with_pins_opt(
         let body_line: u64 = lines.line_at(nix_text, script_body_offset(nix_text, s.exec_start))
         let rewritten: bool = false
         let left: Vec<str> = Vec.new<str>()
+        let ref_items: Vec<Construct> = Vec.new<Construct>()
         for r in refs {
             if r.class is .Rewritten {
                 rewritten = true
             } else if !left.contains(r.token) {
                 left.push(r.token.clone())
             }
-            report.push(ref_construct(s.name, body_line + r.line, r, true))
+            ref_items.push(ref_construct(s.name, body_line + r.line, r, true))
         }
         let copied: Construct = nix_construct("script", s.name, script_line, .Translated, "", "")
         if rewritten {
@@ -814,7 +833,11 @@ priv fn migrate_devenv_with_pins_opt(
                 "copied unchanged; the DevEnv references in it are listed on their own lines"
             }
         }
+        // The script comes before the references found in it.
         report.push(move copied)
+        for c in ref_items {
+            report.push(c.clone())
+        }
         runnable.push(move s)
     }
     for d in diagnostics {
@@ -1051,8 +1074,14 @@ priv fn issue_construct(tok: ExtractedPkgToken) -> Option<Construct> {
         // `packages` and `packages-expr` are reported from their marks.
         return .None
     }
-    let line: u64 = try { std.num.parse_u64(tok.raw[colon + 1u64..n])? } catch {
-        _ => 0u64,
+    // The scanner wrote the line after the colon as decimal digits.
+    let line: u64 = 0u64
+    for i in colon + 1u64..n {
+        let b: u8 = tok.raw.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        line = line * 10u64 + (b - '0').to_u64()
     }
     let head: str = tok.raw[0u64..colon].clone()
     let kind: str = if head.starts_with("env-") {
@@ -1074,10 +1103,12 @@ priv fn issue_construct(tok: ExtractedPkgToken) -> Option<Construct> {
     .Some(move c)
 }
 
+@inline(never)
 priv fn push_mark(mut out: Vec<ExtractedPkgToken>, mark: MarkKind, raw: str, mapped: str, offset: u64, cond: PkgCond) {
     out.push(ExtractedPkgToken { raw: raw.clone(), mapped: mapped.clone(), kind: .Mark, cond, offset, mark })
 }
 
+@inline(never)
 priv fn pin_note(input: str, inputs: [InputPin]) -> str {
     match find_input(inputs, input) {
         .Some(at) => "DevEnv took it from input '$input' at ${describe_pin(inputs[at])}",
@@ -2353,6 +2384,7 @@ priv fn parse_env_attrset_body(
     false
 }
 
+@inline(never)
 priv fn push_env_key_issue(mut out: Vec<ExtractedPkgToken>, kind: EnvIssueKind, line: u64, key: str, waits: u8) {
     let pfx: str = kind.raw_prefix()
     // `mapped` carries the key to the completeness report only; legacy messages never read it.
@@ -3182,6 +3214,7 @@ priv fn try_skip_with_pkgs(s: str, mut pos: u64) -> bool {
 }
 
 /// Records an unevaluated expression at `offset` inside a packages list.
+@inline(never)
 priv fn push_pkg_expr(mut out: Vec<ExtractedPkgToken>, offset: u64) {
     push_mark(mut out, .PkgExpr, "", "", offset, .Always)
     push_unsupported_pkg_binding(mut out, "packages-expr")

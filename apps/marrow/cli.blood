@@ -42,7 +42,7 @@ COMMANDS:
   cache <status|path|verify|gc> [--json]     Inspect, verify, or clean the content-addressed store
   profile <plan|sync|switch|rollback> [path] Plan, sync, switch, or roll back user profile packages
   hooks <install [--force]|uninstall>        Install or remove Git hook shims for [hooks]
-  migrate devenv [path] [--target <triple>]  Convert a devenv.nix file into starter marrow.toml
+  migrate devenv [path] [--json] [--check]   Convert a DevEnv project into starter marrow.toml and report what was not translated
   bench [--iterations N] [--json]            Benchmark manifest/lock parse + env activation
   doctor [--json]                            Check host target, tools, project, and cache health
 
@@ -1030,19 +1030,6 @@ priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
 
 priv const MIGRATE_USAGE: str = "usage: marrow migrate devenv [path] [--write] [--target <triple>] [--json] [--check]"
 
-/// Reads a project file that sits next to `devenv.nix`. A missing file is
-/// the empty string: the migrator then reports what it could not resolve.
-priv fn read_sibling(dir: str, name: str, mut read: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let path: str = if dir.is_empty() { name.clone() } else { std.path.join(dir, name) }
-    let present: bool = std.sys.Fs.exists(path)?
-    if !present {
-        return ""
-    }
-    let text: str = std.sys.Fs.read_text(path)?
-    read.push(path)
-    text
-}
-
 priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
         write_stderr(MIGRATE_USAGE)
@@ -1108,37 +1095,35 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         },
     }
 
-    let nix_text: str = try {
-        std.sys.Fs.read_text(src_path)?
-    } catch {
-        std.sys.IoError { path, kind } => {
-            write_stderr("error: could not read '$path': ${kind.message()}")
-            return 1u8
-        },
-        std.Malformed { at } => {
-            write_stderr("error: '$src_path' is not valid UTF-8 at byte $at")
-            return 1u8
-        },
-    }
     // devenv.yaml and devenv.lock sit beside devenv.nix. They hold the inputs
-    // and the revisions the packages were pinned at.
-    let src_dir: str = try { std.path.parent(src_path)? } catch {
-        NotFound => "",
+    // and the revisions the packages were pinned at; a missing one is empty.
+    // The directory part of the path as written, with its separator; empty for a bare file name.
+    let dir_end: u64 = src_path.len()
+    while dir_end > 0u64 && src_path.byte(dir_end - 1u64) != '/' && src_path.byte(dir_end - 1u64) != '\\' {
+        dir_end -= 1u64
     }
     let files: Vec<str> = Vec.new<str>()
-    files.push(src_path.clone())
-    let yaml_text: str = ""
-    let lock_text: str = ""
+    let texts: Vec<str> = Vec.new<str>()
+    let reading: str = src_path.clone()
     try {
-        yaml_text = read_sibling(src_dir, "devenv.yaml", mut files)?
-        lock_text = read_sibling(src_dir, "devenv.lock", mut files)?
+        for name in ["", "devenv.yaml", "devenv.lock"] {
+            if !name.is_empty() {
+                reading = "${src_path[0u64..dir_end]}${name}"
+            }
+            if name.is_empty() || std.sys.Fs.exists(reading)? {
+                texts.push(std.sys.Fs.read_text(reading)?)
+                files.push(reading.clone())
+            } else {
+                texts.push("")
+            }
+        }
     } catch {
         std.sys.IoError { path, kind } => {
             write_stderr("error: could not read '$path': ${kind.message()}")
             return 1u8
         },
         std.Malformed { at } => {
-            write_stderr("error: a DevEnv file beside '$src_path' is not valid UTF-8 at byte $at")
+            write_stderr("error: '$reading' is not valid UTF-8 at byte $at")
             return 1u8
         },
     }
@@ -1161,7 +1146,7 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         pins.push(marrow.core.PackagePin { name: r.name, version: r.version })
     }
 
-    let result: marrow.core.MigrationResult = marrow.core.migrate_devenv_project(nix_text, yaml_text, lock_text, pins.view_of(), target)
+    let result: marrow.core.MigrationResult = marrow.core.migrate_devenv_project(texts[0], texts[1], texts[2], pins.view_of(), target)
     let incomplete: bool = !result.unresolved.is_empty()
     let not_translated: u64 = result.count(.NotTranslated)
 

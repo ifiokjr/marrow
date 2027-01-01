@@ -43,6 +43,7 @@ priv const WAITS_PROJECT_ROOT: u8 = 1u8
 priv const WAITS_PACKAGE_ROOT: u8 = 2u8
 priv const WAITS_OTHER: u8 = 4u8
 
+@inline(never)
 priv fn waits_label(bits: u8) -> str {
     match bits {
         1u8 => "project-root",
@@ -52,6 +53,7 @@ priv fn waits_label(bits: u8) -> str {
     }
 }
 
+@inline(never)
 priv fn nix_construct(kind: str, name: str, line: u64, status: ConstructStatus, reason: str, action: str) -> Construct {
     Construct { kind: kind.clone(), name: name.clone(), file: NIX_FILE, line, status, reason: reason.clone(), action: action.clone() }
 }
@@ -81,6 +83,7 @@ priv struct InputPin {
     follows: str = "",
 }
 
+@inline(never)
 priv fn describe_pin(pin: InputPin) -> str {
     if pin.repo.is_empty() {
         return "no url"
@@ -144,6 +147,7 @@ priv fn yaml_split(text: str) -> (str, str) {
     (yaml_unquote(text), "")
 }
 
+@inline(never)
 priv fn yaml_option_construct(key: str, line: u64) -> Construct {
     let status: ConstructStatus = .NotTranslated
     let reason: str = "no Marrow equivalent; not translated"
@@ -172,6 +176,7 @@ priv fn yaml_option_construct(key: str, line: u64) -> Construct {
     Construct { kind: "yaml-option", name: key.clone(), file: YAML_FILE, line, status, reason, action }
 }
 
+@inline(never)
 priv fn apply_input_url(mut pin: InputPin, raw: str) {
     let url: str = yaml_unquote(raw)
     let n: u64 = url.len()
@@ -214,6 +219,7 @@ priv fn apply_input_url(mut pin: InputPin, raw: str) {
     }
 }
 
+@inline(never)
 priv fn push_overlay(mut inputs: Vec<InputPin>, mut report: Vec<Construct>, input_name: str, overlay: str, line: u64) {
     if overlay.is_empty() {
         return
@@ -323,6 +329,7 @@ priv fn read_devenv_yaml(yaml: str, lock: str, mut inputs: Vec<InputPin>, mut re
 }
 
 /// Fills in the revision of each input that `devenv.yaml` leaves to the lock.
+@inline(never)
 priv fn resolve_locked_revs(lock: str, mut inputs: Vec<InputPin>) {
     let pending: bool = for pin in inputs {
         if pin.rev.is_empty() {
@@ -663,12 +670,12 @@ priv fn rewrite_devenv_refs(cmd: str, mut refs: Vec<ScriptRef>) -> str {
 priv fn ref_construct(script: str, line: u64, r: ScriptRef, copied: bool) -> Construct {
     let c: Construct = nix_construct("runtime-reference", script, line, .NotTranslated, "", "")
     c.detail = r.token.clone()
-    let fate: str = if copied { "; the script is copied unchanged and fails where it is used" } else { "; the script it is in was not translated" }
+    let fate: str = if copied { "; the command is copied unchanged and fails where it uses this" } else { "; the script it is in was not translated" }
     match r.class {
         .Rewritten => {
             if copied {
                 c.status = .Changed
-                c.reason = "rewritten to $$MARROW_PROJECT_ROOT, which Marrow sets in activated shells and for `marrow run` and `marrow exec`"
+                c.reason = "rewritten to $$MARROW_PROJECT_ROOT, which Marrow sets for `marrow run`, `marrow exec`, `marrow up` and activated shells"
             } else {
                 c.reason = "not rewritten: the script it is in was not translated"
                 c.action = "use $$MARROW_PROJECT_ROOT when you translate the script"
@@ -706,6 +713,7 @@ priv fn script_body_offset(s: str, start: u64) -> u64 {
     pos
 }
 
+@inline(never)
 priv fn option_construct(name: str, value: str, line: u64) -> Construct {
     let c: Construct = nix_construct("option", name, line, .NotTranslated, "no Marrow equivalent; not translated", "decide whether the project still needs it and set it up by hand")
     if name == "apple.sdk" && value == "null" {
@@ -807,6 +815,7 @@ pub fn MigrationResult.report_text(r: MigrationResult) -> str {
     out.to_str() ?? ""
 }
 
+@inline(never)
 priv fn push_json_field(mut out: std.bytes.Bytes, key: str, value: str, last: bool) {
     push3(mut out, "\"", key, "\":")
     buf_push_str(mut out, json_str(value))
@@ -815,6 +824,7 @@ priv fn push_json_field(mut out: std.bytes.Bytes, key: str, value: str, last: bo
     }
 }
 
+@inline(never)
 priv fn push_json_count(mut out: std.bytes.Bytes, key: str, value: u64, last: bool) {
     push3(mut out, "\"", key, "\":")
     out.push_u64(value)

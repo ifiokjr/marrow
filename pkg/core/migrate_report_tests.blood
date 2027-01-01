@@ -1,0 +1,613 @@
+namespace marrow.core
+
+// Every fixture below is synthetic. Each one reproduces a shape found in real
+// DevEnv projects without copying any of them.
+
+priv const REV_A: str = "1111111111111111111111111111111111111111"
+priv const REV_B: str = "2222222222222222222222222222222222222222"
+priv const REV_C: str = "3333333333333333333333333333333333333333"
+
+priv fn report_pins() -> Vec<PackagePin> {
+    let pins: Vec<PackagePin> = Vec.new<PackagePin>()
+    pins.push(PackagePin { name: "jq", version: "1.8.2" })
+    pins.push(PackagePin { name: "dprint", version: "0.67.2" })
+    pins.push(PackagePin { name: "mdt", version: "0.9.11" })
+    pins.push(PackagePin { name: "monochange", version: "0.27.1" })
+    pins
+}
+
+priv fn report_of(nix: str, yaml: str, lock: str) -> MigrationResult {
+    let pins: Vec<PackagePin> = report_pins()
+    migrate_devenv_project(nix, yaml, lock, pins.view_of(), Target.DarwinArm64)
+}
+
+priv fn construct_of(r: MigrationResult, kind: str, name: str) -> Option<Construct> {
+    for c in r.constructs {
+        if c.kind == kind && c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// The runtime reference `token` inside the script or process `owner`.
+priv fn reference_of(r: MigrationResult, owner: str, token: str) -> Option<Construct> {
+    for c in r.constructs {
+        if c.kind == "runtime-reference" && c.name == owner && c.detail == token {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn count_kind(r: MigrationResult, kind: str) -> u64 {
+    let n: u64 = 0u64
+    for c in r.constructs {
+        if c.kind == kind {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "migrate_report_reads_inputs_revisions_and_aliases" {
+    let yaml: str = """
+# yaml-language-server: $$schema=https://devenv.sh/devenv.schema.json
+inputs:
+  nixpkgs:
+    url: github:NixOS/nixpkgs/nixpkgs-unstable
+  tools:
+    url: github:example/tools
+  tools-old:
+    # An older revision of the same repository, for one exact version.
+    url: github:example/tools/$REV_B
+    inputs:
+      nixpkgs:
+        follows: nixpkgs
+  single:
+    url: github:example/single
+  unused:
+    url: github:example/unused
+  git-hooks:
+    url: github:cachix/git-hooks.nix
+  pre-commit-hooks:
+    follows: git-hooks
+  rust-overlay:
+    url: github:oxalica/rust-overlay
+    overlays:
+      - default
+  private:
+    url: git+https://user:hunter2@example.invalid/private.git
+allowUnfree: true
+require_version: ">=2.0"
+clean:
+  enabled: true
+  keep:
+    - HOME
+"""
+    let lock: str = """
+{
+  "nodes": {
+    "nixpkgs": { "locked": { "owner": "NixOS", "repo": "nixpkgs", "rev": "$REV_A", "type": "github" } },
+    "tools": { "locked": { "owner": "example", "repo": "tools", "rev": "$REV_C", "type": "github" } },
+    "root": { "inputs": { "nixpkgs": "nixpkgs", "tools": "tools" } }
+  },
+  "root": "root",
+  "version": 7
+}
+"""
+    let nix: str = r#"
+{ pkgs, inputs, ... }:
+let
+  system = pkgs.stdenv.hostPlatform.system;
+  custom = inputs.tools.packages.${system};
+  oldPkgs = inputs.tools-old.packages.${pkgs.stdenv.system};
+  exported = inputs.single.packages.${system} or { };
+  onepkg = exported.onepkg or null;
+in
+{
+  packages = with pkgs; [
+    jq
+    custom.mdt
+    oldPkgs.monochange
+    custom.nowhere
+    onepkg
+  ];
+}
+"#
+    let r: MigrationResult = report_of(nix, yaml, lock)
+
+    // The revision comes from devenv.lock when devenv.yaml does not pin one.
+    let .Some(nixpkgs) = construct_of(r, "input", "nixpkgs") else { assert false; return }
+    assert nixpkgs.file == "devenv.yaml"
+    assert nixpkgs.line == 3u64
+    assert nixpkgs.status is .Changed
+    assert nixpkgs.detail == "github:NixOS/nixpkgs@$REV_A (devenv.lock)"
+    let .Some(tools) = construct_of(r, "input", "tools") else { assert false; return }
+    assert tools.status is .Changed
+    assert tools.detail == "github:example/tools@$REV_C (devenv.lock)"
+    assert tools.reason.starts_with("1 package(s) from this input now come from Marrow recipes at the catalog version")
+    let .Some(tools_old) = construct_of(r, "input", "tools-old") else { assert false; return }
+    assert tools_old.detail == "github:example/tools@$REV_B (devenv.yaml)"
+    // An input none of whose packages has a recipe is not translated.
+    let .Some(single) = construct_of(r, "input", "single") else { assert false; return }
+    assert single.status is .NotTranslated
+    assert single.detail == "github:example/single (no locked revision)"
+    assert single.reason == "none of the 1 package(s) taken from this input has a Marrow recipe"
+    let .Some(unused) = construct_of(r, "input", "unused") else { assert false; return }
+    assert unused.status is .NotTranslated
+    let .Some(hooks) = construct_of(r, "input", "git-hooks") else { assert false; return }
+    assert hooks.status is .Changed
+    let .Some(follower) = construct_of(r, "input", "pre-commit-hooks") else { assert false; return }
+    assert follower.status is .Changed
+    assert follower.detail == "follows git-hooks"
+    let .Some(overlay_input) = construct_of(r, "input", "rust-overlay") else { assert false; return }
+    assert overlay_input.status is .NotTranslated
+    let .Some(overlay) = construct_of(r, "overlay", "rust-overlay.default") else { assert false; return }
+    assert overlay.status is .NotTranslated
+    // Only the scheme of a non-GitHub URL is repeated, never what follows it.
+    let .Some(private) = construct_of(r, "input", "private") else { assert false; return }
+    assert private.detail == "git+https (no locked revision)"
+    assert !r.report_text().contains("hunter2")
+    assert !r.manifest.contains("hunter2")
+
+    let .Some(unfree) = construct_of(r, "yaml-option", "allowUnfree") else { assert false; return }
+    assert unfree.status is .Changed
+    let .Some(version) = construct_of(r, "yaml-option", "require_version") else { assert false; return }
+    assert version.status is .Changed
+    let .Some(clean) = construct_of(r, "yaml-option", "clean") else { assert false; return }
+    assert clean.status is .NotTranslated
+
+    // A package reached through an alias resolves to its recipe, at the
+    // catalog version, and says which input and revision DevEnv used.
+    let .Some(mdt) = construct_of(r, "package", "custom.mdt") else { assert false; return }
+    assert mdt.status is .Changed
+    assert mdt.line == 13u64
+    assert mdt.detail == "mdt@0.9.11"
+    assert mdt.reason.contains("input 'tools' at github:example/tools@$REV_C (devenv.lock)")
+    let .Some(monochange) = construct_of(r, "package", "oldPkgs.monochange") else { assert false; return }
+    assert monochange.reason.contains("input 'tools-old' at github:example/tools@$REV_B (devenv.yaml)")
+    let .Some(jq) = construct_of(r, "package", "jq") else { assert false; return }
+    assert jq.reason.contains("input 'nixpkgs'")
+    let .Some(nowhere) = construct_of(r, "package", "custom.nowhere") else { assert false; return }
+    assert nowhere.status is .NotTranslated
+    assert nowhere.reason.starts_with("no Marrow recipe named 'nowhere'")
+    let .Some(onepkg) = construct_of(r, "package", "onepkg") else { assert false; return }
+    assert onepkg.status is .NotTranslated
+    assert onepkg.reason.contains("input 'single'")
+
+    // No version is carried from a revision: the files do not record one.
+    assert r.exact_versions() == 0u64
+    assert r.manifest.contains("mdt = \"0.9.11\" # catalog version; DevEnv pinned it through input tools: github:example/tools@$REV_C (devenv.lock)")
+    assert r.manifest.contains("monochange = \"0.27.1\" # catalog version; DevEnv pinned it through input tools-old: github:example/tools@$REV_B (devenv.yaml)")
+    assert r.manifest.contains("jq = \"1.8.2\"\n")
+    let m: Manifest = parse_manifest(r.manifest)?
+    assert m.packages.len() == 3u64
+
+    // devenv.yaml comes first, then devenv.nix, each in line order.
+    let seen_nix: bool = false
+    let last_line: u64 = 0u64
+    for c in r.constructs {
+        if c.file == "devenv.nix" && !seen_nix {
+            seen_nix = true
+            last_line = 0u64
+        }
+        assert seen_nix || c.file == "devenv.yaml"
+        assert c.line >= last_line
+        last_line = c.line
+    }
+}
+
+test "migrate_report_without_yaml_or_lock_says_what_it_could_not_resolve" {
+    let nix: str = r#"
+{ pkgs, inputs, ... }:
+let
+  custom = inputs.tools.packages.${pkgs.stdenv.system};
+in
+{
+  packages = [ pkgs.jq custom.mdt ];
+}
+"#
+    let r: MigrationResult = report_of(nix, "", "")
+    assert count_kind(r, "input") == 0u64
+    let .Some(mdt) = construct_of(r, "package", "custom.mdt") else { assert false; return }
+    assert mdt.status is .Changed
+    assert mdt.reason.contains("DevEnv took it from input 'tools', and the project files do not record which version that was")
+    assert r.exact_versions() == 0u64
+
+    // A lock that is not JSON leaves the revision unresolved instead of failing.
+    let yaml: str = "inputs:\n  tools:\n    url: github:example/tools\n"
+    let broken: MigrationResult = report_of(nix, yaml, "{ not json")
+    let .Some(tools) = construct_of(broken, "input", "tools") else { assert false; return }
+    assert tools.detail == "github:example/tools (no locked revision)"
+
+    // Inputs written as an inline mapping are reported, not guessed at.
+    let inline: MigrationResult = report_of(nix, "inputs: { tools: { url: \"github:example/tools\" } }\n", "")
+    let .Some(unread) = construct_of(inline, "input", "inputs") else { assert false; return }
+    assert unread.status is .NotTranslated
+}
+
+test "migrate_report_covers_constructs_marrow_does_not_translate" {
+    let nix: str = r#"
+{ pkgs, lib, config, ... }:
+let
+  isCI = builtins.getEnv "CI" != "";
+in
+{
+  packages = [ pkgs.jq (pkgs.writeShellScriptBin "x" "true") ] ++ lib.optionals pkgs.stdenv.isLinux [ pkgs.dprint ];
+
+  apple.sdk = null;
+  dotenv.disableHint = true;
+  stdenv = pkgs.clangStdenv;
+  devcontainer.enable = true;
+  difftastic.enable = true;
+
+  languages.php.enable = true;
+  languages.dotnet.enable = true;
+
+  env.STATIC = "one";
+  env.TOOL = "${pkgs.protobuf}/bin/protoc";
+  env.ROOT = "${config.env.DEVENV_ROOT}/state";
+
+  git-hooks = {
+    package = pkgs.prek;
+    hooks = {
+      "lint:commit" = {
+        enable = true;
+        entry = "${config.env.DEVENV_PROFILE}/bin/lint";
+        stages = [ "pre-commit" "pre-push" ];
+      };
+      plain = {
+        enable = true;
+        entry = "true";
+      };
+    };
+  };
+  git-hooks.hooks.dotted.enable = true;
+
+  tasks."app:setup" = {
+    exec = "echo ${pkgs.jq}/bin/jq";
+    before = [ "devenv:enterShell" ];
+  };
+
+  services.postgres = {
+    enable = !isCI;
+    port = 5433;
+  };
+
+  processes.web.exec = "pnpm dev";
+  processes.api.exec = "${pkgs.jq}/bin/jq .";
+
+  profiles.extra.module.packages = [ pkgs.jq ];
+
+  scripts.build = {
+    exec = "make";
+    packages = [ pkgs.gnumake ];
+  };
+
+  enterShell = ''
+    echo hello
+  '';
+
+  enterTest = ''
+    make test
+  '';
+}
+"#
+    let r: MigrationResult = report_of(nix, "", "")
+
+    let .Some(jq) = construct_of(r, "package", "pkgs.jq") else { assert false; return }
+    assert jq.status is .Changed
+    let .Some(expr) = construct_of(r, "package", "(expression)") else { assert false; return }
+    assert expr.status is .NotTranslated
+    assert expr.line == 7u64
+    let .Some(skipped) = construct_of(r, "package", "pkgs.dprint") else { assert false; return }
+    assert skipped.status is .Changed
+    assert skipped.reason.contains("the target is darwin-arm64")
+
+    let .Some(sdk) = construct_of(r, "option", "apple.sdk") else { assert false; return }
+    assert sdk.status is .Changed
+    assert sdk.line == 9u64
+    let .Some(hint) = construct_of(r, "option", "dotenv.disableHint") else { assert false; return }
+    assert hint.status is .Changed
+    let .Some(stdenv) = construct_of(r, "option", "stdenv") else { assert false; return }
+    assert stdenv.status is .NotTranslated
+    let .Some(devcontainer) = construct_of(r, "option", "devcontainer.enable") else { assert false; return }
+    assert devcontainer.status is .NotTranslated
+    assert devcontainer.reason == "Marrow does not generate a devcontainer"
+    let .Some(unknown) = construct_of(r, "option", "difftastic.enable") else { assert false; return }
+    assert unknown.status is .NotTranslated
+
+    let .Some(php) = construct_of(r, "language", "languages.php.enable") else { assert false; return }
+    assert php.status is .NotTranslated
+    let .Some(dotnet) = construct_of(r, "language", "languages.dotnet.enable") else { assert false; return }
+    assert dotnet.status is .NotTranslated
+
+    let .Some(env_static) = construct_of(r, "env", "STATIC") else { assert false; return }
+    assert env_static.status is .Translated
+    let .Some(env_tool) = construct_of(r, "env", "TOOL") else { assert false; return }
+    assert env_tool.status is .NotTranslated
+    assert env_tool.waits_on == "package-root"
+    let .Some(env_root) = construct_of(r, "env", "ROOT") else { assert false; return }
+    assert env_root.status is .NotTranslated
+    assert env_root.waits_on == "project-root"
+
+    let .Some(runner) = construct_of(r, "option", "git-hooks.package") else { assert false; return }
+    assert runner.status is .Changed
+    let .Some(hook) = construct_of(r, "git-hook", "lint:commit") else { assert false; return }
+    assert hook.status is .NotTranslated
+    assert hook.line == 25u64
+    assert hook.detail == "pre-commit pre-push"
+    assert hook.waits_on == "package-root"
+    let .Some(plain) = construct_of(r, "git-hook", "plain") else { assert false; return }
+    assert plain.detail == ""
+    assert plain.waits_on == ""
+    let .Some(dotted) = construct_of(r, "git-hook", "dotted") else { assert false; return }
+    assert dotted.status is .NotTranslated
+    assert count_kind(r, "git-hook") == 3u64
+
+    let .Some(task) = construct_of(r, "task", "app:setup") else { assert false; return }
+    assert task.status is .NotTranslated
+    assert task.waits_on == "package-root"
+    let .Some(service) = construct_of(r, "service", "postgres") else { assert false; return }
+    assert service.status is .NotTranslated
+    assert count_kind(r, "service") == 1u64
+
+    let .Some(web) = construct_of(r, "process", "web") else { assert false; return }
+    assert web.status is .Translated
+    let .Some(api) = construct_of(r, "process", "api") else { assert false; return }
+    assert api.status is .NotTranslated
+    assert r.manifest.contains("[processes.web]\ncmd = \"pnpm dev\"")
+    assert !r.manifest.contains("[processes.api]")
+
+    assert count_kind(r, "profile") == 1u64
+    let .Some(local) = construct_of(r, "script-packages", "build") else { assert false; return }
+    assert local.status is .NotTranslated
+    assert local.reason.starts_with("attribute 'packages' ([ pkgs.gnumake ])")
+    let .Some(build) = construct_of(r, "script", "build") else { assert false; return }
+    assert build.status is .Translated
+
+    let .Some(enter_shell) = construct_of(r, "enter-shell", "") else { assert false; return }
+    assert enter_shell.status is .NotTranslated
+    let .Some(enter_test) = construct_of(r, "enter-test", "enterTest") else { assert false; return }
+    assert enter_test.status is .NotTranslated
+
+    assert r.manifest.contains("construct(s) of the DevEnv project were not translated; `marrow migrate devenv --check` lists each one.")
+    let _ = parse_manifest(r.manifest)?
+}
+
+test "migrate_report_reads_hooks_tasks_and_services_in_wrapped_and_grouped_forms" {
+    let nix: str = r#"
+{ pkgs, lib, ... }:
+{
+  git-hooks = lib.mkIf (!isCI) {
+    hooks = {
+      format = {
+        enable = true;
+        entry = "${pkgs.dprint}/bin/dprint check";
+        stages = [ "commit-msg" ];
+      };
+    };
+  };
+  pre-commit.hooks.legacy.enable = true;
+  tasks = {
+    "one:task" = {
+      exec = ''
+        echo one
+      '';
+    };
+    "two:task".exec = lib.mkForce "echo two";
+  };
+  services = {
+    redis.enable = true;
+    postgres = {
+      enable = true;
+    };
+  };
+  processes = {
+    worker.exec = "run-worker";
+  };
+}
+"#
+    let r: MigrationResult = report_of(nix, "", "")
+    let .Some(format) = construct_of(r, "git-hook", "format") else { assert false; return }
+    assert format.detail == "commit-msg"
+    assert format.line == 6u64
+    assert format.waits_on == "package-root"
+    let .Some(legacy) = construct_of(r, "git-hook", "legacy") else { assert false; return }
+    assert legacy.status is .NotTranslated
+    assert count_kind(r, "task") == 2u64
+    let .Some(one) = construct_of(r, "task", "one:task") else { assert false; return }
+    assert one.line == 15u64
+    assert count_kind(r, "service") == 2u64
+    let .Some(redis) = construct_of(r, "service", "redis") else { assert false; return }
+    assert redis.line == 23u64
+    // A grouped process definition is reported instead of being dropped.
+    let .Some(worker) = construct_of(r, "process", "worker") else { assert false; return }
+    assert worker.status is .NotTranslated
+    assert r.count(.Translated) == 0u64
+}
+
+test "migrate_report_lists_each_runtime_reference_and_rewrites_project_root" {
+    let nix: str = r#"
+{ pkgs, ... }:
+{
+  scripts = {
+    "cd:root" = {
+      exec = ''
+        # $DEVENV_ROOT in a comment is left alone
+        cd "$DEVENV_ROOT/app"
+        echo "''${DEVENV_ROOT:-unset}" "''${DEVENV_ROOT}"
+      '';
+      description = "Uses the project root.";
+    };
+    "profile:tool".exec = ''
+      "$DEVENV_PROFILE/bin/tool" --version
+      ls .devenv/profile/bin
+      cat .devenv/state/pg/log
+    '';
+    "update:deps".exec = "devenv update && echo done";
+    "mixed".exec = ''
+      cd "$DEVENV_ROOT"
+      devenv shell true
+      export DEVENV_ROOT=/elsewhere
+    '';
+    "with:nix".exec = ''
+      ${pkgs.jq}/bin/jq . "$DEVENV_ROOT/data.json"
+      ls .devenv/profile/bin
+    '';
+    "with:let".exec = ''
+      cd ${appDir}
+    '';
+    "my-devenv-tool".exec = "echo mydevenv update; echo ./devenv shell";
+    "picked".exec = if pkgs.stdenv.isDarwin then "a" else "b";
+    plain.exec = "echo plain";
+  };
+  processes.web.exec = "cd $DEVENV_ROOT/web && pnpm dev";
+}
+"#
+    let r: MigrationResult = report_of(nix, "", "")
+    let m: Manifest = parse_manifest(r.manifest)?
+
+    // Read expansions of DEVENV_ROOT are rewritten, one report entry each.
+    let .Some(cd_root) = m.find_script("cd:root") else { assert false; return }
+    assert cd_root.cmd == "# $$DEVENV_ROOT in a comment is left alone\ncd \"$$MARROW_PROJECT_ROOT/app\"\necho \"$${MARROW_PROJECT_ROOT:-unset}\" \"$${MARROW_PROJECT_ROOT}\""
+    let .Some(cd_root_script) = construct_of(r, "script", "cd:root") else { assert false; return }
+    assert cd_root_script.status is .Changed
+    assert cd_root_script.line == 5u64
+    let rewritten: u64 = 0u64
+    for c in r.constructs {
+        if c.kind == "runtime-reference" && c.name == "cd:root" {
+            assert c.status is .Changed
+            assert c.detail == "$$DEVENV_ROOT"
+            assert c.line == 8u64 || c.line == 9u64
+            rewritten += 1u64
+        }
+    }
+    assert rewritten == 3u64
+
+    // Everything else DevEnv provides at run time is copied and reported.
+    let .Some(profile_tool) = m.find_script("profile:tool") else { assert false; return }
+    assert profile_tool.cmd.contains("\"$$DEVENV_PROFILE/bin/tool\" --version")
+    let .Some(profile_var) = reference_of(r, "profile:tool", "$$DEVENV_PROFILE") else { assert false; return }
+    assert profile_var.status is .NotTranslated
+    assert profile_var.line == 14u64
+    assert profile_var.waits_on == "package-root"
+    let .Some(profile_dir) = reference_of(r, "profile:tool", ".devenv/profile/bin") else { assert false; return }
+    assert profile_dir.line == 15u64
+    assert profile_dir.waits_on == "package-root"
+    let .Some(state_dir) = reference_of(r, "profile:tool", ".devenv/state/pg") else { assert false; return }
+    assert state_dir.status is .NotTranslated
+    assert state_dir.waits_on == ""
+    let .Some(profile_script) = construct_of(r, "script", "profile:tool") else { assert false; return }
+    assert profile_script.status is .Translated
+    assert profile_script.reason == "copied unchanged; the DevEnv references in it are listed on their own lines"
+    assert r.manifest.contains("# Note: script 'profile:tool' still refers to DevEnv at run time ($$DEVENV_PROFILE, .devenv/profile/bin, .devenv/state/pg); see the migration report")
+
+    let .Some(update) = reference_of(r, "update:deps", "devenv update") else { assert false; return }
+    assert update.status is .NotTranslated
+    assert update.action.contains("marrow")
+
+    let .Some(mixed) = m.find_script("mixed") else { assert false; return }
+    assert mixed.cmd == "cd \"$$MARROW_PROJECT_ROOT\"\ndevenv shell true\nexport DEVENV_ROOT=/elsewhere"
+    let .Some(mixed_script) = construct_of(r, "script", "mixed") else { assert false; return }
+    assert mixed_script.status is .Changed
+    assert mixed_script.reason.ends_with("other DevEnv references in it are listed on their own lines")
+    let .Some(shell) = reference_of(r, "mixed", "devenv shell") else { assert false; return }
+    assert shell.status is .NotTranslated
+    // An assignment to DEVENV_ROOT is not an expansion, so it is not rewritten.
+    let .Some(assigned) = reference_of(r, "mixed", "DEVENV_ROOT") else { assert false; return }
+    assert assigned.status is .NotTranslated
+
+    // A script that was not translated still lists its references.
+    assert m.find_script("with:nix") is .None
+    let .Some(with_nix) = construct_of(r, "script", "with:nix") else { assert false; return }
+    assert with_nix.status is .NotTranslated
+    assert with_nix.waits_on == "package-root"
+    let .Some(inner_root) = reference_of(r, "with:nix", "$$DEVENV_ROOT") else { assert false; return }
+    assert inner_root.status is .NotTranslated
+    assert inner_root.line == 25u64
+    assert inner_root.action == "use $$MARROW_PROJECT_ROOT when you translate the script"
+    let .Some(inner_profile) = reference_of(r, "with:nix", ".devenv/profile/bin") else { assert false; return }
+    assert inner_profile.line == 26u64
+
+    // An interpolation of a local binding waits on neither kind of reference.
+    let .Some(with_let) = construct_of(r, "script", "with:let") else { assert false; return }
+    assert with_let.status is .NotTranslated
+    assert with_let.waits_on == ""
+
+    // Words that only contain "devenv" are not references.
+    let .Some(lookalike) = construct_of(r, "script", "my-devenv-tool") else { assert false; return }
+    assert lookalike.status is .Translated
+    assert lookalike.reason == ""
+
+    let .Some(picked) = construct_of(r, "script", "picked") else { assert false; return }
+    assert picked.status is .NotTranslated
+    assert picked.reason.starts_with("exec uses unsupported Nix expression")
+    let .Some(plain) = construct_of(r, "script", "plain") else { assert false; return }
+    assert plain.status is .Translated
+
+    // A translated process command is treated like a script body.
+    assert r.manifest.contains("[processes.web]\ncmd = \"cd $$MARROW_PROJECT_ROOT/web && pnpm dev\"")
+    let .Some(web_ref) = reference_of(r, "web", "$$DEVENV_ROOT") else { assert false; return }
+    assert web_ref.status is .Changed
+    assert web_ref.line == 35u64
+}
+
+test "migrate_report_text_and_json_carry_every_construct" {
+    let nix: str = r#"
+{ pkgs, ... }:
+{
+  packages = [ pkgs.jq pkgs.unknown-tool ];
+  env.NAME = "value";
+  scripts.hello.exec = "echo \"hi\"";
+  services.redis.enable = true;
+}
+"#
+    let r: MigrationResult = report_of(nix, "inputs:\n  nixpkgs:\n    url: github:NixOS/nixpkgs/nixos-25.11\n", "")
+    assert r.constructs.len() == 6u64
+    assert r.count(.Translated) == 2u64
+    assert r.count(.Changed) == 2u64
+    assert r.count(.NotTranslated) == 2u64
+
+    let text: str = r.report_text()
+    assert text.starts_with("migration report: 6 construct(s) found: 2 translated, 2 translated with a change, 2 not translated; 0 exact package version(s) preserved\n")
+    assert text.contains("\n  not translated:\n    devenv.nix:4: package pkgs.unknown-tool: no Marrow recipe named 'unknown-tool'")
+    assert text.contains("    devenv.nix:7: service redis: Marrow does not manage services. To do: run it outside Marrow, for example in a container\n")
+    assert text.contains("\n  translated with a change:\n    devenv.yaml:2: input nixpkgs [github:NixOS/nixpkgs/nixos-25.11 (no locked revision)]")
+    assert text.contains("\n  translated:\n    devenv.nix:5: env NAME\n    devenv.nix:6: script hello\n")
+
+    let files: Vec<str> = Vec.new<str>()
+    files.push("devenv.nix")
+    files.push("devenv.yaml")
+    let json: str = r.report_json(files.view_of(), "darwin-arm64")
+    let doc: std.json.Value = try { std.json.Value.parse(json)? } catch {
+        std.json.Bad { .. } => { assert false; return },
+    }
+    let .Some(schema) = doc.get_view("schema") else { assert false; return }
+    assert schema.as_u64() == .Some(1u64)
+    let .Some(target) = doc.get_view("target") else { assert false; return }
+    assert target.as_str() == .Some("darwin-arm64")
+    let .Some(summary) = doc.get_view("summary") else { assert false; return }
+    let .Some(total) = summary.get_view("constructs") else { assert false; return }
+    assert total.as_u64() == .Some(6u64)
+    let .Some(missing) = summary.get_view("not_translated") else { assert false; return }
+    assert missing.as_u64() == .Some(2u64)
+    let .Some(exact) = summary.get_view("exact_versions_preserved") else { assert false; return }
+    assert exact.as_u64() == .Some(0u64)
+    // The manifest travels inside the document, quotes and newlines escaped.
+    let .Some(manifest) = doc.get_view("manifest") else { assert false; return }
+    assert manifest.as_str() == .Some(r.manifest)
+    assert json.contains("{\"kind\":\"service\",\"name\":\"redis\",\"file\":\"devenv.nix\",\"line\":7,\"status\":\"not-translated\",")
+    assert json.contains("\"files\":[\"devenv.nix\", \"devenv.yaml\"]")
+}
+
+test "migrate_report_flags_a_module_it_cannot_read" {
+    let r: MigrationResult = report_of("import ./shared.nix\n", "", "")
+    assert r.constructs.len() == 1u64
+    assert r.constructs[0].kind == "module"
+    assert r.constructs[0].status is .NotTranslated
+
+    let empty: MigrationResult = report_of("", "", "")
+    assert empty.constructs.is_empty()
+}
