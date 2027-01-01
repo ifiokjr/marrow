@@ -61,7 +61,7 @@ test "setup_racy_entry_rule_and_separate_root_records" {
             cmd: "echo hi",
             fp: fp1.clone(),
             snap_ns: now_ns,
-            deps: Vec.new<marrow.core.EnvVar>(),
+            deps: Vec.new<StepValue>(),
             inputs: cache1.clone(),
         }
         let (fp2, _, _, _, dirty2) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(racy_rec), now_ns)?
@@ -75,7 +75,7 @@ test "setup_racy_entry_rule_and_separate_root_records" {
             cmd: "echo hi",
             fp: fp1.clone(),
             snap_ns: now_ns + 10000000000i64,
-            deps: Vec.new<marrow.core.EnvVar>(),
+            deps: Vec.new<StepValue>(),
             inputs: cache1,
         }
         let (fp3, _, _, _, dirty3) = compute_step_fingerprint(proj_a, "s", ["in.txt"], .Some(old_rec), now_ns + 10000000000i64)?
@@ -281,7 +281,7 @@ inputs = ["u.txt"]
             assert run_setup(root, target, SetupOptions { force: true, names: ["base"] })? == 0u8
             let (_, m1, _, _) = load_project_files(root)?
             let due_c = collect_due_steps(root, m1, m1.setup.view_of(), setup_record_dir(store, root))?
-            assert due_c.len() == 1u64 && due_c[0].key == "dep" && due_c[0].value == "dependency 'base' ran again"
+            assert due_c.len() == 1u64 && due_c[0].step == "dep" && due_c[0].value == "dependency 'base' ran again"
             assert run_setup(root, target, SetupOptions {})? == 0u8
 
             // (b) Command change reruns.
@@ -337,7 +337,7 @@ depends_on = ["base"]
                 cmd: multi.clone(),
                 fp: marrow.core.sha256_str("fp"),
                 snap_ns: 12345i64,
-                deps: Vec.new<marrow.core.EnvVar>(),
+                deps: Vec.new<StepValue>(),
                 inputs: Vec.new<SetupInputCache>(),
             }
             write_setup_record(rec_dir, "multi", rec)?
