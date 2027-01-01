@@ -1,0 +1,21 @@
+name = "wait-for-them"
+version = "0.5.1"
+tag = "v0.5.1"
+description = "Wait until TCP services are running"
+homepage = "https://github.com/shenek/wait-for-them"
+license = "GPL-3.0"
+repo = "shenek/wait-for-them"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["wait-for-them"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "wait-for-them-macos"
+linux-x86_64 = "wait-for-them-linux"
+
+[sha256]
+darwin-arm64 = "7010913065f824cef9c473668d30ca2af0eecca952efeb356b6605d2414cedec"
+linux-x86_64 = "c221ae4d2597bd91943c9fefd60306033d6fe1e5f8380067928ec25cfb00bfa0"

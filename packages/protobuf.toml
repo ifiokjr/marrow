@@ -1,0 +1,23 @@
+name = "protobuf"
+version = "37.1"
+tag = "v37.1"
+description = "Protocol Buffers compiler (protoc) with the well-known type definitions"
+homepage = "https://protobuf.dev"
+license = "BSD-3-Clause"
+repo = "protocolbuffers/protobuf"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = ""
+bins = ["protoc"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "protoc-{version}-osx-aarch_64.zip"
+linux-x86_64 = "protoc-{version}-linux-x86_64.zip"
+linux-arm64 = "protoc-{version}-linux-aarch_64.zip"
+
+[sha256]
+darwin-arm64 = "54960dc0dd71d714d653ec2050bd3f3b0e8393f4c3f174dffc89445e5cee601f"
+linux-x86_64 = "46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8"
+linux-arm64 = "9a7af4dd2e1fbfd72d84cf8c98733198d0aae28966871e57dca5e90236cc7462"

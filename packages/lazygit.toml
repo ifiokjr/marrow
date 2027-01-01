@@ -1,0 +1,23 @@
+name = "lazygit"
+version = "0.69.0"
+tag = "v0.69.0"
+description = "Simple terminal UI for git commands"
+homepage = "https://github.com/jesseduffield/lazygit"
+license = "MIT"
+repo = "jesseduffield/lazygit"
+source_kind = "github-release"
+attestation = "checksum"
+checksum_asset = "checksums.txt"
+bins = ["lazygit"]
+strip_components = 0
+mirrors = []
+
+[assets]
+darwin-arm64 = "lazygit_{version}_darwin_arm64.tar.gz"
+linux-x86_64 = "lazygit_{version}_linux_x86_64.tar.gz"
+linux-arm64 = "lazygit_{version}_linux_arm64.tar.gz"
+
+[sha256]
+darwin-arm64 = "244401b25c72483ca2dba9d82d0f1bcc966d8a9447416248e40fcfda02afd71c"
+linux-x86_64 = "d4455e225c3bf0647175fec5469ba0bd0e356f165d6606c0ea7691d7d1f08108"
+linux-arm64 = "ab0770a6fc15f30642f0840b7fa36c50f718b153c4c1d5f81516249b8b3f6f93"
