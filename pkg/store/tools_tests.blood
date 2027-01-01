@@ -16,7 +16,7 @@ test "standalone_tools_refuse_execution_before_reusing_or_writing_environment" {
                 std.sys.write_text(manifest, "[isolation]\nmode = 'strict'\n[scripts]\nrun = 'true'\n$request")?
                 let sync = try sync_project(root, false, target)
                 let .Err(e) = sync else { assert false; return }
-                if request.starts_with("[tools.python]") {
+                if !request.starts_with("[tools.go]") {
                     assert e.message().contains("marrow lock")
                 } else {
                     assert e.message().contains("standalone tool execution is not supported")
@@ -83,7 +83,7 @@ test "python_sync_checks_all_declarations_and_runtime_pins_before_installing" {
     }
 }
 
-test "python_sync_publishes_verified_commands_with_packages_without_admitting_execution" {
+test "python_sync_and_python_activation_share_commands_with_packages_and_rust" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-sync-python-")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -144,11 +144,203 @@ test "python_sync_publishes_verified_commands_with_packages_without_admitting_ex
                 assert std.sys.Fs.read_text("$bin/Run")?.contains(" -I -B ")
                 assert sync_project(root, false, target)? == report
                 assert std.sys.Fs.read_text("$root/marrow.lock")? == text
+                let script = activate_env(root, "bash", target)?
+                assert script.contains(bin) && script.contains("CARGO_HOME")
+                assert activate_env_synced_only(root, "bash", target)? == script
+                for name in ["Run", "helper", "probe", "rustc"] {
+                    assert which_tool(root, target, name)? == .Some("$bin/$name")
+                }
+                std.sys.Fs.remove("$bin/Run")?
+                assert (try which_tool(root, target, "rustc")).is_err()
+                assert activate_env_synced_only(root, "bash", target)? == ""
+            }
+        }
+    }
+}
+
+priv fn assert_python_activation_refused(
+    root: str, target: marrow.core.Target,
+) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    assert (try activate_env(root, "bash", target)).is_err()
+    assert activate_env_synced_only(root, "zsh", target)? == render_deactivate_script("zsh")?
+    assert !project_status(root, target)?.env_ready
+    assert (try which_tool(root, target, "Run")).is_err()
+    let exec = try exec_in_env(root, target, "Run", Vec.new<str>())
+    let script = try run_script(root, target, "probe", Vec.new<str>())
+    for result in [move exec, move script] {
+        let .Err(e) = result else { assert false; return }
+        assert !e.message().contains("unexpected inherited runtime command")
+    }
+}
+
+test "python_activation_checks_the_exact_synced_commands_without_reinstall_or_discovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-activate-python-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let graph = cache_graph()
+        let catalog = provide { RuntimeRunner(exe) } { tool_runtime_packages(graph.root, target)? }
+        let pin = marrow.core.PythonToolLock.from_graph(graph, target, catalog.view_of())?
+        let venv = "$store/python-tools/${python_tool_key(pin, target)}"
+        let lock = marrow.core.Lockfile { target: target.as_str(), python_tools: [move pin] }
+        let text = marrow.core.serialize_lockfile(lock)
+        let manifest = "[tools.python]\nmy-tool = '1'\n[scripts]\nprobe = 'Run'\n[env]\nPATH = '/ambient'\n"
+        std.sys.write_text("$root/marrow.toml", manifest)?
+        std.sys.write_text("$root/marrow.lock", text)?
+        write_executable_file("$root/Run", "#!/bin/sh\nexit 99\n")?
+        let uv = pkg_store_dir(store, catalog[0])
+        let base = pkg_store_dir(store, catalog[1])
+        std.sys.Fs.make_dir_all(uv)?
+        std.sys.Fs.make_dir_all("$base/bin")?
+        write_executable_file("$uv/uv", "uv")?
+        write_executable_file("$base/bin/python3.13", "cpython")?
+        std.sys.Fs.symlink("python3.13", "$base/bin/python3")?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.write_text(blob_path(store, graph.packages[0].wheels[0].sha256), "wheel")?
+        provide { std.sys.Env.Test, RuntimeRunner(exe) } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("PATH", root)
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "previous")
+            assert_python_activation_refused(root, target)?
+            let report = provide { CacheInstallRunner(exe, false) } { sync_project_offline(root, target)? }
+            let env = report.env_dir
+            let bin = "$env/bin"
+            let wrapper = "$bin/Run"
+            let original = std.sys.Fs.read_text(wrapper)?
+            std.sys.Fs.remove_tree(uv)?
+            std.sys.Fs.remove_tree("$store/blobs")?
+            // A warm project never reopens dependency metadata or discovers new commands.
+            std.sys.Fs.rename("$venv/lib", "$root/hidden")?
+            assert which_tool(root, target, "Run")? == .Some(wrapper.clone())
+            assert which_tool(root, target, "python")?.is_none()
+            let child = build_child_env(root, report.env_key, marrow.core.parse_manifest(manifest)?, store)?
+            assert child.get("PATH") == .Some("$bin:$root")
+            for shell in ["bash", "zsh", "json"] {
+                let snapshot = std.sys.Fs.read_text("$env/env.$shell")?
+                assert snapshot.contains(bin) && !snapshot.contains(venv)
+                assert activate_env_synced_only(root, shell, target)? == snapshot
+            }
+            let other: marrow.core.Target = if target == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
+            assert_python_activation_refused(root, other)?
+            std.sys.write_text("$root/marrow.lock", text.replace(catalog[1].sha256, marrow.core.sha256_str("changed")))?
+            assert_python_activation_refused(root, target)?
+            std.sys.write_text("$root/marrow.lock", text)?
+            for path in ["$env/ready", "$env/python", "$root/install/packages/uv.toml", "$venv/bin/python", wrapper.clone()] {
+                std.sys.Fs.rename(path, "$root/held")?
+                assert_python_activation_refused(root, target)?
+                std.sys.Fs.rename("$root/held", path)?
+            }
+            let record = std.sys.Fs.read_text("$env/python")?
+            std.sys.write_text("$env/python", record.replace("Run", "other"))?
+            assert_python_activation_refused(root, target)?
+            std.sys.write_text("$env/python", record)?
+            let shell = std.sys.Fs.read_text("$env/env.bash")?
+            std.sys.write_text("$env/env.bash", shell.replace(bin, "/ambient"))?
+            assert (try activate_env(root, "bash", target)).is_err()
+            assert activate_env_synced_only(root, "bash", target)? == render_deactivate_script("bash")?
+            std.sys.write_text("$env/env.bash", shell)?
+            write_executable_file("$bin/dependency", "extra")?
+            assert_python_activation_refused(root, target)?
+            std.sys.Fs.remove("$bin/dependency")?
+            std.sys.Fs.remove(wrapper)?
+            std.sys.Fs.symlink("$root/Run", wrapper)?
+            assert_python_activation_refused(root, target)?
+            std.sys.Fs.remove(wrapper)?
+            write_executable_file(wrapper, original.replace("-I", "-i"))?
+            assert_python_activation_refused(root, target)?
+            write_executable_file(wrapper, original)?
+            assert project_status(root, target)?.env_ready
+            write_executable_file("$venv/bin/Run", "#!/bin/sh\nexit 43\n")?
+            assert_python_activation_refused(root, target)?
+        }
+    }
+}
+
+test "npm_sync_checks_installs_and_collisions_before_publishing_pure_and_mixed_tools" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-sync-npm-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let npm = "[tools.npm]\n'@scope/tool' = '1.0.0'\n"
+        let python = "[tools.python]\nmy-tool = '1'\n"
+        let fixture = npm_install_fixture(root)?
+        let input = fixture.pin.package_lock.replace("linux-x86_64", target.as_str())
+        let graph = marrow.core.NpmToolLock.parse(fixture.pin.spec, target, input)?
+        provide { std.sys.Env.Test, RuntimeRunner(exe) } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let catalog = tool_runtime_packages(graph.spec, target)?
+            let pin = marrow.core.NpmToolPin.from_lock(graph, catalog.view_of())?
+            let lock = marrow.core.Lockfile { target: target.as_str(), npm_tools: [move pin] }
+            std.sys.write_text("$root/marrow.toml", npm)?
+            std.sys.write_text("$root/marrow.lock", marrow.core.serialize_lockfile(lock))?
+            let other: marrow.core.Target = if target == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
+            let cross = try sync_project_offline(root, other)
+            assert cross is .Err(.Core { detail }) && detail.contains("native Linux or macOS")
+            assert !std.sys.Fs.exists(store)?
+
+            let base = pkg_store_dir(store, catalog[0])
+            let cli = "lib/node_modules/npm/bin/npm-cli.js"
+            std.sys.Fs.make_dir_all("$base/bin")?
+            std.sys.Fs.make_dir_all("$base/lib/node_modules/npm/bin")?
+            write_executable_file("$base/bin/node", "#!/bin/sh\nexec /bin/sh \"$$@\"\n")?
+            std.sys.Fs.symlink("../$cli", "$base/bin/npm")?
+            write_executable_file("$base/$cli", "exit 37\n")?
+            let bad = try sync_project(root, false, target)
+            assert bad is .Err(.CommandFailed { code: 37u8, .. })
+            assert !std.sys.Fs.exists(envs_dir(store))?
+            write_executable_file("$base/$cli", "$NPM_INSTALL_SCRIPT\ncase \" $$* \" in *' --offline '*) ;; *) exit 38;; esac\n")?
+            std.sys.write_text("$root/marrow.toml", "${npm}[scripts]\nTool = 'true'\n")?
+            let collision = try sync_project_offline(root, target)
+            assert collision is .Err(.Core { detail }) && detail.contains("case-colliding")
+            assert !std.sys.Fs.exists(envs_dir(store))?
+            std.sys.Fs.remove("$base/$cli")?
+            std.sys.write_text("$root/marrow.toml", npm)?
+            let report = sync_project(root, false, target)?
+            assert report.total_tools == 1u64 && report.total_packages == 0u64 && report.script_wrappers == 1u64
+            assert std.sys.Fs.exists("${report.env_dir}/bin/tool")?
+            assert sync_project_offline(root, target)? == report
+            assert (try activate_env(root, "bash", target)).is_err()
+            assert activate_env_synced_only(root, "bash", target)? == ""
+            assert (try which_tool(root, target, "tool")).is_err()
+            assert (try exec_in_env(root, target, "tool", Vec.new<str>())).is_err()
+
+            let py = cache_graph()
+            let packages = tool_runtime_packages(py.root, target)?
+            lock.python_tools.push(marrow.core.PythonToolLock.from_graph(py, target, packages.view_of())?)
+            let text = marrow.core.serialize_lockfile(lock)
+            std.sys.write_text("$root/marrow.lock", text)?
+            let uv = pkg_store_dir(store, packages[0])
+            let base_py = pkg_store_dir(store, packages[1])
+            std.sys.Fs.make_dir_all(uv)?
+            std.sys.Fs.make_dir_all("$base_py/bin")?
+            write_executable_file("$uv/uv", "uv")?
+            write_executable_file("$base_py/bin/python3.13", "cpython")?
+            std.sys.Fs.symlink("python3.13", "$base_py/bin/python3")?
+            std.sys.Fs.make_dir_all(blobs_dir(store))?
+            std.sys.write_text(blob_path(store, py.packages[0].wheels[0].sha256), "wheel")?
+            for manifest in ["$npm$python", "$python$npm"] {
+                std.sys.write_text("$root/marrow.toml", manifest)?
+                std.sys.Env.Test.set("MARROW_HOME", "$root/bad:store")
+                let invalid = try sync_project_offline(root, target)
+                assert invalid is .Err(.Core { detail }) && detail.contains("store path without ':'")
+                assert !std.sys.Fs.exists("$root/bad:store")?
+                std.sys.Env.Test.set("MARROW_HOME", store)
+                let mixed = provide { CacheInstallRunner(exe, false) } { sync_project_offline(root, target)? }
+                assert mixed.total_tools == 2u64 && mixed.script_wrappers == 2u64
+                let bin = "${mixed.env_dir}/bin"
+                assert std.sys.Fs.list(bin)?.len() == 2u64 && std.sys.Fs.exists("$bin/tool")? && std.sys.Fs.exists("$bin/Run")?
+                assert sync_project(root, false, target)? == mixed
+                assert std.sys.Fs.read_text("$root/marrow.lock")? == text
                 assert (try activate_env(root, "bash", target)).is_err()
                 assert activate_env_synced_only(root, "bash", target)? == ""
                 assert (try which_tool(root, target, "Run")).is_err()
-                assert (try exec_in_env(root, target, "Run", Vec.new<str>())).is_err()
-                assert (try run_script(root, target, "probe", Vec.new<str>())).is_err()
+                assert (try exec_in_env(root, target, "tool", Vec.new<str>())).is_err()
             }
         }
     }

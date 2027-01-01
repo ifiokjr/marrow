@@ -48,7 +48,8 @@ priv fn runtime_recipe(name: str) -> marrow.registry.Recipe needs { std.sys.Fs, 
             fail StoreError.Registry { detail: "expected a regular runtime recipe at '$path'" }
         }
         let text = try {
-            std.sys.Fs.read_text(path)?
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024u64 * 1024u64)?
+            std.bytes.Bytes.into_str(move bytes)?
         } catch {
             std.Malformed { .. } => fail StoreError.Registry { detail: "invalid UTF-8 in runtime recipe '$path'" },
             e => fail io_err(e),
@@ -133,6 +134,13 @@ priv fn runtime_executable(dir: str, relative: str, link: str) -> str needs { st
     }
 }
 
+priv fn python_runtime_executable(base: str, version: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let minor = try { std.text.rsplit_once(version, ".")?.before } catch {
+        NotFound => fail StoreError.Core { detail: "invalid CPython version" },
+    }
+    runtime_executable(base, "bin/python3", "python$minor")?
+}
+
 /// Prepare only the pinned prebuilt packages in the shared store. Never
 /// materialize a project environment or expose runtime binaries on PATH.
 pub fn prepare_tool_runtime(
@@ -157,7 +165,7 @@ pub fn prepare_tool_runtime(
             let python = pkg_store_dir(store_root, packages[1])
             .Python {
                 uv: runtime_executable(dir, "uv", "")?,
-                python3: runtime_executable(python, "bin/python3", "python3.13")?,
+                python3: python_runtime_executable(python, packages[1].version)?,
             }
         },
         .Npm => .Npm {

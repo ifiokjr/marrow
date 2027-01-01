@@ -242,7 +242,7 @@ priv fn lock_counts(packages: u64, tools: u64) -> str {
     "$packages package(s) and $tools standalone tool(s)"
 }
 
-priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, marrow.store.CommandRunner } {
     let offline: bool = false
     let from_source: bool = false
     let target_override: Option<str> = .None
@@ -379,7 +379,7 @@ priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     }
 }
 
-priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let shell: str = detect_default_shell()
     let synced_only: bool = false
     let i: u64 = 0u64
@@ -520,7 +520,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     }
 }
 
-priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len != 1u64 {
         write_stderr("usage: marrow which <tool>")
         return 2u8
@@ -552,7 +552,7 @@ priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
 }
 
-priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let as_json: bool = false
     for i in 0u64..args.len {
         let a: str = args[i]
