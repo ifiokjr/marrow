@@ -1,0 +1,187 @@
+namespace marrow.store
+
+priv fn fixture_wheel(file: str, payload: str) -> marrow.core.PythonWheel {
+    marrow.core.PythonWheel {
+        filename: file.clone(),
+        url: "https://files.pythonhosted.org/packages/f1/13/63c0a02c44024ee16f664e0b36eefeb22d54e93531630bd99e237986f534/$file",
+        sha256: marrow.core.sha256_str(payload),
+    }
+}
+
+priv fn fixture_python_graph() -> marrow.core.PythonToolGraph {
+    let wheels: Vec<marrow.core.PythonWheel> = [
+        fixture_wheel("Demo__tool-1-cp313-cp313-macosx_11_0_arm64.whl", "native"),
+        fixture_wheel("demo_tool-1-py3-none-any.whl", "portable"),
+    ]
+    marrow.core.PythonToolGraph {
+        root: marrow.core.ToolSpec { provider: .Python, name: "demo-tool", version: "1.0" },
+        packages: [marrow.core.PythonPackage { name: "demo-tool", version: "1", wheels: move wheels }],
+    }
+}
+
+test "python_wheels_copy_verified_hits_fetch_only_misses_and_reuse_offline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-wheels-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/private work"
+        let store = "$root/cache"
+        let log = "$root/log"
+        let graph = fixture_python_graph()
+        let native = graph.packages[0].wheels[0]
+        let portable = graph.packages[0].wheels[1]
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.write_text(blob_path(store, native.sha256), "native")?
+        std.sys.write_text("$scratch/keep", "other")?
+        provide { CountingModeRunner(log, "portable") } {
+            let missing = try prepare_python_wheels(graph, scratch, store, true)
+            assert missing is .Err(.Core { .. })
+            assert !std.sys.Fs.exists(log)? && std.sys.Fs.list(scratch)?.len() == 1u64
+            for offline in [false, false, true] {
+                let house = prepare_python_wheels(graph, scratch, store, offline)?
+                defer cleanup_exclusive_download_dir(house.dir)
+                assert house.dir.starts_with("$scratch/") && (std.sys.Fs.lstat(house.dir)?.mode & 511u16) == 448u16
+                assert std.sys.Fs.read_text(house.requirements)? == "demo-tool==1 --hash=sha256:${native.sha256} --hash=sha256:${portable.sha256}\n"
+                assert std.sys.Fs.list(house.wheels)?.len() == 2u64
+                assert std.sys.Fs.read_text("${house.wheels}/${native.filename}")? == "native"
+                let copy = "${house.wheels}/${portable.filename}"
+                assert std.sys.Fs.read_text(copy)? == "portable"
+                assert std.sys.Fs.lstat(copy)?.nlink == 1u64
+                std.sys.write_text(copy, "changed")?
+                assert std.sys.Fs.read_text(blob_path(store, portable.sha256))? == "portable"
+                assert std.sys.Fs.read_text(log)? == "batch:count=1:max=4\nserial:curl\n"
+            }
+            assert std.sys.Fs.list(scratch)?.len() == 1u64 && std.sys.Fs.read_text("$scratch/keep")? == "other"
+            assert std.sys.Fs.list(blobs_dir(store))?.len() == 2u64
+        }
+    }
+}
+
+test "python_wheels_reject_unsafe_or_ambiguous_graphs_before_fetch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-wheels-input-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let graph = fixture_python_graph()
+        let wheel = graph.packages[0].wheels[0]
+        let file = wheel.filename
+        let url = wheel.url
+        let log = "$root/log"
+        let scratch = "$root/private"
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        provide { CountingModeRunner(log, "native") } {
+            for bad in [
+                url.replace("https:", "http:"), url.replace(".org/", ".org.evil/"),
+                url.replace(".org/", ".org@evil/"), url.replace("/f1/", "/../"),
+                url.replace("/f1/", "/%2e%2e/"), "$url?redirect=1", "$url#fragment",
+                url.replace(file, "other-1-py3-none-any.whl"),
+            ] {
+                let changed = graph.clone()
+                changed.packages[0].wheels[0].url = bad.clone()
+                let result = try prepare_python_wheels(changed, scratch, "$root/cache", false)
+                assert result is .Err(.Core { .. })
+            }
+            for bad in [
+                "../$file", "demo_tool-1.tar.gz", "demo_tool-1-py3-none-*.whl",
+                "demo_tool-1-py3-none-any.whl\n--index-url", "demo_tool-2-py3-none-any.whl",
+                "demo_tool-1-py3-none-any.whl", "DEMO_TOOL-1-py3-none-any.whl",
+            ] {
+                let changed = graph.clone()
+                changed.packages[0].wheels[0] = fixture_wheel(bad, "native")
+                let result = try prepare_python_wheels(changed, scratch, "$root/cache", false)
+                assert result is .Err(.Core { .. })
+            }
+            for i in 0u64..5u64 {
+                let changed = graph.clone()
+                match i {
+                    0u64 => changed.packages[0].wheels[1].sha256 = wheel.sha256.clone(),
+                    1u64 => changed.packages[0].wheels[0].sha256 = "../escape",
+                    2u64 => changed.packages.push(graph.packages[0].clone()),
+                    3u64 => changed.packages[0].version = "1\n--index-url https://evil",
+                    _ => changed.packages[0].wheels.clear(),
+                }
+                let result = try prepare_python_wheels(changed, scratch, "$root/cache", false)
+                assert result is .Err(.Core { .. })
+            }
+            assert std.sys.Fs.list(root)?.len() == 1u64 && std.sys.Fs.list(scratch)?.is_empty()
+        }
+    }
+}
+
+test "python_wheels_reject_changed_and_linked_blobs_without_fetching_or_repairing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-wheels-cache-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/scratch"
+        let store = "$root/store"
+        let graph = fixture_python_graph()
+        let blob = blob_path(store, graph.packages[0].wheels[1].sha256)
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.write_text("$root/foreign", "portable")?
+        provide { CountingModeRunner("$root/log", "native") } {
+            std.sys.write_text(blob, "corrupt")?
+            let changed = try prepare_python_wheels(graph, scratch, store, false)
+            assert changed is .Err(.ChecksumMismatch { .. })
+            assert std.sys.Fs.read_text(blob)? == "corrupt"
+            std.sys.write_text(blob_path(store, graph.packages[0].wheels[0].sha256), "native")?
+            let offline = try prepare_python_wheels(graph, scratch, store, true)
+            assert offline is .Err(.ChecksumMismatch { .. })
+            std.sys.Fs.remove(blob)?
+            std.sys.Fs.symlink("$root/foreign", blob)?
+            let linked = try prepare_python_wheels(graph, scratch, store, false)
+            assert linked is .Err(.Core { .. })
+            std.sys.Fs.remove(blob)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$root/foreign"), std.path.OsPath.from_str(blob))?
+            let hard = try prepare_python_wheels(graph, scratch, store, false)
+            assert hard is .Err(.Core { .. })
+            std.sys.Fs.remove(blob)?
+            std.sys.write_text(blob, "portable")?
+            std.sys.Fs.symlink(root, "$root/alias")?
+            std.sys.Fs.create_dir_mode("$root/readonly", 320u32)?
+            for path in ["relative", "$root/../escape", "$root/alias/scratch", "$root/readonly"] {
+                let invalid = try prepare_python_wheels(graph, path, store, false)
+                assert invalid is .Err(.Core { .. })
+            }
+            std.sys.Fs.symlink(scratch, "$root/blobs")?
+            let escape = try prepare_python_wheels(graph, scratch, root, false)
+            assert escape is .Err(.Core { .. })
+            assert !std.sys.Fs.exists("$root/log")?
+            assert std.sys.Fs.list(scratch)?.is_empty() && std.sys.Fs.read_text("$root/foreign")? == "portable"
+        }
+    }
+}
+
+test "python_wheels_failed_checksum_and_interrupt_remove_only_owned_staging" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-wheels-abort-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/scratch"
+        let store = "$root/store"
+        let graph = fixture_python_graph()
+        let native = blob_path(store, graph.packages[0].wheels[0].sha256)
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.write_text(native, "native")?
+        provide { CountingModeRunner("$root/log", "wrong") } {
+            let bad = try prepare_python_wheels(graph, scratch, store, false)
+            assert bad is .Err(.ChecksumMismatch { .. })
+        }
+        assert std.sys.Fs.list(scratch)?.is_empty() && std.sys.Fs.list(blobs_dir(store))?.len() == 1u64
+        provide {
+            std.sys.Signals.Test,
+            InjectSignalWhenActive(scratch, "$root/interrupted", 1u64, std.sys.Signal.Term),
+            FakeCurlBatchRunner("/usr/bin/false"),
+        } {
+            let result = try prepare_python_wheels(graph, scratch, store, false)
+            let .Err(e) = result else { assert false; return }
+            assert e.message().contains("SIGTERM")
+            assert std.sys.Signals.Test.open_count() == 0u64
+        }
+        assert std.sys.Fs.list(scratch)?.is_empty() && std.sys.Fs.list(blobs_dir(store))?.len() == 1u64
+        assert std.sys.Fs.read_text(native)? == "native"
+    }
+}
