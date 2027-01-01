@@ -16,7 +16,7 @@ test "solana_and_anchor_lock_offline_for_published_targets" {
                 (marrow.core.Target.DarwinArm64, "aarch64-apple-darwin"),
                 (marrow.core.Target.LinuxX86_64, "x86_64-unknown-linux-gnu"),
             ] {
-                let lock = lock_project(root, true, target)?
+                let lock = lock_project_with(root, true, target, .Skip)?
                 assert lock.packages.len() == 2u64
                 for pkg in lock.packages {
                     assert index.contains("\"${pkg.name}\" = { version = \"${pkg.version}\", manifest = \"${pkg.name}.toml\" }")
@@ -93,6 +93,7 @@ test "solana_and_anchor_live_sync_and_offline_replay" {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("MARROW_HOME", "$root/cache")
             std.sys.Env.Test.set("MARROW_REGISTRY", "packages")
+            lock_project(root, false, target)?
             let report = sync_project(root, false, target)?
             assert report.linked_bins == 12u64
             for (name, version) in [
