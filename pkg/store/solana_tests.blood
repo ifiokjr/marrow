@@ -1,0 +1,109 @@
+namespace marrow.store
+
+priv const SOLANA_PROJECT: str = "[packages]\nsolana = '4.4.2'\nanchor = '1.2.2'\n"
+
+test "solana_and_anchor_lock_offline_for_published_targets" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-solana-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text("$root/marrow.toml", SOLANA_PROJECT)?
+        let index = std.sys.Fs.read_text("packages/index.toml")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/cache")
+            std.sys.Env.Test.set("MARROW_REGISTRY", "packages")
+            for (target, triple) in [
+                (marrow.core.Target.DarwinArm64, "aarch64-apple-darwin"),
+                (marrow.core.Target.LinuxX86_64, "x86_64-unknown-linux-gnu"),
+            ] {
+                let lock = lock_project(root, true, target)?
+                assert lock.packages.len() == 2u64
+                for pkg in lock.packages {
+                    assert index.contains("\"${pkg.name}\" = { version = \"${pkg.version}\", manifest = \"${pkg.name}.toml\" }")
+                    assert marrow.core.is_valid_sha256_hex(pkg.sha256)
+                    if pkg.name == "solana" {
+                        assert pkg.url == "https://github.com/anza-xyz/agave/releases/download/v4.4.2/solana-release-$triple.tar.bz2"
+                        assert pkg.attestation == "checksum"
+                        assert pkg.strip_components == 1u64 && pkg.bins.len() == 11u64
+                    } else {
+                        assert pkg.name == "anchor"
+                        assert pkg.url == "https://github.com/otter-sec/anchor/releases/download/v1.2.2/anchor-1.2.2-$triple"
+                        assert pkg.attestation == "github-provenance"
+                        assert pkg.bins.len() == 1u64 && pkg.bins[0] == "anchor"
+                    }
+                }
+            }
+            for name in ["solana", "anchor"] {
+                let recipe = marrow.registry.load_recipe(["packages"], name)?
+                assert recipe.asset_for(.LinuxArm64).is_none()
+                assert recipe.sha256_for(.LinuxArm64).is_none()
+                assert recipe.source_build.is_none()
+            }
+        }
+    }
+}
+
+test "solana_exact_versions_lock_only_bundled_commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-agave-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let asset = "solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+        let sha = marrow.core.sha256_str("fixture")
+        for version in ["4.2.2", "4.4.1", "4.5.0-rc.1"] {
+            std.sys.write_text("$root/marrow.toml", "[packages]\nsolana = '$version'\n")?
+            let api = "https://api.github.com/repos/anza-xyz/agave/releases/tags/v$version"
+            let url = "https://github.com/anza-xyz/agave/releases/download/v$version/$asset"
+            let body = """
+{"tag_name":"v$version","draft":false,"html_url":"https://github.com/anza-xyz/agave/releases/tag/v$version",
+"assets":[{"name":"$asset","state":"uploaded","browser_download_url":"$url","digest":"sha256:$sha"}]}
+"""
+            provide { std.sys.Env.Test, ChecksumOnlyCurlRunner(api, 0u8, body, false, "") } {
+                std.sys.Env.Test.set("MARROW_HOME", "$root/cache")
+                std.sys.Env.Test.set("MARROW_REGISTRY", "packages")
+                let lock = lock_project(root, false, marrow.core.Target.LinuxX86_64)?
+                let pkg = lock.packages[0]
+                assert pkg.url == url && pkg.sha256 == sha
+                assert pkg.bins.contains("solana-test-validator")
+                assert pkg.bins.contains("cargo-build-sbf") == (version != "4.5.0-rc.1")
+                assert pkg.bins.contains("cargo-test-sbf") == (version != "4.5.0-rc.1")
+            }
+        }
+    }
+}
+
+test "versioned_bins_reject_empty_or_malformed_lists" {
+    for value in ["[]", "42", "['tool', 1]"] {
+        let text = "name = 'tool'\nversion = '1'\n[bins_by_version]\n'2' = $value\n"
+        let result = try marrow.registry.parse_recipe(text, "tool")
+        assert result.is_err()
+    }
+}
+
+// MARROW_TEST_SOLANA=1 downloads the two host releases into a disposable store.
+@timeout(ms: 240000)
+test "solana_and_anchor_live_sync_and_offline_replay" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        if std.sys.Env.var("MARROW_TEST_SOLANA") != .Some("1") { return }
+        let tmp = std.r#test.TempDir.with_prefix("marrow-solana-live-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let target = marrow.core.Target.detect()
+        std.sys.write_text("$root/marrow.toml", SOLANA_PROJECT)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", "$root/cache")
+            std.sys.Env.Test.set("MARROW_REGISTRY", "packages")
+            let report = sync_project(root, false, target)?
+            assert report.linked_bins == 12u64
+            for (name, version) in [
+                ("solana", "4.4.2"), ("solana-keygen", "4.4.2"), ("solana-test-validator", "4.4.2"),
+                ("cargo-build-sbf", "4.5.0"), ("anchor", "1.2.2"),
+            ] {
+                let out = CommandRunner.run_capture("${report.env_dir}/bin/$name", ["--version"], root)?
+                assert out.exit_code == 0u8 && out.stdout.contains(version)
+            }
+            let replay = sync_project_offline(root, target)?
+            assert replay.env_key == report.env_key && replay.downloaded == 0u64
+        }
+    }
+}
