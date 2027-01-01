@@ -97,6 +97,8 @@ pub struct Manifest {
     /// Present only for an explicit, enabled [ecosystems.rust] toolchain.
     pub rust_toolchain: Option<str> = .None,
     pub env: Vec<EnvVar>,
+    /// Directories from the `[env] PATH` array, relative to the project root.
+    pub path_dirs: Vec<str> = Vec.new<str>(),
     pub scripts: Vec<ScriptSpec>,
     pub processes: Vec<ProcessSpec> = Vec.new<ProcessSpec>(),
     pub setup: Vec<SetupSpec> = Vec.new<SetupSpec>(),
@@ -245,10 +247,19 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
     }
 
     let env_vars: Vec<EnvVar> = Vec.new<EnvVar>()
+    let path_dirs: Vec<str> = Vec.new<str>()
     if doc.get_section("env") is .Some(sec) {
         for i in 0u64..sec.entries.len() {
             let k: str = sec.entries[i].key.clone()
             match sec.entries[i].value {
+                .Array(items) if k == "PATH" => {
+                    for item in items {
+                        let .Str(raw) = item else {
+                            fail CoreError.InvalidManifest { message: "[env] PATH entries must be strings" }
+                        }
+                        path_dirs.push(parse_path_entry(raw)?)
+                    }
+                },
                 .Str(v) => env_vars.push(EnvVar { key: k, value: v.clone() }),
                 .Int(n) => env_vars.push(EnvVar { key: k, value: "$n" }),
                 .Bool(b) => env_vars.push(EnvVar { key: k, value: if b { "true" } else { "false" } }),
@@ -311,6 +322,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         ecosystems: move ecosystems,
         rust_toolchain,
         env: move env_vars,
+        path_dirs: move path_dirs,
         scripts: move scripts,
         processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
         setup: if processes { parse_setup_steps(doc)? } else { Vec.new<SetupSpec>() },
@@ -395,14 +407,14 @@ default = "packages"
 mirrors = []
 
 [packages]
-jq = "1.7.1"
-ripgrep = "14.1.1"
+jq = "1.8.2"
+ripgrep = "16.0.0"
 
 [env]
 APP_ENV = "development"
 
 [scripts]
-check = "echo ok"
+check = "jq --version"
 """,
         "rust" => """
 [project]
@@ -418,9 +430,8 @@ default = "packages"
 mirrors = []
 
 [packages]
-ripgrep = "14.1.1"
-jq = "1.7.1"
-just = "1.39.0"
+ripgrep = "16.0.0"
+jq = "1.8.2"
 
 [ecosystems.rust]
 enabled = true
@@ -429,6 +440,7 @@ enabled = true
 RUST_BACKTRACE = "1"
 
 [scripts]
+check = "jq --version"
 build = "cargo build"
 test = "cargo test"
 "lint:clippy" = "cargo clippy --all-targets -- -D warnings"
@@ -452,9 +464,9 @@ default = "packages"
 mirrors = []
 
 [packages]
-deno = "2.2.4"
-dprint = "0.49.1"
-jq = "1.7.1"
+deno = "2.9.10"
+dprint = "0.67.2"
+jq = "1.8.2"
 
 [ecosystems.deno]
 enabled = true
@@ -464,6 +476,7 @@ expose_bins = true
 DENO_NO_UPDATE_CHECK = "1"
 
 [scripts]
+check = "deno --version"
 dev = { cmd = "deno task dev", shell = "sh", description = "Run dev server" }
 test = "deno test"
 "lint:format" = "dprint check"
@@ -486,9 +499,10 @@ default = "packages"
 mirrors = []
 
 [packages]
-jq = "1.7.1"
-ripgrep = "14.1.1"
-dprint = "0.49.1"
+pnpm = "12.31.0"
+jq = "1.8.2"
+ripgrep = "16.0.0"
+dprint = "0.67.2"
 
 [ecosystems.pnpm]
 enabled = true
@@ -498,6 +512,7 @@ expose_bins = true
 NODE_ENV = "development"
 
 [scripts]
+check = "pnpm --version"
 dev = { cmd = "pnpm dev", shell = "sh", description = "Start development server" }
 test = "pnpm test"
 "lint:format" = "dprint check"
