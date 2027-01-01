@@ -1,7 +1,5 @@
 ---
-marrow:
-  bump: minor
-  version: "0.1.0"
+marrow: minor
 ---
 
 # Point environment variables at the project and its packages
