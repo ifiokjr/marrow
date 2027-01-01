@@ -58,6 +58,25 @@ test "python_wheels_copy_verified_hits_fetch_only_misses_and_reuse_offline" {
     }
 }
 
+test "python_wheels_reject_stale_root_version_before_writing_or_fetching" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-wheels-version-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scratch = "$root/private"
+        std.sys.Fs.create_dir_mode(scratch, 448u32)?
+        let graph = fixture_python_graph()
+        graph.root.version = "2"
+        provide { CountingModeRunner("$root/log", "native") } {
+            let result = try prepare_python_wheels(graph, scratch, "$root/cache", false)
+            assert !std.sys.Fs.exists("$root/log")? && !std.sys.Fs.exists("$root/cache")?
+            assert std.sys.Fs.list(scratch)?.is_empty()
+            let .Err(.Core { detail }) = result else { assert false; return }
+            assert detail.contains("demo-tool==2")
+        }
+    }
+}
+
 test "python_wheels_reject_unsafe_or_ambiguous_graphs_before_fetch" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-wheels-input-")?

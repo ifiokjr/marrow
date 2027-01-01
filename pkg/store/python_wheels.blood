@@ -9,64 +9,6 @@ pub struct PythonWheelhouse {
     pub requirements: str,
 }
 
-// The resolver validates compatibility and PEP 440 equivalence. Recheck the
-// concrete network and filesystem destinations even for a manually built graph.
-priv fn safe_python_wheel(pkg: marrow.core.PythonPackage, wheel: marrow.core.PythonWheel) -> bool {
-    let prefix = "https://files.pythonhosted.org/packages/"
-    let file = wheel.filename
-    if !wheel.url.starts_with(prefix) || !file.ends_with(".whl") || file.len() > 255u64
-        || file.contains("..") || !marrow.core.is_valid_sha256_hex(wheel.sha256)
-        || std.text.ascii_lower_str(wheel.sha256) != wheel.sha256 { return false }
-    let path = wheel.url[prefix.len()..wheel.url.len()].clone().split("/")
-    if path.len() != 4u64 || path[0].len() != 2u64 || path[1].len() != 2u64
-        || path[2].len() != 60u64 || path[3] != file { return false }
-    let digest = "${path[0]}${path[1]}${path[2]}"
-    if !marrow.core.is_valid_sha256_hex(digest) || digest != std.text.ascii_lower_str(digest) { return false }
-
-    let parts = file[0..file.len() - 4u64].clone().split("-")
-    if (parts.len() != 5u64 && parts.len() != 6u64) || parts[1] != pkg.version { return false }
-    let name = std.text.ascii_lower_str(parts[0]).replace("_", "-").replace(".", "-")
-    while name.contains("--") { name = name.replace("--", "-") }
-    if name != pkg.name { return false }
-    for i in 2u64..parts.len() {
-        let part = parts[i]
-        if part.is_empty() || part.starts_with(".") || part.ends_with(".") { return false }
-        for j in 0u64..part.len() {
-            let b = part.byte(j)
-            if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' { return false }
-        }
-    }
-    parts.len() == 5u64 || std.text.is_ascii_digit(parts[2].byte(0))
-}
-
-priv fn python_wheel_requirements(graph: marrow.core.PythonToolGraph) -> std.bytes.Bytes fails { marrow.core.CoreError } {
-    let text = std.bytes.Bytes.new()
-    let names = Set.new<str>()
-    let files = Set.new<str>()
-    let hashes = Set.new<str>()
-    let _ = marrow.core.python_tool_requirement(graph.root)?
-    for pkg in graph.packages {
-        let pin = marrow.core.ToolSpec { provider: .Python, name: pkg.name.clone(), version: pkg.version.clone() }
-        let requirement = marrow.core.python_tool_requirement(pin)?
-        if !names.insert(pkg.name.clone()) || pkg.wheels.is_empty() {
-            fail marrow.core.CoreError.InvalidLockfile { message: "duplicate or wheel-less Python package '${pkg.name}'" }
-        }
-        text.push_str(requirement.trim())
-        for wheel in pkg.wheels {
-            if !safe_python_wheel(pkg, wheel) || !files.insert(std.text.ascii_lower_str(wheel.filename))
-                || !hashes.insert(wheel.sha256.clone()) {
-                fail marrow.core.CoreError.InvalidLockfile { message: "invalid or duplicate PyPI wheel for '${pkg.name}'" }
-            }
-            text.push_str(" --hash=sha256:${wheel.sha256}")
-        }
-        text.push_byte('\n')
-    }
-    if !names.contains(graph.root.name) {
-        fail marrow.core.CoreError.InvalidLockfile { message: "missing Python tool '${graph.root.name}'" }
-    }
-    text
-}
-
 priv fn check_wheel_path(path: str) needs { std.sys.Fs } fails { StoreError } {
     if !path.starts_with("/") || path == "/" || std.path.normalize(path) != path {
         fail StoreError.Core { detail: "expected an absolute normalized Python wheel path" }
@@ -113,7 +55,9 @@ pub fn prepare_python_wheels(
     store_root: str,
     offline: bool,
 ) -> PythonWheelhouse needs { std.sys.Fs, CommandRunner } fails { StoreError } {
-    let requirements = try { python_wheel_requirements(graph)? } catch {
+    let checked = try {
+        marrow.core.checked_python_graph(graph.root, graph.packages.clone())?
+    } catch {
         e => fail StoreError.Core { detail: e.message() },
     }
     check_wheel_path(scratch)?
@@ -130,8 +74,11 @@ pub fn prepare_python_wheels(
     try { std.sys.Fs.create_dir_mode(wheels, 448u32)? } catch { e => fail io_err(e), }
 
     let missing = Vec.new<BlobDownloadTask>()
-    for pkg in graph.packages {
+    let requirements = std.bytes.Bytes.new()
+    for pkg in checked.packages {
+        requirements.push_str("${pkg.name}==${pkg.version}")
         for wheel in pkg.wheels {
+            requirements.push_str(" --hash=sha256:${wheel.sha256}")
             let task = BlobDownloadTask {
                 pkg_name: wheel.filename.clone(),
                 expected_sha256: wheel.sha256.clone(),
@@ -155,6 +102,7 @@ pub fn prepare_python_wheels(
                 missing.push(move task)
             }
         }
+        requirements.push_byte('\n')
     }
 
     if !missing.is_empty() {
