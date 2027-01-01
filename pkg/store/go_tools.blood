@@ -8,18 +8,21 @@ priv const GO_DEP_FORMAT: str = "{{if not .Standard}}{{with .Module}}{{if or .Ma
 priv struct GoResolver {
     go: str,
     root: str,
+    state: str,
     platform: str,
     arch: str,
 }
 
-priv fn GoResolver.run(r: GoResolver, args: [str]) -> str needs { CommandRunner } fails { StoreError } {
+priv fn run_go(r: GoResolver, args: [str]) -> str needs { CommandRunner } fails { StoreError } {
     let root = r.root
+    let state = r.state
     let proxy = if args[0] == "get" { "https://proxy.golang.org" } else { "off" }
+    let sumdb = if args[0] == "get" { "sum.golang.org" } else { "off" }
     let argv: Vec<str> = [
-        "-i", "PATH=/usr/bin:/bin", "HOME=$root/home", "TMPDIR=$root/tmp", "GOPATH=$root/path",
-        "GOMODCACHE=$root/modcache", "GOCACHE=$root/cache", "GOBIN=$root/bin",
+        "-i", "PATH=/usr/bin:/bin", "HOME=$state/home", "TMPDIR=$state/tmp", "GOPATH=$state/path",
+        "GOMODCACHE=$root/modcache", "GOCACHE=$state/cache", "GOBIN=$root/bin",
         "GOENV=off", "GOWORK=off", "GOAUTH=off", "GOTOOLCHAIN=local", "GOVCS=*:off",
-        "GOPROXY=$proxy", "GOSUMDB=sum.golang.org", "GOFLAGS=-modcacherw",
+        "GOPROXY=$proxy", "GOSUMDB=$sumdb", "GOFLAGS=-modcacherw",
         "GOOS=${r.platform}", "GOARCH=${r.arch}", "CGO_ENABLED=0", r.go.clone(),
     ]
     for arg in args { argv.push(arg.clone()) }
@@ -101,16 +104,13 @@ priv fn go_dependencies(output: str, command: str, owner: marrow.core.GoModule) 
     deps
 }
 
-/// Resolve into a fresh directory beneath a caller-owned private parent. The
-/// caller supplies a verified SDK and owns scratch cleanup, including on error.
-/// Only 'go get' has proxy access. No consumer path participates in the pin.
-pub fn resolve_go_tool(
+priv fn go_resolver(
     spec: marrow.core.ToolSpec,
     go: str,
     sdk: marrow.core.GoSdk,
     target: marrow.core.Target,
     scratch: str,
-) -> marrow.core.GoToolPin needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+) -> GoResolver needs { std.sys.Env } fails { StoreError } {
     if !marrow.core.valid_go_source_request(spec, sdk) || !go_private_path(go) || !go_private_path(scratch) {
         fail StoreError.Core { detail: "expected an exact Go source request, pinned SDK and absolute private paths" }
     }
@@ -121,27 +121,49 @@ pub fn resolve_go_tool(
         fail StoreError.Core { detail: "Go source tools require a native macOS or Linux target" }
     }
     let arch = if target.arch() == "x86_64" { "amd64" } else { "arm64" }
-    let r = GoResolver { go: go.clone(), root: scratch.clone(), platform: target.os(), arch }
+    GoResolver { go: go.clone(), root: scratch.clone(), state: scratch.clone(), platform: target.os(), arch }
+}
+
+priv fn check_go_sdk(r: GoResolver, sdk: marrow.core.GoSdk) needs { CommandRunner } fails { StoreError } {
+    let version = run_go(r, ["version"])?
+    if version.trim() != "go version go${sdk.version} ${r.platform}/${r.arch}" {
+        fail StoreError.Core { detail: "Go SDK version or platform does not match pin" }
+    }
+}
+
+priv fn read_go_command(r: GoResolver, spec: marrow.core.ToolSpec) -> (GoCommand, str) needs { CommandRunner } fails { StoreError } {
+    let output = run_go(r, ["list", "-mod=readonly", "-f", GO_COMMAND_FORMAT, spec.name.clone()])?
+    let command = go_command(output, spec, r.root)?
+    let upstream = run_go(r, ["mod", "edit", "-print", command.upstream_mod.clone()])?
+    check_go_directives(upstream, command.go_version)?
+    (move command, move output)
+}
+
+/// Resolve into a fresh directory beneath a caller-owned private parent. The
+/// caller supplies a verified SDK and owns scratch cleanup, including on error.
+/// Only 'go get' has proxy access. No consumer path participates in the pin.
+pub fn resolve_go_tool(
+    spec: marrow.core.ToolSpec,
+    go: str,
+    sdk: marrow.core.GoSdk,
+    target: marrow.core.Target,
+    scratch: str,
+) -> marrow.core.GoToolPin needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let r = go_resolver(spec, go, sdk, target, scratch)?
     let data = try {
         std.sys.Fs.create_dir_mode(scratch, 448u32)?
         for dir in ["module", "bin", "home", "tmp"] {
             std.sys.Fs.create_dir_mode("$scratch/$dir", 448u32)?
         }
-        let version = r.run(["version"])?
-        if version.trim() != "go version go${sdk.version} ${r.platform}/${r.arch}" {
-            fail StoreError.Core { detail: "Go SDK version or platform does not match pin" }
-        }
-        let _ = r.run(["mod", "init", "example.invalid/bootstrap"])?
-        let _ = r.run(["get", "${spec.name}@${spec.version}"])?
-        let output = r.run(["list", "-mod=readonly", "-f", GO_COMMAND_FORMAT, spec.name.clone()])?
-        let command = go_command(output, spec, scratch)?
-        let upstream = r.run(["mod", "edit", "-print", command.upstream_mod.clone()])?
-        check_go_directives(upstream, command.go_version)?
-        let _ = r.run(["mod", "edit", "-go=${command.go_version}"])?
+        check_go_sdk(r, sdk)?
+        let _ = run_go(r, ["mod", "init", "example.invalid/bootstrap"])?
+        let _ = run_go(r, ["get", "${spec.name}@${spec.version}"])?
+        let (command, output) = read_go_command(r, spec)?
+        let _ = run_go(r, ["mod", "edit", "-go=${command.go_version}"])?
         let go_mod = std.sys.Fs.read_text("$scratch/module/go.mod")?
         check_go_directives(go_mod, command.go_version)?
         let format = "{{if .DepOnly}}$GO_DEP_FORMAT{{else}}$GO_COMMAND_FORMAT{{end}}"
-        let graph = r.run(["list", "-mod=readonly", "-trimpath", "-buildvcs=false", "-deps", "-f", format, spec.name.clone()])?
+        let graph = run_go(r, ["list", "-mod=readonly", "-trimpath", "-buildvcs=false", "-deps", "-f", format, spec.name.clone()])?
         let dependencies = go_dependencies(graph, output.trim(), command.owner)?
         marrow.core.GoToolInputs {
             spec: spec.clone(), sdk: sdk.clone(), target,

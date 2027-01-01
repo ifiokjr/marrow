@@ -165,11 +165,21 @@ priv fn parse_release_asset(mut p: std.json.Pull, asset_name: str, expected_url:
     true
 }
 
-// Parse the release metadata in a single strict RFC 8259 pass via std.json.Pull,
-// rejecting duplicate security-sensitive keys (including escaped forms) and trailing data.
+priv struct ReleaseAssetRef {
+    name: str,
+    url: str,
+}
+
 @inline(never)
 priv fn release_digest(body: str, repo: str, tag: str, resolved: marrow.registry.ResolvedArtifact) -> Option<str> {
     if resolved.urls.is_empty() { return .None }
+    verified_release_digest(body, repo, tag, ReleaseAssetRef { name: resolved.asset_name.clone(), url: resolved.urls[0].clone() })
+}
+
+// Parse the release metadata in a single strict RFC 8259 pass via std.json.Pull,
+// rejecting duplicate security-sensitive keys (including escaped forms) and trailing data.
+@inline(never)
+priv fn verified_release_digest(body: str, repo: str, tag: str, asset: ReleaseAssetRef) -> Option<str> {
     let expected_url = "https://github.com/$repo/releases/tag/$tag"
     let bytes: [u8] = body
     let p = std.json.Pull.new(bytes)
@@ -191,7 +201,7 @@ priv fn release_digest(body: str, repo: str, tag: str, resolved: marrow.registry
                 assets_seen = true
                 p.enter_array()?
                 while p.next_elem_kind()? is .Some(kind) {
-                    if !(kind is .Object) || !parse_release_asset(mut p, resolved.asset_name, resolved.urls[0], mut found)? {
+                    if !(kind is .Object) || !parse_release_asset(mut p, asset.name, asset.url, mut found)? {
                         return .None
                     }
                 }

@@ -1,0 +1,60 @@
+namespace marrow.core
+
+/// A root-module release. spec.name is the complete Go import path and
+/// spec.version is the literal GitHub tag, including the leading v.
+@derive(Eq, Show)
+pub struct GoReleaseRequest {
+    pub spec: ToolSpec,
+    pub target: Target,
+    pub repo: str,
+    pub module_path: str,
+    pub executable: str,
+}
+
+// Go's default executable name skips a final /vN only for canonical N >= 2.
+priv fn go_major_suffix(part: str) -> bool {
+    if !part.starts_with("v") || part.starts_with("v0") || part == "v1" { return false }
+    let pos = 1u64
+    take_digits(part, mut pos) && pos == part.len()
+}
+
+priv fn github_go_repo(owner: str, repo: str) -> bool {
+    if owner.len() > 39u64 || owner.ends_with("-") || owner.contains("--")
+        || repo.len() > 100u64 || repo.contains("~") || std.text.ascii_lower_str(repo).ends_with(".git") {
+        return false
+    }
+    for i in 0u64..owner.len() {
+        if !std.text.is_ascii_alnum(owner.byte(i)) && owner.byte(i) != '-' { return false }
+    }
+    true
+}
+
+pub fn go_release_request(spec: ToolSpec, target: Target) -> GoReleaseRequest fails { CoreError } {
+    if target == .WindowsX86_64 {
+        fail CoreError.UnsupportedTarget { target: target.as_str() }
+    }
+    let tag = spec.version
+    if spec.provider != .Go || spec.from_source || !spec.name.starts_with("github.com/")
+        || tool_name(.Go, spec.name).is_none() || !go_version_pin(tag) || tag.contains("+") {
+        fail CoreError.InvalidManifest { message: "expected a prebuilt GitHub Go tool with an exact v-prefixed release tag" }
+    }
+    let parts = std.text.split_views(spec.name, "/")
+    if parts.len() < 3u64 || !github_go_repo(parts[1], parts[2]) {
+        fail CoreError.InvalidManifest { message: "invalid GitHub repository in Go tool '${spec.name}'" }
+    }
+    let repo = "${parts[1]}/${parts[2]}"
+    let major = tag.split(".")[0]
+    let versioned = parts.len() > 3u64 && go_major_suffix(parts[3])
+    if versioned != go_major_suffix(major) || (versioned && parts[3] != major) {
+        fail CoreError.InvalidManifest { message: "Go root module '${spec.name}' does not match release '$tag'" }
+    }
+    let last = parts.len() - 1u64
+    let index = if go_major_suffix(parts[last]) { last - 1u64 } else { last }
+    GoReleaseRequest {
+        spec: spec.clone(),
+        target,
+        repo: repo.clone(),
+        module_path: if versioned { "github.com/$repo/$major" } else { "github.com/$repo" },
+        executable: parts[index].to_owned(),
+    }
+}

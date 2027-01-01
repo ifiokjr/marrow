@@ -1,0 +1,51 @@
+namespace marrow.core
+
+priv fn release_spec(name: str, version: str) -> ToolSpec {
+    ToolSpec { provider: .Go, name: name.clone(), version: version.clone() }
+}
+
+test "go_release_keeps_the_command_path_separate_from_module_and_repository" {
+    let spec = release_spec("github.com/org/project/v12/cmd/check", "v12.3.4-rc.1")
+    let request = go_release_request(spec, .LinuxArm64)?
+    assert request.spec == spec && request.target == .LinuxArm64
+    assert request.repo == "org/project"
+    assert request.module_path == "github.com/org/project/v12"
+    assert request.executable == "check"
+    let root = release_spec("github.com/org/project/v4", "v4.0.0")
+    let r = go_release_request(root, .DarwinArm64)?
+    assert r.executable == "project" && r.module_path == root.name
+    let plain = release_spec("github.com/org/project", "v0.3.2")
+    let p = go_release_request(plain, .LinuxX86_64)?
+    assert p.executable == "project" && p.module_path == plain.name
+    for name in ["v0", "v1", "v02", "v2x", "v"] {
+        let cmd = release_spec("github.com/org/project/cmd/$name", "v1.0.0")
+        let c = go_release_request(cmd, .DarwinX86_64)?
+        assert c.executable == name && c.module_path == plain.name
+    }
+    let nested = release_spec("github.com/org/project/cmd/tool/v2", "v1.2.3")
+    assert go_release_request(nested, .LinuxArm64)?.executable == "tool"
+}
+
+test "go_release_rejects_unsupported_requests_before_resolution" {
+    let name = "github.com/org/project"
+    for spec in [
+        ToolSpec { provider: .Python, name: name.clone(), version: "v1.0.0" },
+        ToolSpec { provider: .Go, name: name.clone(), version: "v1.0.0", from_source: true },
+        release_spec(name, "1.0.0"), release_spec(name, "v1.0"), release_spec(name, "v1.02.3"),
+        release_spec(name, "latest"), release_spec(name, "v1.0.0/other"),
+        release_spec(name, "v2.0.0+incompatible"), release_spec(name, "v2.0.0"),
+        release_spec("$name/v2", "v1.0.0"), release_spec("$name/v2/cmd/tool", "v3.0.0"),
+        release_spec("$name/v02", "v2.0.0"), release_spec("$name/sub/v2", "v2.0.0"),
+    ] {
+        let result = try go_release_request(spec, .LinuxArm64)
+        assert result.is_err()
+    }
+    for bad in ["github.com/org", "other.org/org/project", "github.com.evil/org/project", "github.com//project",
+        "github.com/org/../project", "github.com/bad.org/project", "github.com/org/project.git",
+        "$name/cmd//tool", "$name/cmd/tool@v1", "$name/../tool", "$name/%2f", "$name?query", "$name#fragment"] {
+        let result = try go_release_request(release_spec(bad, "v1.2.3"), .LinuxArm64)
+        assert result.is_err()
+    }
+    let unsupported = try go_release_request(release_spec(name, "v1.0.0"), .WindowsX86_64)
+    assert unsupported.is_err()
+}

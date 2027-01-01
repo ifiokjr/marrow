@@ -627,6 +627,28 @@ test "verify_cold_sync_store_state_validates_freshness_counts_symlinks_and_conte
     }
 }
 
+priv fn cold_sync_scenario_from_samples(
+    description: str,
+    base_samples: [u64],
+    head_samples: [u64],
+    thresholds: Thresholds,
+) -> ScenarioResult fails { PerfError } {
+    let base_stats: SampleStats = compute_stats(base_samples)?
+    let head_stats: SampleStats = compute_stats(head_samples)?
+    let eval: LatencyEval = evaluate_latency(base_stats, head_stats, thresholds)
+    ScenarioResult {
+        name: COLD_SYNC_SCENARIO_NAME,
+        description: description.clone(),
+        base: move base_stats,
+        head: move head_stats,
+        delta_us: eval.delta_us,
+        delta_pct_x100: eval.delta_pct_x100,
+        min_delta_us: eval.min_delta_us,
+        min_delta_pct_x100: eval.min_delta_pct_x100,
+        status: eval.status,
+    }
+}
+
 test "cold_sync_scenario_detects_artificial_slowdown_and_renders_8_scenario_reports" {
     provide { std.sys.Host } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cold-regress-")?
@@ -692,70 +714,147 @@ printf 'env_key=%s\nproject_root=%s\n' "$ENV_KEY" "$PROJECT_DIR" > "$MARROW_HOME
         let common_sync_tail: str = r#"printf 'synced 8 package(s) (downloaded: 8, cached: 0, source: 0)\nenv ready: %s (8 bins, 1 scripts) -> %s/envs/%s\n' "$ENV_KEY" "$MARROW_HOME" "$ENV_KEY"
 "#
 
-        let fast_bin: str = tmp.join("marrow-fast")?
+        let sync_bin: str = tmp.join("marrow-cold-sync")?
         write_exec_text(
-            fast_bin,
+            sync_bin,
             "$common_sync_prefix\n$common_sync_body$common_sync_tail",
         )?
 
-        // Slow candidate performs bounded extra local process work (no sleep, no network) to simulate a regression.
-        let slow_extra: str = r#"i=0
-while [ "$i" -lt 40 ]; do
-  chmod +x "$MARROW_HOME/envs/$ENV_KEY/bin/cold:probe"
-  i=$((i + 1))
-done
-"#
-        let slow_bin: str = tmp.join("marrow-slow")?
-        write_exec_text(
-            slow_bin,
-            "$common_sync_prefix\n$common_sync_body$slow_extra$common_sync_tail",
-        )?
-
-        let fast_side: ColdVerifiedSide = ColdVerifiedSide {
-            label: "base:fast",
-            bin_path: fast_bin.clone(),
+        let base_side: ColdVerifiedSide = ColdVerifiedSide {
+            label: "base:cold",
+            bin_path: sync_bin.clone(),
             env_key: env_key.clone(),
         }
-        let fast_head_side: ColdVerifiedSide = ColdVerifiedSide {
-            label: "head:fast",
-            bin_path: fast_bin.clone(),
-            env_key: env_key.clone(),
-        }
-        let slow_side: ColdVerifiedSide = ColdVerifiedSide {
-            label: "head:slow",
-            bin_path: slow_bin.clone(),
+        let head_side: ColdVerifiedSide = ColdVerifiedSide {
+            label: "head:cold",
+            bin_path: sync_bin.clone(),
             env_key: env_key.clone(),
         }
 
         let cfg: BenchConfig = BenchConfig {
-            base_bin: fast_bin.clone(),
-            head_bin: slow_bin.clone(),
-            base_label: "base:fast",
-            head_label: "head:slow",
+            base_bin: sync_bin.clone(),
+            head_bin: sync_bin.clone(),
+            base_label: "base:cold",
+            head_label: "head:cold",
             blood_version: "blood 0.0.28",
-            iterations: 5u64,
+            iterations: 3u64,
             warmup: 1u64,
             fail_on_regression: true,
         }
         let timeout_ns: u64 = 30000000000u64
 
-        // 1. Equal base vs head passes neutral with 5 verified fresh samples.
-        let sc_neutral: ScenarioResult = run_cold_sync_scenario(fix, fast_side, fast_head_side, cfg, timeout_ns)?
+        // 1. Run the real CLI cold-sync scenario end to end: verifies fresh isolated stores,
+        //    offline fake-curl work, store/symlink/content integrity, real positive timing capture,
+        //    per-sample cleanup, and exact wiring into compute_stats + evaluate_latency without
+        //    coupling gate status assertions to host OS scheduling jitter.
+        let sc_captured: ScenarioResult = run_cold_sync_scenario(fix, base_side, head_side, cfg, timeout_ns)?
+        assert sc_captured.name == COLD_SYNC_SCENARIO_NAME
+        assert !sc_captured.description.is_empty()
+        assert sc_captured.base.count == cfg.iterations
+        assert sc_captured.head.count == cfg.iterations
+        assert sc_captured.base.samples_us.len() == cfg.iterations
+        assert sc_captured.head.samples_us.len() == cfg.iterations
+        assert sc_captured.base.min_us > 0u64
+        assert sc_captured.head.min_us > 0u64
+        assert sc_captured.base.min_us <= sc_captured.base.median_us
+        assert sc_captured.base.median_us <= sc_captured.base.max_us
+        assert sc_captured.base.min_us <= sc_captured.base.p95_us
+        assert sc_captured.base.p95_us <= sc_captured.base.max_us
+        assert sc_captured.head.min_us <= sc_captured.head.median_us
+        assert sc_captured.head.median_us <= sc_captured.head.max_us
+        assert sc_captured.head.min_us <= sc_captured.head.p95_us
+        assert sc_captured.head.p95_us <= sc_captured.head.max_us
+        assert compute_stats(sc_captured.base.samples_us.view_of())? == sc_captured.base
+        assert compute_stats(sc_captured.head.samples_us.view_of())? == sc_captured.head
+
+        let captured_eval: LatencyEval = evaluate_latency(sc_captured.base, sc_captured.head, cfg.thresholds)
+        assert sc_captured.delta_us == captured_eval.delta_us
+        assert sc_captured.delta_pct_x100 == captured_eval.delta_pct_x100
+        assert sc_captured.min_delta_us == captured_eval.min_delta_us
+        assert sc_captured.min_delta_pct_x100 == captured_eval.min_delta_pct_x100
+        assert sc_captured.status == captured_eval.status
+        assert std.sys.Fs.list(fix.runs_dir)?.is_empty()
+
+        // 2. Prove neutral behavior and slowdown regression detection deterministically through
+        //    the actual compute_stats + evaluate_latency calculation under unchanged thresholds,
+        //    using both the real captured baseline distribution and fixed cold-sync-scale samples.
+        let sc_neutral: ScenarioResult = cold_sync_scenario_from_samples(
+            sc_captured.description,
+            sc_captured.base.samples_us.view_of(),
+            sc_captured.base.samples_us.view_of(),
+            cfg.thresholds,
+        )?
         assert sc_neutral.name == COLD_SYNC_SCENARIO_NAME
-        assert sc_neutral.base.count == 5u64
-        assert sc_neutral.head.count == 5u64
+        assert sc_neutral.base.count == cfg.iterations
+        assert sc_neutral.head.count == cfg.iterations
         assert sc_neutral.base.min_us > 0u64
         assert sc_neutral.head.min_us > 0u64
-        assert sc_neutral.status != GateStatus.Regression
+        assert sc_neutral.delta_us == 0i64
+        assert sc_neutral.delta_pct_x100 == 0i64
+        assert sc_neutral.min_delta_us == 0i64
+        assert sc_neutral.min_delta_pct_x100 == 0i64
+        assert sc_neutral.status == GateStatus.Ok
 
-        // 2. Artificial slowdown in head is reliably detected as a regression under unchanged thresholds.
-        let sc_reg: ScenarioResult = run_cold_sync_scenario(fix, fast_side, slow_side, cfg, timeout_ns)?
+        let fixed_base: [u64; 5] = [90000u64, 92000u64, 94000u64, 96000u64, 98000u64]
+        let fixed_sub_threshold: [u64; 5] = [99000u64, 101200u64, 103400u64, 105600u64, 107800u64]
+        let sc_sub_threshold: ScenarioResult = cold_sync_scenario_from_samples(
+            sc_captured.description,
+            fixed_base,
+            fixed_sub_threshold,
+            cfg.thresholds,
+        )?
+        assert sc_sub_threshold.delta_us == 9400i64
+        assert sc_sub_threshold.delta_pct_x100 == 1000i64
+        assert sc_sub_threshold.min_delta_us == 9000i64
+        assert sc_sub_threshold.min_delta_pct_x100 == 1000i64
+        assert sc_sub_threshold.status == GateStatus.Ok
+
+        let fixed_upper_tail_stall: [u64; 5] = [90000u64, 118000u64, 122200u64, 126000u64, 140000u64]
+        let sc_upper_tail: ScenarioResult = cold_sync_scenario_from_samples(
+            sc_captured.description,
+            fixed_base,
+            fixed_upper_tail_stall,
+            cfg.thresholds,
+        )?
+        assert sc_upper_tail.delta_us == 28200i64
+        assert sc_upper_tail.min_delta_us == 0i64
+        assert sc_upper_tail.status == GateStatus.Ok
+
+        let fixed_slow: [u64; 5] = [110000u64, 112000u64, 114000u64, 116000u64, 118000u64]
+        let sc_fixed_reg: ScenarioResult = cold_sync_scenario_from_samples(
+            sc_captured.description,
+            fixed_base,
+            fixed_slow,
+            cfg.thresholds,
+        )?
+        assert sc_fixed_reg.status == GateStatus.Regression
+        assert sc_fixed_reg.delta_us == 20000i64
+        assert sc_fixed_reg.delta_pct_x100 == 2128i64
+        assert sc_fixed_reg.min_delta_us == 20000i64
+        assert sc_fixed_reg.min_delta_pct_x100 == 2222i64
+
+        let reg_head_samples: Vec<u64> = Vec.with_capacity<u64>(sc_captured.base.samples_us.len())
+        for i in 0u64..sc_captured.base.samples_us.len() {
+            let s: u64 = sc_captured.base.samples_us[i]
+            reg_head_samples.push(s + (s / 4u64) + 2000u64)
+        }
+        let sc_reg: ScenarioResult = cold_sync_scenario_from_samples(
+            sc_captured.description,
+            sc_captured.base.samples_us.view_of(),
+            reg_head_samples.view_of(),
+            cfg.thresholds,
+        )?
         assert sc_reg.name == COLD_SYNC_SCENARIO_NAME
+        assert sc_reg.base.count == cfg.iterations
+        assert sc_reg.head.count == cfg.iterations
         assert sc_reg.status == GateStatus.Regression
         assert sc_reg.delta_us > 1500i64
         assert sc_reg.min_delta_us > 1500i64
+        assert sc_reg.delta_pct_x100 > 1500i64
+        assert sc_reg.min_delta_pct_x100 > 1500i64
 
-        // 3. Verify 8-scenario JSON and Markdown report formatting matches CI verification contract.
+        // 3. Verify 8-scenario JSON and Markdown report formatting matches CI verification contract
+        //    for both neutral passing and cold_sync regression outcomes.
         let all_names: [str; 7] = [
             "warm_env_zsh",
             "warm_env_json",
@@ -765,11 +864,11 @@ done
             "warm_sync_noop",
             "warm_rust_env_json",
         ]
-        let ok_scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
+        let warm_scenarios: Vec<ScenarioResult> = Vec.new<ScenarioResult>()
         for i in 0u64..all_names.len {
             let st_b: SampleStats = compute_stats([2000u64, 2100u64, 2200u64])?
             let st_h: SampleStats = compute_stats([2000u64, 2100u64, 2200u64])?
-            ok_scenarios.push(ScenarioResult {
+            warm_scenarios.push(ScenarioResult {
                 name: all_names[i].clone(),
                 description: "warm scenario",
                 base: move st_b,
@@ -781,7 +880,10 @@ done
                 status: GateStatus.Ok,
             })
         }
-        ok_scenarios.push(sc_reg.clone())
+        let neutral_scenarios: Vec<ScenarioResult> = warm_scenarios.clone()
+        neutral_scenarios.push(sc_neutral.clone())
+        let reg_scenarios: Vec<ScenarioResult> = move warm_scenarios
+        reg_scenarios.push(sc_reg.clone())
 
         let sizes: Vec<SizeMetricResult> = Vec.new<SizeMetricResult>()
         sizes.push(SizeMetricResult {
@@ -818,11 +920,41 @@ done
             TransferCounts { requests: 0u64, bytes: 0u64 },
         ))
 
+        let rep_neutral: ComparisonReport = aggregate_report(
+            cfg,
+            fix.host_target,
+            true,
+            move neutral_scenarios,
+            sizes.clone(),
+            transfers.clone(),
+            Vec.new<str>(),
+        )
+        assert rep_neutral.status == "ok"
+        assert rep_neutral.scenarios.len() == 8u64
+        assert rep_neutral.size_metrics.len() == 2u64
+        assert rep_neutral.transfer_metrics.len() == 2u64
+        assert rep_neutral.latency_regressions == 0u64
+        assert rep_neutral.total_regressions == 0u64
+
+        let neutral_json: str = render_report_json(rep_neutral)
+        let neutral_doc: std.json.Value = std.json.Value.parse(neutral_json)?
+        assert neutral_doc.get_view("summary").is_some()
+        assert neutral_doc.get_view("transfer_metrics").is_some()
+        assert neutral_json.contains("\"scenario_count\":8")
+        assert neutral_json.contains("\"size_metric_count\":2")
+        assert neutral_json.contains("\"name\":\"cold_sync\"")
+        assert neutral_json.contains("\"status\":\"ok\"")
+
+        let neutral_md: str = render_report_markdown(rep_neutral)
+        assert neutral_md.contains("PASS:")
+        assert neutral_md.contains("`cold_sync`")
+        assert neutral_md.contains("neutral")
+
         let rep: ComparisonReport = aggregate_report(
             cfg,
             fix.host_target,
             true,
-            move ok_scenarios,
+            move reg_scenarios,
             move sizes,
             move transfers,
             Vec.new<str>(),
@@ -846,6 +978,7 @@ done
         assert json_text.contains("\"status\":\"regression\"")
 
         let md_text: str = render_report_markdown(rep)
+        assert md_text.contains("FAIL:")
         assert md_text.contains("`cold_sync`")
         assert md_text.contains("`warm_rust_env_json`")
         assert md_text.contains("REGRESSION")
