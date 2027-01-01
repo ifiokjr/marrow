@@ -1,0 +1,82 @@
+namespace marrow.registry
+
+test "python3_resolves_verified_standalone_interpreters" {
+    provide { std.sys.Host } {
+        let index = std.sys.Fs.read_text("packages/index.toml")?
+        assert index.contains("\"python3\" = { version = \"3.13.18\", manifest = \"python3.toml\" }")
+        let dirs: [str; 1] = ["packages"]
+        let r = load_recipe(dirs, "python3")?
+        assert r.name == "python3"
+        assert r.version == "3.13.18"
+        assert r.tag == "20261215"
+        assert r.repo == "astral-sh/python-build-standalone"
+        assert r.source_kind == "github-release"
+        assert r.attestation == "checksum"
+        assert r.strip_components == 1u64
+        assert r.source_build.is_none()
+        assert r.assets.len() == 4u64
+        assert r.sha256.len() == 4u64
+
+        let targets: [marrow.core.Target; 4] = [
+            marrow.core.Target.DarwinArm64,
+            marrow.core.Target.DarwinX86_64,
+            marrow.core.Target.LinuxX86_64,
+            marrow.core.Target.LinuxArm64,
+        ]
+        let triples: [str; 4] = [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ]
+        let digests: [str; 4] = [
+            "181427362c2020b901e316118aecf7f1c8960a5cba34981c597e2dde35b01793",
+            "7acd7e68e2acfc14a3ef90b9b542083a098cd2a34372827cc3169482b7516391",
+            "f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740",
+            "afa942232391bfac4d2be350fc27cb5d9cff324ec3f1e6c512d7d3d9d59d8737",
+        ]
+        let release = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215"
+        let mirrors = Vec.new<str>()
+        for i in 0u64..4u64 {
+            let res = resolve_artifact(r, targets[i], r.version, mirrors.view_of(), false)?
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.urls.len() == 1u64
+            assert res.urls[0] == "$release/cpython-3.13.18+20261215-${triples[i]}-install_only.tar.gz"
+            assert res.checksum_url == .Some("$release/SHA256SUMS")
+            assert res.pinned_sha256 == .Some(digests[i].clone())
+        }
+
+        let other = resolve_artifact(r, targets[0], "3.12.16", mirrors.view_of(), false)?
+        assert other.urls[0] == "$release/cpython-3.12.16+20261215-aarch64-apple-darwin-install_only.tar.gz"
+        assert other.checksum_url == .Some("$release/SHA256SUMS")
+        assert other.pinned_sha256.is_none()
+
+        let unsupported: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r, marrow.core.Target.WindowsX86_64, r.version, mirrors.view_of(), false,
+        )
+        assert unsupported.is_err()
+        let source: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(
+            r, targets[0], r.version, mirrors.view_of(), true,
+        )
+        assert source.is_err()
+    }
+}
+
+test "python3_owns_both_interpreter_names" {
+    provide { std.sys.Host } {
+        let dirs: [str; 1] = ["packages"]
+        let r = load_recipe(dirs, "python3")?
+        assert r.bins.len() == 2u64
+        assert r.bins[0] == "python3"
+        assert r.bins[1] == "python"
+        for other in list_recipes(dirs)? {
+            if other.name == r.name {
+                continue
+            }
+            for bin in other.bins {
+                assert !std.text.eq_ignore_ascii_case(bin, "python3")
+                assert !std.text.eq_ignore_ascii_case(bin, "python")
+            }
+        }
+    }
+}
