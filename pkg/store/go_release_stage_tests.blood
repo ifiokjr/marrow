@@ -83,14 +83,15 @@ priv fn fixture_tar_file(mut tar: std.bytes.Bytes, name: str, kind: u8, data: [u
     tar.resize(((tar.len() + 511u64) / 512u64) * 512u64, 0u8)
 }
 
-priv fn fixture_go_zip(data: [u8], deflated: bool) -> std.bytes.Bytes {
+priv fn fixture_go_zip(data: [u8], deflated: bool, name: str = "run") -> std.bytes.Bytes {
+    assert name.len() == 3u64
     let b = std.bytes.Bytes.zeroed(30)
     b.put_u32_le(0, 0x04034b50u32)
     b.set(4, 20)
     b.put_u32_le(14, std.hash.crc32(data))
     b.put_u32_le(22, data.len.to_u32())
     b.set(26, 3)
-    b.push_str("run")
+    b.push_str(name)
     if deflated {
         b.set(8, 8)
         b.push_bytes(std.compress.deflate.deflate(data).view_of())
@@ -106,7 +107,7 @@ priv fn fixture_go_zip(data: [u8], deflated: bool) -> std.bytes.Bytes {
     central.copy_from_slice(6, b.view_of(), 4, 26)
     central.put_u16_le(40, 0x81edu16)
     b.push_bytes(central.view_of())
-    b.push_str("run")
+    b.push_str(name)
     b.push_str("PK\x05\x06\0\0\0\0\x01\0\x01\0")
     b.push_u32_le(49)
     b.push_u32_le(dir.to_u32())
@@ -383,5 +384,277 @@ test "go_release_stage_rejects_growth_after_descriptor_size_check" {
         let changed = try read_download_snapshot(fd, path, "run", before, GO_ARCHIVE_LIMIT)
         let .Err(.Core { detail }) = changed else { assert false; return }
         assert detail.contains("changed before publication")
+    }
+}
+
+priv fn fixture_gzip_member(body: [u8], plain: [u8], flags: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x1fu8, 0x8bu8, 8u8, flags, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    if (flags & 4u8) != 0u8 {
+        b.push_u16_le(3u16)
+        b.push_str("ext")
+    }
+    if (flags & 8u8) != 0u8 { b.push_str("run.tar\0") }
+    if (flags & 16u8) != 0u8 { b.push_str("note\0") }
+    if (flags & 2u8) != 0u8 {
+        let hcrc = (std.hash.crc32(b.view_of()) & 0xffffu32).to_u16()
+        b.push_u16_le(hcrc)
+    }
+    b.push_bytes(body)
+    b.push_u32_le(std.hash.crc32(plain))
+    b.push_u32_le(plain.len.to_u32())
+    b
+}
+
+priv fn fixture_stored_deflate(data: [u8]) -> std.bytes.Bytes {
+    assert data.len <= 65535u64
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1u8)
+    let len = data.len.to_u16()
+    b.push_u16_le(len)
+    b.push_u16_le(len ^ 0xffffu16)
+    b.push_bytes(data)
+    b
+}
+
+priv fn assert_gzip_parity(label: str, input: [u8], max_out: u64, expect_ok: bool) needs { std.sys.Stdio } {
+    let ours = try go_gzip_decompress(input, max_out)
+    let stdlib = try std.compress.gzip.decompress(input, max_out)
+    if ours.is_ok() != stdlib.is_ok() {
+        std.sys.Stdio.eprintln("DISAGREEMENT [$label]: ours_ok=${ours.is_ok()} stdlib_ok=${stdlib.is_ok()}")
+    }
+    assert ours.is_ok() == stdlib.is_ok()
+    assert ours.is_ok() == expect_ok
+    if ours is .Ok(a) && stdlib is .Ok(b) {
+        assert a == b
+    }
+}
+
+test "go_release_stage_differential_gzip_parity_with_stdlib" {
+    provide { std.sys.Host } {
+    // 1. Valid gzip parity: stored, fixed, dynamic blocks; empty payload; every optional header field alone and combined; multi-member.
+    let small = "alpha-payload-123"
+    let stored_body = fixture_stored_deflate(small)
+    assert (stored_body.byte(0u64) & 6u8) == 0u8
+    let fixed_body = std.compress.deflate.deflate(small)
+    assert (fixed_body[0] & 6u8) == 2u8
+    let dyn_plain = std.bytes.Bytes.new()
+    for i in 0u64..128u64 {
+        dyn_plain.push_str("record-$i: alpha beta gamma delta 0123456789\n")
+    }
+    let dyn_body = std.compress.deflate.deflate(dyn_plain.view_of())
+    assert (dyn_body[0] & 6u8) == 4u8
+    let empty_stored = fixture_stored_deflate("")
+    let empty_fixed: [u8] = [3u8, 0u8]
+
+    let m_stored = fixture_gzip_member(stored_body.view_of(), small, 0u8)
+    let m_fixed = fixture_gzip_member(fixed_body.view_of(), small, 0u8)
+    let m_dyn = fixture_gzip_member(dyn_body.view_of(), dyn_plain.view_of(), 0u8)
+    let m_empty_stored = fixture_gzip_member(empty_stored.view_of(), "", 0u8)
+    let m_empty_fixed = fixture_gzip_member(empty_fixed, "", 0u8)
+
+    assert_gzip_parity("valid-stored-exact", m_stored.view_of(), small.len(), true)
+    assert_gzip_parity("valid-stored-over", m_stored.view_of(), small.len() - 1u64, false)
+    assert_gzip_parity("valid-fixed-exact", m_fixed.view_of(), small.len(), true)
+    assert_gzip_parity("valid-fixed-over", m_fixed.view_of(), small.len() - 1u64, false)
+    assert_gzip_parity("valid-dynamic-exact", m_dyn.view_of(), dyn_plain.len(), true)
+    assert_gzip_parity("valid-dynamic-over", m_dyn.view_of(), dyn_plain.len() - 1u64, false)
+    assert_gzip_parity("valid-empty-stored-limit0", m_empty_stored.view_of(), 0u64, true)
+    assert_gzip_parity("valid-empty-fixed-limit0", m_empty_fixed.view_of(), 0u64, true)
+    assert_gzip_parity("valid-nonempty-limit0", m_fixed.view_of(), 0u64, false)
+
+    for flags in [0x00u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x06u8, 0x0cu8, 0x18u8, 0x1eu8, 0x1fu8] {
+        let m = fixture_gzip_member(fixed_body.view_of(), small, flags)
+        assert_gzip_parity("flags-$flags", m.view_of(), small.len(), true)
+    }
+
+    // Empty FEXTRA (xlen=0), empty FNAME ("\0"), empty FCOMMENT ("\0") with FHCRC.
+    let empty_opts = std.bytes.Bytes.new()
+    empty_opts.push_bytes([0x1fu8, 0x8bu8, 8u8, 0x1eu8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    empty_opts.push_u16_le(0u16)
+    empty_opts.push_byte(0u8)
+    empty_opts.push_byte(0u8)
+    empty_opts.push_u16_le((std.hash.crc32(empty_opts.view_of()) & 0xffffu32).to_u16())
+    empty_opts.push_bytes(fixed_body.view_of())
+    empty_opts.push_u32_le(std.hash.crc32(small))
+    empty_opts.push_u32_le(small.len().to_u32())
+    assert_gzip_parity("empty-optional-fields", empty_opts.view_of(), small.len(), true)
+
+    // Multi-member (stored + fixed + dynamic + empty) and limit boundaries.
+    let p2 = "beta-payload!"
+    let m_full = fixture_gzip_member(fixed_body.view_of(), small, 0x1eu8)
+    let m2 = std.bytes.Bytes.from_vec(std.compress.gzip.compress(p2))
+    let multi = m_full.clone()
+    multi.push_bytes(m2.view_of())
+    let total_len = small.len() + p2.len()
+    assert_gzip_parity("multi-exact", multi.view_of(), total_len, true)
+    assert_gzip_parity("multi-second-pushes-over", multi.view_of(), total_len - 1u64, false)
+    assert_gzip_parity("multi-first-only-limit", multi.view_of(), small.len(), false)
+
+    let multi_with_empty = m_full.clone()
+    multi_with_empty.push_bytes(m_empty_fixed.view_of())
+    assert_gzip_parity("multi-empty-at-limit", multi_with_empty.view_of(), small.len(), true)
+
+    let two_empty = m_empty_stored.clone()
+    two_empty.push_bytes(m_empty_fixed.view_of())
+    assert_gzip_parity("multi-two-empty-limit0", two_empty.view_of(), 0u64, true)
+    assert_gzip_parity("valid-max-u64-limit", multi.view_of(), std.u64.MAX, true)
+
+    // Non-ASCII ISO-8859-1 bytes in FNAME and FCOMMENT with valid FHCRC.
+    let latin1 = std.bytes.Bytes.new()
+    latin1.push_bytes([0x1fu8, 0x8bu8, 8u8, 0x1au8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    latin1.push_bytes([0xc0u8, 0xffu8, 0u8])
+    latin1.push_bytes([0x80u8, 0xfeu8, 0u8])
+    latin1.push_u16_le((std.hash.crc32(latin1.view_of()) & 0xffffu32).to_u16())
+    latin1.push_bytes(fixed_body.view_of())
+    latin1.push_u32_le(std.hash.crc32(small))
+    latin1.push_u32_le(small.len().to_u32())
+    assert_gzip_parity("latin1-fname-fcomment-fhcrc", latin1.view_of(), small.len(), true)
+
+    // Reserved deflate block type (BTYPE=3) and bad stored NLEN.
+    let btype3 = fixture_gzip_member([0x07u8, 0x00u8], "", 0u8)
+    assert_gzip_parity("deflate-btype3", btype3.view_of(), 64u64, false)
+    let bad_nlen = fixture_gzip_member([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], "", 0u8)
+    assert_gzip_parity("deflate-bad-stored-nlen", bad_nlen.view_of(), 64u64, false)
+
+    // Empty member with bad CRC / bad ISIZE.
+    let bad_empty_crc = m_empty_fixed.clone()
+    bad_empty_crc.set(bad_empty_crc.len() - 8u64, 1u8)
+    assert_gzip_parity("empty-bad-crc", bad_empty_crc.view_of(), 64u64, false)
+    let bad_empty_isize = m_empty_fixed.clone()
+    bad_empty_isize.set(bad_empty_isize.len() - 4u64, 1u8)
+    assert_gzip_parity("empty-bad-isize", bad_empty_isize.view_of(), 64u64, false)
+
+    // Two-block deflate member (non-final data block + final empty block) at exact limit and limit - 1.
+    let two_blk = std.bytes.Bytes.new()
+    two_blk.push_byte(0u8)
+    two_blk.push_u16_le(small.len().to_u16())
+    two_blk.push_u16_le(small.len().to_u16() ^ 0xffffu16)
+    two_blk.push_str(small)
+    two_blk.push_bytes([3u8, 0u8])
+    let m_two_blk = fixture_gzip_member(two_blk.view_of(), small, 0u8)
+    assert_gzip_parity("two-block-exact-limit", m_two_blk.view_of(), small.len(), true)
+    assert_gzip_parity("two-block-over-limit", m_two_blk.view_of(), small.len() - 1u64, false)
+
+    let multi_all_types = m_stored.clone()
+    multi_all_types.push_bytes(m_fixed.view_of())
+    multi_all_types.push_bytes(m_dyn.view_of())
+    multi_all_types.push_bytes(m_empty_stored.view_of())
+    let all_len = small.len() * 2u64 + dyn_plain.len()
+    assert_gzip_parity("multi-all-block-types", multi_all_types.view_of(), all_len, true)
+    assert_gzip_parity("multi-all-block-types-over", multi_all_types.view_of(), all_len - 1u64, false)
+
+    // Trailing zero padding and zero padding between members.
+    let padded = multi.clone()
+    padded.resize(padded.len() + 8u64, 0u8)
+    assert_gzip_parity("trailing-zero-padding", padded.view_of(), total_len, true)
+    let mid_zero = m_full.clone()
+    mid_zero.resize(mid_zero.len() + 4u64, 0u8)
+    mid_zero.push_bytes(m2.view_of())
+    mid_zero.resize(mid_zero.len() + 4u64, 0u8)
+    assert_gzip_parity("mid-and-trailing-zero-padding", mid_zero.view_of(), total_len, true)
+
+    // 3. Hostile gzip parity: empty, all-zero, every truncation offset (header, FEXTRA, FNAME, FCOMMENT, FHCRC, body, trailer),
+    // wrong magic/method/reserved flags/FHCRC/CRC/ISIZE, trailing non-zero garbage, corrupt second member, bad FEXTRA length, missing NUL.
+    assert_gzip_parity("empty-input", "", 64u64, false)
+    let zeroes = std.bytes.Bytes.zeroed(32u64)
+    assert_gzip_parity("all-zeroes", zeroes.view_of(), 64u64, false)
+    for i in 0u64..m_full.len() {
+        assert_gzip_parity("trunc-full-$i", m_full.view_of()[0..i], 64u64, false)
+    }
+    for i in 0u64..m_stored.len() {
+        assert_gzip_parity("trunc-stored-$i", m_stored.view_of()[0..i], 64u64, false)
+    }
+    let hcrc_off = 10u64 + 2u64 + 3u64 + 8u64 + 5u64
+    let bad_cases: Vec<(str, u64, u8)> = [
+        ("bad-magic-0", 0u64, 0x1eu8),
+        ("bad-magic-1", 1u64, 0x8au8),
+        ("bad-method-0", 2u64, 0u8),
+        ("bad-method-9", 2u64, 9u8),
+        ("reserved-flag-0x20", 3u64, 0x3eu8),
+        ("reserved-flag-0x40", 3u64, 0x5eu8),
+        ("reserved-flag-0x80", 3u64, 0x9eu8),
+        ("bad-hcrc-lo", hcrc_off, m_full.byte(hcrc_off) ^ 1u8),
+        ("bad-hcrc-hi", hcrc_off + 1u64, m_full.byte(hcrc_off + 1u64) ^ 1u8),
+        ("bad-crc", m_full.len() - 8u64, m_full.byte(m_full.len() - 8u64) ^ 1u8),
+        ("bad-isize", m_full.len() - 4u64, m_full.byte(m_full.len() - 4u64) ^ 1u8),
+    ]
+    for (label, off, val) in bad_cases {
+        let bad = m_full.clone()
+        bad.set(off, val)
+        assert_gzip_parity(label, bad.view_of(), 64u64, false)
+    }
+    let extras: Vec<Vec<u8>> = [[1u8], [0x1fu8], [0u8, 0u8, 1u8], [0x1fu8, 0x8bu8, 8u8]]
+    for extra in extras {
+        let trail = m_full.clone()
+        trail.push_bytes(extra.view_of())
+        assert_gzip_parity("trailing-garbage", trail.view_of(), 64u64, false)
+    }
+    let bad_second = m_full.clone()
+    let bad_m2 = m2.clone()
+    bad_m2.set(bad_m2.len() - 8u64, bad_m2.byte(bad_m2.len() - 8u64) ^ 1u8)
+    bad_second.push_bytes(bad_m2.view_of())
+    assert_gzip_parity("corrupt-second-member", bad_second.view_of(), total_len, false)
+
+    // Unterminated FEXTRA (xlen past EOF), unterminated FNAME, unterminated FCOMMENT.
+    let bad_extra = std.bytes.Bytes.new()
+    bad_extra.push_bytes([0x1fu8, 0x8bu8, 8u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    bad_extra.push_u16_le(100u16)
+    bad_extra.push_str("short-padding-0123456789")
+    assert_gzip_parity("unterminated-fextra", bad_extra.view_of(), 64u64, false)
+
+    let bad_fname = std.bytes.Bytes.new()
+    bad_fname.push_bytes([0x1fu8, 0x8bu8, 8u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    bad_fname.push_str("no-nul-terminator-at-all")
+    assert_gzip_parity("unterminated-fname", bad_fname.view_of(), 64u64, false)
+
+    let bad_fcomment = std.bytes.Bytes.new()
+    bad_fcomment.push_bytes([0x1fu8, 0x8bu8, 8u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    bad_fcomment.push_str("no-nul-comment-at-all")
+    assert_gzip_parity("unterminated-fcomment", bad_fcomment.view_of(), 64u64, false)
+
+    // Cross-member back-reference: member 2 tries to copy from member 1's history (distance 1 at offset 0 of member 2).
+    // Fixed Huffman block: BFINAL=1, BTYPE=01 (bits 011), length 3 (sym 257 = 0000001 -> MSB first 7 bits: 0000001), dist 1 (code 0 = 00000), EOB (sym 256 = 0000000).
+    let cross_ref_body: [u8] = [0x03u8, 0x02u8, 0x00u8, 0x00u8]
+    let cross_m2 = fixture_gzip_member(cross_ref_body, "aaa", 0u8)
+    let cross = m_fixed.clone()
+    cross.push_bytes(cross_m2.view_of())
+    assert_gzip_parity("cross-member-backref", cross.view_of(), 64u64, false)
+
+    // 4. ZIP deflate boundary and hostile cases.
+    let body = "hello-deflated-zip"
+    let deflated = fixture_go_zip(body, true)
+    assert go_zip_member(deflated.view_of(), "run")? == std.bytes.of_str(body)
+
+    let bad_crc = deflated.clone()
+    bad_crc.set(14u64, bad_crc.byte(14u64) ^ 1u8)
+    let dir = bad_crc.len() - 71u64
+    bad_crc.set(dir + 16u64, bad_crc.byte(14u64))
+    let crc_err = try go_zip_member(bad_crc.view_of(), "run")
+    assert crc_err is .Err(.Core { detail }) && detail.contains("zip size or CRC mismatch")
+
+    let under = deflated.clone()
+    under.set(22u64, (body.len() - 1u64).to_u8())
+    under.set(dir + 24u64, (body.len() - 1u64).to_u8())
+    let under_err = try go_zip_member(under.view_of(), "run")
+    assert under_err is .Err(.Core { detail }) && detail.contains("invalid zip deflate stream")
+
+    let over = deflated.clone()
+    over.set(22u64, (body.len() + 1u64).to_u8())
+    over.set(dir + 24u64, (body.len() + 1u64).to_u8())
+    let over_err = try go_zip_member(over.view_of(), "run")
+    assert over_err is .Err(.Core { detail }) && detail.contains("zip size or CRC mismatch")
+
+    // Append 1 trailing byte inside the deflated entry payload with matching ZIP headers.
+    let trailing = std.bytes.Bytes.new()
+    trailing.push_bytes(deflated.view_of()[0..dir])
+    trailing.push_byte(0x7fu8)
+    let new_dir = trailing.len()
+    trailing.put_u32_le(18u64, (new_dir - 33u64).to_u32())
+    trailing.push_bytes(deflated.view_of()[dir..deflated.len()])
+    trailing.put_u32_le(new_dir + 20u64, (new_dir - 33u64).to_u32())
+    trailing.put_u32_le(trailing.len() - 6u64, new_dir.to_u32())
+    let trail_err = try go_zip_member(trailing.view_of(), "run")
+    assert trail_err is .Err(.Core { detail }) && detail.contains("trailing zip data")
     }
 }

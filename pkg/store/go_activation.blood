@@ -1,0 +1,33 @@
+namespace marrow.store
+
+// Only sync verifies the binary and its complete marker. Reconstruct paths
+// from pins on entry and compare the identities of both files without opening
+// either one. The environment record is a fixed-size digest of metadata.
+@inline(never)
+priv fn go_activation_record(
+    store: str, key: str, pins: [marrow.core.GoReleasePin],
+) -> (Vec<GoReleaseCommand>, str) needs { std.sys.Fs } fails { StoreError } {
+    let parent = std.path.join(store, "go-releases")
+    let commands = Vec.new<GoReleaseCommand>()
+    let stamp = std.bytes.Bytes.new()
+    stamp.push_str(key)
+    stamp.push_byte('\n')
+    check_go_release_dir(parent)?
+    for pin in pins {
+        let dir = std.path.join(parent, go_release_key(pin))
+        check_go_release_dir(dir)?
+        let name = pin.request().executable.clone()
+        let path = std.path.join(dir, name)
+        stamp.push_str(path)
+        stamp.push_byte('\n')
+        try {
+            stamp_tool_file(path, mut stamp)?
+            stamp_tool_file(std.path.join(dir, ".marrow-complete"), mut stamp)?
+        } catch {
+            std.sys.IoError { path: io_path, kind } => fail StoreError.Io { path: io_path, detail: kind.message() },
+            _ => ?,
+        }
+        commands.push(GoReleaseCommand { name, path })
+    }
+    (move commands, "${marrow.core.sha256_bytes(stamp.view_of())}\n")
+}
