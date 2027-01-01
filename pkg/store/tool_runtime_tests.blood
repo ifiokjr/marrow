@@ -1,0 +1,184 @@
+namespace marrow.store
+
+// A warm hit or a missing offline package must never start a command.
+priv layer RuntimeRunner(exe: str): CommandRunner {
+    fn self_path() -> str { exe.clone() }
+    fn pid() -> u32 { 42u32 }
+
+    fn run_capture(program: str, _args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected runtime command '$program'" }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected runtime command '$program' with stdin" }
+    }
+
+    fn run_inherit(program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected inherited runtime command '$program'" }
+    }
+
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _token: Option<str>, _limit: u64) -> bool fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected runtime download" }
+    }
+}
+
+priv fn runtime_fixture(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("$root/install/bin")?
+    std.sys.Fs.make_dir_all("$root/install/packages")?
+    std.sys.write_text("$root/install/bin/marrow", "fixture")?
+    for name in ["uv", "python3", "node", "go"] {
+        std.sys.write_text("$root/install/packages/$name.toml", std.sys.Fs.read_text("packages/$name.toml")?)?
+    }
+    "$root/install/bin/marrow"
+}
+
+test "tool_runtime_catalog_pins_match_shipped_recipes_and_ignore_project_registry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-runtime-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let exe = runtime_fixture(root)?
+        let spec = marrow.core.ToolSpec { provider: .Npm, name: "typescript", version: "5.9.3" }
+        let target = marrow.core.Target.DarwinArm64
+        let shadow = "$root/project/packages"
+        std.sys.Fs.make_dir_all(shadow)?
+        let fake = "name = 'node'\nversion = '9.9.9'\nbins = ['node']\n"
+        std.sys.write_text("$shadow/node.toml", fake)?
+        provide { std.sys.Env.Test, RuntimeRunner(exe) } {
+            std.sys.Env.Test.set("MARROW_REGISTRY", shadow)
+            let dirs = marrow.registry.discover_registry_dirs("$root/project", "packages", exe)
+            assert marrow.registry.load_recipe(dirs.view_of(), "node")?.version == "9.9.9"
+            let pins = tool_runtime_packages(spec, target)?
+            assert pins.len() == 1u64 && pins[0].name == "node"
+            assert pins[0].url == "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz"
+            assert pins[0].sha256 == "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515"
+            assert pins[0].store_key == marrow.core.store_key("node", "26.15.1", target.as_str(), pins[0].sha256)
+            let path = "$root/install/packages/node.toml"
+            std.sys.write_text(path, fake)?
+            let changed = try tool_runtime_packages(spec, target)
+            assert changed is .Err(StoreError.Registry { detail }) && detail.contains("pinned Marrow catalog")
+            std.sys.Fs.remove(path)?
+            let missing = try tool_runtime_packages(spec, target)
+            assert missing is .Err(StoreError.Registry { detail }) && detail.contains("missing installed runtime recipe")
+            std.sys.Fs.make_dir_all("$root/install/bin/packages")?
+            std.sys.write_text("$root/install/bin/packages/node.toml", std.sys.Fs.read_text("packages/node.toml")?)?
+            assert tool_runtime_packages(spec, target)? == pins
+        }
+    }
+}
+
+test "tool_runtime_offline_fails_closed_before_download_or_implicit_build" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-runtime-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let exe = runtime_fixture(root)?
+        let store = "$root/cache"
+        let spec = marrow.core.ToolSpec { provider: .Go, name: "example.org/check", version: "v1.0.0" }
+        let target = marrow.core.Target.DarwinArm64
+        provide { RuntimeRunner(exe) } {
+            let refused = try prepare_tool_runtime(store, spec, target, false)
+            assert refused is .Err(StoreError.Core { detail }) && detail.contains("from_source")
+            spec.from_source = true
+            let unsupported = try prepare_tool_runtime(store, spec, .WindowsX86_64, false)
+            assert unsupported is .Err(StoreError.Registry { .. })
+            let relative = try prepare_tool_runtime("cache", spec, target, false)
+            assert relative.is_err()
+            let missing = try prepare_tool_runtime(store, spec, target, true)
+            assert missing is .Err(StoreError.Core { detail }) && detail.contains("missing") && detail.contains("offline")
+            assert !std.sys.Fs.exists(store)?
+            let pins = tool_runtime_packages(spec, target)?
+            assert pins.len() == 1u64 && pins[0].name == "go"
+            std.sys.Fs.make_dir_all(blobs_dir(store))?
+            std.sys.write_text(blob_path(store, pins[0].sha256), "corrupt")?
+            let corrupt = try prepare_tool_runtime(store, spec, target, true)
+            assert corrupt is .Err(StoreError.Core { detail }) && detail.contains("SHA-256 mismatch")
+            assert !std.sys.Fs.exists(store_packages_dir(store))?
+            let dir = pkg_store_dir(store, pins[0])
+            std.sys.Fs.make_dir_all("$dir/bin")?
+            std.sys.write_text("$dir/bin/go", "not executable")?
+            let invalid = try prepare_tool_runtime(store, spec, target, true)
+            assert invalid is .Err(StoreError.Core { detail }) && detail.contains("invalid runtime executable")
+            std.sys.Fs.remove("$dir/bin/go")?
+            write_executable_file("$dir/bin/go", "go")?
+            let prepared = prepare_tool_runtime(store, spec, target, true)?
+            assert prepared.executables == ToolExecutables.Go { go: std.sys.Fs.resolve("$dir/bin/go")? }
+            std.sys.Fs.rename(store_packages_dir(store), "$root/elsewhere")?
+            std.sys.Fs.symlink("$root/elsewhere", store_packages_dir(store))?
+            let escaped = try prepare_tool_runtime(store, spec, target, true)
+            assert escaped is .Err(StoreError.Core { detail }) && detail.contains("real directory")
+        }
+    }
+}
+
+test "tool_runtime_reuses_python_without_links_and_rejects_redirected_bins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-runtime-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/cache"
+        let spec = marrow.core.ToolSpec { provider: .Python, name: "ruff", version: "0.15.0" }
+        let target = marrow.core.Target.DarwinArm64
+        provide { RuntimeRunner(exe) } {
+            let pins = tool_runtime_packages(spec, target)?
+            assert pins.len() == 2u64 && pins[0].name == "uv" && pins[1].name == "python3"
+            let uv_dir = pkg_store_dir(store, pins[0])
+            let python_dir = pkg_store_dir(store, pins[1])
+            std.sys.Fs.make_dir_all(uv_dir)?
+            std.sys.Fs.make_dir_all("$python_dir/bin")?
+            write_executable_file("$uv_dir/uv", "uv")?
+            write_executable_file("$python_dir/bin/python3.13", "python")?
+            std.sys.Fs.symlink("python3.13", "$python_dir/bin/python3")?
+            let prepared = prepare_tool_runtime(store, spec, target, false)?
+            assert prepared.packages == pins
+            assert prepared.executables == ToolExecutables.Python { uv: "$uv_dir/uv", python3: "$python_dir/bin/python3.13" }
+            assert prepare_tool_runtime(store, spec, target, true)? == prepared
+            assert !std.sys.Fs.exists(envs_dir(store))? && !std.sys.Fs.exists(blobs_dir(store))?
+            std.sys.Fs.remove("$python_dir/bin/python3")?
+            std.sys.Fs.symlink("$uv_dir/uv", "$python_dir/bin/python3")?
+            let redirected = try prepare_tool_runtime(store, spec, target, true)
+            assert redirected.is_err()
+            std.sys.Fs.remove("$python_dir/bin/python3")?
+            std.sys.Fs.symlink("python3.13", "$python_dir/bin/python3")?
+            std.sys.Fs.rename("$python_dir/bin", "$root/other")?
+            std.sys.Fs.symlink("$root/other", "$python_dir/bin")?
+            let escaped = try prepare_tool_runtime(store, spec, target, true)
+            assert escaped.is_err()
+        }
+    }
+}
+
+test "tool_runtime_npm_requires_distribution_link_and_real_node" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-runtime-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/cache"
+        let spec = marrow.core.ToolSpec { provider: .Npm, name: "typescript", version: "5.9.3" }
+        let target = marrow.core.Target.DarwinArm64
+        provide { RuntimeRunner(exe) } {
+            let pins = tool_runtime_packages(spec, target)?
+            let dir = pkg_store_dir(store, pins[0])
+            let cli = "lib/node_modules/npm/bin/npm-cli.js"
+            std.sys.Fs.make_dir_all("$dir/bin")?
+            std.sys.Fs.make_dir_all("$dir/lib/node_modules/npm/bin")?
+            write_executable_file("$dir/bin/node", "node")?
+            write_executable_file("$dir/$cli", "npm")?
+            std.sys.Fs.symlink("../$cli", "$dir/bin/npm")?
+            let prepared = prepare_tool_runtime(store, spec, target, true)?
+            assert prepared.executables == ToolExecutables.Npm { node: "$dir/bin/node", npm: "$dir/$cli" }
+            std.sys.Fs.remove("$dir/bin/npm")?
+            std.sys.Fs.symlink("node", "$dir/bin/npm")?
+            let wrong = try prepare_tool_runtime(store, spec, target, true)
+            assert wrong.is_err()
+            std.sys.Fs.remove("$dir/bin/npm")?
+            std.sys.Fs.symlink("../$cli", "$dir/bin/npm")?
+            std.sys.Fs.remove("$dir/bin/node")?
+            std.sys.Fs.symlink("../$cli", "$dir/bin/node")?
+            let link = try prepare_tool_runtime(store, spec, target, true)
+            assert link.is_err()
+        }
+    }
+}
