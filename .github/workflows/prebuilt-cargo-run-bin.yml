@@ -35,8 +35,12 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
           - os: macos-15
             target: darwin-arm64
+          - os: macos-15-intel
+            target: darwin-x86_64
     steps:
       - name: Build, normalize, and verify cargo-run-bin
         shell: bash
@@ -86,9 +90,15 @@ jobs:
           case "${TARGET}" in
             linux-x86_64)
               expected_os="Linux" expected_s="Linux" expected_m="x86_64" expected_host="x86_64-unknown-linux-gnu"
-              rust_target=x86_64-unknown-linux-musl expected_notices="${LINUX_NOTICES_SHA256}" ;;
+              rust_target=x86_64-unknown-linux-musl elf_machine="x86-64" expected_notices="${LINUX_NOTICES_SHA256}" ;;
+            linux-arm64)
+              expected_os="Linux" expected_s="Linux" expected_m="aarch64" expected_host="aarch64-unknown-linux-gnu"
+              rust_target=aarch64-unknown-linux-musl elf_machine="ARM aarch64" expected_notices="${LINUX_NOTICES_SHA256}" ;;
             darwin-arm64)
               expected_os="macOS" expected_s="Darwin" expected_m="arm64" expected_host="aarch64-apple-darwin"
+              rust_target="${expected_host}" expected_notices="${DARWIN_NOTICES_SHA256}" ;;
+            darwin-x86_64)
+              expected_os="macOS" expected_s="Darwin" expected_m="x86_64" expected_host="x86_64-apple-darwin"
               rust_target="${expected_host}" expected_notices="${DARWIN_NOTICES_SHA256}" ;;
             *) echo "::error::Unsupported target: ${TARGET}"; exit 1 ;;
           esac
@@ -127,7 +137,7 @@ jobs:
             CARGO_ENCODED_RUSTFLAGS+=$'\x1f'"--remap-path-prefix=${physical_workdir}=/cargo-build"
           fi
 
-          if [[ "${TARGET}" == linux-x86_64 ]]; then
+          if [[ "${RUNNER_OS}" == Linux ]]; then
             # Keep the GNU host toolchain, but avoid a runtime dependency on the runner's glibc.
             rustup target add --toolchain "${RUST_TOOLCHAIN}" "${rust_target}"
           fi
@@ -173,7 +183,7 @@ jobs:
           notices_sha="$(shasum -a 256 "${stage}/${NOTICES_FILE}" | awk '{print $1}')"
           [[ "${notices_sha}" == "${expected_notices}" ]] || { echo "::error::Registry notices mismatch: ${notices_sha}"; exit 1; }
 
-          if [[ "${TARGET}" == linux-x86_64 ]]; then
+          if [[ "${RUNNER_OS}" == Linux ]]; then
             (cd "${src}" && cargo build --frozen --release --target "${rust_target}" --bin "${BIN_NAME}")
             bin="${src}/target/${rust_target}/release/${BIN_NAME}"
           else
@@ -262,7 +272,7 @@ jobs:
 
           # Keep explicit C order for both GNU tar and bsdtar.
           docs=(COPYRIGHT-library.html "${LICENSE_FILE}")
-          if [[ "${TARGET}" == linux-x86_64 ]]; then
+          if [[ "${RUNNER_OS}" == Linux ]]; then
             fetch_notice() {
               curl -q -fsS --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 --max-filesize 2097152 -o "$1" "$2"
             }
@@ -283,7 +293,7 @@ jobs:
             {
               printf '%s  %s\n' "${expected_notices}" "${NOTICES_FILE}" "${RUST_LIBRARY_SHA256}" COPYRIGHT-library.html
               printf '%s  %s\n' "${ATTRIBUTIONS_SHA256}" "${ATTRIBUTIONS_FILE}"
-              if [[ "${TARGET}" == linux-x86_64 ]]; then
+              if [[ "${RUNNER_OS}" == Linux ]]; then
                 printf '%s  %s\n' "${MUSL_COPYRIGHT_SHA256}" MUSL-COPYRIGHT "${LIBUNWIND_LICENSE_SHA256}" LICENSE-libunwind.txt
               fi
             } | shasum -a 256 -c -
@@ -321,16 +331,18 @@ jobs:
           cmp -s "${src}/${LICENSE_FILE}" "${extract}/${LICENSE_FILE}"
           verify_notices "${extract}"
           [[ "$(shasum -a 256 "${extract}/${BIN_NAME}" | awk '{print $1}')" == "${bin_sha}" ]] || { echo "::error::Extracted binary hash mismatch"; exit 1; }
-          file_out="$(file "${extract}/${BIN_NAME}")"
+          file_out="$(LC_ALL=C file -b "${extract}/${BIN_NAME}")"
           case "${TARGET}" in
-            linux-x86_64)
-              [[ "${file_out}" == *"ELF 64-bit"* && "${file_out}" == *"x86-64"* ]] || { echo "::error::Bad arch: ${file_out}"; exit 1; }
+            linux-x86_64|linux-arm64)
+              [[ "${file_out}" == "ELF 64-bit LSB "*"executable, ${elf_machine},"* ]] || { echo "::error::Bad arch: ${file_out}"; exit 1; }
               elf="$(LC_ALL=C readelf -W -l -d "${extract}/${BIN_NAME}")"
               [[ ( "${file_out}" == *"statically linked"* || "${file_out}" == *"static-pie linked"* ) &&
                  "${elf}" == *LOAD* && "${elf}" != *INTERP* && "${elf}" != *"(NEEDED)"* ]] || {
                 echo "::error::Expected a static Linux executable: ${file_out}"; exit 1; }
               ;;
-            darwin-arm64) [[ "${file_out}" == *"Mach-O 64-bit"* && "${file_out}" == *"arm64"* ]] || { echo "::error::Bad arch: ${file_out}"; exit 1; } ;;
+            darwin-arm64|darwin-x86_64)
+              [[ "${file_out}" == "Mach-O 64-bit "* && "$(lipo -archs "${extract}/${BIN_NAME}")" == "${expected_m}" ]] || {
+                echo "::error::Bad arch: ${file_out}"; exit 1; } ;;
           esac
           version_out="$("${extract}/${BIN_NAME}" --version)"
           [[ "${version_out}" == "${CRATE_NAME} ${CRATE_VERSION}" ]] || { echo "::error::Unexpected version: ${version_out}"; exit 1; }
@@ -359,7 +371,7 @@ jobs:
           compression-level: 0
 
   attest:
-    name: Attest and verify both archives
+    name: Attest and verify all four archives
     needs: build
     if: >-
       github.event_name == 'workflow_dispatch' &&
@@ -373,24 +385,36 @@ jobs:
       attestations: write
     steps:
       # No checkout or cross-run token. Keep each target in its own directory.
-      - name: Download Linux artifact
+      - name: Download Linux x86_64 artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cargo-run-bin-${{ env.CRATE_VERSION }}-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: linux-x86_64
 
-      - name: Download macOS artifact
+      - name: Download Linux arm64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-run-bin-${{ env.CRATE_VERSION }}-linux-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: linux-arm64
+
+      - name: Download macOS arm64 artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cargo-run-bin-${{ env.CRATE_VERSION }}-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: darwin-arm64
 
-      - name: Validate both artifacts before signing
+      - name: Download macOS x86_64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-run-bin-${{ env.CRATE_VERSION }}-darwin-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: darwin-x86_64
+
+      - name: Validate all four artifacts before signing
         shell: bash
         run: |
           set -euo pipefail
           shopt -s dotglob nullglob
-          for target in linux-x86_64 darwin-arm64; do
+          for target in linux-x86_64 linux-arm64 darwin-arm64 darwin-x86_64; do
             (
               echo "Checking ${target}"
               [[ -d "${target}" && ! -L "${target}" ]]
@@ -405,10 +429,10 @@ jobs:
               sha256sum "${archive}" | cmp - "${archive}.sha256"
               docs=(COPYRIGHT-library.html LICENSE)
               case "${target}" in
-                linux-x86_64)
+                linux-x86_64|linux-arm64)
                   expected_notices="${LINUX_NOTICES_SHA256}"
                   docs+=(LICENSE-libunwind.txt MUSL-COPYRIGHT) ;;
-                darwin-arm64) expected_notices="${DARWIN_NOTICES_SHA256}" ;;
+                darwin-arm64|darwin-x86_64) expected_notices="${DARWIN_NOTICES_SHA256}" ;;
               esac
               docs+=("${ATTRIBUTIONS_FILE}" "${NOTICES_FILE}")
               tar -tzf "${archive}" | cmp - <(printf '%s\n' "${docs[@]}" cargo-bin)
@@ -422,7 +446,7 @@ jobs:
               verify_notice "${NOTICES_FILE}" "${expected_notices}"
               verify_notice "${ATTRIBUTIONS_FILE}" "${ATTRIBUTIONS_SHA256}"
               verify_notice COPYRIGHT-library.html "${RUST_LIBRARY_SHA256}"
-              if [[ "${target}" == linux-x86_64 ]]; then
+              if [[ "${target}" == linux-* ]]; then
                 verify_notice LICENSE-libunwind.txt "${LIBUNWIND_LICENSE_SHA256}"
                 verify_notice MUSL-COPYRIGHT "${MUSL_COPYRIGHT_SHA256}"
               fi
@@ -431,15 +455,15 @@ jobs:
               bin="$(mktemp)"
               trap 'unlink "${bin}"' EXIT
               tar -xOzf "${archive}" cargo-bin > "${bin}"
-              kind="$(file -b "${bin}")"
+              kind="$(LC_ALL=C file -b "${bin}")"
               case "${target}:${kind}" in
-                linux-x86_64:ELF\ 64-bit*x86-64*)
+                linux-x86_64:"ELF 64-bit LSB "*"executable, x86-64,"*|linux-arm64:"ELF 64-bit LSB "*"executable, ARM aarch64,"*)
                   elf="$(LC_ALL=C readelf -W -l -d "${bin}")"
                   [[ ( "${kind}" == *"statically linked"* || "${kind}" == *"static-pie linked"* ) &&
                      "${elf}" == *LOAD* && "${elf}" != *INTERP* && "${elf}" != *"(NEEDED)"* ]] || {
                     echo "::error::Expected a static Linux executable"; exit 1; }
                   ;;
-                darwin-arm64:Mach-O\ 64-bit*arm64*) ;;
+                darwin-arm64:"Mach-O 64-bit arm64 executable"*|darwin-x86_64:"Mach-O 64-bit x86_64 executable"*) ;;
                 *) echo "::error::Unexpected binary format for ${target}"; exit 1 ;;
               esac
             )
@@ -452,7 +476,9 @@ jobs:
           create-storage-record: false
           subject-path: |
             linux-x86_64/cargo-run-bin-${{ env.CRATE_VERSION }}-linux-x86_64.tar.gz
+            linux-arm64/cargo-run-bin-${{ env.CRATE_VERSION }}-linux-arm64.tar.gz
             darwin-arm64/cargo-run-bin-${{ env.CRATE_VERSION }}-darwin-arm64.tar.gz
+            darwin-x86_64/cargo-run-bin-${{ env.CRATE_VERSION }}-darwin-x86_64.tar.gz
 
       - name: Verify the new provenance for each archive
         shell: bash
@@ -462,7 +488,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ -s "${BUNDLE}" ]]
-          for target in linux-x86_64 darwin-arm64; do
+          for target in linux-x86_64 linux-arm64 darwin-arm64 darwin-x86_64; do
             gh attestation verify "${target}/cargo-run-bin-${CRATE_VERSION}-${target}.tar.gz" \
               --bundle "${BUNDLE}" --repo "${GITHUB_REPOSITORY}" \
               --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/prebuilt-cargo-run-bin.yml" \
