@@ -913,3 +913,76 @@ source $_marrow_profile_snapshot
         assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
     }
 }
+
+priv fn template_cmd_contains(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn template_first_command(cmd: str) -> str {
+    let trimmed: str = cmd.trim()
+    match try trimmed.find(" ") {
+        .Ok(idx) => trimmed[0..idx].clone(),
+        .Err(_) => trimmed[0..trimmed.len()].clone(),
+    }
+}
+
+test "init_templates_match_recipes_and_declare_script_tools" {
+    provide { std.sys.Host } {
+        let names: [str; 4] = ["minimal", "rust", "deno", "pnpm"]
+        for i in 0u64..4u64 {
+            let tmpl: str = names[i]
+            let text: str = marrow.core.render_template(tmpl, "demo-app")?
+            let m: marrow.core.Manifest = marrow.core.parse_manifest(text)?
+            assert !m.packages.is_empty()
+
+            let allowed_bins: Vec<str> = Vec.new<str>()
+            for j in 0u64..m.packages.len() {
+                let pkg = m.packages[j].clone()
+                let recipe_path: str = "packages/${pkg.name}.toml"
+                assert std.sys.Fs.exists(recipe_path)?
+                let recipe_text: str = std.sys.Fs.read_text(recipe_path)?
+                let recipe: marrow.registry.Recipe = marrow.registry.parse_recipe(recipe_text, pkg.name)?
+                assert pkg.version == recipe.version
+                for k in 0u64..recipe.bins.len() {
+                    allowed_bins.push(recipe.bins[k].clone())
+                }
+            }
+
+            // Only the rust ecosystem supplies toolchain commands without a matching package recipe.
+            for j in 0u64..m.ecosystems.len() {
+                let eco = m.ecosystems[j].clone()
+                if eco.enabled && eco.name == "rust" {
+                    allowed_bins.push("cargo")
+                    allowed_bins.push("rustc")
+                    allowed_bins.push("rustfmt")
+                    allowed_bins.push("clippy-driver")
+                    allowed_bins.push("rustdoc")
+                }
+            }
+
+            assert !m.scripts.is_empty()
+            for j in 0u64..m.scripts.len() {
+                let tool: str = template_first_command(m.scripts[j].cmd)
+                assert !tool.is_empty()
+                assert template_cmd_contains(allowed_bins.view_of(), tool)
+            }
+
+            for j in 0u64..m.hooks.len() {
+                let hook = m.hooks[j].clone()
+                for k in 0u64..hook.checks.len() {
+                    let run_ref: str = hook.checks[k].run
+                    if m.find_script(run_ref).is_none() {
+                        let tool: str = template_first_command(run_ref)
+                        assert !tool.is_empty()
+                        assert template_cmd_contains(allowed_bins.view_of(), tool)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -25,7 +25,7 @@ test "shell_env_ident_validation_and_reserved_filtering" {
     let shells: [str; 6] = ["sh", "zsh", "bash", "fish", "nu", "json"]
     for i in 0u64..6u64 {
         let s: str = shells[i]
-        let out: str = render_activate_script(s, "enva", "/proj", bin_dirs, iso, env_vars)?
+        let out: str = render_activate_script(s, "enva", "/proj", bin_dirs, "/cache/envs/enva", iso, env_vars)?
         assert out.contains("GOOD_VAR")
         assert out.contains("_leading_underscore")
         assert !out.contains("1BAD")
@@ -56,12 +56,12 @@ test "shell_duplicate_env_keys_deduplicated_last_wins" {
         restore: true,
     }
 
-    let sh_out: str = render_activate_script("zsh", "enva", "/proj", bin_dirs, iso, env_vars)?
+    let sh_out: str = render_activate_script("zsh", "enva", "/proj", bin_dirs, "/cache/envs/enva", iso, env_vars)?
     assert sh_out.contains("export MARROW_MANAGED_VARS='DUP OTHER'")
     assert sh_out.contains("export DUP='second'")
     assert !sh_out.contains("export DUP='first'")
 
-    let js_out: str = render_activate_script("json", "enva", "/proj", bin_dirs, iso, env_vars)?
+    let js_out: str = render_activate_script("json", "enva", "/proj", bin_dirs, "/cache/envs/enva", iso, env_vars)?
     assert js_out.contains("\"DUP\":\"second\"")
     assert !js_out.contains("\"DUP\":\"first\"")
 }
@@ -107,16 +107,16 @@ test "shell_activate_safety_and_reversibility_invariants" {
     }
 
     // Empty bin_dirs must never prepend an empty PATH entry ('':"$MARROW_PREV_PATH")
-    let sh_empty: str = render_activate_script("zsh", "enva", "/proj", empty_bins, restore_ov, empty_vars)?
+    let sh_empty: str = render_activate_script("zsh", "enva", "/proj", empty_bins, "/cache/envs/enva", restore_ov, empty_vars)?
     assert !sh_empty.contains(r#"'':"$MARROW_PREV_PATH""#)
     assert !sh_empty.contains(r#"'':"$PATH""#)
     assert sh_empty.contains("unset MARROW_MANAGED_VARS")
 
     // zsh, bash, fish, nu avoid eval in activate/deactivate scripts
-    let zsh_act: str = render_activate_script("zsh", "envb", "/proj", bin_dirs, norestore_ov, empty_vars)?
-    let bash_act: str = render_activate_script("bash", "envb", "/proj", bin_dirs, norestore_ov, empty_vars)?
-    let fish_act: str = render_activate_script("fish", "envb", "/proj", bin_dirs, norestore_ov, empty_vars)?
-    let nu_act: str = render_activate_script("nu", "envb", "/proj", bin_dirs, norestore_ov, empty_vars)?
+    let zsh_act: str = render_activate_script("zsh", "envb", "/proj", bin_dirs, "/cache/envs/envb", norestore_ov, empty_vars)?
+    let bash_act: str = render_activate_script("bash", "envb", "/proj", bin_dirs, "/cache/envs/envb", norestore_ov, empty_vars)?
+    let fish_act: str = render_activate_script("fish", "envb", "/proj", bin_dirs, "/cache/envs/envb", norestore_ov, empty_vars)?
+    let nu_act: str = render_activate_script("nu", "envb", "/proj", bin_dirs, "/cache/envs/envb", norestore_ov, empty_vars)?
     assert !zsh_act.contains("eval ")
     assert !bash_act.contains("eval ")
     assert !fish_act.contains("eval ")
@@ -137,7 +137,7 @@ test "shell_activate_safety_and_reversibility_invariants" {
     assert nu_act.contains("MARROW_PREV_PATH_SET")
 
     // POSIX sh validates identifier with case and uses double-quoted deferred expansion
-    let sh_act: str = render_activate_script("sh", "envb", "/proj", bin_dirs, restore_ov, empty_vars)?
+    let sh_act: str = render_activate_script("sh", "envb", "/proj", bin_dirs, "/cache/envs/envb", restore_ov, empty_vars)?
     assert sh_act.contains(r#"while [ -n "$_m_rest" ]; do"#)
     assert sh_act.contains(r#"case "$_mk" in"#)
     assert sh_act.contains(r#"eval "export ${_mk}=\"\${MARROW_PREV_VAR_${_mk}-}\"""#)
@@ -170,16 +170,16 @@ test "shell_managed_unsets_validate_before_rendering" {
             "", "1bad", "A B", "X;exit", "X\nY", "PATH", "path", "PWD", "OLDPWD", "_mk", "_m_flag",
             "MARROW_ACTIVE_ENV", "MARROW_MANAGED_VARS", "MARROW_PREV_SET_X", "MARROW_PREV_VAR_X", "SET",
         ] {
-            let result = try render_activate_with_unsets(shell, "a", "/a", bins, iso, vars, ["OK", key.clone()])
+            let result = try render_activate_with_unsets(shell, "a", "/a", bins, "/cache/envs/a", iso, vars, ["OK", key.clone()])
             let .Err(StoreError.Core { .. }) = result else { assert false }
         }
-        let duplicate = try render_activate_with_unsets(shell, "a", "/a", bins, iso, vars, ["OK", "OK"])
+        let duplicate = try render_activate_with_unsets(shell, "a", "/a", bins, "/cache/envs/a", iso, vars, ["OK", "OK"])
         let .Err(StoreError.Core { .. }) = duplicate else { assert false }
-        let ordinary = render_activate_script(shell, "a", "/a", bins, iso, vars)?
-        assert render_activate_with_unsets(shell, "a", "/a", bins, iso, vars, none)? == ordinary
+        let ordinary = render_activate_script(shell, "a", "/a", bins, "/cache/envs/a", iso, vars)?
+        assert render_activate_with_unsets(shell, "a", "/a", bins, "/cache/envs/a", iso, vars, none)? == ordinary
         if shell == "json" {
             assert !ordinary.contains("\"unset\"")
-            let json = render_activate_with_unsets(shell, "a", "/a", bins, iso, vars, ["CARGO", "RUSTC"])?
+            let json = render_activate_with_unsets(shell, "a", "/a", bins, "/cache/envs/a", iso, vars, ["CARGO", "RUSTC"])?
             assert json.contains(r#""env":{"SET":""},"unset":["CARGO", "RUSTC"]"#)
         }
     }
@@ -264,10 +264,10 @@ test "shell_managed_unsets_round_trip_in_installed_shells" {
             if shell == "json" {
                 script.push_str(render_shell_hook("nu")?)
             }
-            let active = render_activate_with_unsets(shell, "a", "/a", bins, restore, vars, keys)?
-            let ordinary = render_activate_script(shell, "b", "/b", bins, restore, empty)?
+            let active = render_activate_with_unsets(shell, "a", "/a", bins, "/cache/envs/a", restore, vars, keys)?
+            let ordinary = render_activate_script(shell, "b", "/b", bins, "/cache/envs/b", restore, empty)?
             let leave = render_deactivate_script(shell)?
-            let once = render_activate_with_unsets(shell, "c", "/c", bins, permanent, vars, keys)?
+            let once = render_activate_with_unsets(shell, "c", "/c", bins, "/cache/envs/c", permanent, vars, keys)?
             append_shell_step(mut script, shell, active, "active")
             append_shell_step(mut script, shell, active, "active")
             append_shell_step(mut script, shell, ordinary, "ordinary")

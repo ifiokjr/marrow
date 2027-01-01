@@ -1,0 +1,115 @@
+namespace marrow.core
+
+priv fn env_ref_failure(value: str) -> str {
+    let parsed: Result<Vec<EnvPart>, CoreError> = try parse_env_value("KEY", value)
+    match parsed {
+        .Ok(_) => "",
+        .Err(e) => e.message(),
+    }
+}
+
+test "env_value_splits_references_and_keeps_literals" {
+    assert env_value_is_literal(r"plain $HOME $(id) `id` ~/x *")
+    assert !env_value_is_literal("{root}")
+    assert !env_value_is_literal("a}}")
+
+    assert parse_env_value("K", "")?.is_empty()
+    assert parse_env_value("K", "plain")? == [EnvPart.Literal("plain")]
+    assert parse_env_value("K", "{root}")? == [EnvPart.Root]
+    assert parse_env_value("K", "{root}/tool")? == [EnvPart.Root, EnvPart.Literal("/tool")]
+    assert parse_env_value("K", "{package:protoc}/bin/protoc")?
+        == [EnvPart.Package("protoc"), EnvPart.Literal("/bin/protoc")]
+    assert parse_env_value("K", "-I{package:llvm}/include:{root}/include")? == [
+        EnvPart.Literal("-I"),
+        EnvPart.Package("llvm"),
+        EnvPart.Literal("/include:"),
+        EnvPart.Root,
+        EnvPart.Literal("/include"),
+    ]
+    // Non-ASCII text around a reference is copied byte for byte.
+    assert parse_env_value("K", "é{root}🦀")? == [EnvPart.Literal("é"), EnvPart.Root, EnvPart.Literal("🦀")]
+}
+
+test "env_value_doubled_braces_are_literal" {
+    assert parse_env_value("K", "{{root}}")? == [EnvPart.Literal("{root}")]
+    assert parse_env_value("K", r#"{{"a":{{"b":1}}}}"#)? == [EnvPart.Literal(r#"{"a":{"b":1}}"#)]
+    // A shell-style expansion is never interpreted. Its literal form doubles the braces.
+    assert parse_env_value("K", r"${{HOME}}/x")? == [EnvPart.Literal(r"${HOME}/x")]
+    assert parse_env_value("K", "{{{root}}}")? == [EnvPart.Literal("{"), EnvPart.Root, EnvPart.Literal("}")]
+}
+
+test "env_value_rejects_unknown_and_malformed_references" {
+    let hint: str = "(use {root} or {package:<name>}; write '{{' and '}}' for literal braces)"
+    assert env_ref_failure("{rooot}") == "invalid marrow.toml: [env] 'KEY': unknown reference '{rooot}' $hint"
+    assert env_ref_failure(r"${HOME}/x") == "invalid marrow.toml: [env] 'KEY': unknown reference '{HOME}' $hint"
+    assert env_ref_failure("{root") == "invalid marrow.toml: [env] 'KEY': unclosed '{' $hint"
+    assert env_ref_failure("{root{root}") == "invalid marrow.toml: [env] 'KEY': unclosed '{' $hint"
+    assert env_ref_failure("root}") == "invalid marrow.toml: [env] 'KEY': unmatched '}' $hint"
+    for bad in ["{}", "{ root }", "{ROOT}", "{env}", "{package}", "{package:}", "{package: jq}", "{package:a/b}", "{package:..}", "{pkg:jq}"] {
+        assert env_ref_failure(bad).contains("unknown reference")
+    }
+}
+
+test "manifest_checks_references_against_declared_packages" {
+    let ok: Manifest = parse_manifest("""
+[packages]
+protoc = "29.3"
+
+[env]
+PROTOC = "{package:protoc}/bin/protoc"
+TOOLS = "{root}/tool"
+PLAIN = "value"
+COUNT = 3
+""")?
+    ok.check_env_references()?
+    assert ok.declares_package("protoc")
+    assert !ok.declares_package("jq")
+    // The manifest keeps the reference. Resolution happens per machine.
+    assert ok.env[0].value == "{package:protoc}/bin/protoc"
+
+    let undeclared: Manifest = parse_manifest("[packages]\njq = \"1.8.2\"\n[env]\nPROTOC = \"{package:protoc}/bin/protoc\"\n")?
+    let missing: Result<(), CoreError> = try undeclared.check_env_references()
+    assert missing == .Err(CoreError.InvalidManifest { message: "[env] 'PROTOC': package 'protoc' is not declared in [packages]" })
+
+    // Parsing alone accepts the text, so directory entry pays nothing for the check.
+    let unknown: Manifest = parse_manifest("[env]\nBAD = \"{nope}\"\n")?
+    let rejected: Result<(), CoreError> = try unknown.check_env_references()
+    assert rejected.is_err()
+}
+
+test "manifest_path_array_lists_project_directories" {
+    let m: Manifest = parse_manifest("""
+[env]
+KEEP = "1"
+PATH = ["{root}/node_modules/.bin", "{root}/.bin", "{root}/tool/{{odd}} dir"]
+""")?
+    assert m.path_dirs == ["node_modules/.bin", ".bin", "tool/{odd} dir"]
+    assert m.env.len() == 1u64
+    assert m.env[0].key == "KEEP"
+
+    assert parse_manifest("[env]\nA = \"1\"\n")?.path_dirs.is_empty()
+    assert parse_manifest("[env]\nPATH = []\n")?.path_dirs.is_empty()
+
+    for bad in [
+        r#"["node_modules/.bin"]"#,
+        r#"["/usr/local/bin"]"#,
+        r#"["{root}"]"#,
+        r#"["{root}/"]"#,
+        r#"["{root}/../sibling/bin"]"#,
+        r#"["{root}/./bin"]"#,
+        r#"["{root}//bin"]"#,
+        r#"["{root}/a:b"]"#,
+        r#"["{root}bin"]"#,
+        r#"["{package:jq}/bin"]"#,
+        r#"["{root}/{root}"]"#,
+        r#"["{root}/bin", 1]"#,
+    ] {
+        let parsed: Result<Manifest, CoreError> = try parse_manifest("[packages]\njq = \"1.8.2\"\n[env]\nPATH = $bad\n")
+        let .Err(CoreError.InvalidManifest { message }) = parsed else { assert false }
+        assert message.starts_with("[env] PATH entr")
+    }
+
+    // Only PATH takes an array.
+    let other: Result<Manifest, CoreError> = try parse_manifest("[env]\nOTHER = [\"{root}/bin\"]\n")
+    assert other == .Err(CoreError.InvalidManifest { message: "[env] entry 'OTHER' must be a scalar value" })
+}

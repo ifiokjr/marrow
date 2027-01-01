@@ -108,7 +108,7 @@ test "rust_activation_sets_private_homes_clears_overrides_and_restores_shell" {
                 }
             }
 
-            let child = build_child_env(proj, key, parsed_manifest, store)?
+            let child = build_child_env(proj, key, parsed_manifest, store, .None)?
             assert child.get("CARGO_HOME") == .Some(expected_homes.cargo_home.clone())
             assert child.get("RUSTUP_HOME") == .Some(expected_homes.rustup_home.clone())
             for k in rust_override_unsets() {
@@ -362,8 +362,8 @@ test "rust_activation_project_separation_canonical_symlink_and_lock_stability" {
             let key_a2 = marrow.core.env_key(manifest, lock_churned, target.as_str(), proj_a)
             assert key_a1 != key_a2
             let parsed = marrow.core.parse_manifest(manifest)?
-            let child1 = build_child_env(proj_a, sync_a1.env_key, parsed, store)?
-            let child2 = build_child_env(proj_a, key_a2, parsed, store)?
+            let child1 = build_child_env(proj_a, sync_a1.env_key, parsed, store, .None)?
+            let child2 = build_child_env(proj_a, key_a2, parsed, store, .None)?
             assert child1.get("CARGO_HOME") == child2.get("CARGO_HOME")
             assert child1.get("RUSTUP_HOME") == child2.get("RUSTUP_HOME")
             assert child1.get("CARGO_HOME") == .Some(homes_a.cargo_home)
@@ -398,7 +398,7 @@ RUSTC = "/custom/rustc"
             let parsed = marrow.core.parse_manifest(manifest)?
             let lock_text = std.sys.Fs.read_text("$proj/marrow.lock")?
             let key = marrow.core.env_key(manifest, lock_text, target.as_str(), proj)
-            let child = build_child_env(proj, key, parsed, store)?
+            let child = build_child_env(proj, key, parsed, store, .None)?
             assert child.get("CARGO_HOME") == .Some("/custom/cargo")
             assert child.get("RUSTC") == .Some("/custom/rustc")
             assert child.get("RUSTUP_TOOLCHAIN") == .Some("keep-me")

@@ -85,11 +85,12 @@ pub fn render_activate_script(
     env_key: str,
     project_root: str,
     bin_dirs: [str],
+    env_dir: str,
     isolation: marrow.core.IsolationConfig,
     env_vars: [marrow.core.EnvVar],
 ) -> str fails { StoreError } {
     let none: [str; 0] = []
-    render_activate_with_unsets(shell, env_key, project_root, bin_dirs, isolation, env_vars, none)?
+    render_activate_with_unsets(shell, env_key, project_root, bin_dirs, env_dir, isolation, env_vars, none)?
 }
 
 priv struct ManagedVar {
@@ -103,16 +104,17 @@ priv fn render_activate_with_unsets(
     env_key: str,
     project_root: str,
     bin_dirs: [str],
+    env_dir: str,
     isolation: marrow.core.IsolationConfig,
     env_vars: [marrow.core.EnvVar],
     unsets: [str],
 ) -> str fails { StoreError } {
     let managed = collect_managed_env_vars(env_vars, unsets)?
     match shell {
-        "sh" | "zsh" | "bash" => render_posix_activate(shell, env_key, project_root, bin_dirs, isolation, managed.view_of()),
-        "fish" => render_fish_activate(env_key, project_root, bin_dirs, isolation, managed.view_of()),
-        "nu" => render_nu_activate(env_key, project_root, bin_dirs, isolation, managed.view_of()),
-        "json" => render_json_activate(env_key, project_root, bin_dirs, isolation, managed.view_of()),
+        "sh" | "zsh" | "bash" => render_posix_activate(shell, env_key, project_root, bin_dirs, env_dir, isolation, managed.view_of()),
+        "fish" => render_fish_activate(env_key, project_root, bin_dirs, env_dir, isolation, managed.view_of()),
+        "nu" => render_nu_activate(env_key, project_root, bin_dirs, env_dir, isolation, managed.view_of()),
+        "json" => render_json_activate(env_key, project_root, bin_dirs, env_dir, isolation, managed.view_of()),
         other => fail StoreError.UnsupportedShell { shell: other.clone() },
     }
 }
@@ -188,7 +190,7 @@ $env.config = ($env.config | upsert hooks.env_change.PWD (
     let _m_raw = (try { ^$_marrow_bin env --synced-only --shell json } catch { "" })
     if ($_m_raw | str trim | is-empty) { return }
     let state = (try { $_m_raw | from json } catch { return })
-    let _m_reserved = ["PATH", "PWD", "OLDPWD", "MARROW_ACTIVE_ENV", "MARROW_PROJECT_ROOT", "MARROW_ISOLATION_MODE", "MARROW_PREV_PATH", "MARROW_PREV_PATH_SET", "MARROW_MANAGED_VARS", "MARROW_PREV_VARS"]
+    let _m_reserved = ["PATH", "PWD", "OLDPWD", "MARROW_ACTIVE_ENV", "MARROW_PROJECT_ROOT", "MARROW_ENV_DIR", "MARROW_ISOLATION_MODE", "MARROW_PREV_PATH", "MARROW_PREV_PATH_SET", "MARROW_MANAGED_VARS", "MARROW_PREV_VARS"]
     if ($state.active? == true) {
       let _m_restore = ($state.restore? | default true)
       let _m_prev_active = ($env.MARROW_ACTIVE_ENV? | default "")
@@ -233,6 +235,7 @@ $env.config = ($env.config | upsert hooks.env_change.PWD (
       }
       $env.MARROW_ACTIVE_ENV = $state.env_key
       $env.MARROW_PROJECT_ROOT = $state.project_root
+      $env.MARROW_ENV_DIR = $state.env_dir
       $env.MARROW_ISOLATION_MODE = ($state.mode? | default "overlay")
       let _m_env = ($state.env? | default {})
       let _m_unset = ($state.unset? | default [])
@@ -274,6 +277,7 @@ $env.config = ($env.config | upsert hooks.env_change.PWD (
       if ("MARROW_PREV_VARS" in $env) { hide-env MARROW_PREV_VARS }
       if ("MARROW_ACTIVE_ENV" in $env) { hide-env MARROW_ACTIVE_ENV }
       if ("MARROW_PROJECT_ROOT" in $env) { hide-env MARROW_PROJECT_ROOT }
+      if ("MARROW_ENV_DIR" in $env) { hide-env MARROW_ENV_DIR }
       if ("MARROW_ISOLATION_MODE" in $env) { hide-env MARROW_ISOLATION_MODE }
     }
   }
@@ -301,7 +305,7 @@ priv fn emit_posix_restore_managed(mut out: std.bytes.Bytes, shell: str) {
     _mk="${_m_rest%% *}"
     _m_rest="${_m_rest#* }"
     case "$_mk" in
-      ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*|[0123456789]*|PATH|PWD|OLDPWD|MARROW_ACTIVE_ENV|MARROW_PROJECT_ROOT|MARROW_ISOLATION_MODE|MARROW_PREV_PATH|MARROW_PREV_PATH_SET|MARROW_MANAGED_VARS|MARROW_PREV_VARS|MARROW_PREV_SET_*|MARROW_PREV_VAR_*) continue ;;
+      ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*|[0123456789]*|PATH|PWD|OLDPWD|MARROW_ACTIVE_ENV|MARROW_PROJECT_ROOT|MARROW_ENV_DIR|MARROW_ISOLATION_MODE|MARROW_PREV_PATH|MARROW_PREV_PATH_SET|MARROW_MANAGED_VARS|MARROW_PREV_VARS|MARROW_PREV_SET_*|MARROW_PREV_VAR_*) continue ;;
     esac
 "#)
     if shell == "zsh" {
@@ -357,6 +361,7 @@ priv fn render_posix_activate(
     env_key: str,
     project_root: str,
     bin_dirs: [str],
+    env_dir: str,
     isolation: marrow.core.IsolationConfig,
     managed: [ManagedVar],
 ) -> str {
@@ -434,6 +439,8 @@ else
     marrow.core.buf_push_str(mut out, sh_single_quote(env_key))
     marrow.core.buf_push_str(mut out, "\nexport MARROW_PROJECT_ROOT=")
     marrow.core.buf_push_str(mut out, sh_single_quote(project_root))
+    marrow.core.buf_push_str(mut out, "\nexport MARROW_ENV_DIR=")
+    marrow.core.buf_push_str(mut out, sh_single_quote(env_dir))
     marrow.core.buf_push_str(mut out, "\nexport MARROW_ISOLATION_MODE=")
     marrow.core.buf_push_str(mut out, sh_single_quote(isolation.mode.as_str()))
     marrow.core.buf_push_byte(mut out, '\n')
@@ -497,7 +504,7 @@ priv fn render_posix_deactivate(shell: str) -> str {
     marrow.core.buf_push_str(mut out, "# marrow env deactivation (posix)\n")
     emit_posix_restore_path(mut out)
     emit_posix_restore_managed(mut out, shell)
-    marrow.core.buf_push_str(mut out, "unset MARROW_MANAGED_VARS MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE\n")
+    marrow.core.buf_push_str(mut out, "unset MARROW_MANAGED_VARS MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE MARROW_ENV_DIR\n")
     if shell == "zsh" {
         marrow.core.buf_push_str(mut out, "rehash 2>/dev/null || true\n")
     } else {
@@ -513,7 +520,7 @@ priv fn emit_fish_restore_managed(mut out: std.bytes.Bytes) {
       continue
     end
     switch $_mk
-      case PATH PWD OLDPWD MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ISOLATION_MODE MARROW_PREV_PATH MARROW_PREV_PATH_SET MARROW_MANAGED_VARS MARROW_PREV_VARS 'MARROW_PREV_SET_*' 'MARROW_PREV_VAR_*'
+      case PATH PWD OLDPWD MARROW_ACTIVE_ENV MARROW_PROJECT_ROOT MARROW_ENV_DIR MARROW_ISOLATION_MODE MARROW_PREV_PATH MARROW_PREV_PATH_SET MARROW_MANAGED_VARS MARROW_PREV_VARS 'MARROW_PREV_SET_*' 'MARROW_PREV_VAR_*'
         continue
     end
     set -l _flag_var "MARROW_PREV_SET_$_mk"
@@ -550,6 +557,7 @@ priv fn render_fish_activate(
     env_key: str,
     project_root: str,
     bin_dirs: [str],
+    env_dir: str,
     isolation: marrow.core.IsolationConfig,
     managed: [ManagedVar],
 ) -> str {
@@ -631,6 +639,8 @@ else
     marrow.core.buf_push_str(mut out, fish_single_quote(env_key))
     marrow.core.buf_push_str(mut out, "\nset -gx MARROW_PROJECT_ROOT ")
     marrow.core.buf_push_str(mut out, fish_single_quote(project_root))
+    marrow.core.buf_push_str(mut out, "\nset -gx MARROW_ENV_DIR ")
+    marrow.core.buf_push_str(mut out, fish_single_quote(env_dir))
     marrow.core.buf_push_str(mut out, "\nset -gx MARROW_ISOLATION_MODE ")
     marrow.core.buf_push_str(mut out, fish_single_quote(isolation.mode.as_str()))
     marrow.core.buf_push_byte(mut out, '\n')
@@ -686,12 +696,12 @@ priv fn render_fish_deactivate() -> str {
     marrow.core.buf_push_str(mut out, "# marrow env deactivation (fish)\n")
     emit_fish_restore_path(mut out)
     emit_fish_restore_managed(mut out)
-    marrow.core.buf_push_str(mut out, "set -e MARROW_ACTIVE_ENV\nset -e MARROW_PROJECT_ROOT\nset -e MARROW_ISOLATION_MODE\n")
+    marrow.core.buf_push_str(mut out, "set -e MARROW_ACTIVE_ENV\nset -e MARROW_PROJECT_ROOT\nset -e MARROW_ENV_DIR\nset -e MARROW_ISOLATION_MODE\n")
     out.to_str() ?? ""
 }
 
 priv fn emit_nu_restore_managed(mut out: std.bytes.Bytes) {
-    marrow.core.buf_push_str(mut out, r#"let _m_reserved = ["PATH", "PWD", "OLDPWD", "MARROW_ACTIVE_ENV", "MARROW_PROJECT_ROOT", "MARROW_ISOLATION_MODE", "MARROW_PREV_PATH", "MARROW_PREV_PATH_SET", "MARROW_MANAGED_VARS", "MARROW_PREV_VARS"]
+    marrow.core.buf_push_str(mut out, r#"let _m_reserved = ["PATH", "PWD", "OLDPWD", "MARROW_ACTIVE_ENV", "MARROW_PROJECT_ROOT", "MARROW_ENV_DIR", "MARROW_ISOLATION_MODE", "MARROW_PREV_PATH", "MARROW_PREV_PATH_SET", "MARROW_MANAGED_VARS", "MARROW_PREV_VARS"]
 for _m in (($env.MARROW_PREV_VARS? | default {}) | transpose key entry) {
   if (($_m.key =~ "^[A-Za-z_][A-Za-z0-9_]*$") and ($_m.key not-in $_m_reserved) and not ($_m.key | str starts-with "MARROW_PREV_SET_") and not ($_m.key | str starts-with "MARROW_PREV_VAR_")) {
     if ($_m.entry.set? == true) {
@@ -720,6 +730,7 @@ priv fn render_nu_activate(
     env_key: str,
     project_root: str,
     bin_dirs: [str],
+    env_dir: str,
     isolation: marrow.core.IsolationConfig,
     managed: [ManagedVar],
 ) -> str {
@@ -772,6 +783,9 @@ priv fn render_nu_activate(
     marrow.core.buf_push_str(mut out, r#"
 $env.MARROW_PROJECT_ROOT = "#)
     marrow.core.buf_push_str(mut out, nu_double_quote(project_root))
+    marrow.core.buf_push_str(mut out, r#"
+$env.MARROW_ENV_DIR = "#)
+    marrow.core.buf_push_str(mut out, nu_double_quote(env_dir))
     marrow.core.buf_push_str(mut out, r#"
 $env.MARROW_ISOLATION_MODE = "#)
     marrow.core.buf_push_str(mut out, nu_double_quote(isolation.mode.as_str()))
@@ -827,6 +841,7 @@ priv fn render_nu_deactivate() -> str {
     emit_nu_restore_managed(mut out)
     marrow.core.buf_push_str(mut out, r#"if ("MARROW_ACTIVE_ENV" in $env) { hide-env MARROW_ACTIVE_ENV }
 if ("MARROW_PROJECT_ROOT" in $env) { hide-env MARROW_PROJECT_ROOT }
+if ("MARROW_ENV_DIR" in $env) { hide-env MARROW_ENV_DIR }
 if ("MARROW_ISOLATION_MODE" in $env) { hide-env MARROW_ISOLATION_MODE }
 "#)
     out.to_str() ?? ""
@@ -836,6 +851,7 @@ priv fn render_json_activate(
     env_key: str,
     project_root: str,
     bin_dirs: [str],
+    env_dir: str,
     isolation: marrow.core.IsolationConfig,
     managed: [ManagedVar],
 ) -> str {
@@ -844,6 +860,8 @@ priv fn render_json_activate(
     marrow.core.buf_push_str(mut out, marrow.core.json_str(env_key))
     marrow.core.buf_push_str(mut out, ",\"project_root\":")
     marrow.core.buf_push_str(mut out, marrow.core.json_str(project_root))
+    marrow.core.buf_push_str(mut out, ",\"env_dir\":")
+    marrow.core.buf_push_str(mut out, marrow.core.json_str(env_dir))
     marrow.core.buf_push_str(mut out, ",\"mode\":")
     marrow.core.buf_push_str(mut out, marrow.core.json_str(isolation.mode.as_str()))
     marrow.core.buf_push_str(mut out, ",\"restore\":")
@@ -923,6 +941,7 @@ priv fn is_managed_env_key(k: str) -> bool {
         | "OLDPWD"
         | "MARROW_ACTIVE_ENV"
         | "MARROW_PROJECT_ROOT"
+        | "MARROW_ENV_DIR"
         | "MARROW_ISOLATION_MODE"
         | "MARROW_PREV_PATH"
         | "MARROW_PREV_PATH_SET"
