@@ -29,3 +29,6 @@ Thumbs.db
 Desktop.ini
 .vscode/
 .idea/
+
+# Local monochange previews and prepared release caches
+.monochange/local/

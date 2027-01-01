@@ -1,0 +1,53 @@
+[package.marrow]
+path = ".github/actions/release-tool"
+additional_paths = [
+	"apps/marrow/**",
+	"pkg/**",
+	"packages/**",
+	"scripts/install.sh",
+	"workspace.blood",
+]
+# Blood has no manifest adapter. Use tag-only releases and stamp both Blood files.
+type = "github_actions"
+ignore_ecosystem_versioned_files = true
+version_format = "primary"
+initial_version = "0.0.0"
+# Keep a single Marrow-specific alias for the latest stable release.
+floating_tags = ["marrow-latest"]
+changelog = "CHANGELOG.md"
+versioned_files = [
+	{ path = "pkg/core/lib.blood", regex = 'pub const VERSION: str = "(?<version>[^"]+)"' },
+	{ path = "apps/marrow/package.blood", regex = 'version: "(?<version>[^"]+)"' },
+]
+
+[lints]
+use = ["changesets/recommended"]
+exclude = ["examples/**"]
+
+[ecosystems.npm]
+enabled = false
+
+[source]
+provider = "github"
+owner = "ifiokjr"
+repo = "marrow"
+
+[source.pull_requests]
+enabled = true
+base = "main"
+branch_prefix = "chore"
+title = "chore(release): prepare Marrow release"
+labels = []
+verified_commits = true
+auto_merge = false
+
+[source.releases]
+enabled = true
+branches = ["main"]
+
+[cli.release-pr]
+steps = [
+	{ type = "PrepareRelease", allow_empty_changesets = true },
+	{ type = "CommitRelease", when = "{{ number_of_changesets > 0 }}" },
+	{ type = "OpenReleaseRequest", when = "{{ number_of_changesets > 0 }}" },
+]

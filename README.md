@@ -32,6 +32,17 @@ Built in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`), marrow compile
 - **Flat TOML, zero expression evaluation** — no lazy Nix evaluation, no daemon IPC, no massive `print-dev-env` shell dumps. Warm activation hashes `marrow.toml` + `marrow.lock` + target and reads a pre-rendered shell snapshot.
 - **One coherent roadmap** — project environments (`marrow.toml`, replacing DevEnv) first, extending to user profiles (`marrow.profile.toml`, replacing Home Manager) and machine configs (`marrow.machine.toml`, replacing nix-darwin / NixOS). Linux (`x86_64`, `arm64`) and macOS (`arm64`) first; Windows planned.
 
+## Install
+
+On Linux (x86_64 or arm64) or Apple silicon macOS, run the installer with `sh`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ifiokjr/marrow/main/scripts/install.sh -o install-marrow.sh &&
+  sh install-marrow.sh
+```
+
+Pass a version such as `sh install-marrow.sh 0.1.0` to pin a release. The installer checks SHA-256 and verifies build provenance if `gh` is installed. Put `~/.local/bin` on your `PATH` and add the printed hook line to your shell configuration.
+
 ## Quickstart
 
 ### Build from source (Blood `v0.0.28`)
