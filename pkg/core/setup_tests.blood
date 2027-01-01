@@ -1,0 +1,99 @@
+namespace marrow.core
+
+test "setup_parse_valid_order_and_activation_ignores" {
+    let text = """
+[setup.codegen]
+run = "gen"
+inputs = ["schema/**/*.graphql", "a/b?.txt"]
+outputs = ["gen/out.ts"]
+depends_on = ["deps"]
+
+[setup.deps]
+run = "pnpm install --frozen-lockfile"
+inputs = ["package.json", "pnpm-lock.yaml"]
+outputs = ["node_modules"]
+
+[setup.lint]
+run = "echo ok"
+"""
+    let m = parse_manifest(text)?
+    assert m.setup.len() == 3u64
+    assert m.setup[0].name == "deps"
+    assert m.setup[1].name == "lint"
+    assert m.setup[2].name == "codegen"
+
+    let act = parse_activation_manifest(text)?
+    assert act.setup.is_empty()
+}
+
+test "setup_rejects_bad_keys_names_deps_cycles_and_patterns" {
+    for bad in [
+        "setup = 'x'",
+        "[setup]\na = 'x'",
+        "[[setup.a]]\nrun = 'x'",
+        "[setup.'../a']\nrun = 'x'",
+        "[setup.'-a']\nrun = 'x'",
+        "[setup.a]\nrun = '  '",
+        "[setup.a]\nrun = true",
+        "[setup.a]\nrun = 'x'\nunknown = true",
+        "[setup.a]\nrun = 'x'\ninputs = 'a.txt'",
+        "[setup.a]\nrun = 'x'\noutputs = [1]",
+        "[setup.a]\nrun = 'x'\ndepends_on = 'b'",
+        "[setup.a]\nrun = 'x'\ninputs = ['']",
+        "[setup.a]\nrun = 'x'\ninputs = ['/abs']",
+        "[setup.a]\nrun = 'x'\ninputs = ['a/./b']",
+        "[setup.a]\nrun = 'x'\ninputs = ['a/../b']",
+        "[setup.a]\nrun = 'x'\ninputs = ['dir/']",
+        "[setup.a]\nrun = 'x'\noutputs = ['dist/*']",
+        "[setup.a]\nrun = 'x'\noutputs = ['dist/a?']",
+        "[setup.a]\nrun = 'x'\noutputs = ['../out']",
+        "[setup.a]\nrun = 'x'\nrun = 'y'",
+    ] {
+        let parsed = try parse_manifest(bad)
+        assert parsed.is_err()
+    }
+
+    let unk = try parse_manifest("[setup.a]\nrun = 'x'\ndepends_on = ['missing']")
+    match unk {
+        .Err(e) => {
+            let msg = e.message()
+            assert msg.contains("a") && msg.contains("missing")
+        },
+        .Ok(_) => assert false,
+    }
+
+    let self_cycle = try parse_manifest("[setup.a]\nrun = 'x'\ndepends_on = ['a']")
+    match self_cycle {
+        .Err(e) => assert e.message().contains("cycle") && e.message().contains("a"),
+        .Ok(_) => assert false,
+    }
+
+    let two_cycle = try parse_manifest("[setup.alpha]\nrun = 'x'\ndepends_on = ['beta']\n[setup.beta]\nrun = 'y'\ndepends_on = ['alpha']")
+    match two_cycle {
+        .Err(e) => {
+            let msg = e.message()
+            assert msg.contains("cycle") && msg.contains("alpha") && msg.contains("beta")
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "setup_pattern_matching_and_prefix" {
+    assert pattern_literal_prefix("schema/**/*.graphql") == "schema"
+    assert pattern_literal_prefix("a/b/*.txt") == "a/b"
+    assert pattern_literal_prefix("*.json") == ""
+    assert pattern_literal_prefix("pkg/mod/file.rs") == "pkg/mod/file.rs"
+
+    assert match_setup_pattern("*.json", "package.json")
+    assert !match_setup_pattern("*.json", "sub/package.json")
+    assert match_setup_pattern("a?.txt", "a1.txt")
+    assert !match_setup_pattern("a?.txt", "a12.txt")
+    assert match_setup_pattern("schema/**/*.graphql", "schema/a.graphql")
+    assert match_setup_pattern("schema/**/*.graphql", "schema/v1/b.graphql")
+    assert match_setup_pattern("schema/**/*.graphql", "schema/v1/v2/c.graphql")
+    assert !match_setup_pattern("schema/**/*.graphql", "other/a.graphql")
+    assert match_setup_pattern("**/*.rs", "main.rs")
+    assert match_setup_pattern("**/*.rs", "src/lib.rs")
+    assert match_setup_pattern("dir/**", "dir/a")
+    assert match_setup_pattern("dir/**", "dir/sub/b")
+}

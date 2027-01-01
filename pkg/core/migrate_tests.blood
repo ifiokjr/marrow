@@ -1209,7 +1209,6 @@ test "migrate_env_rejects_unsupported_interp_keys_and_duplicates_without_leaking
 
     let expected_raws: [str; 24] = [
         "env-value:3",
-        "env-interpolation:4",
         "env-interpolation:5",
         "env-value:8",
         "env-value:9",
@@ -1232,6 +1231,8 @@ test "migrate_env_rejects_unsupported_interp_keys_and_duplicates_without_leaking
         "env-value:29",
         "env-value:30",
         "env-duplicate:31",
+        // A package reference is settled after every package is known.
+        "env-interpolation:4",
     ]
     assert res.unresolved.len() == 24u64
     for i in 0u64..24u64 {
@@ -2408,7 +2409,6 @@ in
         "profiles-module-env:7",
         "env-binding:10",
         "env-value:14",
-        "env-interpolation:15",
         "env-key:16",
         "env-key:17",
         "env-inherit:18",
@@ -2416,6 +2416,7 @@ in
         "env-trailing:28",
         "env-binding:31",
         "env-binding:32",
+        "env-interpolation:15",
     ]
     assert bad_res.unresolved.len() == 11u64
     for i in 0u64..11u64 {
@@ -2443,7 +2444,8 @@ in
     assert bm.env[2].key == "PLAIN_BASE"
     assert bm.env[3].key == "PAREN_BASE"
 
-    // Inactive branch dynamic/interpolated entries emit static diagnostics without leaking or poisoning active keys
+    // Unreadable entries in an inactive branch emit static diagnostics without leaking or poisoning active keys.
+    // A package reference is readable, so it is left out like a literal.
     let inactive_bad: str = r#"{ pkgs, lib, ... }: {
   env = {
     SAFE_KEY = "safe-darwin";
@@ -2454,9 +2456,8 @@ in
 }
 "#
     let ib_res: MigrationResult = migrate_devenv_with_pins_for_target(inactive_bad, pins.view_of(), Target.DarwinArm64)
-    assert ib_res.unresolved.len() == 2u64
-    assert ib_res.unresolved[0].raw == "env-interpolation:5"
-    assert ib_res.unresolved[1].raw == "env-value:6"
+    assert ib_res.unresolved.len() == 1u64
+    assert ib_res.unresolved[0].raw == "env-value:6"
     assert !ib_res.manifest.contains("secretInactive")
     assert !ib_res.manifest.contains("OTHER_INACTIVE")
     let ibm: Manifest = parse_manifest(ib_res.manifest)?
@@ -2559,8 +2560,8 @@ test "migrate_env_target_host_platform_predicates_and_let_body" {
     assert hdm.scripts.len() == 1u64 && hdm.scripts[0].name == "after"
 
     let hp_linux: MigrationResult = migrate_devenv_with_pins_for_target(hp_nix, pins.view_of(), Target.LinuxX86_64)
-    assert hp_linux.unresolved.len() == 1u64
-    assert hp_linux.unresolved[0].raw == "env-interpolation:6"
+    // DYNAMIC is set only on macOS, so it is left out like the literal beside it.
+    assert hp_linux.unresolved.is_empty()
     assert !hp_linux.manifest.contains("DYNAMIC")
     assert !hp_linux.manifest.contains("example")
     assert !hp_linux.manifest.contains("A = \"a\"")
@@ -2575,8 +2576,7 @@ test "migrate_env_target_host_platform_predicates_and_let_body" {
 
     // Windows skips both hostPlatform predicates
     let hp_win: MigrationResult = migrate_devenv_with_pins_for_target(hp_nix, pins.view_of(), Target.WindowsX86_64)
-    assert hp_win.unresolved.len() == 1u64
-    assert hp_win.unresolved[0].raw == "env-interpolation:6"
+    assert hp_win.unresolved.is_empty()
     assert !hp_win.manifest.contains("LINUX_HP")
     assert !hp_win.manifest.contains("DYNAMIC")
     let hwm: Manifest = parse_manifest(hp_win.manifest)?

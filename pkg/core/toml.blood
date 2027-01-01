@@ -181,11 +181,12 @@ priv fn parse_toml_with_strict_tables(input: str, namespace_key: str, processes:
             let start = pos
             let sec_name: str = parse_dotted_key(input, mut pos, line)?
             let process = processes && (sec_name == "processes" || sec_name.starts_with("processes."))
-            strict = process || (!namespace_key.is_empty() && (sec_name == namespace_key || sec_name.starts_with("$namespace_key.")))
+            let setup = processes && (sec_name == "setup" || sec_name.starts_with("setup."))
+            strict = process || setup || (!namespace_key.is_empty() && (sec_name == namespace_key || sec_name.starts_with("$namespace_key.")))
             if strict {
                 let first = start
                 let key = parse_key(input, mut first, line)?
-                if is_array_table || (if process { key != "processes" } else { key != namespace_key }) {
+                if is_array_table || (if process { key != "processes" } else if setup { key != "setup" } else { key != namespace_key }) {
                     fail CoreError.Toml { line, message: "expected a [$sec_name] table" }
                 }
             }
