@@ -231,7 +231,9 @@ version = "1.8.2"
         assert !out_ok.contains("UNRESOLVED:")
         assert !out_ok.contains("latest")
         let err_ok: str = std.sys.Stdio.Capture.stderr_text()?
-        assert err_ok.is_empty()
+        // A complete migration still prints its report: both packages took the catalog version.
+        assert err_ok.contains("migration report: 2 construct(s) found: 0 translated, 2 translated with a change, 0 not translated")
+        assert !err_ok.contains("warning:")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_partial: Vec<str> = Vec.new<str>()
@@ -296,7 +298,9 @@ version = "0.1.0"
         assert repro_manifest.packages.len() == 3u64
         let .Some(s_check) = repro_manifest.find_script("check") else { assert false; return }
         assert s_check.cmd == "echo [ not-a-dependency ]"
-        assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+        let err_repro: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_repro.contains("migration report: 4 construct(s) found: 1 translated, 3 translated with a change, 0 not translated")
+        assert !err_repro.contains("warning:")
         std.sys.Stdio.Capture.clear_stdout()
 
         let a_unsup: Vec<str> = Vec.new<str>()
@@ -407,7 +411,9 @@ test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
             assert !out_with.contains("\nnode = ")
             assert !out_with.contains("26.15.1")
             assert !out_with.contains("UNRESOLVED:")
-            assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+            let err_with: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err_with.contains("migration report: 1 construct(s) found: 0 translated, 1 translated with a change, 0 not translated")
+            assert !err_with.contains("warning:")
             let m_with: marrow.core.Manifest = marrow.core.parse_manifest(out_with)?
             assert m_with.packages.len() == 1u64
             assert m_with.packages[0].name == "nodejs_24"
@@ -424,12 +430,115 @@ test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
             assert !out_qual.contains("\nnode = ")
             assert !out_qual.contains("26.15.1")
             assert !out_qual.contains("UNRESOLVED:")
-            assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+            assert !(std.sys.Stdio.Capture.stderr_text()?).contains("warning:")
             let m_qual: marrow.core.Manifest = marrow.core.parse_manifest(out_qual)?
             assert m_qual.packages.len() == 1u64
             assert m_qual.packages[0].name == "nodejs_24"
             assert m_qual.packages[0].version == "24.24.0"
         }
+    }
+}
+
+test "cli_migrate_devenv_reports_as_json_and_checks_completeness" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, marrow.store.CommandRunner.Noop } {
+        std.sys.Env.Test.set("MARROW_REGISTRY", "/reg")
+        std.sys.Fs.make_dir_all("/reg")?
+        std.sys.Fs.make_dir_all("/work/full")?
+        std.sys.Fs.make_dir_all("/work/partial")?
+        std.sys.write_text("/reg/jq.toml", "name = \"jq\"\nversion = \"1.8.2\"\n")?
+        std.sys.write_text("/reg/mdt.toml", "name = \"mdt\"\nversion = \"0.9.11\"\n")?
+        std.sys.write_text("/work/full/devenv.nix", """
+{ pkgs, inputs, ... }:
+let
+  custom = inputs.tools.packages.$${pkgs.stdenv.system};
+in
+{
+  packages = [ pkgs.jq custom.mdt ];
+  scripts.root.exec = "cd $$DEVENV_ROOT";
+}
+""")?
+        // The inputs and their locked revisions are read from beside devenv.nix.
+        std.sys.write_text("/work/full/devenv.yaml", "inputs:\n  tools:\n    url: github:example/tools\n")?
+        std.sys.write_text("/work/full/devenv.lock", """
+{ "nodes": { "tools": { "locked": { "rev": "4444444444444444444444444444444444444444" } }, "root": { "inputs": { "tools": "tools" } } }, "root": "root" }
+""")?
+        std.sys.write_text("/work/partial/devenv.nix", """
+{ pkgs, ... }: {
+  packages = [ pkgs.jq ];
+  services.redis.enable = true;
+}
+""")?
+
+        // --json: one document on stdout, nothing on stderr.
+        let a_json: Vec<str> = Vec.new<str>()
+        a_json.push("migrate")
+        a_json.push("devenv")
+        a_json.push("/work/full/devenv.nix")
+        a_json.push("--json")
+        a_json.push("--target=darwin-arm64")
+        assert dispatch(a_json) == 0u8
+        let out_json: str = std.sys.Stdio.Capture.stdout_text()?
+        assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+        let doc: std.json.Value = try { std.json.Value.parse(out_json)? } catch {
+            std.json.Bad { .. } => { assert false; return },
+        }
+        let .Some(summary) = doc.get_view("summary") else { assert false; return }
+        let .Some(missing) = summary.get_view("not_translated") else { assert false; return }
+        assert missing.as_u64() == .Some(0u64)
+        assert out_json.contains("\"files\":[\"/work/full/devenv.nix\", \"/work/full/devenv.yaml\", \"/work/full/devenv.lock\"]")
+        assert out_json.contains("github:example/tools@4444444444444444444444444444444444444444 (devenv.lock)")
+        let .Some(manifest) = doc.get_view("manifest") else { assert false; return }
+        let .Some(manifest_text) = manifest.as_str() else { assert false; return }
+        let migrated: marrow.core.Manifest = marrow.core.parse_manifest(manifest_text)?
+        let .Some(root) = migrated.find_script("root") else { assert false; return }
+        assert root.cmd == "cd $$MARROW_PROJECT_ROOT"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --check prints the report and no manifest, and passes when nothing was lost.
+        let a_check: Vec<str> = Vec.new<str>()
+        a_check.push("migrate")
+        a_check.push("devenv")
+        a_check.push("/work/full/devenv.nix")
+        a_check.push("--check")
+        assert dispatch(a_check) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text()?).is_empty()
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("0 not translated")
+
+        // The default mode still exits 0 here: every package resolved. --check does not.
+        let a_plain: Vec<str> = Vec.new<str>()
+        a_plain.push("migrate")
+        a_plain.push("devenv")
+        a_plain.push("/work/partial/devenv.nix")
+        assert dispatch(a_plain) == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let a_strict: Vec<str> = Vec.new<str>()
+        a_strict.push("migrate")
+        a_strict.push("devenv")
+        a_strict.push("/work/partial/devenv.nix")
+        a_strict.push("--check")
+        assert dispatch(a_strict) == 1u8
+        assert (std.sys.Stdio.Capture.stdout_text()?).is_empty()
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("devenv.nix:3: service redis: Marrow does not manage services")
+
+        // --check --json reports as data and keeps the strict exit code.
+        let a_both: Vec<str> = Vec.new<str>()
+        a_both.push("migrate")
+        a_both.push("devenv")
+        a_both.push("/work/partial/devenv.nix")
+        a_both.push("--check")
+        a_both.push("--json")
+        assert dispatch(a_both) == 1u8
+        assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"not_translated\":1")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --check never writes, so combining it with --write is a usage error.
+        let a_bad: Vec<str> = Vec.new<str>()
+        a_bad.push("migrate")
+        a_bad.push("devenv")
+        a_bad.push("/work/partial/devenv.nix")
+        a_bad.push("--check")
+        a_bad.push("--write")
+        assert dispatch(a_bad) == 2u8
     }
 }
 
