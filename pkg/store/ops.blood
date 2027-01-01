@@ -85,7 +85,6 @@ pub struct DoctorReport {
 priv enum ProjectUse {
     Environment,
     ExplicitLock,
-    ExplicitSync,
 }
 
 priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Manifest fails { StoreError } {
@@ -95,10 +94,8 @@ priv fn parse_project_manifest(text: str, usage: ProjectUse) -> marrow.core.Mani
         e => fail StoreError.Core { detail: e.message() },
     }
     for tool in manifest.tools {
-        if tool.provider == .Python { continue }
-        if usage is .ExplicitSync && tool.provider == .Npm { continue }
+        if tool.provider == .Python || tool.provider == .Npm { continue }
         if usage is .ExplicitLock {
-            if tool.provider == .Npm { continue }
             fail StoreError.Core { detail: "[tools.${tool.provider.as_str()}] '${tool.name}' cannot be locked: unsupported tool provider" }
         }
         fail StoreError.Core {
@@ -1047,7 +1044,7 @@ priv fn sync_project_with_mode(
     let store_root: str = resolve_store_root()
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
 
-    let (manifest_text, manifest, lock_text, maybe_lock) = read_project_files(project_root, .ExplicitSync)?
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
     let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
     if !manifest.tools.is_empty() {
         let _ = checked_tool_runtimes(maybe_lock, target, matches, store_root)?

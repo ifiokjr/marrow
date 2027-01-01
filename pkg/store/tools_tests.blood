@@ -153,19 +153,39 @@ test "python_sync_and_python_activation_share_commands_with_packages_and_rust" {
                 std.sys.Fs.remove("$bin/Run")?
                 assert (try which_tool(root, target, "rustc")).is_err()
                 assert activate_env_synced_only(root, "bash", target)? == ""
+
+                let fixture = npm_install_fixture(root)?
+                let input = fixture.pin.package_lock.replace("linux-x86_64", target.as_str())
+                let npm = marrow.core.NpmToolLock.parse(fixture.pin.spec, target, input)?
+                let packages = tool_runtime_packages(npm.spec, target)?
+                let mixed = marrow.core.parse_lockfile(text)?
+                mixed.npm_tools.push(marrow.core.NpmToolPin.from_lock(npm, packages.view_of())?)
+                let cli = npm_sync_fixture(pkg_store_dir(store, packages[0]))?
+                write_executable_file(cli, NPM_INSTALL_SCRIPT)?
+                std.sys.write_text("$root/marrow.toml", "${manifest}[tools.npm]\n'@scope/tool' = '1.0.0'\n")?
+                std.sys.write_text("$root/marrow.lock", marrow.core.serialize_lockfile(mixed))?
+                let all = sync_project_offline(root, target)?
+                let shared = "${all.env_dir}/bin"
+                assert activate_env_synced_only(root, "bash", target)?.contains("CARGO_HOME")
+                for name in ["Run", "helper", "probe", "rustc", "tool"] {
+                    assert which_tool(root, target, name)? == .Some("$shared/$name")
+                }
+                std.sys.Fs.remove("$shared/helper")?
+                std.sys.Fs.symlink("$shared/tool", "$shared/helper")?
+                assert (try which_tool(root, target, "tool")).is_err()
             }
         }
     }
 }
 
-priv fn assert_python_activation_refused(
-    root: str, target: marrow.core.Target,
+priv fn assert_tool_activation_refused(
+    root: str, target: marrow.core.Target, command: str,
 ) needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     assert (try activate_env(root, "bash", target)).is_err()
     assert activate_env_synced_only(root, "zsh", target)? == render_deactivate_script("zsh")?
     assert !project_status(root, target)?.env_ready
-    assert (try which_tool(root, target, "Run")).is_err()
-    let exec = try exec_in_env(root, target, "Run", Vec.new<str>())
+    assert (try which_tool(root, target, command)).is_err()
+    let exec = try exec_in_env(root, target, command, Vec.new<str>())
     let script = try run_script(root, target, "probe", Vec.new<str>())
     for result in [move exec, move script] {
         let .Err(e) = result else { assert false; return }
@@ -204,7 +224,7 @@ test "python_activation_checks_the_exact_synced_commands_without_reinstall_or_di
             std.sys.Env.Test.set("MARROW_HOME", store)
             std.sys.Env.Test.set("PATH", root)
             std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "previous")
-            assert_python_activation_refused(root, target)?
+            assert_tool_activation_refused(root, target, "Run")?
             let report = provide { CacheInstallRunner(exe, false) } { sync_project_offline(root, target)? }
             let env = report.env_dir
             let bin = "$env/bin"
@@ -224,18 +244,18 @@ test "python_activation_checks_the_exact_synced_commands_without_reinstall_or_di
                 assert activate_env_synced_only(root, shell, target)? == snapshot
             }
             let other: marrow.core.Target = if target == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
-            assert_python_activation_refused(root, other)?
+            assert_tool_activation_refused(root, other, "Run")?
             std.sys.write_text("$root/marrow.lock", text.replace(catalog[1].sha256, marrow.core.sha256_str("changed")))?
-            assert_python_activation_refused(root, target)?
+            assert_tool_activation_refused(root, target, "Run")?
             std.sys.write_text("$root/marrow.lock", text)?
             for path in ["$env/ready", "$env/python", "$root/install/packages/uv.toml", "$venv/bin/python", wrapper.clone()] {
                 std.sys.Fs.rename(path, "$root/held")?
-                assert_python_activation_refused(root, target)?
+                assert_tool_activation_refused(root, target, "Run")?
                 std.sys.Fs.rename("$root/held", path)?
             }
             let record = std.sys.Fs.read_text("$env/python")?
             std.sys.write_text("$env/python", record.replace("Run", "other"))?
-            assert_python_activation_refused(root, target)?
+            assert_tool_activation_refused(root, target, "Run")?
             std.sys.write_text("$env/python", record)?
             let shell = std.sys.Fs.read_text("$env/env.bash")?
             std.sys.write_text("$env/env.bash", shell.replace(bin, "/ambient"))?
@@ -243,18 +263,116 @@ test "python_activation_checks_the_exact_synced_commands_without_reinstall_or_di
             assert activate_env_synced_only(root, "bash", target)? == render_deactivate_script("bash")?
             std.sys.write_text("$env/env.bash", shell)?
             write_executable_file("$bin/dependency", "extra")?
-            assert_python_activation_refused(root, target)?
+            assert_tool_activation_refused(root, target, "Run")?
             std.sys.Fs.remove("$bin/dependency")?
             std.sys.Fs.remove(wrapper)?
             std.sys.Fs.symlink("$root/Run", wrapper)?
-            assert_python_activation_refused(root, target)?
+            assert_tool_activation_refused(root, target, "Run")?
             std.sys.Fs.remove(wrapper)?
             write_executable_file(wrapper, original.replace("-I", "-i"))?
-            assert_python_activation_refused(root, target)?
+            assert_tool_activation_refused(root, target, "Run")?
             write_executable_file(wrapper, original)?
             assert project_status(root, target)?.env_ready
             write_executable_file("$venv/bin/Run", "#!/bin/sh\nexit 43\n")?
-            assert_python_activation_refused(root, target)?
+            assert_tool_activation_refused(root, target, "Run")?
+        }
+    }
+}
+
+priv fn npm_sync_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let cli = "lib/node_modules/npm/bin/npm-cli.js"
+    std.sys.Fs.make_dir_all("$base/bin")?
+    std.sys.Fs.make_dir_all("$base/lib/node_modules/npm/bin")?
+    write_executable_file("$base/bin/node", "#!/bin/sh\nexec /bin/sh \"$@\"\n")?
+    std.sys.Fs.symlink("../$cli", "$base/bin/npm")?
+    "$base/$cli"
+}
+
+test "npm_activation_verifies_only_synced_direct_commands_and_their_inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-activate-npm-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let exe = runtime_fixture(root)?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let manifest = "[tools.npm]\n'@scope/tool' = '1.0.0'\n[scripts]\nprobe = 'tool'\n"
+        std.sys.write_text("$root/marrow.toml", manifest)?
+        let fixture = npm_install_fixture(root)?
+        let input = fixture.pin.package_lock.replace("linux-x86_64", target.as_str())
+        let graph = marrow.core.NpmToolLock.parse(fixture.pin.spec, target, input)?
+        provide { std.sys.Env.Test, RuntimeRunner(exe) } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", "previous")
+            std.sys.Env.Test.set("PATH", root)
+            write_executable_file("$root/tool", "exit 99")?
+            let catalog = tool_runtime_packages(graph.spec, target)?
+            let pin = marrow.core.NpmToolPin.from_lock(graph, catalog.view_of())?
+            let dir = "$store/npm-tools/${npm_tool_key(pin, target)}"
+            let lock = marrow.core.Lockfile { target: target.as_str(), npm_tools: [move pin] }
+            let text = marrow.core.serialize_lockfile(lock)
+            std.sys.write_text("$root/marrow.lock", text)?
+            let base = pkg_store_dir(store, catalog[0])
+            let cli = npm_sync_fixture(base)?
+            write_executable_file(cli, NPM_INSTALL_SCRIPT)?
+            assert_tool_activation_refused(root, target, "tool")?
+            for path in ["$dir/.marrow-complete", "$dir/package-lock.json", "$base/bin/node"] {
+                let _ = sync_project_offline(root, target)?
+                assert project_status(root, target)?.env_ready
+                let saved = std.sys.Fs.read_text(path)?
+                write_executable_file(path, "#!/bin/sh\nexit 9\n")?
+                assert_tool_activation_refused(root, target, "tool")?
+                if path == "$base/bin/node" { write_executable_file(path, saved)? }
+                std.sys.Fs.remove_tree(dir)?
+            }
+            let report = sync_project_offline(root, target)?
+            let env = report.env_dir
+            let bin = "$env/bin"
+            let alias = "$dir/aliases/tool"
+            let entry = "$dir/node_modules/@scope/tool/lib/cli.js"
+            std.sys.Fs.remove_tree("$store/npm-cache")?
+            std.sys.Fs.remove(cli)?
+            // A dependency walk would reject this unrelated link.
+            std.sys.Fs.symlink(root, "$dir/node_modules/dependency")?
+            assert which_tool(root, target, "tool")? == .Some("$bin/tool")
+            for name in ["node", "npm", "dependency"] { assert which_tool(root, target, name)?.is_none() }
+            for shell in ["bash", "zsh", "json"] {
+                assert activate_env_synced_only(root, shell, target)? == std.sys.Fs.read_text("$env/env.$shell")?
+            }
+            let other: marrow.core.Target = if target == .LinuxArm64 { .DarwinArm64 } else { .LinuxArm64 }
+            assert_tool_activation_refused(root, other, "tool")?
+            std.sys.write_text("$root/marrow.lock", text.replace(catalog[0].sha256, marrow.core.sha256_str("changed")))?
+            assert_tool_activation_refused(root, target, "tool")?
+            std.sys.write_text("$root/marrow.lock", text)?
+            for path in ["$env/ready", "$env/npm", "$root/install/packages/node.toml", "$bin/tool", "$bin/probe", "$dir/aliases"] {
+                std.sys.Fs.rename(path, "$root/held")?
+                assert_tool_activation_refused(root, target, "tool")?
+                std.sys.Fs.symlink("$root/held", path)?
+                assert_tool_activation_refused(root, target, "tool")?
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.rename("$root/held", path)?
+            }
+            for path in ["$bin/tool", "$bin/probe", "$env/npm"] {
+                let saved = std.sys.Fs.read_text(path)?
+                if path == "$env/npm" { std.sys.write_text(path, "stale")? } else { write_executable_file(path, "exit 42")? }
+                assert_tool_activation_refused(root, target, "tool")?
+                if path == "$env/npm" { std.sys.write_text(path, saved)? } else { write_executable_file(path, saved)? }
+            }
+            for path in ["$bin/extra", "$dir/aliases/extra"] {
+                std.sys.Fs.symlink(entry, path)?
+                assert_tool_activation_refused(root, target, "tool")?
+                std.sys.Fs.remove(path)?
+            }
+            let link = std.sys.Fs.read_link(alias)?
+            std.sys.Fs.remove(alias)?
+            std.sys.Fs.symlink(entry, alias)?
+            assert_tool_activation_refused(root, target, "tool")?
+            std.sys.Fs.remove(alias)?
+            std.sys.Fs.symlink(link, alias)?
+            assert project_status(root, target)?.env_ready
+            write_executable_file(entry, "#!/usr/bin/env node\nconsole.log('changed')\n")?
+            assert_tool_activation_refused(root, target, "tool")?
+            assert !std.sys.Fs.exists("$store/npm-cache")?
         }
     }
 }
@@ -285,30 +403,27 @@ test "npm_sync_checks_installs_and_collisions_before_publishing_pure_and_mixed_t
             assert !std.sys.Fs.exists(store)?
 
             let base = pkg_store_dir(store, catalog[0])
-            let cli = "lib/node_modules/npm/bin/npm-cli.js"
-            std.sys.Fs.make_dir_all("$base/bin")?
-            std.sys.Fs.make_dir_all("$base/lib/node_modules/npm/bin")?
-            write_executable_file("$base/bin/node", "#!/bin/sh\nexec /bin/sh \"$$@\"\n")?
-            std.sys.Fs.symlink("../$cli", "$base/bin/npm")?
-            write_executable_file("$base/$cli", "exit 37\n")?
+            let cli = npm_sync_fixture(base)?
+            write_executable_file(cli, "exit 37\n")?
             let bad = try sync_project(root, false, target)
             assert bad is .Err(.CommandFailed { code: 37u8, .. })
             assert !std.sys.Fs.exists(envs_dir(store))?
-            write_executable_file("$base/$cli", "$NPM_INSTALL_SCRIPT\ncase \" $$* \" in *' --offline '*) ;; *) exit 38;; esac\n")?
+            write_executable_file(cli, "$NPM_INSTALL_SCRIPT\ncase \" $$* \" in *' --offline '*) ;; *) exit 38;; esac\n")?
             std.sys.write_text("$root/marrow.toml", "${npm}[scripts]\nTool = 'true'\n")?
             let collision = try sync_project_offline(root, target)
             assert collision is .Err(.Core { detail }) && detail.contains("case-colliding")
             assert !std.sys.Fs.exists(envs_dir(store))?
-            std.sys.Fs.remove("$base/$cli")?
+            std.sys.Fs.remove(cli)?
             std.sys.write_text("$root/marrow.toml", npm)?
             let report = sync_project(root, false, target)?
             assert report.total_tools == 1u64 && report.total_packages == 0u64 && report.script_wrappers == 1u64
             assert std.sys.Fs.exists("${report.env_dir}/bin/tool")?
             assert sync_project_offline(root, target)? == report
-            assert (try activate_env(root, "bash", target)).is_err()
-            assert activate_env_synced_only(root, "bash", target)? == ""
-            assert (try which_tool(root, target, "tool")).is_err()
-            assert (try exec_in_env(root, target, "tool", Vec.new<str>())).is_err()
+            let script = activate_env(root, "bash", target)?
+            assert script.contains("${report.env_dir}/bin") && !script.contains("npm-tools")
+            assert activate_env_synced_only(root, "bash", target)? == script
+            assert which_tool(root, target, "tool")? == .Some("${report.env_dir}/bin/tool")
+            assert project_status(root, target)?.env_ready
 
             let py = cache_graph()
             let packages = tool_runtime_packages(py.root, target)?
@@ -337,10 +452,15 @@ test "npm_sync_checks_installs_and_collisions_before_publishing_pure_and_mixed_t
                 assert std.sys.Fs.list(bin)?.len() == 2u64 && std.sys.Fs.exists("$bin/tool")? && std.sys.Fs.exists("$bin/Run")?
                 assert sync_project(root, false, target)? == mixed
                 assert std.sys.Fs.read_text("$root/marrow.lock")? == text
-                assert (try activate_env(root, "bash", target)).is_err()
-                assert activate_env_synced_only(root, "bash", target)? == ""
+                let snapshot = activate_env(root, "zsh", target)?
+                assert snapshot.contains(bin) && !snapshot.contains("python-tools") && !snapshot.contains("npm-tools")
+                assert activate_env_synced_only(root, "zsh", target)? == snapshot
+                assert which_tool(root, target, "Run")? == .Some("$bin/Run")
+                assert which_tool(root, target, "tool")? == .Some("$bin/tool")
+                std.sys.Fs.remove("$bin/tool")?
                 assert (try which_tool(root, target, "Run")).is_err()
-                assert (try exec_in_env(root, target, "tool", Vec.new<str>())).is_err()
+                assert !project_status(root, target)?.env_ready
+                assert activate_env_synced_only(root, "bash", target)? == ""
             }
         }
     }

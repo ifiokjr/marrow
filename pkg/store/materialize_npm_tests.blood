@@ -79,7 +79,13 @@ printf '<%s>\\n' "$$@"
 exit 37
 """)?
             let lib = "$dir/node_modules/@scope/tool/lib"
+            std.sys.Fs.create_dir_mode("$store/npm-tools", 448u32)?
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
             std.sys.Fs.make_dir_all(lib)?
+            std.sys.write_text("$dir/package.json", verified_npm_manifest(pin.graph())?)?
+            std.sys.write_text("$dir/package-lock.json", pin.graph().package_lock)?
+            std.sys.write_text("$dir/node_modules/@scope/tool/package.json", "{}")?
+            std.sys.write_text("$dir/.marrow-complete", "fixture")?
             std.sys.write_text("$lib/cli.js", "#!/usr/bin/env node\n")?
             std.sys.Fs.create_dir_mode("$dir/aliases", 448u32)?
             let tool = npm_commands(dir, "$base/bin/node", pin.graph())
