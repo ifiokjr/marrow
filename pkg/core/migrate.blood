@@ -90,6 +90,10 @@ priv struct EnvSlot {
     key: str,
     value: str,
     valid: bool,
+    /// The `[env]` references in the value.
+    refs: str = "",
+    /// The package expression that kept the value out of the manifest.
+    missing: str = "",
 }
 
 priv struct StagedEnvOp {
@@ -752,6 +756,27 @@ priv fn migrate_devenv_with_pins_opt(
         }
     }
 
+    // References can be written only now that the packages are known.
+    for slot in mut envs {
+        if !slot.valid {
+            continue
+        }
+        let text: EnvText = env_text(slot.value, aliases.view_of(), resolved.view_of())
+        slot.value = text.value
+        slot.refs = text.refs
+        slot.missing = text.missing
+        if slot.missing.is_empty() {
+            continue
+        }
+        slot.valid = false
+        for tok in pkg_tokens {
+            if tok.kind is .Mark && tok.mark is .EnvSet && tok.raw == slot.key {
+                unresolved.push(MigrationIssue { raw: "${EnvIssueKind.Interpolation.raw_prefix()}${lines.line_at(nix_text, tok.offset)}", mapped: "", kind: .UnsupportedBinding })
+                unresolved_cond.push(.Always)
+            }
+        }
+    }
+
     let input_use: Vec<InputUse> = Vec.filled<InputUse>(inputs.len(), InputUse { resolved: 0u64, missing: 0u64 })
     report_marks(nix_text, pkg_tokens.view_of(), aliases.view_of(), inputs.view_of(), available_pins, target, envs.view_of(), processes.view_of(), eco, mut lines, mut input_use, mut report)
 
@@ -813,7 +838,7 @@ priv fn migrate_devenv_with_pins_opt(
         let left: Vec<str> = Vec.new<str>()
         let ref_items: Vec<Construct> = Vec.new<Construct>()
         for r in refs {
-            if r.class is .Rewritten {
+            if !r.becomes.is_empty() {
                 rewritten = true
             } else if !left.contains(r.token) {
                 left.push(r.token.clone())
@@ -823,7 +848,7 @@ priv fn migrate_devenv_with_pins_opt(
         let copied: Construct = nix_construct("script", s.name, script_line, .Translated, "", "")
         if rewritten {
             copied.status = .Changed
-            copied.reason = "copied with its DEVENV_ROOT expansions rewritten to MARROW_PROJECT_ROOT"
+            copied.reason = "copied with DevEnv references rewritten to Marrow ones"
         }
         if !left.is_empty() {
             push_script_note(mut diagnostics, s.offset, "", s.name, cat3("still refers to DevEnv at run time (", std.text.join(left, ", "), "); see the migration report"))
@@ -850,7 +875,7 @@ priv fn migrate_devenv_with_pins_opt(
         }
     }
     if enter_shell.emit_hint {
-        report.push(nix_construct("enter-shell", "", lines.line_at(nix_text, enter_shell.offset), .NotTranslated, "kept only as a comment: Marrow runs nothing when a shell enters the project", "move the commands into a [scripts] entry or static values into [env]"))
+        report.push(nix_construct("enter-shell", "", lines.line_at(nix_text, enter_shell.offset), .NotTranslated, "kept only as a comment: Marrow runs nothing when a shell enters the project", "move the commands into a [scripts] entry, and static values and project directories for PATH into [env]"))
     }
     if report.is_empty() && !nix_text.trim().is_empty() {
         report.push(nix_construct("module", "", 1u64, .NotTranslated, "no top-level option was recognized; the module may be built by a function call or an import", "translate the module by hand"))
@@ -970,7 +995,7 @@ priv fn migrate_devenv_with_pins_opt(
         if has_valid_env {
             for i in 0u64..envs.len() {
                 if envs[i].valid {
-                    push3(mut out, toml_format_key(envs[i].key), " = \"", toml_escape_str(escape_env_braces(envs[i].value)))
+                    push3(mut out, toml_format_key(envs[i].key), " = \"", toml_escape_str(envs[i].value))
                     buf_push_str(mut out, "\"\n")
                 }
             }
@@ -1180,18 +1205,26 @@ priv fn report_marks(
                 })
             },
             .EnvSet => {
-                let kept: bool = for j in 0u64..envs.len {
-                    if envs[j].key == tok.raw {
-                        break envs[j].valid
+                let c: Construct = nix_construct("env", tok.raw, line, .NotTranslated, "another declaration of this key conflicts with it, so neither was imported", "keep one value and add it to [env]")
+                for j in 0u64..envs.len {
+                    if envs[j].key != tok.raw {
+                        continue
                     }
-                } else {
-                    false
+                    if envs[j].valid {
+                        c.status = if envs[j].refs.is_empty() { .Translated } else { .Changed }
+                        c.detail = envs[j].refs.clone()
+                        c.reason = if c.detail.is_empty() { "" } else { "its Nix interpolation is written as an [env] reference" }
+                        // `{root}` is exact. A package's layout is not: Nix and upstream archives differ.
+                        c.action = if c.detail.contains("{package:") { "check that the path exists in the package: Marrow keeps the layout of the upstream archive" } else { "" }
+                    } else if !envs[j].missing.is_empty() {
+                        c.detail = envs[j].missing.clone()
+                        c.reason = "it interpolates something that is not a package in [packages]"
+                        c.action = "add the package and write the value with {package:<name>}, or write the value by hand"
+                        c.waits_on = waits_label(tok.waits)
+                    }
+                    break
                 }
-                report.push(if kept {
-                    nix_construct("env", tok.raw, line, .Translated, "", "")
-                } else {
-                    nix_construct("env", tok.raw, line, .NotTranslated, "another declaration of this key conflicts with it, so neither was imported", "keep one value and add it to [env]")
-                })
+                report.push(move c)
             },
             .EnvSkipped => {
                 report.push(nix_construct("env", "", line, .Changed, "left out: it is set only for another platform and the target is $target_name", "migrate again with --target for that platform to include it"))
@@ -2060,11 +2093,6 @@ priv fn is_safe_env_key(k: str) -> bool {
     }
 }
 
-/// Doubles braces so that a literal value is not read as an `[env]` reference.
-priv fn escape_env_braces(v: str) -> str {
-    if env_value_is_literal(v) { v.clone() } else { v.replace("{", "{{").replace("}", "}}") }
-}
-
 priv fn is_representable_env_value(v: str) -> bool {
     for i in 0u64..v.len() {
         let b: u8 = v.byte(i)
@@ -2394,7 +2422,7 @@ priv fn parse_env_attrset_body(
 priv fn push_env_key_issue(mut out: Vec<ExtractedPkgToken>, kind: EnvIssueKind, line: u64, key: str, waits: u8) {
     let pfx: str = kind.raw_prefix()
     // `mapped` carries the key to the completeness report only; legacy messages never read it.
-    out.push(ExtractedPkgToken { raw: "${pfx}${line}", mapped: key.clone(), kind: .UnsupportedBinding, cond: .Always, waits })
+    out.push(ExtractedPkgToken { raw: "${pfx}${line}", mapped: key.clone(), kind: .UnsupportedBinding, cond: .Always, waits: waits })
 }
 
 priv fn apply_env_binding(
@@ -2436,9 +2464,17 @@ priv fn apply_env_binding(
         skip_nix_binding_rhs(s, mut pos)
         return
     }
-    match parse_nix_string_stmt(s, mut pos) {
+    let rhs: NixRhsString = parse_nix_string_stmt(s, mut pos)
+    let has_refs: bool = false
+    if rhs is .Interpolated(_) && mark_env_refs(s, value_start, pos) is .Some(marked) {
+        let at: u64 = 0u64
+        rhs = parse_nix_string(marked, mut at, false)
+        has_refs = true
+    }
+    let interp_waits: u8 = classify_interps(s, value_start, pos)
+    match rhs {
         .Literal(val) => {
-            if !is_representable_env_value(val) {
+            if !has_refs && !is_representable_env_value(val) {
                 if active {
                     if in_cond {
                         staged.push(StagedEnvOp { key, value: "", line: entry_line, is_poison: true })
@@ -2453,7 +2489,15 @@ priv fn apply_env_binding(
                 push_mark(mut out, .EnvSkipped, "", "", value_start, .Always)
                 return
             }
-            push_mark(mut out, .EnvSet, key, "", value_start, .Always)
+            out.push(ExtractedPkgToken {
+                raw: key.clone(),
+                mapped: "",
+                kind: .Mark,
+                cond: .Always,
+                offset: value_start,
+                mark: .EnvSet,
+                waits: if has_refs { interp_waits } else { 0u8 },
+            })
             if in_cond {
                 staged.push(StagedEnvOp { key, value: val, line: entry_line, is_poison: false })
             } else if !insert_env_slot(mut envs, key, val) {
@@ -2468,7 +2512,7 @@ priv fn apply_env_binding(
                     poison_env_slot(mut envs, key)
                 }
             }
-            push_env_key_issue(mut out, .Interpolation, entry_line, shown, classify_interps(s, value_start, pos))
+            push_env_key_issue(mut out, .Interpolation, entry_line, shown, interp_waits)
         },
         .Expr(_) => {
             if active {
