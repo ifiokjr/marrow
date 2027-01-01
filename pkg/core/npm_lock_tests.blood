@@ -1,0 +1,124 @@
+namespace marrow.core
+
+priv fn npm_node_fixture() -> LockPackage {
+    python_runtime_fixture("node", "26.15.1")
+}
+
+priv fn npm_pin_fixture(name: str, leaf: str) -> NpmToolPin fails { CoreError } {
+    let spec = ToolSpec { provider: .Npm, name: name.clone(), version: "1.2.3" }
+    let input = NPM_TEST_LOCK.replace("linux-x86_64", "darwin-arm64")
+        .replace("@scope/tool", name).replace("/tool-1.2.3", "/$leaf-1.2.3").replace("\n", "\r\n")
+    let graph = NpmToolLock.parse(spec, .DarwinArm64, "\t$input \n")?
+    NpmToolPin.from_lock(graph, [npm_node_fixture()])?
+}
+
+test "npm_lock_orders_literal_keys_and_round_trips_original_bytes" {
+    let scoped = npm_pin_fixture("@some.scope/a.b", "a.b")?
+    let plain = npm_pin_fixture("a.b", "a.b")?
+    let lock = Lockfile { target: "darwin-arm64", npm_tools: [scoped.clone(), plain.clone()] }
+    let text = serialize_lockfile(lock)
+    assert text.contains("[tools.npm]\n\"@some.scope/a.b\" = {")
+    assert !text.contains("[package.") && !text.contains("example.invalid") && !text.contains("package_count")
+    let reversed = Lockfile { target: "darwin-arm64", npm_tools: [plain.clone(), scoped.clone()] }
+    assert serialize_lockfile(reversed) == text
+    let parsed = parse_lockfile(text)?
+    assert parsed == lock && serialize_lockfile(parsed) == text && parsed.packages.is_empty()
+    let .Some(pin) = parsed.find_npm_tool("@some.scope/a.b") else { assert false; return }
+    assert parsed.find_npm_tool("a.b").is_some() && parsed.find_npm_tool("dep").is_none()
+    assert pin.graph().package_lock == scoped.graph().package_lock && pin.graph().sha256 == sha256_str(pin.graph().package_lock)
+    assert pin.graph().package_count == 2u64 && pin.graph().bins.len() == 2u64
+    assert pin.graph().bins[0] == NpmBin { name: "one", path: "lib/cli.js" }
+    assert pin.graph().bins[1] == NpmBin { name: "two", path: "lib/cli.js" }
+    let manifest = parse_manifest("[tools.npm]\n'a.b'='1.2.3'\n'@some.scope/a.b'='1.2.3'")?
+    assert lockfile_matches_manifest(parsed, manifest, .DarwinArm64, false)
+}
+
+test "npm_lock_matches_exact_roots_per_provider_and_preserves_older_locks" {
+    let legacy = Lockfile {
+        target: "darwin-arm64", python_tools: [python_pin_fixture("alpha", "1")?],
+        packages: [npm_node_fixture()], rust: .Some(rust_lock_fixture(RUST_LOCK_INPUT)?),
+    }
+    let bytes = serialize_lockfile(legacy)
+    assert !bytes.contains("[tools.npm]") && serialize_lockfile(parse_lockfile(bytes)?) == bytes
+    let mixed = legacy.clone()
+    mixed.npm_tools.push(npm_pin_fixture("alpha", "alpha")?)
+    let parsed = parse_lockfile(serialize_lockfile(mixed))?
+    assert parsed == mixed
+    let prefix = "${RUST_OPT_IN}[packages]\nnode='26.15.1'\n[tools.python]\nalpha='V2.0-rc.1'\n"
+    let exact = parse_manifest("$prefix[tools.npm]\nalpha='1.2.3'")?
+    assert lockfile_matches_manifest(parsed, exact, .DarwinArm64, false)
+    assert !lockfile_matches_manifest(legacy, exact, .DarwinArm64, false)
+    assert !lockfile_matches_manifest(parsed, exact, .LinuxArm64, false)
+    for suffix in ["", "[tools.npm]\nalpha='1.2.4'", "[tools.npm]\nbeta='1.2.3'", "[tools.npm]\nalpha='1.2.3'\nbeta='1.2.3'"] {
+        assert !lockfile_matches_manifest(parsed, parse_manifest("$prefix$suffix")?, .DarwinArm64, false)
+    }
+    let duplicate = exact.tools[1].clone()
+    exact.tools.push(move duplicate)
+    mixed.npm_tools.push(npm_pin_fixture("alpha", "alpha")?)
+    assert !lockfile_matches_manifest(mixed, exact, .DarwinArm64, false)
+    assert (try parse_lockfile(serialize_lockfile(mixed))).is_err()
+}
+
+test "npm_lock_checks_private_node_identity_and_rejects_forged_resolution_fields" {
+    let pin = npm_pin_fixture("@scope/tool", "tool")?
+    let node = npm_node_fixture()
+    assert pin.matches_runtime(.DarwinArm64, [node.clone()])
+    assert !pin.matches_runtime(.LinuxArm64, [node.clone()])
+    let other = node.clone()
+    other.target = "linux-arm64"
+    let absent = Vec.new<LockPackage>()
+    for invalid in [absent, [other], [node.clone(), node.clone()], [python_runtime_fixture("npm", "11.0.0")]] {
+        assert !pin.matches_runtime(.DarwinArm64, invalid.view_of())
+        assert (try NpmToolPin.from_lock(pin.graph(), invalid.view_of())).is_err()
+    }
+    let changed = node.clone()
+    changed.sha256 = "${node.sha256[0..63]}${if node.sha256.ends_with("0") { "1" } else { "0" }}"
+    assert !pin.matches_runtime(.DarwinArm64, [changed])
+    assert !pin.matches_runtime(.DarwinArm64, [python_runtime_fixture("node", "26.15.2")])
+    let changed_text = serialize_lockfile(Lockfile { target: "darwin-arm64", npm_tools: [pin.clone()] })
+        .replace(node.sha256, sha256_str("other"))
+    let parsed = parse_lockfile(changed_text)?
+    let .Some(untrusted) = parsed.find_npm_tool("@scope/tool") else { assert false; return }
+    assert !untrusted.matches_runtime(.DarwinArm64, [node.clone()])
+    let forged = pin.graph().to_owned()
+    forged.package_count += 1u64
+    assert (try NpmToolPin.from_lock(forged, [node.clone()])).is_err()
+    let extra = pin.graph().to_owned()
+    extra.bins.push(NpmBin { name: "other", path: "cli.js" })
+    assert (try NpmToolPin.from_lock(extra, [node.clone()])).is_err()
+    let stale = pin.graph().to_owned()
+    stale.package_lock = "${pin.graph().package_lock} "
+    assert (try NpmToolPin.from_lock(stale, [node])).is_err()
+}
+
+test "npm_lock_rejects_ambiguous_records_and_revalidates_even_rehashed_graphs" {
+    let pin = npm_pin_fixture("@scope/tool", "tool")?
+    let text = serialize_lockfile(Lockfile { target: "darwin-arm64", npm_tools: [pin.clone()] })
+    let key = "\"@scope/tool\" ="
+    let version = "version = \"1.2.3\""
+    let root = "[tools.npm]"
+    let input = pin.graph().package_lock.clone()
+    for bad in [
+        "target='linux-arm64'\n$text", "version=2\n$text",
+        "target='darwin-arm64'\n$root", "$text\n$root", text.replace(root, "[$root]"),
+        text.replace(root, "['tools.npm']"), text.replace(root, "[tools.npm.scope.tool]"),
+        text.replace(key, "\"@scope/../tool\" ="), text.replace(key, "\"other\" ="),
+        text.replace(key, "$key 'bad'\n'@scope/tool' ="), text.replace(version, "$version, $version"),
+        text.replace(version, "$version, bins = []"), text.replace(version, "version = true"),
+        text.replace(version, "version = '1.2.4'"), text.replace("node_version", "unknown"),
+        text.replace("26.15.1", "latest"), text.replace(sha256_str("node"), "bad"),
+        text.replace(", target = \"darwin-arm64\"", ", target = 'linux-arm64'"),
+        text.replace("darwin-arm64", "unknown"), text.replace(pin.graph().sha256, sha256_str("wrong")),
+        text.replace("package_lock = \"", "package_lock = \" "),
+    ] {
+        assert bad != text && (try parse_lockfile(bad)).is_err()
+    }
+    for tampered in [
+        input.replace("darwin-arm64", "linux-arm64"), input.replace("registry.npmjs.org", "example.invalid"),
+        input.replace("sha512-", "sha256-"), input.replace("lib/cli.js", "../bad"), input.replace("\"requires\":true", "\"requires\":true,\"requires\":true"),
+        input.replace("node_modules/dep", "node_modules/orphan"), input.replace("1.2.3", "1.2.4"),
+    ] {
+        let bad = text.replace(toml_escape_str(input), toml_escape_str(tampered)).replace(pin.graph().sha256, sha256_str(tampered))
+        assert bad != text && (try parse_lockfile(bad)).is_err()
+    }
+}

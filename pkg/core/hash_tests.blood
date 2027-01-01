@@ -1,0 +1,309 @@
+namespace marrow.core
+
+priv fn legacy_sha256_bytes(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+priv fn legacy_sha256_str(s: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    legacy_sha256_bytes(bytes.view_of())
+}
+
+priv fn legacy_store_key(name: str, version: str, target: str, sha256: str) -> str {
+    let input: str = "marrow:store:v1\n$name\n$version\n$target\n$sha256"
+    short_hash(legacy_sha256_str(input))
+}
+
+priv fn legacy_env_key(manifest_text: str, lock_text: str, target: str, project_root: str) -> str {
+    let input: str = "marrow:env:v2\ntarget=${target.len()}:$target\nroot=${project_root.len()}:$project_root\nmanifest=${manifest_text.len()}:\n$manifest_text\nlock=${lock_text.len()}:\n$lock_text"
+    short_hash(legacy_sha256_str(input))
+}
+
+priv fn make_repeated_ascii(len: u64, seed: u8) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        let ch: u8 = 'a' + ((i + seed.to_u64()) % 26u64).to_u8()
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+test "hash_parity_empty_and_partial_inputs" {
+    let empty_bytes: Vec<u8> = Vec.new<u8>()
+    assert sha256_bytes(empty_bytes.view_of()) == legacy_sha256_bytes(empty_bytes.view_of())
+
+    let empty_digest: str = sha256_str("")
+    assert empty_digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert empty_digest == legacy_sha256_str("")
+    assert is_valid_sha256_hex(empty_digest)
+
+    let sk_empty: str = store_key("", "", "", "")
+    assert sk_empty.len() == 16u64
+    assert sk_empty == legacy_store_key("", "", "", "")
+
+    let sk_partial_1: str = store_key("jq", "", "darwin-arm64", "")
+    assert sk_partial_1 == legacy_store_key("jq", "", "darwin-arm64", "")
+    let sk_partial_2: str = store_key("", "1.8.2", "", empty_digest)
+    assert sk_partial_2 == legacy_store_key("", "1.8.2", "", empty_digest)
+
+    let ek_empty: str = env_key("", "", "", "")
+    assert ek_empty.len() == 16u64
+    assert ek_empty == legacy_env_key("", "", "", "")
+    assert ek_empty == short_hash(legacy_sha256_str("marrow:env:v2\ntarget=0:\nroot=0:\nmanifest=0:\n\nlock=0:\n"))
+
+    let ek_only_manifest: str = env_key("[project]\nname = \"a\"\n", "", "darwin-arm64", "/tmp/a")
+    assert ek_only_manifest == legacy_env_key("[project]\nname = \"a\"\n", "", "darwin-arm64", "/tmp/a")
+
+    let ek_only_lock: str = env_key("", "version = 1\ntarget = \"darwin-arm64\"\n", "darwin-arm64", "/tmp/a")
+    assert ek_only_lock == legacy_env_key("", "version = 1\ntarget = \"darwin-arm64\"\n", "darwin-arm64", "/tmp/a")
+}
+
+test "hash_parity_unicode_uses_utf8_byte_length_prefixes" {
+    let u2: str = "café"
+    let u3: str = "日本語"
+    let u4: str = "🦀🚀"
+    let u_mix: str = "日本語a"
+
+    assert u2.len() == 5u64
+    assert u3.len() == 9u64
+    assert u4.len() == 8u64
+    assert u_mix.len() == 10u64
+
+    for s in [u2.clone(), u3.clone(), u4.clone(), u_mix.clone(), "é", "🦀", "naïve-日本語-🦀\nline2"] {
+        let got: str = sha256_str(s)
+        assert got == legacy_sha256_str(s)
+        assert got.len() == 64u64
+    }
+
+    let sk_u: str = store_key("pkg-café", "1.0.0-日本語", "darwin-arm64-🦀", sha256_str(u_mix))
+    assert sk_u.len() == 16u64
+    assert sk_u == legacy_store_key("pkg-café", "1.0.0-日本語", "darwin-arm64-🦀", sha256_str(u_mix))
+
+    // Explicit UTF-8 byte-count check: "🦀" = 4 bytes, "日本語" = 9 bytes, "é" = 2 bytes, "日本語a" = 10 bytes.
+    let ek_exact: str = env_key("é", u_mix, "🦀", u3)
+    let expected_exact: str = short_hash(legacy_sha256_str(
+        "marrow:env:v2\ntarget=4:🦀\nroot=9:日本語\nmanifest=2:\né\nlock=10:\n日本語a",
+    ))
+    assert ek_exact == expected_exact
+    assert ek_exact == legacy_env_key("é", u_mix, "🦀", u3)
+
+    let ek_unicode_paths: str = env_key(
+        "[project]\nname = \"café-🦀\"\n[env]\nGREETING = \"こんにちは世界\"\n",
+        "version = 1\ntarget = \"darwin-arm64\"\n# 日本語コメント\n",
+        "darwin-arm64",
+        "/Users/ifiokjr/プロジェクト/café-🦀",
+    )
+    assert ek_unicode_paths.len() == 16u64
+    assert ek_unicode_paths == legacy_env_key(
+        "[project]\nname = \"café-🦀\"\n[env]\nGREETING = \"こんにちは世界\"\n",
+        "version = 1\ntarget = \"darwin-arm64\"\n# 日本語コメント\n",
+        "darwin-arm64",
+        "/Users/ifiokjr/プロジェクト/café-🦀",
+    )
+}
+
+test "hash_parity_newlines_and_embedded_delimiters" {
+    let tricky_manifest: str = "\n\nline1\r\nlock=0:\n\nroot=3:abc\nmanifest=1:\nx\n"
+    let tricky_lock: str = "\r\n\n:colon:\n\n"
+    let tricky_target: str = "darwin-arm64\nroot=0:"
+    let tricky_root: str = "/proj:\nmanifest=0:\n"
+
+    assert sha256_str(tricky_manifest) == legacy_sha256_str(tricky_manifest)
+    assert sha256_str(tricky_lock) == legacy_sha256_str(tricky_lock)
+
+    let sk_nl: str = store_key("a\nb", "1.0\r\n2", "t\n", "s\n\n")
+    assert sk_nl == legacy_store_key("a\nb", "1.0\r\n2", "t\n", "s\n\n")
+
+    let ek_nl: str = env_key(tricky_manifest, tricky_lock, tricky_target, tricky_root)
+    assert ek_nl.len() == 16u64
+    assert ek_nl == legacy_env_key(tricky_manifest, tricky_lock, tricky_target, tricky_root)
+
+    // Delimiter injection across fields cannot collide because each field carries its byte length.
+    let ek_a: str = env_key("abc\nlock=1:\nx", "", "darwin-arm64", "/p")
+    let ek_b: str = env_key("abc", "x", "darwin-arm64", "/p")
+    assert ek_a == legacy_env_key("abc\nlock=1:\nx", "", "darwin-arm64", "/p")
+    assert ek_b == legacy_env_key("abc", "x", "darwin-arm64", "/p")
+    assert ek_a != ek_b
+}
+
+test "hash_parity_decimal_and_block_boundaries" {
+    // Cover decimal digit transitions (0, 1, 9/10, 99/100, 999/1000, 9999/10000),
+    // inline string boundaries (22..25), and SHA-256 64-byte block boundaries (55, 56, 63, 64, 65, 128).
+    let lengths: [u64; 19] = [
+        0u64, 1u64, 8u64, 9u64, 10u64, 11u64,
+        22u64, 23u64, 24u64, 55u64, 56u64, 63u64, 64u64, 65u64,
+        99u64, 100u64, 128u64, 999u64, 1000u64,
+    ]
+    for i in 0u64..lengths.len {
+        let n: u64 = lengths[i]
+        let s: str = make_repeated_ascii(n, i.to_u8())
+        assert s.len() == n
+        assert sha256_str(s) == legacy_sha256_str(s)
+        let raw: Vec<u8> = std.bytes.of_str(s)
+        assert sha256_bytes(raw.view_of()) == legacy_sha256_bytes(raw.view_of())
+
+        let t: str = make_repeated_ascii(if n > 128u64 { 128u64 } else { n }, (i + 3u64).to_u8())
+        let r: str = make_repeated_ascii(if n > 128u64 { 128u64 } else { n }, (i + 7u64).to_u8())
+        assert store_key(t, r, "darwin-arm64", sha256_str(s)) == legacy_store_key(t, r, "darwin-arm64", legacy_sha256_str(s))
+        assert env_key(s, t, r, s) == legacy_env_key(s, t, r, s)
+    }
+
+    // 4-to-5 digit (9999 -> 10000) and 5-to-6 digit (99999 -> 100000) decimal length boundaries.
+    let s9999: str = make_repeated_ascii(9999u64, 1u8)
+    let s10000: str = make_repeated_ascii(10000u64, 2u8)
+    assert env_key(s9999, s10000, "darwin-arm64", "/proj") == legacy_env_key(s9999, s10000, "darwin-arm64", "/proj")
+    assert env_key(s10000, s9999, "linux-x86_64", "/proj") == legacy_env_key(s10000, s9999, "linux-x86_64", "/proj")
+
+    let s99999: str = make_repeated_ascii(99999u64, 3u8)
+    let s100000: str = make_repeated_ascii(100000u64, 4u8)
+    assert sha256_str(s100000) == legacy_sha256_str(s100000)
+    assert env_key(s99999, s100000, "darwin-arm64", "/Users/dev/large") == legacy_env_key(s99999, s100000, "darwin-arm64", "/Users/dev/large")
+    assert env_key(s100000, s99999, "darwin-arm64", "/Users/dev/large") == legacy_env_key(s100000, s99999, "darwin-arm64", "/Users/dev/large")
+
+    // Direct decimal-prefix helper verification across full u64 range up to 20-digit u64::MAX.
+    let dec_cases: [u64; 14] = [
+        0u64, 1u64, 9u64, 10u64, 99u64, 100u64,
+        99999u64, 100000u64, 4294967295u64, 4294967296u64,
+        999999999999999999u64, 1000000000000000000u64,
+        9999999999999999999u64, std.u64.MAX,
+    ]
+    for i in 0u64..dec_cases.len {
+        let v: u64 = dec_cases[i]
+        let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+        sha256_update_u64_dec(mut h, v)
+        let got: str = std.enc.hex_32(h.finish())
+        assert got == legacy_sha256_str("$v")
+    }
+}
+
+test "hash_parity_ordinary_large_and_mixed_inputs" {
+    // Ordinary realistic project
+    let small_manifest: str = "[project]\nname = \"demo\"\n[packages]\njq = \"1.8.2\"\nripgrep = \"16.0.0\"\n"
+    let small_lock: str = "version = 1\ntarget = \"darwin-arm64\"\n\n[package.jq]\nname = \"jq\"\nversion = \"1.8.2\"\n"
+    assert env_key(small_manifest, small_lock, "darwin-arm64", "/Users/dev/demo") == legacy_env_key(small_manifest, small_lock, "darwin-arm64", "/Users/dev/demo")
+
+    let sha_upper: str = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    assert store_key("ripgrep", "16.0.0-rc.1+build.2", "darwin-arm64", sha_upper) == legacy_store_key("ripgrep", "16.0.0-rc.1+build.2", "darwin-arm64", sha_upper)
+
+    // Large (~100 KiB manifest + lock) mixed with Unicode, newlines, and colons
+    let m_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24576u64)
+    m_buf.push_str("[project]\nname = \"large-mixed-café\"\n\n[packages]\n")
+    for i in 0u64..200u64 {
+        m_buf.push_str("tool-")
+        m_buf.push_u64(i)
+        m_buf.push_str(" = \"1.0.")
+        m_buf.push_u64(i)
+        m_buf.push_str("\"\n")
+    }
+    m_buf.push_str("\n[env]\n")
+    for i in 0u64..60u64 {
+        m_buf.push_str("VAR_")
+        m_buf.push_u64(i)
+        m_buf.push_str(" = \"val:日本語:")
+        m_buf.push_u64(i)
+        m_buf.push_str("\"\n")
+    }
+    m_buf.push_str("\n[scripts]\n")
+    for i in 0u64..120u64 {
+        m_buf.push_str("\"task:")
+        m_buf.push_u64(i)
+        m_buf.push_str("\" = { cmd = \"echo 🦀 step ")
+        m_buf.push_u64(i)
+        m_buf.push_str("\", shell = \"sh\", description = \"Script ")
+        m_buf.push_u64(i)
+        m_buf.push_str("\" }\n")
+    }
+    let large_manifest: str = m_buf.into_str_lossy()
+
+    let l_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(81920u64)
+    l_buf.push_str("version = 1\ntarget = \"darwin-arm64\"\n")
+    for i in 0u64..200u64 {
+        let pkg_sha: str = sha256_str("payload-$i")
+        let pkg_key: str = store_key("tool-$i", "1.0.$i", "darwin-arm64", pkg_sha)
+        assert pkg_key == legacy_store_key("tool-$i", "1.0.$i", "darwin-arm64", pkg_sha)
+        l_buf.push_str("\n[package.tool-")
+        l_buf.push_u64(i)
+        l_buf.push_str("]\nname = \"tool-")
+        l_buf.push_u64(i)
+        l_buf.push_str("\"\nversion = \"1.0.")
+        l_buf.push_u64(i)
+        l_buf.push_str("\"\ntarget = \"darwin-arm64\"\nurl = \"https://example.invalid/tool-")
+        l_buf.push_u64(i)
+        l_buf.push_str("-darwin-arm64\"\nsha256 = \"")
+        l_buf.push_str(pkg_sha)
+        l_buf.push_str("\"\nsource_kind = \"github-release\"\nattestation = \"checksum\"\nbins = [\"tool-")
+        l_buf.push_u64(i)
+        l_buf.push_str("\"]\nstrip_components = 0\nstore_key = \"")
+        l_buf.push_str(pkg_key)
+        l_buf.push_str("\"\n")
+    }
+    let large_lock: str = l_buf.into_str_lossy()
+    assert large_manifest.len() + large_lock.len() > 80000u64
+
+    let got_large: str = env_key(large_manifest, large_lock, "darwin-arm64", "/Users/dev/large-mixed-café")
+    let expected_large: str = legacy_env_key(large_manifest, large_lock, "darwin-arm64", "/Users/dev/large-mixed-café")
+    assert got_large.len() == 16u64
+    assert got_large == expected_large
+}
+
+test "hash_streaming_avoids_large_input_allocations" {
+    let big_manifest: str = make_repeated_ascii(24000u64, 1u8)
+    let big_lock: str = make_repeated_ascii(76000u64, 2u8)
+    let target: str = "darwin-arm64"
+    let root: str = "/Users/dev/large-project"
+    let digest_hex: str = sha256_str("seed")
+
+    // Warm up once before measuring per-thread heap counters.
+    let _w1: str = env_key(big_manifest, big_lock, target, root)
+    let _w2: str = store_key("ripgrep", "16.0.0", target, digest_hex)
+    let _w3: str = sha256_str(big_lock)
+    let _w4: str = legacy_env_key(big_manifest, big_lock, target, root)
+
+    // Verify legacy baseline actually allocates >100 KiB on the same input.
+    let leg_bytes0: u64 = std.perf.heap_bytes()
+    let leg_ek: str = legacy_env_key(big_manifest, big_lock, target, root)
+    let leg_ek_bytes: u64 = std.perf.heap_bytes() - leg_bytes0
+    assert leg_ek_bytes >= 100000u64
+
+    let allocs0: u64 = std.perf.heap_allocs()
+    let bytes0: u64 = std.perf.heap_bytes()
+    let copies0: u64 = std.perf.buffer_copies()
+    let ek: str = env_key(big_manifest, big_lock, target, root)
+    let ek_allocs: u64 = std.perf.heap_allocs() - allocs0
+    let ek_bytes: u64 = std.perf.heap_bytes() - bytes0
+    let ek_copies: u64 = std.perf.buffer_copies() - copies0
+    assert ek == leg_ek
+    assert ek_allocs == 0u64
+    assert ek_bytes == 0u64
+    assert ek_copies == 0u64
+
+    let allocs1: u64 = std.perf.heap_allocs()
+    let bytes1: u64 = std.perf.heap_bytes()
+    let copies1: u64 = std.perf.buffer_copies()
+    let sk: str = store_key("ripgrep", "16.0.0", target, digest_hex)
+    let sk_allocs: u64 = std.perf.heap_allocs() - allocs1
+    let sk_bytes: u64 = std.perf.heap_bytes() - bytes1
+    let sk_copies: u64 = std.perf.buffer_copies() - copies1
+    assert sk == legacy_store_key("ripgrep", "16.0.0", target, digest_hex)
+    assert sk_allocs == 0u64
+    assert sk_bytes == 0u64
+    assert sk_copies == 0u64
+
+    let leg_h_bytes0: u64 = std.perf.heap_bytes()
+    let leg_h: str = legacy_sha256_str(big_lock)
+    let leg_h_bytes: u64 = std.perf.heap_bytes() - leg_h_bytes0
+    assert leg_h_bytes >= 76000u64
+
+    let allocs2: u64 = std.perf.heap_allocs()
+    let bytes2: u64 = std.perf.heap_bytes()
+    let copies2: u64 = std.perf.buffer_copies()
+    let h: str = sha256_str(big_lock)
+    let h_allocs: u64 = std.perf.heap_allocs() - allocs2
+    let h_bytes: u64 = std.perf.heap_bytes() - bytes2
+    let h_copies: u64 = std.perf.buffer_copies() - copies2
+    assert h == leg_h
+    assert h_copies == 0u64
+    assert h_allocs <= 1u64
+    assert h_bytes <= 128u64
+}

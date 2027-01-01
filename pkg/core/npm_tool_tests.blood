@@ -46,6 +46,19 @@ test "npm_tool_lock_keeps_bytes_target_and_only_direct_aliases" {
     assert wrong.is_err()
 }
 
+test "npm_tool_checks_each_edge_but_counts_each_package_once" {
+    let peer = "\"peerDependencies\":{\"dep\":\"2.0.1\"}"
+    let cycle = "\"peerDependencies\":{\"@scope/tool\":\"1.2.3\"}"
+    let input = NPM_TEST_LOCK
+        .replace("\"version\":\"1.2.3\"", "\"version\":\"1.2.3\",$peer")
+        .replace("\"version\":\"2.0.1\"", "\"version\":\"2.0.1\",$cycle")
+    let lock = NpmToolLock.parse(npm_test_spec(), .LinuxX86_64, input)?
+    assert lock.package_count == 2u64 && lock.package_lock == input
+    assert lock.bins.len() == 2u64 && lock.bins[0].name == "one" && lock.bins[1].name == "two"
+    reject_npm_lock(input.replace(peer, peer.replace("2.0.1", "2.0.2")))
+    reject_npm_lock(input.replace(cycle, cycle.replace("1.2.3", "1.2.4")))
+}
+
 test "npm_tool_rejects_ambiguous_or_incomplete_graphs" {
     let s = NPM_TEST_LOCK
     for bad in [

@@ -92,3 +92,51 @@ test "python_tool_graph_rejects_colliding_filenames_and_reused_hashes" {
         assert result.is_err()
     }
 }
+
+test "python_shared_index_sort_handles_duplicates_and_large_shuffled_inputs" {
+    let empty: Vec<str> = Vec.new<str>()
+    assert sorted_str_indices(empty.view_of()).is_none()
+    let one: Vec<str> = ["only"]
+    assert sorted_str_indices(one.view_of()).is_none()
+    let already: Vec<str> = ["alpha", "alpha", "beta", "gamma"]
+    assert sorted_str_indices(already.view_of()).is_none()
+
+    let dups: Vec<str> = ["beta", "alpha", "beta", "alpha", "gamma"]
+    let .Some(order) = sorted_str_indices(dups.view_of()) else { assert false; return }
+    assert order == [1u64, 3u64, 0u64, 2u64, 4u64]
+    let vals: Vec<u64> = [10u64, 20u64, 30u64, 40u64, 50u64]
+    let mut_order = order
+    permute_by_indices(mut vals, mut mut_order)
+    assert vals == [20u64, 40u64, 10u64, 30u64, 50u64]
+
+    // Exercise >256 elements (above std.slice.sort's stack threshold) with a bijective shuffle.
+    let n = 280u64
+    let keys = Vec.with_capacity<str>(n)
+    let items = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let id = (i * 83u64 + 7u64) % n
+        let label = if id < 10u64 { "pkg-00$id" } else if id < 100u64 { "pkg-0$id" } else { "pkg-$id" }
+        keys.push(label)
+        items.push(id)
+    }
+    let .Some(large_order) = sorted_str_indices(keys.view_of()) else { assert false; return }
+    let mut_large = large_order
+    permute_by_indices(mut items, mut mut_large)
+    for i in 0u64..n {
+        assert items[i] == i
+    }
+}
+
+test "python_version_key_normalizes_pep440_variants_and_rejects_upper_hex_url" {
+    assert python_version_key("v0!2.0.0alpha_01.rev-02.dev000+abc_007-def") == python_version_key("2a1.post2.dev0+abc.7.def")
+    assert python_version_key("00.01.000-03") == python_version_key("0.1.post3")
+    assert python_version_key("3.4.0.0.0preview0+000.001") == python_version_key("3.4rc0+0.1")
+    assert python_version_key("2.1BETA.00.r+build.0042") == python_version_key("2.1b0.post0+build.42")
+    assert python_version_key("1.0.0") == python_version_key("1")
+    assert python_version_key("1.0.1") != python_version_key("1.1")
+
+    let root = ToolSpec { provider: .Python, name: "tool", version: "1" }
+    let upper_url = uv_candidate("tool-1-py3-none-any.whl").replace("/f1/", "/F1/")
+    let pkg = uv_package("tool", "1", upper_url)
+    assert (try parse_python_tool_graph(root, "${uv_header()}$pkg")).is_err()
+}

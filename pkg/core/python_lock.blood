@@ -29,8 +29,9 @@ pub fn Lockfile.find_python_tool(lock: Lockfile, name: str) -> Option<view Pytho
     .None
 }
 
+@inline(never)
 priv fn runtime_pin(version: str, sha256: str) -> RuntimePin fails { CoreError } {
-    if !exact_semver(version, false) || !is_valid_sha256_hex(sha256) || std.text.ascii_lower_str(sha256) != sha256 {
+    if !exact_semver(version, false) || sha256.len() != 64u64 || !is_lower_hex(sha256) {
         fail CoreError.InvalidLockfile { message: "invalid runtime version or SHA-256" }
     }
     RuntimePin { version: version.clone(), sha256: sha256.clone() }
@@ -54,7 +55,7 @@ pub fn PythonToolLock.from_graph(
     runtimes: [LockPackage],
 ) -> PythonToolLock fails { CoreError } {
     if !python_runtimes(target, runtimes) {
-        fail CoreError.InvalidLockfile { message: "expected uv and python3 for ${target.as_str()}" }
+        fail invalid_python_lock("expected uv and python3 for ", target.as_str(), "")
     }
     PythonToolLock {
         resolution: checked_python_graph(graph.root, graph.packages.clone())?,
@@ -66,52 +67,55 @@ pub fn PythonToolLock.from_graph(
 
 /// Validate and canonicalize a locked or caller-constructed graph. The resolved
 /// root must match the requested pin and each filename must match its PyPI URL.
+@inline(never)
 pub fn checked_python_graph(root: ToolSpec, move packages: Vec<PythonPackage>) -> PythonToolGraph fails { CoreError } {
-    if (try python_tool_requirement(root)).is_err() {
+    if !valid_python_tool_root(root) {
         fail CoreError.InvalidLockfile { message: "invalid Python tool declaration" }
     }
     for pkg in packages {
         for wheel in pkg.wheels {
             if python_wheel_filename(wheel.url, pkg.name, pkg.version) != Option.Some(wheel.filename.clone())
-                || !is_valid_sha256_hex(wheel.sha256) || std.text.ascii_lower_str(wheel.sha256) != wheel.sha256 {
-                fail CoreError.InvalidLockfile { message: "invalid wheel for '${pkg.name}'" }
+                || wheel.sha256.len() != 64u64 || !is_lower_hex(wheel.sha256) {
+                fail invalid_python_lock("invalid wheel for '", pkg.name, "'")
             }
         }
     }
     canonical_python_graph(root, move packages)?
 }
 
+@inline(never)
 priv fn python_lock_string(fields: [TomlEntry], key: str) -> str fails { CoreError } {
     let .Some(value) = entry_str(fields, key) else {
-        fail CoreError.InvalidLockfile { message: "expected Python lock string '$key'" }
+        fail invalid_python_lock("expected Python lock string '", key, "'")
     }
     value
 }
 
+@inline(never)
 priv fn parse_python_lock(doc: TomlDoc, section: TomlSection, name: str, target: str) -> PythonToolLock fails { CoreError } {
     let fields = section.entries.view_of()
     if fields.len != 7u64 || python_lock_string(fields, "target")? != target {
-        fail CoreError.InvalidLockfile { message: "invalid fields or target in [${section.name}]" }
+        fail invalid_python_lock("invalid fields or target in [", section.name, "]")
     }
     let root = ToolSpec { provider: .Python, name: name.clone(), version: python_lock_string(fields, "version")? }
     let .Some(.Table(versions)) = section.get("packages") else {
-        fail CoreError.InvalidLockfile { message: "expected distribution versions in [${section.name}]" }
+        fail invalid_python_lock("expected distribution versions in [", section.name, "]")
     }
     let packages = Vec.new<PythonPackage>()
     for entry in versions {
         let .Str(version) = entry.value else {
-            fail CoreError.InvalidLockfile { message: "expected Python version for '${entry.key}'" }
+            fail invalid_python_lock("expected Python version for '", entry.key, "'")
         }
-        let .Some(table) = doc.get_section("${section.name}.wheels.${entry.key}") else {
-            fail CoreError.InvalidLockfile { message: "missing wheels for '${entry.key}'" }
+        let .Some(table) = doc.get_section(join3(section.name, ".wheels.", entry.key)) else {
+            fail invalid_python_lock("missing wheels for '", entry.key, "'")
         }
         let wheels = Vec.new<PythonWheel>()
         for item in table.entries {
             let .Table(values) = item.value else {
-                fail CoreError.InvalidLockfile { message: "expected a wheel record for '${item.key}'" }
+                fail invalid_python_lock("expected a wheel record for '", item.key, "'")
             }
             if values.len() != 2u64 {
-                fail CoreError.InvalidLockfile { message: "expected only url and sha256 for '${item.key}'" }
+                fail invalid_python_lock("expected only url and sha256 for '", item.key, "'")
             }
             wheels.push(PythonWheel {
                 filename: item.key.clone(),
@@ -129,26 +133,72 @@ priv fn parse_python_lock(doc: TomlDoc, section: TomlSection, name: str, target:
     }
 }
 
+priv fn python_tool_sort_order(pins: [PythonToolLock]) -> Option<Vec<u64>> {
+    if pins.len < 2u64 { return .None }
+    let keys = Vec.with_capacity<str>(pins.len)
+    for pin in pins { keys.push(pin.graph().root.name.clone()) }
+    sorted_str_indices(keys.view_of())
+}
+
+priv fn sort_python_tools(mut pins: Vec<PythonToolLock>) {
+    if python_tool_sort_order(pins.view_of()) is .Some(order) {
+        let mut_order = order
+        permute_by_indices(mut pins, mut mut_order)
+    }
+}
+
+@inline(never)
+priv fn write_python_kv(mut out: std.bytes.Bytes, key: str, value: str) {
+    buf_push_str(mut out, key)
+    buf_push_str(mut out, " = \"")
+    buf_push_str(mut out, value)
+    buf_push_str(mut out, "\"\n")
+}
+
+@inline(never)
+priv fn write_python_lock(mut out: std.bytes.Bytes, pin: PythonToolLock) {
+    let graph = pin.graph()
+    buf_push_str(mut out, "\n[tools.python.")
+    buf_push_str(mut out, graph.root.name)
+    buf_push_str(mut out, "]\n")
+    write_python_kv(mut out, "version", graph.root.version)
+    write_python_kv(mut out, "target", pin.target.as_str())
+    write_python_kv(mut out, "uv_version", pin.uv.version)
+    write_python_kv(mut out, "uv_sha256", pin.uv.sha256)
+    write_python_kv(mut out, "python3_version", pin.python3.version)
+    write_python_kv(mut out, "python3_sha256", pin.python3.sha256)
+    buf_push_str(mut out, "packages = { ")
+    for i in 0u64..graph.packages.len() {
+        if i > 0u64 { buf_push_str(mut out, ", ") }
+        buf_push_str(mut out, graph.packages[i].name)
+        buf_push_str(mut out, " = \"")
+        buf_push_str(mut out, graph.packages[i].version)
+        buf_push_byte(mut out, '"')
+    }
+    buf_push_str(mut out, " }\n")
+    for pkg in graph.packages {
+        buf_push_str(mut out, "\n[tools.python.")
+        buf_push_str(mut out, graph.root.name)
+        buf_push_str(mut out, ".wheels.")
+        buf_push_str(mut out, pkg.name)
+        buf_push_str(mut out, "]\n")
+        for wheel in pkg.wheels {
+            buf_push_byte(mut out, '"')
+            buf_push_str(mut out, wheel.filename)
+            buf_push_str(mut out, "\" = { url = \"")
+            buf_push_str(mut out, wheel.url)
+            buf_push_str(mut out, "\", sha256 = \"")
+            buf_push_str(mut out, wheel.sha256)
+            buf_push_str(mut out, "\" }\n")
+        }
+    }
+}
+
+@inline(never)
 priv fn write_python_locks(mut out: std.bytes.Bytes, pins: [PythonToolLock]) {
-    let sorted = pins.to_vec()
-    sorted.sort_by { a, b => std.text.cmp(a.graph().root.name, b.graph().root.name) }
-    for pin in sorted {
-        let graph = pin.graph()
-        let key = "tools.python.${graph.root.name}"
-        out.push_str("\n[$key]\nversion = \"${graph.root.version}\"\ntarget = \"${pin.target.as_str()}\"\n")
-        out.push_str("uv_version = \"${pin.uv.version}\"\nuv_sha256 = \"${pin.uv.sha256}\"\n")
-        out.push_str("python3_version = \"${pin.python3.version}\"\npython3_sha256 = \"${pin.python3.sha256}\"\n")
-        out.push_str("packages = { ")
-        for i in 0u64..graph.packages.len() {
-            if i > 0u64 { out.push_str(", ") }
-            out.push_str("${graph.packages[i].name} = \"${graph.packages[i].version}\"")
-        }
-        out.push_str(" }\n")
-        for pkg in graph.packages {
-            out.push_str("\n[$key.wheels.${pkg.name}]\n")
-            for wheel in pkg.wheels {
-                out.push_str("\"${wheel.filename}\" = { url = \"${wheel.url}\", sha256 = \"${wheel.sha256}\" }\n")
-            }
-        }
+    if python_tool_sort_order(pins) is .Some(order) {
+        for idx in order { write_python_lock(mut out, pins[idx]) }
+    } else {
+        for pin in pins { write_python_lock(mut out, pin) }
     }
 }
