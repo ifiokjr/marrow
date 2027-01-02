@@ -23,3 +23,8 @@ darwin-arm64 = "9dad838c85cd01419f0d8ad91c79a420f3e3d64ddaddd9fbed4187086540e6ea
 darwin-x86_64 = "77012bc83ef535d485dc505f1f944aedd08773377fb1ff228c3a5658aae5154c"
 linux-x86_64 = "de50c507b1af1c336d4d2f509af572a432a635d5555168d9990648a537ad4e1a"
 linux-arm64 = "73c7779ddadec62e9186622613e2ac6c3afa5501b7dfbbefe06c095e053a54b9"
+
+[provenance]
+repository_id = "321270638"
+workflow = ".github/workflows/release-cli.yml"
+ref = "refs/heads/main"

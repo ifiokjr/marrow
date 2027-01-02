@@ -29,3 +29,8 @@ windows-x86_64 = "52b221fb429aed501a2cddf05364da3932ce3d45dd0a48261befd751d0bd65
 [source_build]
 kind = "cargo"
 cmd = "cargo install --locked --git https://github.com/ifiokjr/monostyle --tag {tag}"
+
+[provenance]
+repository_id = "1371207124"
+workflow = ".github/workflows/publish.yml"
+ref = "refs/tags/{tag}"

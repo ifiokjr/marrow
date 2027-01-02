@@ -6,7 +6,7 @@ homepage = "https://github.com/monochange/monochange"
 license = "Unlicense"
 repo = "monochange/monochange"
 source_kind = "github-release"
-attestation = "checksum"
+attestation = "github-provenance"
 checksum_asset = ""
 bins = ["monochange"]
 strip_components = 0
@@ -23,3 +23,8 @@ darwin-arm64 = "0ecfc1ccd87a1208a0cea062f4fefd982ebf90500858a20bcb58a7dfcb31b7bf
 darwin-x86_64 = "e7bbaa3585ba28c73ee999550cf6b51c1e3df890e271c9353bd6a16d97ea7a87"
 linux-x86_64 = "1dfc32825e1217edb1ff8b860bf1f63e9e0f6009980dabf4dc6c9d8b422e4fcc"
 linux-arm64 = "86846509d82aeee10ec294881d242190b505547c46b3e3ceacd24e6ff7dcd3ff"
+
+[provenance]
+repository_id = "594444225"
+workflow = ".github/workflows/publish.yml"
+ref = "refs/tags/{tag}"

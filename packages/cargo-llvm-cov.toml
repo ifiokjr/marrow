@@ -23,3 +23,9 @@ darwin-arm64 = "9e913b05b0c9760dd1149be824af3f57aa2f5123d546f6a15f200bd24f48ae21
 darwin-x86_64 = "00bd9128d1212c7643f7a9251313999f38d4ffa0dc1de309b8a83e92b7c54683"
 linux-x86_64 = "bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267"
 linux-arm64 = "b167ba9b715c7d250583b39e7f5c69ede91e68eafe0d40d2b447b13bb4278505"
+
+[provenance]
+repository_id = "330211847"
+signer_repository = "taiki-e/github-actions"
+workflow = ".github/workflows/rust-release.yml"
+ref = "refs/heads/main"

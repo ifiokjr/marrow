@@ -29,3 +29,8 @@ windows-x86_64 = "6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6
 [source_build]
 kind = "go"
 cmd = "go install github.com/rhysd/actionlint/cmd/actionlint@{tag}"
+
+[provenance]
+repository_id = "370668507"
+workflow = ".github/workflows/release.yaml"
+ref = "refs/tags/{tag}"

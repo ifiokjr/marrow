@@ -61,7 +61,7 @@ mkdir -p .blood/bootstrap target && \
 Once a `marrow` binary exists, Marrow provisions its own pinned Blood `0.0.28` (with `std-store/` and `share/`) alongside the rest of `[packages]`:
 
 ```sh
-./target/marrow lock --offline
+./target/marrow lock
 ./target/marrow sync
 ./target/marrow run check
 ./target/marrow run lint
@@ -166,7 +166,7 @@ dev = "pnpm run dev"
 | Command | Description |
 | --- | --- |
 | `marrow init [--template rust\|deno\|pnpm\|minimal] [--force]` | Create `marrow.toml` (default `minimal`). Use `--force` to overwrite it. |
-| `marrow lock [--offline] [--target <triple>]` | Resolve versions and digests into `marrow.lock` for one target. Standalone tools require the native host. |
+| `marrow lock [--offline] [--target <triple>]` | Resolve versions and digests into `marrow.lock` for one target. Standalone tools require the native host. Verifies build provenance for recipes that pin a signer. |
 | `marrow sync [--offline\|--from-source] [--target <triple>]` | Prepare packages and the project environment. Offline mode requires local artifacts or installations. |
 | `marrow deps [npm [--offline]\|pnpm\|deno\|cargo [--offline]\|go [--offline]]` | Install frozen dependencies with scripts disabled or fetch locked Cargo or [Go dependencies](docs/manifest-spec.md#go-modules). |
 | `marrow env [--shell sh\|zsh\|bash\|fish\|nu\|json] [--synced-only]` | Print activation or deactivation code, or use `--json` for state. |

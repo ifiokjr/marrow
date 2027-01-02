@@ -188,12 +188,16 @@ priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 
 priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, marrow.store.CommandRunner } {
     let offline: bool = false
+    let attestations: marrow.store.AttestationPolicy = .Verify
     let target_override: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len {
         let a: str = args[i]
         if a == "--offline" {
             offline = true
+            i += 1u64
+        } else if a == marrow.store.SKIP_ATTESTATION_FLAG {
+            attestations = .Skip
             i += 1u64
         } else if a == "--target" {
             if i + 1u64 >= args.len {
@@ -203,7 +207,7 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             target_override = .Some(args[i + 1u64].clone())
             i += 2u64
         } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow lock [--offline] [--target <triple>]\n")
+            write_stdout("usage: marrow lock [--offline] [--target <triple>] [${marrow.store.SKIP_ATTESTATION_FLAG}]\n")
             return 0u8
         } else {
             write_stderr("error: unexpected argument '$a' for `marrow lock`")
@@ -226,12 +230,19 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     }
 
     let lock: marrow.core.Lockfile = try {
-        marrow.store.lock_project(project_root, offline, target)?
+        marrow.store.lock_project_with(project_root, offline, target, attestations)?
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
             return 1u8
         },
+    }
+    for pkg in lock.packages {
+        if pkg.verified is .Some(record) {
+            if !record.is_verified() {
+                write_stderr("warning: attestation for '${pkg.name}' was NOT verified; marrow.lock records it as skipped")
+            }
+        }
     }
     let counts = lock_counts(lock.packages.len(), lock.python_tools.len() + lock.npm_tools.len() + lock.go_tools.len())
     let path = std.path.join(project_root, "marrow.lock")

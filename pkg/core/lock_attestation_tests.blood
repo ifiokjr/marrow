@@ -1,0 +1,95 @@
+namespace marrow.core
+
+priv const LOCK_HEAD: str = """
+version = 1
+target = "linux-x86_64"
+
+[package.tool]
+name = "tool"
+version = "1.2.3"
+target = "linux-x86_64"
+url = "https://github.com/acme/tool/releases/download/v1.2.3/tool.tar.gz"
+sha256 = "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["tool"]
+strip_components = 0
+"""
+
+priv const VERIFIED_RECORD: str = """
+attestation_method = "gh-attestation-verify"
+attestation_verifier = "gh 2.108.0 sha256:09e7"
+attestation_predicate = "https://slsa.dev/provenance/v1"
+attestation_repository = "acme/tool"
+attestation_repository_id = "4242"
+attestation_signer = "https://github.com/acme/tool/.github/workflows/release.yml@refs/tags/v1.2.3"
+attestation_signer_digest = "669cb4c755db20b26c3af3d923c042ae224c7496"
+attestation_source_ref = "refs/tags/v1.2.3"
+attestation_source_digest = "669cb4c755db20b26c3af3d923c042ae224c7496"
+attestation_runner = "github-hosted"
+attestation_logged_at = "2026-11-22T22:57:20Z"
+"""
+
+priv fn lock_error(text: str) -> str {
+    let parsed: Result<Lockfile, CoreError> = try parse_lockfile(text)
+    match parsed {
+        .Err(e) => e.message(),
+        .Ok(_) => "",
+    }
+}
+
+test "lock_attestation_round_trips_and_old_locks_stay_valid" {
+    // A lock written before attestation records existed has none.
+    let old = parse_lockfile(LOCK_HEAD)?
+    assert old.packages[0].verified == .None
+    assert !serialize_lockfile(old).contains("attestation_")
+
+    let lock = parse_lockfile("$LOCK_HEAD\n$VERIFIED_RECORD")?
+    let .Some(record) = lock.packages[0].verified else {
+        assert false
+        return
+    }
+    assert record.is_verified()
+    assert record.verifier == "gh 2.108.0 sha256:09e7"
+    assert record.repository == "acme/tool" && record.repository_id == "4242"
+    assert record.signer == "https://github.com/acme/tool/.github/workflows/release.yml@refs/tags/v1.2.3"
+    assert record.source_ref == "refs/tags/v1.2.3" && record.runner == "github-hosted"
+    assert record.logged_at == "2026-11-22T22:57:20Z"
+    let text = serialize_lockfile(lock)
+    assert text.ends_with("store_key = \"${lock.packages[0].store_key}\"\n$VERIFIED_RECORD\n")
+    assert parse_lockfile(text)? == lock
+
+    let skipped = parse_lockfile("$LOCK_HEAD\nattestation_method = \"skipped\"\n")?
+    assert skipped.packages[0].verified == .Some(LockAttestation { method: ATTESTATION_SKIPPED })
+    assert skipped.packages[0].verified is .Some(s) && !s.is_verified()
+    let skipped_text = serialize_lockfile(skipped)
+    assert skipped_text.ends_with("\nattestation_method = \"skipped\"\n")
+    assert parse_lockfile(skipped_text)? == skipped
+}
+
+test "lock_attestation_rejects_partial_and_unknown_records" {
+    for case in [
+        // A verified record missing any one field proves nothing.
+        ("attestation_repository_id = \"4242\"\n", ""),
+        ("\nattestation_logged_at = \"2026-11-22T22:57:20Z\"", ""),
+        ("attestation_signer = \"https://github.com/acme/tool/.github/workflows/release.yml@refs/tags/v1.2.3\"", "attestation_signer = \"\""),
+        ("attestation_method = \"gh-attestation-verify\"\n", ""),
+        ("gh-attestation-verify", "github-api-lookup"),
+        // Skipped cannot carry fields that make it look checked.
+        ("gh-attestation-verify", "skipped"),
+    ] {
+        let (from, to) = case
+        let message = lock_error("$LOCK_HEAD\n${VERIFIED_RECORD.replace(from, to)}")
+        assert message.contains("invalid attestation record")
+    }
+}
+
+test "require_attestations_is_off_by_default_and_rejects_non_booleans" {
+    assert !parse_manifest("[packages]\njq = \"1.8.2\"\n")?.require_attestations
+    assert parse_manifest("[project]\nrequire_attestations = true\n")?.require_attestations
+    assert !parse_manifest("[project]\nrequire_attestations = false\n")?.require_attestations
+    for value in ["\"true\"", "1", "[true]"] {
+        let parsed = try parse_manifest("[project]\nrequire_attestations = $value\n")
+        assert parsed == .Err(CoreError.InvalidManifest { message: "[project] require_attestations must be true or false" })
+    }
+}

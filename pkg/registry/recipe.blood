@@ -58,6 +58,7 @@ pub struct Recipe {
     pub target_bins: Vec<VersionBins> = Vec.new<VersionBins>(),
     pub has_wrap: bool = false,
     pub wrap: Vec<str> = Vec.new<str>(),
+    pub provenance: Option<Provenance> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -496,6 +497,16 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
     let strip_i: i64 = marrow.core.entry_i64(root, "strip_components") ?? 0i64
     let strip_components: u64 = if strip_i < 0i64 { 0u64 } else { strip_i.to_u64() }
 
+    let repo: str = marrow.core.entry_str(root, "repo") ?? ""
+    let source_kind: str = marrow.core.entry_str(root, "source_kind") ?? "github-release"
+    let attestation: str = marrow.core.entry_str(root, "attestation") ?? "none"
+    let provenance = parse_provenance(
+        doc,
+        name,
+        repo,
+        attestation == ATTESTATION_GITHUB_PROVENANCE && source_kind == "github-release",
+    )?
+
     Recipe {
         name,
         version: version.clone(),
@@ -503,9 +514,9 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         description: marrow.core.entry_str(root, "description") ?? "",
         homepage: marrow.core.entry_str(root, "homepage") ?? "",
         license: marrow.core.entry_str(root, "license") ?? "",
-        repo: marrow.core.entry_str(root, "repo") ?? "",
-        source_kind: marrow.core.entry_str(root, "source_kind") ?? "github-release",
-        attestation: marrow.core.entry_str(root, "attestation") ?? "none",
+        repo,
+        source_kind,
+        attestation,
         checksum_asset: marrow.core.entry_str(root, "checksum_asset") ?? "",
         checksum_index: move checksum_index,
         bins: move bins,
@@ -520,6 +531,7 @@ pub fn parse_recipe(text: str, hint_name: str) -> Recipe fails { RegistryError }
         target_bins: move target_bins,
         has_wrap,
         wrap: move wrap,
+        provenance: move provenance,
     }
 }
 
@@ -676,6 +688,7 @@ pub fn apply_repo_override(
     recipe.sha256 = Vec.new<TargetEntry>()
     recipe.mirrors = Vec.new<str>()
     recipe.attestation = "none"
+    recipe.provenance = .None
     true
 }
 

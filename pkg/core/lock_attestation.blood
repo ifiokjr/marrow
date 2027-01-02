@@ -1,0 +1,81 @@
+namespace marrow.core
+
+/// A Sigstore bundle checked by the pinned GitHub CLI: signature, certificate
+/// chain, transparency log and signer identity.
+pub const ATTESTATION_VERIFIED: str = "gh-attestation-verify"
+/// The recipe pins a signer and the user declined to check it for this lock.
+pub const ATTESTATION_SKIPPED: str = "skipped"
+
+/// What `marrow lock` established about one artifact digest. Every value of a
+/// verified record comes from the signing certificate or the signed
+/// timestamp, never from the attested statement's own metadata.
+@derive(Eq, Show)
+pub struct LockAttestation {
+    pub method: str,
+    pub verifier: str = "",
+    pub predicate: str = "",
+    pub repository: str = "",
+    pub repository_id: str = "",
+    pub signer: str = "",
+    pub signer_digest: str = "",
+    pub source_ref: str = "",
+    pub source_digest: str = "",
+    pub runner: str = "",
+    pub logged_at: str = "",
+}
+
+priv const ATTESTATION_KEYS: [str; 11] = [
+    "attestation_method", "attestation_verifier", "attestation_predicate", "attestation_repository",
+    "attestation_repository_id", "attestation_signer", "attestation_signer_digest", "attestation_source_ref",
+    "attestation_source_digest", "attestation_runner", "attestation_logged_at",
+]
+
+priv fn LockAttestation.values(a: LockAttestation) -> Vec<str> {
+    [
+        a.method.clone(), a.verifier.clone(), a.predicate.clone(), a.repository.clone(), a.repository_id.clone(),
+        a.signer.clone(), a.signer_digest.clone(), a.source_ref.clone(), a.source_digest.clone(), a.runner.clone(),
+        a.logged_at.clone(),
+    ]
+}
+
+pub fn LockAttestation.is_verified(a: LockAttestation) -> bool {
+    a.method == ATTESTATION_VERIFIED
+}
+
+// A verified record is complete or the lock is invalid. A skipped record
+// carries nothing else, so it can never be mistaken for a partial check.
+priv fn parse_lock_attestation(entries: [TomlEntry], section: str) -> Option<LockAttestation> fails { CoreError } {
+    let values = Vec.new<str>()
+    let present = 0u64
+    for i in 0u64..ATTESTATION_KEYS.len {
+        let value = entry_str(entries, ATTESTATION_KEYS[i]) ?? ""
+        if !value.is_empty() { present += 1u64 }
+        values.push(value)
+    }
+    if present == 0u64 { return .None }
+    let complete = if values[0] == ATTESTATION_VERIFIED {
+        present == ATTESTATION_KEYS.len
+    } else {
+        values[0] == ATTESTATION_SKIPPED && present == 1u64
+    }
+    if !complete {
+        fail CoreError.InvalidLockfile {
+            message: "package section '$section' has an invalid attestation record: expected attestation_method \"$ATTESTATION_VERIFIED\" with every attestation_* field, or \"$ATTESTATION_SKIPPED\" alone",
+        }
+    }
+    .Some(LockAttestation {
+        method: values[0].clone(), verifier: values[1].clone(), predicate: values[2].clone(),
+        repository: values[3].clone(), repository_id: values[4].clone(), signer: values[5].clone(),
+        signer_digest: values[6].clone(), source_ref: values[7].clone(), source_digest: values[8].clone(),
+        runner: values[9].clone(), logged_at: values[10].clone(),
+    })
+}
+
+priv fn write_lock_attestation(mut out: std.bytes.Bytes, a: LockAttestation) {
+    let values = a.values()
+    for i in 0u64..ATTESTATION_KEYS.len {
+        if values[i].is_empty() { continue }
+        buf_push_byte(mut out, '\n')
+        write_lock_string(mut out, ATTESTATION_KEYS[i], values[i])
+    }
+}
