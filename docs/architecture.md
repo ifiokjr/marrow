@@ -6,7 +6,7 @@ Marrow reads project manifests and user package profiles. It shares downloaded a
 
 ## 1. Product Vision & Blood Foundation
 
-Marrow aims to manage project tools, user configuration and machine settings with TOML manifests. Today it builds project environments and package-only user profiles. Dotfiles and machine settings are planned.
+Marrow aims to manage project tools, user configuration and machine settings with TOML manifests. Today it builds project environments and user profiles, including dotfiles. Machine settings are planned.
 
 ### Why Blood (`v0.0.28`)
 
@@ -50,7 +50,7 @@ The tiers have different levels of support.
 ```mermaid
 flowchart TD
     M["Machine settings (planned)"]
-    U["User profile binaries"]
+    U["User profile packages, environment and dotfiles"]
     P["Project packages, scripts and environment"]
     M -.-> U
     U --> P
@@ -59,10 +59,10 @@ flowchart TD
 | Tier | Manifest | Replaces | Activation Scope | Switch Semantics |
 | --- | --- | --- | --- | --- |
 | **1. Project** | `marrow.toml` + `marrow.lock` | Project shells | Directory tree | The shell hook applies or restores the environment. |
-| **2. User Profile** | `marrow.profile.toml` | User package lists | Shells with the profile’s `current/bin` on `PATH` | `profile switch` updates the `current` symlink. `profile rollback` restores the previous generation. |
+| **2. User Profile** | `marrow.profile.toml` | User package lists and dotfiles | Shells with the profile’s `current/bin` on `PATH`, and links under `$HOME` | `profile switch` updates the `[files]` links and the `current` symlink. `profile rollback` restores the previous generation. |
 | **3. Machine (planned)** | `marrow.machine.toml` | Host configuration | Host system | Planned generation switches and rollback for services and system settings. |
 
-Projects and profiles share the catalog, blob cache and package store. Profiles use exact recipe pins. `marrow profile sync` prepares the packages. Switching a profile leaves shell configuration unchanged. Add `$XDG_STATE_HOME/marrow/profile/current/bin` (by default `~/.local/state/marrow/profile/current/bin`) to your path to use its tools. Project tools take precedence in overlay mode.
+Projects and profiles share the catalog, blob cache and package store. Profiles use exact recipe pins. `marrow profile sync` prepares the packages. Switching a profile changes only the files it declares and never edits shell configuration you own. Add `$XDG_STATE_HOME/marrow/profile/current/bin` (by default `~/.local/state/marrow/profile/current/bin`) to your path to use its tools. Project tools take precedence in overlay mode.
 
 ---
 
@@ -130,7 +130,7 @@ Run `marrow cache path` to print the cache root. Marrow uses the first available
 
 | Milestone | Targets | Scope |
 | --- | --- | --- |
-| **Milestone 1** | `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `darwin-x86_64` | Project environments, Bash, Zsh, fish and Nushell hooks, SHA-256 checks, build provenance verified at lock for recipes that pin a signer, and package-only profiles. The [104-package catalog](../packages/index.toml) varies by target. |
+| **Milestone 1** | `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `darwin-x86_64` | Project environments, Bash, Zsh, fish and Nushell hooks, SHA-256 checks, build provenance verified at lock for recipes that pin a signer, and user profiles with dotfiles. The [104-package catalog](../packages/index.toml) varies by target. |
 | **Milestone 2 (planned)** | `windows-x86_64`, `windows-arm64` and the Linux/macOS machine tier | PowerShell and Nushell activation on Windows, executable links and ZIP extraction on Windows, machine generations and service management with systemd or launchd. |
 
-Some recipes already include `windows-x86_64` assets and the CLI recognizes that target for locking. Windows activation remains planned, as does provenance verification for user profiles and the private tool runtimes. Other planned work includes user shell configuration and dotfiles, and garbage collection based on live project and profile references.
+Some recipes already include `windows-x86_64` assets and the CLI recognizes that target for locking. Windows activation remains planned, as does provenance verification for user profiles and the private tool runtimes. Other planned work includes garbage collection based on live project and profile references.

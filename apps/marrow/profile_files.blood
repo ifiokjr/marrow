@@ -1,0 +1,490 @@
+namespace marrow
+
+// Managed `[files]`: parsed from the profile, staged as immutable copies under
+// `gen-<N>/files/`, and exposed as `$HOME/<rel>` symlinks to those copies.
+
+pub struct ProfileFile {
+    // Validated path relative to $HOME.
+    pub rel: str,
+    // Path relative to the manifest directory; empty for inline `text`.
+    pub source: str,
+    pub text: str,
+    pub mode: u32,
+}
+
+priv struct PlannedProfileFile {
+    rel: str,
+    mode: u32,
+    sha: str,
+    // Empty when loaded from generation metadata.
+    data: Vec<u8>,
+}
+
+// The outcome of a conflict check: where links go and which managed links no
+// generation file claims any more.
+priv struct HomeLinkPlan {
+    home: str,
+    stale: Vec<str>,
+}
+
+// `home` and `state_dir` are as configured, for building and recognizing links;
+// the canonical forms decide containment.
+priv struct HomeDirs {
+    home: str,
+    canon_home: str,
+    state_dir: str,
+    canon_state: str,
+}
+
+const MAX_PROFILE_FILE_BYTES: u64 = 16777216u64
+
+@cold
+priv fn parse_files_section(
+    entries: [marrow.core.TomlEntry],
+    mut files: Vec<ProfileFile>,
+) -> Option<str> {
+    for j in 0u64..entries.len {
+        let rel: str = entries[j].key
+        if !marrow.core.is_valid_rel_path(rel) || rel == "~" || rel.starts_with("~/") {
+            return .Some(cat3("invalid path '", rel, r"' in [files] (expected a path relative to $HOME without '.', '..', '\' or control characters)"))
+        }
+        let .Table(fields) = entries[j].value else {
+            return .Some(files_err(rel, "must be an inline table with 'source' or 'text'"))
+        }
+        let source: str = ""
+        let text: Option<str> = .None
+        // 0o644 == 420
+        let mode: u32 = 420u32
+        for k in 0u64..fields.len() {
+            let key: str = fields[k].key
+            if key != "source" && key != "text" && key != "mode" {
+                return .Some(files_err(rel, cat3("has unsupported key '", key, "' (supported: source, text, mode)")))
+            }
+            let .Str(v) = fields[k].value else {
+                return .Some(files_err(rel, cat3("field '", key, "' must be a string")))
+            }
+            if key == "text" {
+                text = .Some(v.clone())
+            } else if key == "source" {
+                if v.trim().is_empty() || v.starts_with("/") || has_meta_line_break(v) {
+                    return .Some(files_err(rel, "field 'source' must be a path relative to the profile manifest"))
+                }
+                source = v.clone()
+            } else {
+                let .Some(m) = parse_file_mode(v) else {
+                    return .Some(files_err(rel, cat3("has invalid mode '", v, "' (expected an owner-readable octal string such as \"0644\")")))
+                }
+                mode = m
+            }
+        }
+        if source.is_empty() == text.is_none() {
+            return .Some(files_err(rel, "needs exactly one of 'source' or 'text'"))
+        }
+        files.push(ProfileFile { rel: rel.clone(), source, text: text ?? "", mode })
+    }
+    .None
+}
+
+@cold
+priv fn files_err(rel: str, detail: str) -> str {
+    cat3("[files].'", rel, cat2("' ", detail))
+}
+
+// Three octal digits with an optional leading zero. Special bits are refused
+// and the owner must be able to read the file, since digests are rechecked.
+@cold
+priv fn parse_file_mode(raw: str) -> Option<u32> {
+    let n: u64 = raw.len()
+    if n != 3u64 && (n != 4u64 || raw.byte(0u64) != '0') {
+        return .None
+    }
+    let mode: u32 = 0u32
+    for i in 0u64..n {
+        let c: u8 = raw.byte(i)
+        if c < '0' || c > '7' {
+            return .None
+        }
+        mode = mode * 8u32 + (c - '0').to_u32()
+    }
+    // 0o400 == 256
+    if (mode & 256u32) == 0u32 { .None } else { .Some(mode) }
+}
+
+@cold
+priv fn push_file_mode(mut b: std.bytes.Bytes, mode: u32) {
+    push_s(mut b, "0")
+    push_u(mut b, ((mode / 64u32) % 8u32).to_u64())
+    push_u(mut b, ((mode / 8u32) % 8u32).to_u64())
+    push_u(mut b, (mode % 8u32).to_u64())
+}
+
+// Sorts by path and rejects entries that cannot coexist: equal paths ignoring
+// case (they collide on case-insensitive volumes) or one nested in another.
+@cold
+priv fn sort_profile_files(mut files: Vec<ProfileFile>) -> Option<str> {
+    let lower: Vec<str> = Vec.new<str>()
+    for i in 0u64..files.len() {
+        let j: u64 = i
+        while j > 0u64 && std.text.cmp(files[j - 1u64].rel, files[j].rel) == Ordering.Greater {
+            files.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+    for i in 0u64..files.len() {
+        let cur: str = std.text.ascii_lower_str(files[i].rel)
+        for j in 0u64..i {
+            if cur == lower[j] || cur.starts_with(cat2(lower[j], "/")) || lower[j].starts_with(cat2(cur, "/")) {
+                return .Some(cat3("[files] paths '", files[j].rel, cat3("' and '", files[i].rel, "' conflict")))
+            }
+        }
+        lower.push(cur)
+    }
+    .None
+}
+
+@cold
+priv fn read_profile_files(
+    files: [ProfileFile],
+    manifest_dir: str,
+) -> Result<Vec<PlannedProfileFile>, str> needs { std.sys.Fs } {
+    let out: Vec<PlannedProfileFile> = Vec.new<PlannedProfileFile>()
+    for i in 0u64..files.len {
+        let f: ProfileFile = files[i]
+        let data: Vec<u8> = if f.source.is_empty() {
+            std.bytes.of_str(f.text)
+        } else {
+            let path: str = std.path.normalize(std.path.join(manifest_dir, f.source))
+            try {
+                std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, MAX_PROFILE_FILE_BYTES)?)
+            } catch {
+                e => return .Err(files_err(f.rel, cat3("source '", path, cat2("' could not be read (expected a regular file of at most 16 MiB): ", e.kind.message())))),
+            }
+        }
+        out.push(PlannedProfileFile {
+            rel: f.rel.clone(),
+            mode: f.mode,
+            sha: marrow.core.sha256_bytes(data.view_of()),
+            data: move data,
+        })
+    }
+    .Ok(move out)
+}
+
+@cold
+priv fn append_file_meta(mut b: std.bytes.Bytes, f: PlannedProfileFile) {
+    push_s(mut b, "file=")
+    push_file_mode(mut b, f.mode)
+    push3(mut b, " ", f.sha, " ")
+    push3(mut b, f.rel, "\n", "")
+}
+
+// `<mode> <sha256> <rel>`; entries must be strictly sorted, so never repeated.
+@cold
+priv fn parse_file_meta(line: str, mut files: Vec<PlannedProfileFile>) -> bool {
+    // "0644" + ' ' + 64 hex + ' ' + at least one byte
+    if line.len() < 71u64 || !line.is_char_boundary(70u64) || line.byte(4u64) != ' ' || line.byte(69u64) != ' ' {
+        return false
+    }
+    let .Some(mode) = parse_file_mode(line[0u64..4u64].clone()) else {
+        return false
+    }
+    let sha: str = line[5u64..69u64].clone()
+    let rel: str = line[70u64..line.len()].clone()
+    if !marrow.core.is_valid_sha256_hex(sha) || !marrow.core.is_valid_rel_path(rel) {
+        return false
+    }
+    if !files.is_empty() && std.text.cmp(files[files.len() - 1u64].rel, rel) != Ordering.Less {
+        return false
+    }
+    files.push(PlannedProfileFile { rel, mode, sha, data: Vec.new<u8>() })
+    true
+}
+
+priv fn planned_files_match(a: [PlannedProfileFile], b: [PlannedProfileFile]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i].rel != b[i].rel || a[i].mode != b[i].mode || a[i].sha != b[i].sha {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+priv fn stage_profile_files(stage_dir: str, files: [PlannedProfileFile]) -> Result<(), str> needs { std.sys.Fs } {
+    let root: str = std.path.join(stage_dir, "files")
+    for i in 0u64..files.len {
+        let dest: str = std.path.join(root, files[i].rel)
+        make_parent_dir(dest)?
+        write_new_file(dest, files[i].data.view_of(), files[i].mode, "managed file")?
+    }
+    .Ok(())
+}
+
+@cold
+priv fn make_parent_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let dir: str = parent_or_self(path)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => return .Err(cat3("failed to create directory '", dir, cat2("': ", e.kind.message()))),
+    }
+    .Ok(())
+}
+
+// Every recorded file must be a real file below `gen-<N>/files/` with its
+// recorded bytes and mode. Programs often write through the `$HOME` link, so
+// one drift is accepted: bytes the plan in `wanted` is about to install, which
+// means the edit was already copied into the profile and nothing is lost.
+@cold
+priv fn check_gen_files(
+    gen_dir: str,
+    files: [PlannedProfileFile],
+    wanted: [PlannedProfileFile],
+) -> Option<str> needs { std.sys.Fs } {
+    if files.len == 0u64 {
+        return .None
+    }
+    let .Some(root) = resolve_path(gen_dir) else {
+        return .Some("could not be resolved")
+    }
+    for i in 0u64..files.len {
+        let f: PlannedProfileFile = files[i]
+        let label: str = cat3("managed file '", f.rel, "' ")
+        let path: str = std.path.join(std.path.join(root, "files"), f.rel)
+        let .Some(st) = stat_path(path) else {
+            return .Some(cat2(label, "is missing or not a regular file"))
+        }
+        if st.kind != std.sys.FileKind.File || resolve_path(path) != .Some(path.clone()) {
+            return .Some(cat2(label, "is missing or not a regular file"))
+        }
+        let sha: str = try {
+            marrow.core.sha256_bytes(std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PROFILE_FILE_BYTES)?.view_of())
+        } catch {
+            e => return .Some(cat3(label, "could not be read: ", e.kind.message())),
+        }
+        if sha != f.sha {
+            let adopted: bool = false
+            for j in 0u64..wanted.len {
+                if wanted[j].rel == f.rel && wanted[j].sha == sha {
+                    adopted = true
+                }
+            }
+            if !adopted {
+                return .Some(cat3(label, "was modified and does not match its recorded digest; copy the edits from '", cat2(path, "' into the profile, then switch again")))
+            }
+        } else if (st.mode & 0x0fffu16).to_u32() != f.mode {
+            return .Some(cat2(label, "does not have its recorded mode"))
+        }
+    }
+    .None
+}
+
+priv fn gen_file_path(state_dir: str, gen_name: str, rel: str) -> str {
+    std.path.join(std.path.join(state_dir, gen_name), cat2("files/", rel))
+}
+
+// Whether `$HOME/<rel>` is a link Marrow made: a symlink whose literal target
+// is this state directory's `gen-<N>/files/<rel>`, for the same `rel`.
+@cold
+priv fn is_managed_home_link(state_dir: str, home: str, rel: str) -> bool needs { std.sys.Fs } {
+    let target: str = try {
+        std.sys.Fs.read_link(std.path.join(home, rel))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let suffix: str = cat2("/files/", rel)
+    let .Some(rest) = strip_prefix_str(target, cat2(state_dir, "/")) else {
+        return false
+    }
+    rest.ends_with(suffix) && parse_gen_number(rest[0u64..(rest.len() - suffix.len())].clone()).is_some()
+}
+
+// Checks every target before anything changes. Managed links recorded by any
+// generation but absent from `files` are stale, which also cleans up after an
+// interrupted switch.
+@cold
+priv fn plan_home_links(
+    ctx: GenCheckCtx,
+    files: [PlannedProfileFile],
+) -> Result<HomeLinkPlan, str> needs { std.sys.Fs, std.sys.Env } {
+    let known: Vec<str> = recorded_file_paths(ctx)
+    let stale: Vec<str> = Vec.new<str>()
+    if files.len == 0u64 && known.is_empty() {
+        return .Ok(HomeLinkPlan { home: "", stale: move stale })
+    }
+    let home: str = std.path.normalize(env_trimmed("HOME"))
+    let canon_home: str = if home.starts_with("/") { resolve_path(home) ?? "" } else { "" }
+    if canon_home.is_empty() || !is_real_dir(canon_home) {
+        return .Err("managing [files] requires HOME to be an absolute path to an existing directory")
+    }
+    for i in 0u64..known.len() {
+        let wanted: bool = false
+        for j in 0u64..files.len {
+            if files[j].rel == known[i] {
+                wanted = true
+            }
+        }
+        if !wanted && is_managed_home_link(ctx.state_dir, home, known[i]) {
+            stale.push(known[i].clone())
+        }
+    }
+    let dirs: HomeDirs = HomeDirs {
+        home,
+        canon_home,
+        state_dir: ctx.state_dir.clone(),
+        canon_state: resolve_path(ctx.state_dir) ?? ctx.state_dir.clone(),
+    }
+    for i in 0u64..files.len {
+        check_home_target(dirs, files[i].rel, mut stale)?
+    }
+    .Ok(HomeLinkPlan { home: dirs.home, stale: move stale })
+}
+
+// Best effort: unreadable generations are skipped here; the generations a
+// switch or rollback depends on are validated separately.
+@cold
+priv fn recorded_file_paths(ctx: GenCheckCtx) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(ctx.state_dir)?
+    } catch {
+        std.sys.IoError { .. } => return move out,
+    }
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name
+        if parse_gen_number(name).is_none() {
+            continue
+        }
+        if read_generation_meta(std.path.join(ctx.state_dir, name), name, ctx.target_str) is .Ok(meta) {
+            for j in 0u64..meta.files.len() {
+                if !out.contains(meta.files[j].rel) {
+                    out.push(meta.files[j].rel.clone())
+                }
+            }
+        }
+    }
+    move out
+}
+
+@cold
+priv fn check_home_target(
+    dirs: HomeDirs,
+    rel: str,
+    mut stale: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let link: str = std.path.join(dirs.home, rel)
+    // The deepest parent that exists today.
+    let base: str = dirs.canon_home.clone()
+    let parent_exists: bool = for i in 0u64..rel.len() {
+        if rel.byte(i) != '/' {
+            continue
+        }
+        let sub: str = rel[0u64..i].clone()
+        let dir: str = std.path.join(dirs.home, sub)
+        let .Some(st) = stat_path(dir) else {
+            break false
+        }
+        // A file this profile used to manage became a directory: its link goes
+        // first, then the directory is created.
+        if st.kind == std.sys.FileKind.Symlink && is_managed_home_link(dirs.state_dir, dirs.home, sub) {
+            if !stale.contains(sub) {
+                stale.push(sub)
+            }
+            break false
+        }
+        let canon: str = resolve_path(dir) ?? ""
+        if canon.is_empty() || !is_real_dir(canon) {
+            return .Err(cat3("cannot manage '", link, cat3("': '", dir, "' is not a directory")))
+        }
+        if canon != dirs.canon_home && !is_path_within_dir(canon, dirs.canon_home) {
+            return .Err(cat3("cannot manage '", link, cat3("': '", dir, "' leads outside HOME")))
+        }
+        base = canon
+    } else {
+        true
+    }
+    if base == dirs.canon_state || is_path_within_dir(base, dirs.canon_state) {
+        return .Err(cat3("cannot manage '", link, "': it is inside Marrow's profile state directory"))
+    }
+    if parent_exists && stat_path(link).is_some() && !is_managed_home_link(dirs.state_dir, dirs.home, rel) {
+        return .Err(home_conflict_err(link))
+    }
+    .Ok(())
+}
+
+@cold
+priv fn home_conflict_err(link: str) -> str {
+    cat3("refusing to replace '", link, "': it exists and is not managed by this profile (move it away or drop it from [files], then run again)")
+}
+
+// Removes stale links, then points `$HOME/<rel>` at `gen_name`. Each link is
+// rechecked first and nothing but a managed link is ever replaced.
+@cold
+priv fn apply_home_links(
+    state_dir: str,
+    plan: HomeLinkPlan,
+    gen_name: str,
+    files: [PlannedProfileFile],
+    pid: u32,
+) -> Result<(), str> needs { std.sys.Fs } {
+    for i in 0u64..plan.stale.len() {
+        if is_managed_home_link(state_dir, plan.home, plan.stale[i]) {
+            let link: str = std.path.join(plan.home, plan.stale[i])
+            try {
+                std.sys.Fs.remove(link)?
+            } catch {
+                e => return .Err(cat3("failed to remove managed link '", link, cat2("': ", e.kind.message()))),
+            }
+        }
+    }
+    for i in 0u64..files.len {
+        let rel: str = files[i].rel
+        let link: str = std.path.join(plan.home, rel)
+        let target: str = gen_file_path(state_dir, gen_name, rel)
+        if is_managed_home_link(state_dir, plan.home, rel) {
+            atomic_replace_symlink(link, target, ".marrow-link.tmp-", pid)?
+            continue
+        }
+        make_parent_dir(link)?
+        try {
+            std.sys.Fs.symlink(target, link)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => return .Err(home_conflict_err(link)),
+            e => return .Err(cat3("failed to link '", link, cat2("': ", e.kind.message()))),
+        }
+    }
+    .Ok(())
+}
+
+// Links first, then `current`. Any failure puts the previous generation's links
+// back, so an error leaves both where they were.
+@cold
+priv fn activate_generation(
+    ctx: GenCheckCtx,
+    plan: HomeLinkPlan,
+    gen_name: str,
+    files: [PlannedProfileFile],
+    prev_name: str,
+    prev_files: [PlannedProfileFile],
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
+    let pid: u32 = marrow.store.CommandRunner.pid()
+    let current_link: str = std.path.join(ctx.state_dir, "current")
+    let res: Result<(), str> = apply_home_links(ctx.state_dir, plan, gen_name, files, pid)
+    if res.is_ok() {
+        res = atomic_replace_symlink(current_link, gen_name, ".current.tmp-", pid)
+    }
+    let .Err(msg) = res else {
+        return .Ok(())
+    }
+    let restored: Result<(), str> = match plan_home_links(ctx, prev_files) {
+        .Ok(back) => apply_home_links(ctx.state_dir, back, prev_name, prev_files, pid),
+        .Err(m) => .Err(m),
+    }
+    if restored is .Err(detail) {
+        return .Err(cat3(msg, "; the previous [files] links could not be fully restored: ", detail))
+    }
+    .Err(msg)
+}
