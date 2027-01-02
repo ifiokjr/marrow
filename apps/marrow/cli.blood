@@ -186,10 +186,35 @@ priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     0u8
 }
 
+@cold
+pub fn resolve_active_groups(cli_groups: [str]) -> Result<Vec<str>, str> needs { std.sys.Env } {
+    let raw: Vec<str> = Vec.new<str>()
+    if std.sys.Env.var("MARROW_GROUPS") is .Some(env_val) {
+        let parsed: Vec<str> = match try marrow.core.parse_groups_env(env_val) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.message()),
+        }
+        for i in 0u64..parsed.len() {
+            raw.push(parsed[i].clone())
+        }
+    }
+    for i in 0u64..cli_groups.len {
+        raw.push(cli_groups[i].clone())
+    }
+    if raw.is_empty() {
+        return .Ok(raw)
+    }
+    match try marrow.core.normalize_groups(raw.view_of()) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message()),
+    }
+}
+
 priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, marrow.store.CommandRunner } {
     let offline: bool = false
     let attestations: marrow.store.AttestationPolicy = .Verify
     let target_override: Option<str> = .None
+    let cli_groups: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < args.len {
         let a: str = args[i]
@@ -206,13 +231,31 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             }
             target_override = .Some(args[i + 1u64].clone())
             i += 2u64
+        } else if a == "--group" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --group requires a group name")
+                return 2u8
+            }
+            cli_groups.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--group=") {
+            cli_groups.push(a[8..a.len()].clone())
+            i += 1u64
         } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow lock [--offline] [--target <triple>] [${marrow.store.SKIP_ATTESTATION_FLAG}]\n")
+            write_stdout("usage: marrow lock [--offline] [--target <triple>] [--group <name>...] [${marrow.store.SKIP_ATTESTATION_FLAG}]\n")
             return 0u8
         } else {
             write_stderr("error: unexpected argument '$a' for `marrow lock`")
             return 2u8
         }
+    }
+
+    let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
     }
 
     let target: marrow.core.Target = match resolve_target_arg(target_override) {
@@ -230,7 +273,11 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     }
 
     let lock: marrow.core.Lockfile = try {
-        marrow.store.lock_project_with(project_root, offline, target, attestations)?
+        if groups.is_empty() {
+            marrow.store.lock_project_with(project_root, offline, target, attestations)?
+        } else {
+            marrow.store.lock_project_with_groups_and_attestations(project_root, offline, target, groups.view_of(), attestations)?
+        }
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
@@ -260,6 +307,7 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     let offline: bool = false
     let from_source: bool = false
     let target_override: Option<str> = .None
+    let cli_groups: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < args.len {
         let a: str = args[i]
@@ -276,8 +324,18 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             }
             target_override = .Some(args[i + 1u64].clone())
             i += 2u64
+        } else if a == "--group" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --group requires a group name")
+                return 2u8
+            }
+            cli_groups.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--group=") {
+            cli_groups.push(a[8..a.len()].clone())
+            i += 1u64
         } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow sync [--offline] [--from-source] [--target <triple>]\n")
+            write_stdout("usage: marrow sync [--offline] [--from-source] [--target <triple>] [--group <name>...]\n")
             return 0u8
         } else {
             write_stderr("error: unexpected argument '$a' for `marrow sync`")
@@ -288,6 +346,14 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     if offline && from_source {
         write_stderr("error: --offline cannot be combined with --from-source")
         return 2u8
+    }
+
+    let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
     }
 
     let target: marrow.core.Target = match resolve_target_arg(target_override) {
@@ -305,10 +371,16 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     }
 
     let (rep, setup_due): (marrow.store.SyncReport, str) = try {
-        if offline {
-            marrow.store.sync_project_offline_with_setup_due(project_root, target)?
+        if groups.is_empty() {
+            if offline {
+                marrow.store.sync_project_offline_with_setup_due(project_root, target)?
+            } else {
+                marrow.store.sync_project_with_setup_due(project_root, from_source, target)?
+            }
+        } else if offline {
+            marrow.store.sync_project_offline_with_setup_due_and_groups(project_root, target, groups.view_of())?
         } else {
-            marrow.store.sync_project_with_setup_due(project_root, from_source, target)?
+            marrow.store.sync_project_with_setup_due_and_groups(project_root, from_source, target, groups.view_of())?
         }
     } catch {
         e => {
@@ -402,6 +474,7 @@ priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let shell: str = detect_default_shell()
     let synced_only: bool = false
+    let cli_groups: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < args.len {
         let a: str = args[i]
@@ -415,6 +488,16 @@ priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         } else if a.starts_with("--shell=") {
             shell = a[8..a.len()].clone()
             i += 1u64
+        } else if a == "--group" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --group requires a group name")
+                return 2u8
+            }
+            cli_groups.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--group=") {
+            cli_groups.push(a[8..a.len()].clone())
+            i += 1u64
         } else if a == "--json" {
             shell = "json"
             i += 1u64
@@ -422,7 +505,7 @@ priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             synced_only = true
             i += 1u64
         } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow env [--shell sh|zsh|bash|fish|nu|json] [--synced-only]\n")
+            write_stdout("usage: marrow env [--shell sh|zsh|bash|fish|nu|json] [--synced-only] [--group <name>...]\n")
             return 0u8
         } else {
             write_stderr("error: unexpected argument '$a' for `marrow env`")
@@ -435,13 +518,27 @@ priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         return 2u8
     }
 
+    let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
+    }
+
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
     let script: str = try {
-        if synced_only {
-            marrow.store.activate_env_synced_only(cwd, shell, target)?
+        if groups.is_empty() {
+            if synced_only {
+                marrow.store.activate_env_synced_only(cwd, shell, target)?
+            } else {
+                marrow.store.activate_env(cwd, shell, target)?
+            }
+        } else if synced_only {
+            marrow.store.activate_env_synced_only_with_groups(cwd, shell, target, groups.view_of())?
         } else {
-            marrow.store.activate_env(cwd, shell, target)?
+            marrow.store.activate_env_with_groups(cwd, shell, target, groups.view_of())?
         }
     } catch {
         e => {
@@ -494,24 +591,51 @@ priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env } {
 }
 
 priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let cli_groups: Vec<str> = Vec.new<str>()
     let start: u64 = 0u64
-    if args.len > 0u64 && (args[0] == "-h" || args[0] == "--help") {
-        write_stdout("usage: marrow exec -- <cmd...>\n")
-        return 0u8
-    }
-    if args.len > 0u64 && args[0] == "--" {
-        start = 1u64
+    while start < args.len {
+        let a: str = args[start]
+        if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow exec [--group <name>...] -- <cmd...>\n")
+            return 0u8
+        } else if a == "--group" {
+            if start + 1u64 >= args.len {
+                write_stderr("error: --group requires a group name")
+                return 2u8
+            }
+            cli_groups.push(args[start + 1u64].clone())
+            start += 2u64
+        } else if a.starts_with("--group=") {
+            cli_groups.push(a[8..a.len()].clone())
+            start += 1u64
+        } else if a == "--" {
+            start += 1u64
+            break
+        } else {
+            break
+        }
     }
     if start >= args.len {
-        write_stderr("usage: marrow exec -- <cmd...>")
+        write_stderr("usage: marrow exec [--group <name>...] -- <cmd...>")
         return 2u8
+    }
+    let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
     }
     let prog: str = args[start].clone()
     let prog_args: Vec<str> = slice_args(args, start + 1u64)
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
     try {
-        marrow.store.exec_in_env(cwd, target, prog, prog_args)?
+        if groups.is_empty() {
+            marrow.store.exec_in_env(cwd, target, prog, prog_args)?
+        } else {
+            marrow.store.exec_in_env_with_groups(cwd, target, prog, prog_args, groups.view_of())?
+        }
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
@@ -521,20 +645,48 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 }
 
 priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
-    if args.len == 0u64 {
-        write_stderr("usage: marrow run <script> [args...]")
+    let cli_groups: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    while start < args.len {
+        let a: str = args[start]
+        if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow run [--group <name>...] <script> [args...]\n")
+            return 0u8
+        } else if a == "--group" {
+            if start + 1u64 >= args.len {
+                write_stderr("error: --group requires a group name")
+                return 2u8
+            }
+            cli_groups.push(args[start + 1u64].clone())
+            start += 2u64
+        } else if a.starts_with("--group=") {
+            cli_groups.push(a[8..a.len()].clone())
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    if start >= args.len {
+        write_stderr("usage: marrow run [--group <name>...] <script> [args...]")
         return 2u8
     }
-    if args[0] == "-h" || args[0] == "--help" {
-        write_stdout("usage: marrow run <script> [args...]\n")
-        return 0u8
+    let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
     }
-    let script_name: str = args[0].clone()
-    let extra: Vec<str> = slice_args(args, 1u64)
+    let script_name: str = args[start].clone()
+    let extra: Vec<str> = slice_args(args, start + 1u64)
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
     try {
-        marrow.store.run_script(cwd, target, script_name, extra)?
+        if groups.is_empty() {
+            marrow.store.run_script(cwd, target, script_name, extra)?
+        } else {
+            marrow.store.run_script_with_groups(cwd, target, script_name, extra, groups.view_of())?
+        }
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
@@ -580,19 +732,51 @@ priv fn cmd_setup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
 }
 
 priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
-    if args.len != 1u64 {
-        write_stderr("usage: marrow which <tool>")
+    let cli_groups: Vec<str> = Vec.new<str>()
+    let tool: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "-h" || a == "--help" {
+            write_stdout("usage: marrow which [--group <name>...] <tool>\n")
+            return 0u8
+        } else if a == "--group" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --group requires a group name")
+                return 2u8
+            }
+            cli_groups.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--group=") {
+            cli_groups.push(a[8..a.len()].clone())
+            i += 1u64
+        } else if tool.is_none() {
+            tool = .Some(a.clone())
+            i += 1u64
+        } else {
+            write_stderr("usage: marrow which [--group <name>...] <tool>")
+            return 2u8
+        }
+    }
+    let .Some(tool_name) = tool else {
+        write_stderr("usage: marrow which [--group <name>...] <tool>")
         return 2u8
     }
-    if args[0] == "-h" || args[0] == "--help" {
-        write_stdout("usage: marrow which <tool>\n")
-        return 0u8
+    let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
     }
-    let tool: str = args[0]
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
     let found: Option<str> = try {
-        marrow.store.which_tool(cwd, target, tool)?
+        if groups.is_empty() {
+            marrow.store.which_tool(cwd, target, tool_name)?
+        } else {
+            marrow.store.which_tool_with_groups(cwd, target, tool_name, groups.view_of())?
+        }
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
@@ -605,7 +789,7 @@ priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
             0u8
         },
         .None => {
-            write_stderr("error: '$tool' not found in marrow environment")
+            write_stderr("error: '$tool_name' not found in marrow environment")
             1u8
         },
     }
@@ -613,12 +797,25 @@ priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
 
 priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let as_json: bool = false
-    for i in 0u64..args.len {
+    let cli_groups: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < args.len {
         let a: str = args[i]
         if a == "--json" {
             as_json = true
+            i += 1u64
+        } else if a == "--group" {
+            if i + 1u64 >= args.len {
+                write_stderr("error: --group requires a group name")
+                return 2u8
+            }
+            cli_groups.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--group=") {
+            cli_groups.push(a[8..a.len()].clone())
+            i += 1u64
         } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow status [--json]\n")
+            write_stdout("usage: marrow status [--json] [--group <name>...]\n")
             return 0u8
         } else {
             write_stderr("error: unexpected argument '$a' for `marrow status`")
@@ -626,10 +823,22 @@ priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         }
     }
 
+    let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            write_stderr("error: $msg")
+            return 2u8
+        },
+    }
+
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
     let st: marrow.store.ProjectStatus = try {
-        marrow.store.project_status(cwd, target)?
+        if groups.is_empty() {
+            marrow.store.project_status(cwd, target)?
+        } else {
+            marrow.store.project_status_with_groups(cwd, target, groups.view_of())?
+        }
     } catch {
         e => {
             write_stderr("error: ${e.message()}")
@@ -833,7 +1042,8 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
                     },
                 },
                 .None => try {
-                    marrow.registry.load_recipe(dirs.view_of(), name)?
+                    let store_root: str = marrow.store.resolve_store_root()
+                    marrow.store.load_default_recipe_with_fallback(dirs.view_of(), store_root, name, false)?
                 } catch {
                     e => {
                         write_stderr("error: ${e.message()}")

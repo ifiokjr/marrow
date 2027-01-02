@@ -424,6 +424,33 @@ pub fn lock_package_matches_spec(
     true
 }
 
+@cold
+pub fn lock_pkg_matches_any_group(
+    pkg: LockPackage,
+    manifest: Manifest,
+    target: Target,
+    cli_from_source: bool,
+) -> bool {
+    for gi in 0u64..manifest.groups.len() {
+        for pi in 0u64..manifest.groups[gi].packages.len() {
+            let spec: PackageSpec = manifest.groups[gi].packages[pi].clone()
+            if spec.name != pkg.name {
+                continue
+            }
+            if spec.name == "flutter" && spec.version.trim() == "fvm" {
+                spec.version = ""
+            }
+            let .Some(expected_reg) = manifest.registries.expected_lock_registry(spec.source) else {
+                continue
+            }
+            if lock_package_matches_spec(pkg, spec, target, cli_from_source, expected_reg) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 pub fn lockfile_matches_manifest(
     lock: Lockfile,
     manifest: Manifest,
@@ -461,7 +488,10 @@ pub fn lockfile_matches_manifest(
     if lock.rust.is_some() != manifest.rust_toolchain.is_some() {
         return false
     }
-    if lock.packages.len() != manifest.packages.len() {
+    if manifest.groups.is_empty() && lock.packages.len() != manifest.packages.len() {
+        return false
+    }
+    if lock.packages.len() < manifest.packages.len() {
         return false
     }
     for i in 0u64..lock.packages.len() {
@@ -486,6 +516,17 @@ pub fn lockfile_matches_manifest(
         }
         if !lock_package_matches_spec(pkg, spec, target, cli_from_source, expected_reg) {
             return false
+        }
+    }
+    if !manifest.groups.is_empty() {
+        for i in 0u64..lock.packages.len() {
+            let pkg: LockPackage = lock.packages[i]
+            if manifest.declares_package(pkg.name) {
+                continue
+            }
+            if !lock_pkg_matches_any_group(pkg, manifest, target, false) {
+                return false
+            }
         }
     }
     true

@@ -74,6 +74,28 @@ pub fn env_key(manifest_text: str, lock_text: str, target: str, project_root: st
     finish_short_hash(mut h)
 }
 
+@cold
+pub fn env_key_with_groups(
+    manifest_text: str,
+    lock_text: str,
+    target: str,
+    project_root: str,
+    groups: [str],
+) -> str {
+    if groups.len == 0u64 {
+        return env_key(manifest_text, lock_text, target, project_root)
+    }
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    sha256_update_len_field(mut h, "marrow:env:v2\ntarget=", ":", target)
+    sha256_update_len_field(mut h, "\nroot=", ":", project_root)
+    sha256_update_len_field(mut h, "\nmanifest=", ":\n", manifest_text)
+    sha256_update_len_field(mut h, "\nlock=", ":\n", lock_text)
+    for g in groups {
+        sha256_update_len_field(mut h, "\ngroup=", ":", g)
+    }
+    finish_short_hash(mut h)
+}
+
 @inline(never)
 pub fn is_valid_sha256_hex(hex: str) -> bool {
     if hex.len() != 64u64 {

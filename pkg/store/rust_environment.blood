@@ -174,11 +174,12 @@ priv fn load_project_snapshot(
     manifest: marrow.core.Manifest,
     lock_text: str,
     target: marrow.core.Target,
+    ci_sdk_overrides: [CiSdkOverride],
 ) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let lock: Option<marrow.core.Lockfile> = parse_lock_text(lock_text)?
     require_project_environment(snap.project_root, manifest, lock, target, snap.store_root, snap.env_key)?
     let path = env_script_path(snap.store_root, snap.env_key, snap.shell)
-    let expected = render_project_activation(snap, manifest, lock)?
+    let expected = render_project_activation(snap, manifest, lock, ci_sdk_overrides)?
     if verify_regular_file_exact(path, expected, .EnvPrivate).is_none() {
         let kind = if manifest.tools.is_empty() { "Rust" } else { "tool" }
         fail StoreError.Core { detail: "missing or invalid $kind environment snapshot '$path'; run `marrow sync` first" }

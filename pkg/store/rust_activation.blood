@@ -173,8 +173,9 @@ priv fn build_activation_env_plan(
     project_root: str,
     manifest: marrow.core.Manifest,
     locked: [marrow.core.LockPackage],
+    ci_sdk_overrides: [CiSdkOverride],
 ) -> (Vec<marrow.core.EnvVar>, Vec<str>) needs { std.sys.Fs } fails { StoreError } {
-    let env_vars: Vec<marrow.core.EnvVar> = resolve_env_vars(store_root, project_root, manifest, locked)?
+    let env_vars: Vec<marrow.core.EnvVar> = resolve_env_vars(store_root, project_root, manifest, locked, ci_sdk_overrides)?
     if manifest.rust_toolchain.is_none() {
         return (move env_vars, Vec.new<str>())
     }
@@ -199,8 +200,9 @@ priv fn render_activation_for_shell(
     bin_dirs: [str],
     manifest: marrow.core.Manifest,
     locked: [marrow.core.LockPackage],
+    ci_sdk_overrides: [CiSdkOverride],
 ) -> str needs { std.sys.Fs } fails { StoreError } {
-    let (env_vars, unsets) = build_activation_env_plan(snap.store_root, snap.project_root, manifest, locked)?
+    let (env_vars, unsets) = build_activation_env_plan(snap.store_root, snap.project_root, manifest, locked, ci_sdk_overrides)?
     render_activate_with_unsets(
         snap.shell,
         snap.env_key,

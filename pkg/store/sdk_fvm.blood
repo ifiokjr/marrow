@@ -1,0 +1,393 @@
+namespace marrow.store
+
+@cold
+pub fn is_exact_flutter_version(version: str) -> bool {
+    let trimmed: str = version.trim()
+    if trimmed.is_empty() || !marrow.core.is_valid_path_component(trimmed) {
+        return false
+    }
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    if lower == "stable" || lower == "beta" || lower == "dev" || lower == "master"
+        || lower == "main" || lower == "latest" || lower == "fvm" {
+        return false
+    }
+    let b0: u8 = trimmed.byte(0u64)
+    if b0 < '0' || b0 > '9' {
+        return false
+    }
+    true
+}
+
+@cold
+pub fn parse_fvm_json_version(body: str, key_name: str, source_label: str) -> str fails { StoreError } {
+    let bytes: [u8] = body
+    let p = std.json.Pull.new(bytes)
+    let found: Option<str> = .None
+    let parsed_ok: bool = try {
+        p.enter_object()?
+        let dup: bool = false
+        while pull_next_key(mut p)? is .Some(key) {
+            if key_is(key, key_name) {
+                let raw: [u8] = pull_raw(mut p)?
+                if found.is_some() {
+                    dup = true
+                    break
+                }
+                if raw.len < 2u64 || raw[0] != '"' {
+                    fail StoreError.Core {
+                        detail: "invalid $source_label: '$key_name' must be a JSON string",
+                    }
+                }
+                found = .Some(decode_json_str(raw))
+            } else {
+                let _ = pull_raw(mut p)?
+            }
+        }
+        !dup && p.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+        e => fail e,
+    }
+    if !parsed_ok {
+        fail StoreError.Core {
+            detail: "malformed $source_label: expected a valid JSON object",
+        }
+    }
+    let .Some(raw_ver) = found else {
+        fail StoreError.Core {
+            detail: "invalid $source_label: missing required key '$key_name'",
+        }
+    }
+    let ver: str = raw_ver.trim()
+    if !is_exact_flutter_version(ver) {
+        fail StoreError.Core {
+            detail: "invalid Flutter version '$ver' in $source_label: expected an exact pinned version (floating channels like 'stable' are not supported)",
+        }
+    }
+    ver
+}
+
+@cold
+pub fn resolve_fvm_flutter_version(project_root: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let fvmrc_path: str = std.path.join(project_root, ".fvmrc")
+    let fvmrc_exists: bool = try {
+        std.sys.Fs.exists(fvmrc_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if fvmrc_exists {
+        let body: str = try {
+            project_text(fvmrc_path)?
+        } catch {
+            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+            std.Malformed { at } => fail StoreError.Core { detail: ".fvmrc is not valid UTF-8 at byte $at" },
+        }
+        return parse_fvm_json_version(body, "flutter", ".fvmrc")?
+    }
+
+    let cfg_path: str = std.path.join(std.path.join(project_root, ".fvm"), "fvm_config.json")
+    let cfg_exists: bool = try {
+        std.sys.Fs.exists(cfg_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if cfg_exists {
+        let body: str = try {
+            project_text(cfg_path)?
+        } catch {
+            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+            std.Malformed { at } => fail StoreError.Core { detail: ".fvm/fvm_config.json is not valid UTF-8 at byte $at" },
+        }
+        return parse_fvm_json_version(body, "flutterSdkVersion", ".fvm/fvm_config.json")?
+    }
+
+    fail StoreError.Core {
+        detail: "flutter = \"fvm\" requires .fvmrc or .fvm/fvm_config.json in '$project_root'",
+    }
+}
+
+@cold
+priv fn resolve_manifest_fvm_specs(
+    project_root: str,
+    mut manifest: marrow.core.Manifest,
+) needs { std.sys.Fs } fails { StoreError } {
+    let cached: Option<str> = .None
+    for i in 0u64..manifest.packages.len() {
+        if manifest.packages[i].name == "flutter" && manifest.packages[i].version.trim() == "fvm" {
+            let ver: str = match cached {
+                .Some(v) => v.clone(),
+                .None => {
+                    let v: str = resolve_fvm_flutter_version(project_root)?
+                    cached = .Some(v.clone())
+                    v
+                },
+            }
+            manifest.packages[i].version = ver
+        }
+    }
+}
+
+@cold
+priv fn sdk_version_matches(pkg_name: str, expected_version: str, raw_file_text: str) -> bool {
+    let trimmed: str = raw_file_text.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed == expected_version {
+        return true
+    }
+    if pkg_name == "dart" {
+        if trimmed.starts_with("$expected_version ") || trimmed.starts_with("$expected_version\n") {
+            return true
+        }
+    }
+    false
+}
+
+/// When MARROW_USE_CI_SDK=1 and FLUTTER_ROOT / DART_SDK is set, validates and
+/// returns the CI-provided SDK directory for `flutter` or `dart`.
+/// Fails closed if the env var is set but invalid or version-mismatched.
+@cold
+pub fn ci_sdk_override_dir(pkg: marrow.core.LockPackage) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let env_name: str = if pkg.name == "flutter" {
+        "FLUTTER_ROOT"
+    } else if pkg.name == "dart" {
+        "DART_SDK"
+    } else {
+        return .None
+    }
+    let use_ci: str = (std.sys.Env.var("MARROW_USE_CI_SDK") ?? "").trim()
+    if use_ci != "1" {
+        return .None
+    }
+    let raw_root: str = (std.sys.Env.var(env_name) ?? "").trim()
+    if raw_root.is_empty() {
+        return .None
+    }
+    let root: str = std.path.normalize(raw_root)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(root)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Core {
+            detail: "MARROW_USE_CI_SDK=1: $env_name '$root' does not exist",
+        },
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        fail StoreError.Core {
+            detail: "MARROW_USE_CI_SDK=1: $env_name '$root' must be a real directory",
+        }
+    }
+    let bin_path: str = std.path.join(std.path.join(root, "bin"), pkg.name)
+    let bin_exists: bool = try {
+        std.sys.Fs.exists(bin_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !bin_exists {
+        fail StoreError.Core {
+            detail: "MARROW_USE_CI_SDK=1: $env_name '$root' is missing '$bin_path'",
+        }
+    }
+    let ver_path: str = std.path.join(root, "version")
+    let ver_text: str = try {
+        project_text(ver_path)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Core {
+            detail: "MARROW_USE_CI_SDK=1: $env_name '$root' is missing version file '$ver_path'",
+        },
+        std.Malformed { .. } => fail StoreError.Core {
+            detail: "MARROW_USE_CI_SDK=1: $env_name '$root' version file is not valid UTF-8",
+        },
+    }
+    if !sdk_version_matches(pkg.name, pkg.version, ver_text) {
+        let actual: str = ver_text.trim()
+        fail StoreError.Core {
+            detail: "MARROW_USE_CI_SDK=1: $env_name '$root' has version '$actual', expected '${pkg.version}'",
+        }
+    }
+    .Some(root)
+}
+
+pub struct CiSdkOverride {
+    pub name: str,
+    pub dir: str,
+}
+
+@cold
+pub fn lookup_ci_sdk_override(overrides: [CiSdkOverride], name: str) -> Option<str> {
+    for i in 0u64..overrides.len {
+        if overrides[i].name == name {
+            return .Some(overrides[i].dir.clone())
+        }
+    }
+    .None
+}
+
+@cold
+pub fn ci_sdk_enabled() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("MARROW_USE_CI_SDK") ?? "").trim() == "1"
+}
+
+@cold
+pub fn collect_ci_sdk_overrides(
+    manifest: marrow.core.Manifest,
+    maybe_lock: Option<marrow.core.Lockfile>,
+) -> Vec<CiSdkOverride> needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let out: Vec<CiSdkOverride> = Vec.new<CiSdkOverride>()
+    if !ci_sdk_enabled() {
+        return out
+    }
+    let .Some(lock) = maybe_lock else {
+        return out
+    }
+    for i in 0u64..lock.packages.len() {
+        let pkg = lock.packages[i]
+        if !manifest.declares_package(pkg.name) {
+            continue
+        }
+        if ci_sdk_override_dir(pkg)? is .Some(ci_dir) {
+            out.push(CiSdkOverride { name: pkg.name.clone(), dir: ci_dir })
+        }
+    }
+    out
+}
+
+@cold
+pub fn project_env_key(
+    manifest_text: str,
+    lock_text: str,
+    target: str,
+    project_root: str,
+    groups: [str],
+    ci_sdk_overrides: [CiSdkOverride],
+) -> str {
+    if ci_sdk_overrides.len == 0u64 {
+        return marrow.core.env_key_with_groups(manifest_text, lock_text, target, project_root, groups)
+    }
+    let tokens: Vec<str> = Vec.with_capacity<str>(groups.len + ci_sdk_overrides.len)
+    for g in groups {
+        tokens.push(g.clone())
+    }
+    for i in 0u64..ci_sdk_overrides.len {
+        tokens.push("ci-sdk:${ci_sdk_overrides[i].name}=${ci_sdk_overrides[i].dir}")
+    }
+    marrow.core.env_key_with_groups(manifest_text, lock_text, target, project_root, tokens.view_of())
+}
+
+@cold
+pub fn effective_pkg_dir(store_root: str, pkg: marrow.core.LockPackage) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    if ci_sdk_override_dir(pkg)? is .Some(ci_dir) {
+        return ci_dir
+    }
+    pkg_store_dir(store_root, pkg)
+}
+
+@cold
+pub fn resolve_catalog_ref() -> str needs { std.sys.Env } fails { StoreError } {
+    if std.sys.Env.var("MARROW_CATALOG_REF") is .Some(raw) {
+        let trimmed: str = raw.trim()
+        if !trimmed.is_empty() {
+            if !marrow.core.is_valid_git_ref(trimmed) {
+                fail StoreError.Core {
+                    detail: "invalid MARROW_CATALOG_REF '$trimmed': must be a valid git ref",
+                }
+            }
+            return trimmed
+        }
+    }
+    "v${marrow.core.VERSION}"
+}
+
+@cold
+pub fn default_catalog_cache_path(store_root: str, catalog_ref: str, pkg_name: str) -> str {
+    std.path.join(
+        std.path.join(std.path.join(store_root, "catalog"), catalog_ref),
+        "$pkg_name.toml",
+    )
+}
+
+@cold
+pub fn default_catalog_recipe_url(catalog_ref: str, pkg_name: str) -> str {
+    "https://raw.githubusercontent.com/ifiokjr/marrow/$catalog_ref/packages/$pkg_name.toml"
+}
+
+@cold
+pub fn load_default_recipe_with_fallback(
+    default_reg_dirs: [str],
+    store_root: str,
+    pkg_name: str,
+    offline: bool,
+) -> marrow.registry.Recipe needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let local_err: Option<marrow.registry.RegistryError> = .None
+    try {
+        return marrow.registry.load_recipe(default_reg_dirs, pkg_name)?
+    } catch {
+        e => {
+            if e is .NotFound { .. } {
+                local_err = .Some(e)
+            } else {
+                fail StoreError.Registry { detail: e.message() }
+            }
+        },
+    }
+    if !marrow.core.is_valid_path_component(pkg_name) {
+        fail StoreError.Registry {
+            detail: "invalid package name '$pkg_name'",
+        }
+    }
+    let catalog_ref: str = resolve_catalog_ref()?
+    let cache_path: str = default_catalog_cache_path(store_root, catalog_ref, pkg_name)
+    let cache_exists: bool = try {
+        std.sys.Fs.exists(cache_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if cache_exists {
+        let cached_text: str = try {
+            project_text(cache_path)?
+        } catch {
+            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+            std.Malformed { at } => fail StoreError.Core { detail: "cached recipe '$cache_path' is not valid UTF-8 at byte $at" },
+        }
+        let recipe: marrow.registry.Recipe = try {
+            marrow.registry.parse_recipe(cached_text, pkg_name)?
+        } catch {
+            e => fail StoreError.Registry { detail: e.message() },
+        }
+        if recipe.name != pkg_name {
+            fail StoreError.Core {
+                detail: "cached catalog recipe mismatch for '$pkg_name': recipe declares '${recipe.name}'",
+            }
+        }
+        return recipe
+    }
+    if offline {
+        let msg: str = match local_err {
+            .Some(e) => e.message(),
+            .None => "package '$pkg_name' not found in local registry",
+        }
+        fail StoreError.Registry { detail: "$msg (remote catalog fallback disabled in offline mode)" }
+    }
+    let url: str = default_catalog_recipe_url(catalog_ref, pkg_name)
+    let text: str = fetch_text_bounded(url, .None, REMOTE_RECIPE_MAX_BYTES)?
+    let recipe: marrow.registry.Recipe = try {
+        marrow.registry.parse_recipe(text, pkg_name)?
+    } catch {
+        e => fail StoreError.Registry { detail: e.message() },
+    }
+    if recipe.name != pkg_name {
+        fail StoreError.Core {
+            detail: "remote catalog recipe mismatch for '$pkg_name': recipe declares '${recipe.name}'",
+        }
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(cache_path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(parent) {
+        ensure_dir(parent)?
+    }
+    try {
+        std.sys.write_text(cache_path, text)?
+    } catch {
+        e => fail io_err(e),
+    }
+    recipe
+}
