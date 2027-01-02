@@ -110,6 +110,27 @@ pub struct HookSpec {
 }
 
 @derive(Eq, Show)
+pub struct HostHint {
+    pub name: str,
+    pub hint: str,
+}
+
+@derive(Eq, Show)
+pub struct HostConfig {
+    pub r#requires: Vec<str> = Vec.new<str>(),
+    pub hints: Vec<HostHint> = Vec.new<HostHint>(),
+}
+
+pub fn HostConfig.hint_for(cfg: HostConfig, name: str) -> Option<str> {
+    for i in 0u64..cfg.hints.len() {
+        if cfg.hints[i].name == name {
+            return .Some(cfg.hints[i].hint.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
 pub struct Manifest {
     pub project: ProjectMeta,
     pub isolation: IsolationConfig,
@@ -128,6 +149,7 @@ pub struct Manifest {
     pub hooks: Vec<HookSpec>,
     /// `[project] require_attestations`: a lock may hold only verified packages.
     pub require_attestations: bool = false,
+    pub host: HostConfig = HostConfig {},
 }
 
 pub fn Manifest.ecosystem(m: Manifest, name: str) -> Option<EcosystemConfig> {
@@ -362,7 +384,111 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         setup: if processes { parse_setup_steps(doc)? } else { Vec.new<SetupSpec>() },
         hooks: move hooks,
         require_attestations,
+        host: if processes { parse_host_config(doc)? } else { HostConfig {} },
     }
+}
+
+@cold
+priv fn is_valid_host_tool_name(value: str) -> bool {
+    if !is_valid_path_component(value) {
+        return false
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(value)
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+priv fn host_requires_contains(reqs: [str], name: str) -> bool {
+    for i in 0u64..reqs.len {
+        if reqs[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+@cold
+priv fn parse_host_config(doc: TomlDoc) -> HostConfig fails { CoreError } {
+    for i in 0u64..doc.sections.len() {
+        let sname: str = doc.sections[i].name
+        if sname.starts_with("host.") && sname != "host.hints" {
+            fail CoreError.InvalidManifest {
+                message: "unknown table '[$sname]': only [host] and [host.hints] are allowed",
+            }
+        }
+    }
+
+    let reqs: Vec<str> = Vec.new<str>()
+    if doc.get_section("host") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let k: str = sec.entries[i].key
+            if k != "requires" {
+                fail CoreError.InvalidManifest {
+                    message: "unknown key '$k' in [host] (only 'requires' is allowed)",
+                }
+            }
+            match sec.entries[i].value {
+                .Array(items) => {
+                    for j in 0u64..items.len() {
+                        let .Str(tool) = items[j] else {
+                            fail CoreError.InvalidManifest {
+                                message: "[host] requires entries must be strings",
+                            }
+                        }
+                        if !is_valid_host_tool_name(tool) {
+                            fail CoreError.InvalidManifest {
+                                message: "invalid host tool name '$tool' in [host] requires: must be a single path component without '/', '\\', ':', whitespace, control chars, '.', or '..'",
+                            }
+                        }
+                        if host_requires_contains(reqs.view_of(), tool) {
+                            fail CoreError.InvalidManifest {
+                                message: "duplicate host tool '$tool' in [host] requires",
+                            }
+                        }
+                        reqs.push(tool.clone())
+                    }
+                },
+                _ => fail CoreError.InvalidManifest {
+                    message: "[host] requires must be an array of tool name strings",
+                },
+            }
+        }
+    }
+
+    let hints: Vec<HostHint> = Vec.new<HostHint>()
+    if doc.get_section("host.hints") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let k: str = sec.entries[i].key
+            if !is_valid_host_tool_name(k) {
+                fail CoreError.InvalidManifest {
+                    message: "invalid tool name '$k' in [host.hints]: must be a single path component without '/', '\\', ':', whitespace, control chars, '.', or '..'",
+                }
+            }
+            if !host_requires_contains(reqs.view_of(), k) {
+                fail CoreError.InvalidManifest {
+                    message: "[host.hints] entry '$k' is not declared in [host] requires",
+                }
+            }
+            let .Str(hint) = sec.entries[i].value else {
+                fail CoreError.InvalidManifest {
+                    message: "[host.hints] entry '$k' must be a non-empty string",
+                }
+            }
+            if hint.trim().is_empty() {
+                fail CoreError.InvalidManifest {
+                    message: "[host.hints] entry '$k' must not be empty",
+                }
+            }
+            hints.push(HostHint { name: k.clone(), hint: hint.clone() })
+        }
+    }
+
+    HostConfig { r#requires: move reqs, hints: move hints }
 }
 
 @cold

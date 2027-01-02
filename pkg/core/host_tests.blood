@@ -1,0 +1,71 @@
+namespace marrow.core
+
+test "host_parse_valid_requires_and_hints_and_activation_ignores" {
+    let text = """
+[project]
+name = "app"
+
+[host]
+requires = ["pkg-config", "openssl", "cc"]
+
+[host.hints]
+pkg-config = "brew install pkg-config  # or apt install pkg-config"
+openssl = "brew install openssl@3"
+"""
+    let m = parse_manifest(text)?
+    assert m.host.r#requires.len() == 3u64
+    assert m.host.r#requires[0] == "pkg-config"
+    assert m.host.r#requires[1] == "openssl"
+    assert m.host.r#requires[2] == "cc"
+    assert m.host.hints.len() == 2u64
+    assert m.host.hint_for("pkg-config") == .Some("brew install pkg-config  # or apt install pkg-config")
+    assert m.host.hint_for("openssl") == .Some("brew install openssl@3")
+    assert m.host.hint_for("cc") == .None
+
+    // Activation parser skips [host] validation and keeps default empty HostConfig.
+    let act = parse_activation_manifest(text)?
+    assert act.host.r#requires.is_empty()
+    assert act.host.hints.is_empty()
+
+    // Manifest without [host] defaults to empty.
+    let plain = parse_manifest("[project]\nname = \"plain\"\n")?
+    assert plain.host.r#requires.is_empty()
+    assert plain.host.hints.is_empty()
+}
+
+test "host_rejects_invalid_names_duplicates_unknown_keys_and_hints" {
+    for bad in [
+        "[host]\nunknown = true",
+        "[host]\nrequires = 'pkg-config'",
+        "[host]\nrequires = [1]",
+        "[host]\nrequires = ['']",
+        "[host]\nrequires = ['.']",
+        "[host]\nrequires = ['..']",
+        "[host]\nrequires = ['a/b']",
+        "[host]\nrequires = ['a\\\\b']",
+        "[host]\nrequires = ['a b']",
+        "[host]\nrequires = [' pkg-config']",
+        "[host]\nrequires = ['a:b']",
+        "[host]\nrequires = ['pkg-config', 'pkg-config']",
+        "[host]\nrequires = ['pkg-config']\n[host.extra]\nfoo = 'bar'",
+        "[host]\nrequires = ['pkg-config']\n[host.hints]\nopenssl = 'brew install openssl@3'",
+        "[host]\nrequires = ['pkg-config']\n[host.hints]\npkg-config = ''",
+        "[host]\nrequires = ['pkg-config']\n[host.hints]\npkg-config = '   '",
+        "[host]\nrequires = ['pkg-config']\n[host.hints]\npkg-config = 123",
+        "[host]\nrequires = ['pkg-config']\n[host.hints]\n'a/b' = 'bad'",
+        "[host]\nrequires = ['pkg-config']\n[host]\nrequires = ['openssl']",
+        "[[host]]\nrequires = ['pkg-config']",
+    ] {
+        let parsed = try parse_manifest(bad)
+        assert parsed.is_err()
+    }
+
+    let undecl = try parse_manifest("[host]\nrequires = ['pkg-config']\n[host.hints]\nopenssl = 'brew install openssl@3'")
+    match undecl {
+        .Err(e) => {
+            let msg = e.message()
+            assert msg.contains("openssl") && msg.contains("[host] requires")
+        },
+        .Ok(_) => assert false,
+    }
+}

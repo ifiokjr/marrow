@@ -400,6 +400,25 @@ depends_on = ["deps"]
 
 A step is due when no success record exists in the store for this checkout, its resolved command or shell changed, its input fingerprint changed, a declared output is missing, a plain input is missing, or a dependency is due or ran again. Environment variables and tool versions are not part of the fingerprint; list `marrow.lock` as an input if a step should rerun when tools change. Use `marrow setup --check` to report due steps without syncing or running anything (exits 1 if due, 0 if up to date), and `marrow setup --force` to rerun selected steps even when up to date.
 
+#### `[host]`
+
+Declares system tools that have no standalone upstream binary (such as `pkg-config`, `openssl`, `coreutils`, `cc`, or `xcodebuild`) and must already be installed on the host `PATH`.
+
+```toml
+[host]
+requires = ["pkg-config", "openssl"]
+
+[host.hints]
+pkg-config = "brew install pkg-config  # or apt install pkg-config"
+openssl = "brew install openssl@3"
+```
+
+- `requires` is an array of unique, non-empty tool names (single path component: no `/`, `\`, `:`, whitespace, control characters, `.`, or `..`).
+- `[host.hints]` is optional. Keys must appear in `host.requires`, and values must be non-empty strings.
+- Unknown keys in `[host]` and unknown `[host.*]` subtables are rejected. Duplicate `[host]` or `[host.hints]` tables and duplicate keys are rejected.
+- `marrow sync` (online and `--offline`) verifies each required tool resolves to an executable regular file on `PATH` and fails closed with any configured hint when missing. `marrow doctor` reports each host check in both human and JSON output.
+- Warm `marrow env` activation does not check `[host]` requirements, keeping directory entry overhead at zero.
+
 #### `[hooks]`
 Maps a Git hook name (`"pre-commit"`, `"commit-msg"`, `"pre-push"`, `"post-checkout"`, and so on) to the checks that hook runs. A check is a `[scripts]` key or an inline shell command. A hook takes one check or an ordered array of them:
 
