@@ -111,15 +111,6 @@ test "rust_1_98_0_intel_mac_uses_the_manifest_apple_silicon_docs_archive" {
     assert docs.xz_hash == "8ea860c74f037f224ff776a049dcfb30227c09a5d2878c3162d41f2714ddcca9"
 }
 
-test "rust_dist_never_reuses_selection_pins_for_a_different_release" {
-    let request = marrow.core.parse_rust_toolchain("[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\ncomponents = ['rust-src']\n")?
-    for channel in ["1.98.1", "nightly-2026-09-07"] {
-        request.channel = channel.clone()
-        let result = try resolve_rust_request(request, .LinuxX86_64)
-        assert result.is_err()
-    }
-}
-
 test "rust_dist_rejects_floating_unreviewed_channels_profiles_and_hosts" {
     let bad_channels: [str; 8] = [
         "nightly",
@@ -174,4 +165,129 @@ test "rust_dist_rejects_floating_unreviewed_channels_profiles_and_hosts" {
         .Err(RustDistError.UnsupportedHost { target }) => assert target == "windows-x86_64",
         _ => assert false,
     }
+}
+
+priv fn rust_dist_component(dist: ResolvedRustDist, name: str) -> RustDistComponent {
+    for c in dist.components {
+        if c.name == name { return c.clone() }
+    }
+    assert false
+    dist.components[0].clone()
+}
+
+test "rust_dist_resolves_each_channel_from_its_own_manifest_pins" {
+    let input = "[toolchain]\nchannel = '1.98.0'\ncomponents = ['rust-src', 'rustc-dev', 'llvm-tools']\ntargets = ['wasm32-unknown-unknown']\n"
+    let stable = resolve_rust_request(marrow.core.parse_rust_toolchain(input)?, .LinuxX86_64)?
+    for channel in ["1.98.1", "1.99.1", "nightly-2026-09-07", "nightly-2023-04-25"] {
+        let request = marrow.core.parse_rust_toolchain(input.replace("1.98.0", channel))?
+        let dist = resolve_rust_request(request, .LinuxX86_64)?
+        assert dist.channel == channel && dist.manifest_sha256 != stable.manifest_sha256
+        assert dist.components.len() == stable.components.len()
+        for i in 0u64..dist.components.len() {
+            assert dist.components[i].name == stable.components[i].name
+            assert dist.components[i].xz_hash != stable.components[i].xz_hash
+            assert dist.components[i].url.starts_with("$RUST_DIST_BASE_URL/${dist.date}/")
+            assert dist.components[i].url != stable.components[i].url
+        }
+        // A caller changing the public channel still reaches only that channel's pins.
+        let moved = marrow.core.parse_rust_toolchain(input)?
+        moved.channel = channel.clone()
+        assert resolve_rust_request(moved, .LinuxX86_64)?.components == dist.components
+    }
+}
+
+test "rust_dist_matches_the_signed_manifests_for_new_components_and_targets" {
+    let nightly = "[toolchain]\nchannel = 'nightly-2026-09-15'\ncomponents = ['rustc-dev', 'rust-src', 'llvm-tools', 'miri']\n"
+    let linux = resolve_rust_request(marrow.core.parse_rust_toolchain(nightly)?, .LinuxX86_64)?
+    assert linux.manifest_url == "https://static.rust-lang.org/dist/2026-09-15/channel-rust-nightly.toml"
+    assert linux.manifest_sha256 == "f0c1bc94dd5c23ce4a5aa405a1b81188805e2801589c9f44984b3b5ab17d2136"
+    let dev = rust_dist_component(linux, "rustc-dev")
+    assert dev.url == "https://static.rust-lang.org/dist/2026-09-15/rustc-dev-nightly-x86_64-unknown-linux-gnu.tar.xz"
+    assert dev.xz_hash == "e050fc43bf37d6bc5146b4ccc8baa61dfffa239d894044f55803831f2ff0f84d"
+    let src = rust_dist_component(linux, "rust-src")
+    assert src.archive_name == "rust-src-nightly.tar.xz"
+    assert src.xz_hash == "dee5c574fab79b4b45aa24f7260613977d820e62013a7923647c066c10bdaec5"
+    let mac = resolve_rust_request(marrow.core.parse_rust_toolchain(nightly)?, .DarwinArm64)?
+    let miri = rust_dist_component(mac, "miri-preview")
+    assert miri.url == "https://static.rust-lang.org/dist/2026-09-15/miri-nightly-aarch64-apple-darwin.tar.xz"
+    assert miri.xz_hash == "c99a740b91f33acb59093e52f93d99c6f9609644e40d97419191494fd80e1b5e"
+    assert rust_dist_component(mac, "rust-src") == src
+
+    let stable = "[toolchain]\nchannel = '1.99.1'\nprofile = 'minimal'\ncomponents = ['clippy', 'rustfmt']\ntargets = ['wasm32-unknown-unknown', 'wasm32-wasip1', 'wasm32-wasip2']\n"
+    for host in [marrow.core.Target.DarwinArm64, .DarwinX86_64, .LinuxArm64, .LinuxX86_64] {
+        let dist = resolve_rust_request(marrow.core.parse_rust_toolchain(stable)?, host)?
+        assert dist.profile == "minimal" && dist.date == "2026-10-15" && dist.components.len() == 8u64
+        let wasip2 = dist.components[7]
+        assert wasip2.name == "rust-std-wasm32-wasip2"
+        assert wasip2.url == "https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-wasm32-wasip2.tar.xz"
+        assert wasip2.xz_hash == "15d54cff9ce112ab273cf7e214600108754d51100ce7d6bd62a354f16c93b4f3"
+    }
+
+    // The oldest pin predates the wasip1 rename and shares Apple documentation.
+    let old = "[toolchain]\nchannel = 'nightly-2023-04-25'\ntargets = ['wasm32-wasi']\n"
+    let dist = resolve_rust_request(marrow.core.parse_rust_toolchain(old)?, .DarwinArm64)?
+    let wasi = rust_dist_component(dist, "rust-std-wasm32-wasi")
+    assert wasi.url == "https://static.rust-lang.org/dist/2023-04-25/rust-std-nightly-wasm32-wasi.tar.xz"
+    assert wasi.xz_hash == "689fd4b21532e68779f248d414e9923fa529d01cdee2880e43e4ca78d41d1db4"
+    let docs = rust_dist_component(dist, "rust-docs")
+    assert docs.url == "https://static.rust-lang.org/dist/2023-04-25/rust-docs-nightly-x86_64-apple-darwin.tar.xz"
+    assert docs.xz_hash == "3692446c153ec6e83ae08641a6853ebe2422882a2b8c8e0b37f9b12444c9b94d"
+}
+
+test "rust_dist_installs_another_host_as_a_target_from_that_hosts_pin" {
+    let input = "[toolchain]\nchannel = 'nightly-2026-10-21'\ntargets = ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu']\n"
+    let linux = resolve_rust_request(marrow.core.parse_rust_toolchain(input)?, .LinuxX86_64)?
+    assert linux.components.len() == 7u64
+    let cross = linux.components[6]
+    assert cross.name == "rust-std-aarch64-apple-darwin"
+    assert cross.url == "https://static.rust-lang.org/dist/2026-10-21/rust-std-nightly-aarch64-apple-darwin.tar.xz"
+    assert cross.xz_hash == "08ac6f081ac6950035ac665f434feceee3e46a5d71cb54b2fdcd2e0317dfebf5"
+    let mac = resolve_rust_request(marrow.core.parse_rust_toolchain(input)?, .DarwinArm64)?
+    assert mac.components.len() == 7u64
+    assert mac.components[2].name == "rust-std" && mac.components[2].xz_hash == cross.xz_hash
+    assert mac.components[6].name == "rust-std-x86_64-unknown-linux-gnu"
+    assert mac.components[6].xz_hash == linux.components[2].xz_hash
+    let other = resolve_rust_request(marrow.core.parse_rust_toolchain(input)?, .LinuxArm64)?
+    assert other.components.len() == 8u64
+}
+
+test "rust_dist_names_the_component_or_target_a_manifest_does_not_offer" {
+    let miri = marrow.core.parse_rust_toolchain("[toolchain]\nchannel = '1.98.1'\ncomponents = ['miri']\n")?
+    match try resolve_rust_request(miri, .LinuxX86_64) {
+        .Err(RustDistError.UnavailableComponent { channel, host, component }) => {
+            assert channel == "1.98.1" && host == "x86_64-unknown-linux-gnu" && component == "miri-preview"
+            let message = RustDistError.UnavailableComponent { channel, host, component }.message()
+            assert message == "Rust channel '1.98.1' does not offer component 'miri-preview' for host 'x86_64-unknown-linux-gnu'"
+        },
+        _ => assert false,
+    }
+    let cases: [(str, str); 3] = [
+        ("nightly-2023-10-22", "wasm32-wasip2"),
+        ("nightly-2023-04-25", "wasm32-wasip1"),
+        ("1.98.0", "wasm32-wasi"),
+    ]
+    for case in cases {
+        let (channel, triple) = case
+        let request = marrow.core.parse_rust_toolchain("[toolchain]\nchannel = '$channel'\ntargets = ['$triple', 'wasm32-unknown-unknown']\n")?
+        match try resolve_rust_request(request, .DarwinArm64) {
+            .Err(RustDistError.UnavailableTarget { channel: c, host, target }) => {
+                assert c == channel && host == "aarch64-apple-darwin" && target == triple
+                assert RustDistError.UnavailableTarget { channel: c, host, target }.message().contains("does not offer target '$triple'")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "rust_dist_rejects_a_profile_changed_after_parsing" {
+    let request = marrow.core.parse_rust_toolchain("[toolchain]\nchannel = '1.98.0'\nprofile = 'minimal'\ncomponents = ['rust-src']\n")?
+    for profile in ["default", "complete", ""] {
+        let changed = request.clone()
+        changed.profile = profile.clone()
+        match try resolve_rust_request(changed, .LinuxX86_64) {
+            .Err(RustDistError.UnsupportedProfile { profile: p }) => assert p == profile,
+            _ => assert false,
+        }
+    }
+    assert resolve_rust_request(request, .LinuxX86_64)?.components.len() == 4u64
 }

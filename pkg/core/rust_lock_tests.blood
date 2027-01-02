@@ -150,7 +150,7 @@ test "rust_lock_rejects_malformed_or_unexpected_fields" {
         text.replace("cargo_sha256 = \"${sha256_str("cargo")}\"\n", ""),
         text.replace("nightly-2024-02-29", "nightly-2023-02-29"),
         text.replace("\"default\"", "false"),
-        text.replace("default", "minimal"),
+        text.replace("default", "complete"),
         text.replace("aarch64-apple-darwin", "../host"),
         text.replace("aarch64-apple-darwin", "https://example.invalid"),
         text.replace(sha256_str(RUST_LOCK_INPUT), "abc"),
@@ -212,4 +212,57 @@ test "rust_lock_accepts_canonical_ascii_archives_and_checks_dns_limits" {
     assert valid_rust_archive_url("https://$host/a.tar.xz")
     let too_long: str = "$label.$label.$label.x$tail"
     assert !valid_rust_archive_url("https://$too_long/a.tar.xz")
+}
+
+priv const RUST_LOCK_SELECTION: str = "[toolchain]\nchannel = \"nightly-2026-09-15\"\ncomponents = [\"miri\", \"rustc-dev\", \"llvm-tools\"]\ntargets = [\"wasm32-wasip2\", \"aarch64-apple-ios\", \"x86_64-unknown-linux-gnu\"]\n"
+
+priv fn rust_lock_selection_fixture(host: str) -> RustLock fails { CoreError } {
+    let request = parse_rust_toolchain(RUST_LOCK_SELECTION)?
+    let components: Vec<RustLockComponent> = Vec.new<RustLockComponent>()
+    for name in request.components_for(host) {
+        components.push(RustLockComponent {
+            name: name.clone(),
+            url: "https://example.invalid/dist/$name.tar.xz",
+            sha256: sha256_str(name),
+        })
+    }
+    RustLock.from_request(request, host, sha256_str("manifest"), components.view_of())?
+}
+
+test "rust_lock_round_trips_any_reviewed_component_and_target" {
+    let pin: RustLock = rust_lock_selection_fixture("aarch64-apple-darwin")?
+    assert pin.profile == "default" && pin.components().len == 12u64
+    assert pin.components()[6].name == "llvm-tools-preview" && pin.components()[7].name == "rustc-dev"
+    assert pin.components()[8].name == "miri-preview" && pin.components()[9].name == "rust-std-aarch64-apple-ios"
+    assert pin.components()[10].name == "rust-std-wasm32-wasip2"
+    assert pin.components()[11].name == "rust-std-x86_64-unknown-linux-gnu"
+    let lock: Lockfile = Lockfile { target: "darwin-arm64", rust: .Some(pin) }
+    let text: str = serialize_lockfile(lock)
+    assert text.contains("\nrust-std-aarch64-apple-ios_url = \"https://example.invalid/dist/rust-std-aarch64-apple-ios.tar.xz\"\n")
+    assert parse_lockfile(text)? == lock
+    assert serialize_lockfile(parse_lockfile(text)?) == text
+}
+
+test "rust_lock_never_records_the_host_as_a_cross_target" {
+    let pin: RustLock = rust_lock_selection_fixture("x86_64-unknown-linux-gnu")?
+    assert pin.components().len == 11u64
+    for c in pin.components() {
+        assert c.name != "rust-std-x86_64-unknown-linux-gnu"
+    }
+    let lock: Lockfile = Lockfile { target: "linux-x86_64", rust: .Some(pin) }
+    let text: str = serialize_lockfile(lock)
+    assert parse_lockfile(text)? == lock
+    let url = "https://example.invalid/dist/rust-std.tar.xz"
+    let digest = sha256_str("rust-std")
+    for bad in [
+        // The host's own standard library is `rust-std`, never a second entry.
+        "${text}rust-std-x86_64-unknown-linux-gnu_url = \"$url\"\nrust-std-x86_64-unknown-linux-gnu_sha256 = \"$digest\"\n",
+        "${text}rust-std-riscv64gc-unknown-linux-gnu_url = \"$url\"\nrust-std-riscv64gc-unknown-linux-gnu_sha256 = \"$digest\"\n",
+        "${text}rls-preview_url = \"$url\"\nrls-preview_sha256 = \"$digest\"\n",
+        text.replace("rustc-dev_sha256", "rustc-dev_digest"),
+        text.replace("rust-std-wasm32-wasip2_url", "rust-std-wasm32-wasip2_URL"),
+    ] {
+        let result: Result<Lockfile, CoreError> = try parse_lockfile(bad)
+        assert result.is_err()
+    }
 }

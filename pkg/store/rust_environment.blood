@@ -13,6 +13,10 @@ priv fn rust_environment_tools(dist: marrow.registry.ResolvedRustDist) -> Vec<st
                 tools.push("clippy-driver")
             },
             "rust-analyzer-preview" => tools.push("rust-analyzer"),
+            "miri-preview" => {
+                tools.push("miri")
+                tools.push("cargo-miri")
+            },
             _ => {},
         }
     }

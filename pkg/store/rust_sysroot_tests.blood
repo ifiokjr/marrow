@@ -1393,3 +1393,128 @@ test "rust_selection_checks_stages_winners_and_replaced_sentinels" {
         assert swapped.is_err()
     }
 }
+
+test "rust_layout_checks_every_selected_target_library_and_the_miri_tools" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-targets-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let input = "[toolchain]\nchannel = 'nightly-2026-09-15'\nprofile = 'minimal'\ncomponents = ['miri', 'rustc-dev']\ntargets = ['aarch64-apple-ios', 'wasm32-wasip2', 'x86_64-unknown-linux-musl']\n"
+        let dist = marrow.registry.resolve_rust_request(marrow.core.parse_rust_toolchain(input)?, .LinuxX86_64)?
+        assert rust_environment_tools(dist) == ["cargo", "rustc", "rustdoc", "miri", "cargo-miri"]
+        let parent = "$root/rust-sysroots"
+        let dest = "$parent/${rust_sysroot_key(dist)}"
+        let stage = "$parent/stage"
+        make_rust_layout(stage, dist.host_triple)?
+        let no_miri = try publish_rust_sysroot(stage, dest, dist)
+        let .Err(tool) = no_miri else { assert false; return }
+        assert tool.message().contains("bin/miri")
+        write_executable_file("$stage/bin/miri", "miri")?
+        write_executable_file("$stage/bin/cargo-miri", "cargo-miri")?
+        let triples: [str; 3] = ["aarch64-apple-ios", "wasm32-wasip2", "x86_64-unknown-linux-musl"]
+        for triple in triples {
+            let lib = "lib/rustlib/$triple/lib"
+            let absent = try publish_rust_sysroot(stage, dest, dist)
+            let .Err(dir) = absent else { assert false; return }
+            assert dir.message().contains("lib/rustlib/$triple")
+            std.sys.Fs.make_dir_all("$stage/$lib")?
+            std.sys.write_text("$stage/$lib/libcore-0123456789abcdef.rlib", "core")?
+            let empty = try publish_rust_sysroot(stage, dest, dist)
+            let .Err(std_lib) = empty else { assert false; return }
+            assert std_lib.message().contains("missing Rust standard library") && std_lib.message().contains(lib)
+            // The file name carries a per-release hash, so no name is pinned.
+            std.sys.write_text("$stage/$lib/libstd-0123456789abcdef.rlib", "std for $triple")?
+            if triple == "wasm32-wasip2" {
+                let no_libc = try publish_rust_sysroot(stage, dest, dist)
+                let .Err(libc) = no_libc else { assert false; return }
+                assert libc.message().contains("wasm32-wasip2/lib/self-contained")
+                std.sys.Fs.make_dir_all("$stage/$lib/self-contained")?
+                std.sys.write_text("$stage/$lib/self-contained/libc.a", "libc")?
+            }
+            assert !std.sys.Fs.exists("$stage/.marrow-complete")?
+        }
+        assert publish_rust_sysroot(stage, dest, dist)?
+        assert prepare_rust_sysroot(root, dist, true)? == dest
+        for rel in [
+            "bin/miri", "bin/cargo-miri", "lib/rustlib/aarch64-apple-ios",
+            "lib/rustlib/aarch64-apple-ios/lib/libstd-0123456789abcdef.rlib",
+            "lib/rustlib/wasm32-wasip2/lib/libstd-0123456789abcdef.rlib",
+            "lib/rustlib/x86_64-unknown-linux-musl/lib",
+        ] {
+            std.sys.Fs.rename("$dest/$rel", "$root/saved")?
+            let missing = try prepare_rust_sysroot(root, dist, true)
+            assert missing.is_err()
+            std.sys.Fs.symlink("$root/saved", "$dest/$rel")?
+            let redirected = try prepare_rust_sysroot(root, dist, true)
+            assert redirected.is_err()
+            std.sys.Fs.remove("$dest/$rel")?
+            std.sys.Fs.rename("$root/saved", "$dest/$rel")?
+        }
+        assert prepare_rust_sysroot(root, dist, true)? == dest
+        // A replacement with the same bytes is still not the published file.
+        let musl = "$dest/lib/rustlib/x86_64-unknown-linux-musl/lib/libstd-0123456789abcdef.rlib"
+        std.sys.Fs.rename(musl, "$root/saved")?
+        std.sys.write_text(musl, "std for x86_64-unknown-linux-musl")?
+        let replaced = try prepare_rust_sysroot(root, dist, true)
+        assert replaced.is_err()
+    }
+}
+
+test "rust_darwin_links_llvm_for_any_wasm_target_only_when_the_toolchain_ships_one" {
+    provide { std.sys.Host, CommandRunner.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-rust-wasm-llvm-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let parent = "$root/rust-sysroots"
+        std.sys.Fs.make_dir_all(parent)?
+        // (channel, target, whether rustc ships a shared LLVM on Apple hosts)
+        let cases: [(str, str, bool); 3] = [
+            ("nightly-2023-04-25", "wasm32-wasi", false),
+            ("nightly-2026-10-21", "wasm32-wasip2", true),
+            ("1.99.1", "wasm32-unknown-emscripten", true),
+        ]
+        for case in cases {
+            let (channel, triple, shared) = case
+            let input = "[toolchain]\nchannel = '$channel'\nprofile = 'minimal'\ntargets = ['$triple']\n"
+            let dist = marrow.registry.resolve_rust_request(marrow.core.parse_rust_toolchain(input)?, .DarwinArm64)?
+            let native = marrow.registry.resolve_rust_request(
+                marrow.core.parse_rust_toolchain(input.replace(triple, "aarch64-apple-ios"))?,
+                .DarwinArm64,
+            )?
+            assert rust_darwin_llvm_layout(dist) == Option.Some(("rust-lld", "darwin-wasm-lld-v1"))
+            assert rust_darwin_llvm_layout(native).is_none()
+            let host = "lib/rustlib/${dist.host_triple}"
+            let link = "$host/lib/libLLVM.dylib"
+            let dest = "$parent/${rust_sysroot_key(dist)}"
+            let stage = "$parent/stage"
+            make_rust_layout(stage, dist.host_triple)?
+            std.sys.Fs.make_dir_all("$stage/lib/rustlib/$triple/lib")?
+            std.sys.write_text("$stage/lib/rustlib/$triple/lib/libstd-0123456789abcdef.rlib", "std")?
+            if triple.starts_with("wasm32-wasi") {
+                std.sys.Fs.make_dir_all("$stage/lib/rustlib/$triple/lib/self-contained")?
+                std.sys.write_text("$stage/lib/rustlib/$triple/lib/self-contained/libc.a", "libc")?
+            }
+            std.sys.Fs.make_dir_all("$stage/$host/bin")?
+            let no_linker = try publish_rust_sysroot(stage, dest, dist)
+            let .Err(e) = no_linker else { assert false; return }
+            assert e.message().contains("rust-lld")
+            write_executable_file("$stage/$host/bin/rust-lld", "lld")?
+            if shared { std.sys.write_text("$stage/lib/libLLVM.dylib", "llvm")? }
+            assert publish_rust_sysroot(stage, dest, dist)?
+            assert prepare_rust_sysroot(root, dist, true)? == dest
+            if shared {
+                assert std.sys.Fs.read_link("$dest/$link")? == "../../../libLLVM.dylib"
+                std.sys.Fs.remove("$dest/$link")?
+                let unlinked = try prepare_rust_sysroot(root, dist, true)
+                let .Err(stale) = unlinked else { assert false; return }
+                assert stale.message().contains("libLLVM.dylib")
+            } else {
+                // A statically linked rust-lld needs no library beside it.
+                assert std.sys.Fs.list("$dest/$host/lib")?.len() == 1u64
+                std.sys.write_text("$dest/lib/libLLVM.dylib", "late")?
+                let changed = try prepare_rust_sysroot(root, dist, true)
+                assert changed.is_err()
+            }
+        }
+    }
+}
