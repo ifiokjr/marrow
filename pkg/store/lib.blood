@@ -18,10 +18,10 @@ pub enum StoreError {
 
 pub fn StoreError.message(e: StoreError) -> str {
     match e {
-        .NoProject { start_dir } => "no marrow.toml found in '$start_dir' or any parent directory",
+        .NoProject { start_dir } => "no marrow.toml found in '$start_dir' or any parent directory; run `marrow init` there, or cd into the project",
         .UnsupportedShell { shell } => "unsupported shell '$shell' (supported: sh, zsh, bash, fish, nu, json)",
         .ChecksumMismatch { pkg, expected, actual } => "SHA-256 mismatch for '$pkg': expected $expected, got $actual",
-        .MissingChecksum { pkg } => "no pinned SHA-256 available for '$pkg' in offline mode",
+        .MissingChecksum { pkg } => "no pinned SHA-256 available for '$pkg' in offline mode; run `marrow lock` online once",
         .DownloadFailed { url, detail } => "download failed for '$url': $detail",
         .ExtractFailed { archive, detail } => "failed to extract '$archive': $detail",
         .CommandFailed { program, code, stderr } => {
@@ -31,8 +31,8 @@ pub fn StoreError.message(e: StoreError) -> str {
                 "command '$program' failed (exit $code): $stderr"
             }
         },
-        .ScriptNotFound { name } => "script '$name' not found in marrow.toml [scripts]",
-        .NotGitRepo { root } => "no .git directory found under '$root'",
+        .ScriptNotFound { name } => "script '$name' not found in marrow.toml [scripts]; add it under [scripts], then run `marrow sync`",
+        .NotGitRepo { root } => "no .git directory found under '$root'; run `git init` there, then `marrow hooks install`",
         .Core { detail } => detail.clone(),
         .Registry { detail } => detail.clone(),
         .Io { path, detail } => "I/O error at '$path': $detail",

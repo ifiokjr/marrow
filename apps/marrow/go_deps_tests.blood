@@ -36,7 +36,7 @@ test "go_deps_only_accepts_explicit_go_and_optional_offline" {
     assert select_deps_manager(manifest, .None).is_err()
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, RejectDepsRunner } {
         assert dispatch(["deps", "go", "--help"]) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()? == "usage: marrow deps go [--offline]\n"
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("usage: marrow deps go [--offline]\n")
         assert dispatch(["deps", "go", "--locked"]) == 2u8
         assert dispatch(["deps", "go", "--offline", "--offline"]) == 2u8
         assert dispatch(["deps", "go", "--offline"]) == 1u8

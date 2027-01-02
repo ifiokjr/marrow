@@ -74,10 +74,12 @@ test "git_hooks_install_where_git_reads_them" {
         let linked: str = "$root/linked"
         assert std.sys.Fs.lstat("$linked/.git")?.kind == std.sys.FileKind.File
 
+        assert missing_git_hooks(linked).len() == 2u64
         let from_linked: HookInstallReport = install_git_hooks(linked, false)?
         assert from_linked.hooks_dir == "$main/.git/hooks"
         assert from_linked.installed.len() == 2u64 && from_linked.installed[1] == "pre-push"
         assert from_linked.saved.is_empty()
+        assert missing_git_hooks(linked).is_empty() && missing_git_hooks(main).is_empty()
         assert std.sys.Fs.lstat("$linked/.git")?.kind == std.sys.FileKind.File
         let shim: str = std.sys.Fs.read_text("$main/.git/hooks/pre-commit")?
         assert shim == render_git_hook_shim("pre-commit", "/opt/it's here/marrow")
@@ -95,6 +97,7 @@ test "git_hooks_install_where_git_reads_them" {
         let _ = git(pathed, ["config", "core.hooksPath", ".githooks"])?
         let with_path: HookInstallReport = install_git_hooks(pathed, false)?
         assert with_path.hooks_dir == "$pathed/.githooks"
+        assert missing_git_hooks(pathed).is_empty()
         assert std.sys.Fs.exists("$pathed/.githooks/pre-push")?
         assert !std.sys.Fs.exists("$pathed/.git/hooks/pre-push")?
 

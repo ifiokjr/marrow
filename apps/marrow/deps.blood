@@ -519,8 +519,7 @@ pub fn run_deps(
     offline: bool = false,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if offline && explicit != .Some(.Npm) {
-        write_stderr("usage: marrow $DEPS_USAGE")
-        return 2u8
+        return usage_error("deps")
     }
     let prepared: Result<(DepsPlan, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), str> = prepare_deps(cwd, target, explicit, offline)
     let (plan, manifest, store_root, lock) = match prepared {

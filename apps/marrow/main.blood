@@ -5,9 +5,8 @@ pub fn main() -> u8 {
         let args: Vec<str> = std.os.args()
         // Keep native process and signal capabilities local to the supervisor.
         if !args.is_empty() && args[0] == "up" {
-            if args.len() == 2u64 && (args[1] == "--help" || args[1] == "-h") {
-                write_stdout("usage: marrow up [name...]\n")
-                return 0u8
+            if args.len() == 2u64 && is_help_flag(args[1]) {
+                return print_help("up")
             }
             let names = slice_args(args.view_of(), 1u64)
             return try {
