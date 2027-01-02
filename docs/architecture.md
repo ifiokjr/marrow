@@ -1,12 +1,12 @@
 # Marrow Architecture
 
-Marrow reads project manifests and user package profiles. It shares downloaded artifacts and installed packages across environments.
+Marrow reads project manifests, user package profiles and machine manifests. It shares downloaded artifacts and installed packages across environments.
 
 ---
 
 ## 1. Product Vision & Blood Foundation
 
-Marrow aims to manage project tools, user configuration and machine settings with TOML manifests. Today it builds project environments and user profiles, including dotfiles. Machine settings are planned.
+Marrow aims to manage project tools, user configuration and machine settings with TOML manifests. Today it builds project environments, user profiles with dotfiles, and machine generations with services and system settings.
 
 ### Why Blood (`v0.0.28`)
 
@@ -49,10 +49,10 @@ The tiers have different levels of support.
 
 ```mermaid
 flowchart TD
-    M["Machine settings (planned)"]
+    M["Machine packages, services and settings"]
     U["User profile packages, environment and dotfiles"]
     P["Project packages, scripts and environment"]
-    M -.-> U
+    M --> U
     U --> P
 ```
 
@@ -60,9 +60,29 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | **1. Project** | `marrow.toml` + `marrow.lock` | Project shells | Directory tree | The shell hook applies or restores the environment. |
 | **2. User Profile** | `marrow.profile.toml` | User package lists and dotfiles | Shells with the profile’s `current/bin` on `PATH`, and links under `$HOME` | `profile switch` updates the `[files]` links and the `current` symlink. `profile rollback` restores the previous generation. |
-| **3. Machine (planned)** | `marrow.machine.toml` | Host configuration | Host system | Planned generation switches and rollback for services and system settings. |
+| **3. Machine** | `marrow.machine.toml` | Host configuration | Host system or one user’s services | `machine switch` applies services and settings and updates `current`. `machine rollback` restores the previous generation. |
 
 Projects and profiles share the catalog, blob cache and package store. Profiles use exact recipe pins. `marrow profile sync` prepares the packages. Switching a profile changes only the files it declares and never edits shell configuration you own. Add `$XDG_STATE_HOME/marrow/profile/current/bin` (by default `~/.local/state/marrow/profile/current/bin`) to your path to use its tools. Project tools take precedence in overlay mode.
+
+### Machine Generations
+
+`marrow machine` reuses the profile pin resolution, package sync, generation staging, validation and writer lock. Its generations add launchd and systemd units, a sysctl drop-in and a snapshot of earlier macOS preferences, each recorded by SHA-256.
+
+```mermaid
+flowchart LR
+    CHECK["Validate manifest, store and host files"] --> STAGE["Stage gen-N"]
+    STAGE --> PEND["Write .pending"]
+    PEND --> APPLY["Apply settings, flip current, update services"]
+    APPLY -->|success| DONE["Remove .pending"]
+    APPLY -->|failure or interruption| UNDO["Restore the previous generation"]
+    UNDO --> DONE
+```
+
+- **Rollback by construction** — The marker names the newer generation. Undoing a failed switch, resuming an interrupted one and `machine rollback` all run the same steps back to that generation’s `prev`.
+- **Host boundary** — Every host tool (`systemctl`, `launchctl`, `defaults`, `sysctl`, `brew`) runs through `CommandRunner`, and host directories can be overridden. Tests exercise both platforms without root.
+- **Ownership** — Marrow never replaces or removes a host file without its marker comment.
+
+See the [machine manifest](manifest-spec.md#5-marrowmachinetoml-tier-3--machine-configuration) for the format and limits.
 
 ---
 
@@ -76,7 +96,7 @@ Marrow uses prebuilt artifacts by default. The [lockfile rules](manifest-spec.md
    - **Provenance at lock**. A recipe with a `[provenance]` table pins the signer of its GitHub build provenance: the repository's numeric ID, the signing workflow, the source ref and the runner type. For such a package `marrow lock` fetches the artifact, checks its SHA-256, and verifies the Sigstore bundle for that digest before writing the entry. A failed or impossible check fails the lock. See [Lockfile & Trust Rules](manifest-spec.md#lockfile--trust-rules) for the record it writes, offline behaviour and the opt-out.
      - **Who checks the signature**. Marrow runs the GitHub CLI that its own catalog pins by SHA-256 (`gh attestation verify`), fetched into the store for this purpose and never put on a project's `PATH`. The CLI verifies the DSSE signature, the certificate chain to the Fulcio root, the transparency log entry and its signed time, using Sigstore trust roots it refreshes through TUF. Marrow then compares the verified certificate with the recipe's signer and the attested subject with the digest it is locking. Blood has no audited X.509 or ECDSA P-256/P-384 code, so Marrow contains no signature verification of its own.
      - **What anchors the verifier**. The CLI is trusted through the hash of `packages/gh.toml` compiled into Marrow, which fixes its download URLs and per-target digests. Nothing about it is verified at run time beyond that digest, because a tool cannot vouch for itself. When updating the recipe, check each new archive with a GitHub CLI you already trust: `gh attestation verify <archive> --repo cli/cli --signer-workflow cli/cli/.github/workflows/deployment.yml --source-ref refs/heads/trunk --deny-self-hosted-runners`. The 2.108.0 archives for macOS and Linux passed it.
-     - **What this does not cover**. Only workflow-signed SLSA v1 build provenance is verified. GitHub's release attestations, which say an asset belongs to a release and not how it was built, are not used. A recipe whose `attestation` says `github-provenance` without a `[provenance]` table is still unverified metadata. User profiles (`marrow profile sync`) and the private tool runtimes do not verify attestations.
+     - **What this does not cover**. Only workflow-signed SLSA v1 build provenance is verified. GitHub's release attestations, which say an asset belongs to a release and not how it was built, are not used. A recipe whose `attestation` says `github-provenance` without a `[provenance]` table is still unverified metadata. User profiles (`marrow profile sync`), machine manifests (`marrow machine sync`) and the private tool runtimes do not verify attestations.
    - **Provenance in CI**. The [Verify Rust releases workflow](../.github/workflows/verify-rust-releases.yml) runs manually and on pull requests changing either covered recipe, the package index, the verifier, or the verification workflow. Each archive must match its SHA-256 and a verified GitHub SLSA v1 subject with the same filename and digest. Missing attestations fail the check.
      - For [fd](../packages/fd.toml), CI checks all five archives against the recipe pins and requires `sharkdp/fd` (repository ID `90793418`), `CICD.yml`, and the recipe's release tag as the source ref.
      - For [cargo-run-bin](../packages/cargo-run-bin.toml) 1.7.5, Marrow distributes `cargo-bin` at the archive root on macOS and Linux for both Arm64 and x86-64. The [verifier](../scripts/verify-rust-releases.sh) independently pins the target filenames and digests, checks the index and recipe, and compares each `.sha256` sidecar with the expected digest and filename. The tag `cargo-run-bin-v1.7.5` locates the downloads. The [build workflow](../.github/workflows/prebuilt-cargo-run-bin.yml) signs before publication in `ifiokjr/marrow` (repository ID `1519113648`). CI requires GitHub-hosted runners and pins both signer and source to the same commit on `refs/heads/main` for each target.
@@ -130,7 +150,7 @@ Run `marrow cache path` to print the cache root. Marrow uses the first available
 
 | Milestone | Targets | Scope |
 | --- | --- | --- |
-| **Milestone 1** | `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `darwin-x86_64` | Project environments, Bash, Zsh, fish and Nushell hooks, SHA-256 checks, build provenance verified at lock for recipes that pin a signer, and user profiles with dotfiles. The [104-package catalog](../packages/index.toml) varies by target. |
-| **Milestone 2 (planned)** | `windows-x86_64`, `windows-arm64` and the Linux/macOS machine tier | PowerShell and Nushell activation on Windows, executable links and ZIP extraction on Windows, machine generations and service management with systemd or launchd. |
+| **Milestone 1** | `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `darwin-x86_64` | Project environments, Bash, Zsh, fish and Nushell hooks, SHA-256 checks, build provenance verified at lock for recipes that pin a signer, user profiles with dotfiles, and machine generations with systemd or launchd services. The [104-package catalog](../packages/index.toml) varies by target. |
+| **Milestone 2 (planned)** | `windows-x86_64`, `windows-arm64` | PowerShell and Nushell activation on Windows, executable links and ZIP extraction on Windows. |
 
-Some recipes already include `windows-x86_64` assets and the CLI recognizes that target for locking. Windows activation remains planned, as does provenance verification for user profiles and the private tool runtimes. Other planned work includes garbage collection based on live project and profile references.
+Some recipes already include `windows-x86_64` assets and the CLI recognizes that target for locking. Windows activation remains planned, as does provenance verification for user profiles, machine manifests and the private tool runtimes. Other planned work includes garbage collection based on live project, profile and machine references.

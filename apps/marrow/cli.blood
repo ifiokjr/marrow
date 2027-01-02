@@ -42,6 +42,7 @@ COMMANDS:
   pkg <list|info|search> [...] [--json]      Inspect package recipes in configured registries
   cache <status|path|verify|gc> [--json]     Inspect, verify, or clean the content-addressed store
   profile <plan|sync|switch|rollback> [path] Plan, sync, switch, or roll back user profile packages
+  machine <plan|sync|switch|rollback> [path] Plan, sync, switch, or roll back packages, services, and settings
   hooks <install [--force]|uninstall>        Install or remove Git hook shims for [hooks]
   migrate devenv [path] [--json] [--check]   Convert a DevEnv project into starter marrow.toml and report what was not translated
   bench [--iterations N] [--json]            Benchmark manifest/lock parse + env activation
@@ -85,6 +86,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         "pkg" => cmd_pkg(rest.view_of()),
         "cache" => cmd_cache(rest.view_of()),
         "profile" => cmd_profile(rest.view_of()),
+        "machine" => cmd_machine(rest.view_of()),
         "hooks" => cmd_hooks(rest.view_of()),
         "migrate" => cmd_migrate(rest.view_of()),
         "bench" => cmd_bench(rest.view_of()),

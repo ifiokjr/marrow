@@ -1,0 +1,920 @@
+namespace marrow
+
+// A fake host: logs every tool call, keeps `defaults` values as files, and can
+// fail the first call whose text contains the content of `<root>/fail`.
+priv layer MachineTestRunner(root: str, uid: str): marrow.store.CommandRunner needs { std.sys.Fs, std.sys.Process } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        let call: str = "$program ${std.text.join(args, " ")}"
+        if program == "id" {
+            return tool_ok("$uid\n")
+        }
+        if program == "/bin/test" || program == "/usr/bin/test" {
+            return tool_exit(if args[1].ends_with("-noexec") { 1u8 } else { 0u8 }, "")
+        }
+        prof_append_log("$root/log", call)
+        let fail_on: str = prof_read_log("$root/fail")
+        if !fail_on.is_empty() && call.contains(fail_on.trim()) {
+            return tool_exit(1u8, "injected failure")
+        }
+        if program == "brew" {
+            return tool_ok("raycast\niterm2\n")
+        }
+        if program == "defaults" {
+            let pref: str = "$root/prefs/${args[1]}.${args[2]}"
+            let missing: bool = stat_path(pref).is_none()
+            if args[0] == "write" {
+                let kind: str = match args[3] {
+                    "-bool" => "boolean",
+                    "-int" => "integer",
+                    other => other[1u64..other.len()].clone(),
+                }
+                let value: str = if kind != "boolean" { args[4].clone() } else if args[4] == "true" { "1" } else { "0" }
+                try {
+                    std.sys.Fs.make_dir_all("$root/prefs")?
+                    std.sys.write_text(pref, "$kind:$value")?
+                } catch {
+                    e => fail marrow.store.io_err(e),
+                }
+                return tool_ok("")
+            }
+            if missing {
+                return tool_exit(1u8, "The domain/default pair of (${args[1]}, ${args[2]}) does not exist")
+            }
+            if args[0] == "delete" {
+                marrow.store.remove_file_if_exists(pref)
+                return tool_ok("")
+            }
+            let stored: str = prof_read_log(pref)
+            let colon: u64 = try { stored.find(":")? } catch { NotFound => 0u64 }
+            return if args[0] == "read-type" {
+                tool_ok("Type is ${stored[0u64..colon]}\n")
+            } else {
+                tool_ok("${stored[colon + 1u64..stored.len()]}\n")
+            }
+        }
+        if program == "systemctl" || program == "launchctl" || program == "sysctl" || program == "sleep" {
+            return tool_ok("")
+        }
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 99u8, stderr: "forbidden command: $call" }
+    }
+
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 99u8, stderr: "forbidden" }
+    }
+
+    fn run_inherit(program: str, args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
+        prof_append_log("$root/log", "$program ${std.text.join(args, " ")}")
+        if prof_read_log("$root/fail").contains("brew") { 1u8 } else { 0u8 }
+    }
+
+    fn download_blobs_batch(_tasks: Vec<marrow.store.BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { marrow.store.StoreError } {
+        false
+    }
+
+    fn self_path() -> str {
+        "/usr/local/bin/marrow"
+    }
+
+    fn pid() -> u32 {
+        77u32
+    }
+}
+
+priv fn tool_exit(code: u8, stderr: str) -> marrow.store.RunnerOutput {
+    marrow.store.RunnerOutput { exit_code: code, stdout: "", stderr: stderr.clone() }
+}
+
+priv fn tool_ok(stdout: str) -> marrow.store.RunnerOutput {
+    marrow.store.RunnerOutput { exit_code: 0u8, stdout: stdout.clone(), stderr: "" }
+}
+
+priv fn machine_error(text: str) -> str {
+    match parse_machine(text) {
+        .Ok(_) => "accepted",
+        .Err(msg) => msg,
+    }
+}
+
+// Unwraps a result that must succeed, printing the error otherwise.
+priv fn must(res: Result<str, str>) -> str needs { std.sys.Stdio } {
+    match res {
+        .Ok(out) => out.clone(),
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("unexpected machine error: $msg")
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn must_fail(res: Result<str, str>) -> str {
+    match res {
+        .Ok(out) => "unexpected success: $out",
+        .Err(msg) => msg.clone(),
+    }
+}
+
+// Returns the calls logged since the last time and clears the log.
+priv fn take_log(root: str) -> str needs { std.sys.Fs } {
+    let log: str = prof_read_log("$root/log")
+    marrow.store.remove_file_if_exists("$root/log")
+    log
+}
+
+// Two installed packages for `target`, plus host directories under `root`.
+priv fn seed_machine_host(root: str, target: str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError, marrow.store.StoreError } {
+    std.sys.Env.Test.set("HOME", "$root/home")
+    std.sys.Env.Test.set("MARROW_HOME", "$root/cache")
+    std.sys.Env.Test.set("MARROW_MACHINE_STATE_DIR", "$root/state")
+    std.sys.Env.Test.set("MARROW_LAUNCHD_DIR", "$root/launchd")
+    std.sys.Env.Test.set("MARROW_SYSTEMD_DIR", "$root/systemd")
+    std.sys.Env.Test.set("MARROW_SYSCTL_DIR", "$root/sysctl.d")
+    std.sys.Fs.make_dir_all("$root/reg")?
+    for name in ["web", "tool"] {
+        let sha: str = marrow.core.sha256_str(name)
+        std.sys.write_text("$root/reg/$name.toml", """
+name = "$name"
+version = "1.0.0"
+tag = "v1.0.0"
+repo = "example/$name"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["$name"]
+
+[assets]
+$target = "$name-{version}.tar.gz"
+
+[sha256]
+$target = "$sha"
+""")?
+        let dir: str = "$root/cache/store/$name-1.0.0-$target-${marrow.core.store_key(name, "1.0.0", target, sha)}"
+        marrow.store.ensure_dir(dir)?
+        marrow.store.write_executable_file("$dir/$name", "#!/bin/sh\n")?
+    }
+}
+
+priv const MACHINE_A: str = """
+[machine]
+hostname = "workstation-01"
+
+[registries]
+default = "reg"
+
+[packages]
+web = { version = "1.0.0", aliases = { www = "web" } }
+
+[services.web]
+cmd = "web --port 80"
+restart = "always"
+cwd = "/srv/web"
+env = { MODE = "prod" }
+
+[services.old]
+cmd = "old"
+
+[services.off]
+enabled = false
+cmd = "off"
+
+[darwin.defaults."com.apple.dock"]
+autohide = true
+tilesize = 40
+
+[darwin.casks]
+install = ["raycast", "ghostty"]
+
+[linux.sysctl]
+"fs.inotify.max_user_watches" = 524288
+"""
+
+// Keeps `web`, drops `old`, adds `new`, and changes every setting.
+priv const MACHINE_B: str = """
+[registries]
+default = "reg"
+
+[packages]
+web = { version = "1.0.0", aliases = { www = "web" } }
+
+[services.web]
+cmd = "web --port 80"
+restart = "always"
+cwd = "/srv/web"
+env = { MODE = "prod" }
+
+[services.new]
+cmd = "new"
+label = "com.example.new"
+
+[darwin.defaults."com.apple.dock"]
+autohide = false
+orientation = "left"
+
+[linux.sysctl]
+"fs.inotify.max_user_watches" = 1000
+"""
+
+test "machine_parse_accepts_every_section_and_sorts" {
+    let .Ok(m) = parse_machine("""
+[machine]
+hostname = "box.local"
+target = "linux-arm64"
+
+[registries]
+default = "reg"
+fork = "./fork"
+
+[packages]
+b = "2.0.0"
+a = { version = "1.0.0", source = "fork", aliases = { aa = "a" } }
+
+[services.zed]
+cmd = "zed"
+
+[services.api]
+enabled = false
+cmd = "api"
+restart = "no"
+label = "com.example.api"
+
+[darwin.defaults.NSGlobalDomain]
+"Key With Space" = "x\\"y"
+KeyRepeat = -2
+
+[darwin.casks]
+install = ["raycast", "font-x@beta", "user/tap/ghostty"]
+
+[linux.sysctl]
+"vm.swappiness" = 10
+"net.ipv4.tcp_rmem" = "4096 87380 6291456"
+""") else {
+        assert false
+        return
+    }
+    assert m.hostname == "box.local"
+    assert m.target == .Some(marrow.core.Target.LinuxArm64)
+    assert m.pins.packages[0].name == "a"
+    assert m.pins.packages[0].source == "fork"
+    assert m.pins.packages[0].aliases[0].name == "aa"
+    assert m.services[0].name == "api"
+    assert !m.services[0].enabled
+    assert m.services[0].restart == "no"
+    assert m.services[1].enabled
+    assert m.services[1].restart == "on-failure"
+    assert m.defaults == "[\"NSGlobalDomain\"]\n\"Key With Space\" = [\"string\", \"x\\\"y\"]\nKeyRepeat = [\"int\", \"-2\"]\n"
+    assert m.defaults_count == 2u64
+    assert m.casks[0] == "font-x@beta"
+    assert m.sysctl[0].key == "net.ipv4.tcp_rmem"
+    assert m.sysctl[1].value == "10"
+}
+
+test "machine_parse_rejects_unknown_and_unsafe_input" {
+    assert machine_error("x = 1\n").contains("root key 'x'")
+    assert machine_error("[env]\nA = \"b\"\n").contains("'[env]'")
+    assert machine_error("[services]\nx = 1\n").contains("'[services]'")
+    assert machine_error("[linux.other]\nx = 1\n").contains("'[linux.other]'")
+    assert machine_error("[darwin.defaults]\nx = 1\n").contains("unsupported section")
+    assert machine_error("[machine]\nname = \"x\"\n").contains("'name' in [machine]")
+    assert machine_error("[machine]\ntarget = \"solaris\"\n").contains("[machine].target")
+    assert machine_error("[machine]\nhostname = \"a b\"\n").contains("hostname")
+    assert machine_error("[machine]\nhostname = 1\n").contains("hostname")
+
+    // Duplicates and array tables never merge silently.
+    assert machine_error("[packages]\na = \"1\"\na = \"2\"\n").contains("duplicate key")
+    assert machine_error("[packages]\na = \"1\"\n[packages]\nb = \"1\"\n").contains("duplicate table")
+    assert machine_error("[[services.a]]\ncmd = \"a\"\n").contains("table")
+
+    for pin in ["\"latest\"", "\"^1.0\"", "\"*\"", "\"1.x || 2\"", "{ version = \"latest\" }", "{ version = \"1\", from_source = true }", "{ version = \"1\", repo = \"a/b\" }", "true"] {
+        assert machine_error("[packages]\njq = $pin\n") != "accepted"
+    }
+    assert machine_error("[registries]\nr = \"github:a/b@0123456\"\n").contains("marrow.machine.toml")
+    assert machine_error("[packages]\na = { version = \"1\", source = \"gone\" }\n").contains("unknown registry 'gone'")
+
+    for name in ["\"a b\"", "\"../x\"", "\"-x\"", "a.b", "\"\"", "\"x/y\"", "\"é\""] {
+        assert machine_error("[services.$name]\ncmd = \"x\"\n").contains("invalid service name")
+    }
+    for bad in [
+        "",
+        "cmd = \"\"",
+        "cmd = 1",
+        "cmd = \"a\\nb\"",
+        "cmd = \"x\"\nuser = \"root\"",
+        "cmd = \"x\"\nenabled = \"yes\"",
+        "cmd = \"x\"\nrestart = \"sometimes\"",
+        "cmd = \"x\"\ncwd = \"relative\"",
+        "cmd = \"x\"\ncwd = \"/a\\\\\"",
+        "cmd = \"x\"\nlabel = \"../evil\"",
+        "cmd = \"x\"\nlabel = \"web.service\"",
+        "cmd = \"x\"\nenv = { \"A B\" = \"c\" }",
+        "cmd = \"x\"\nenv = { A = 1 }",
+        "cmd = \"x\"\nenv = \"A=1\"",
+    ] {
+        assert machine_error("[services.web]\n$bad\n").contains("services.web]")
+    }
+    let secret: str = machine_error("[services.web]\ncmd = \"x\"\nenv = { TOKEN = \"hunter2\\n\" }\n")
+    assert secret.contains("TOKEN")
+    assert !secret.contains("hunter2")
+    assert machine_error("[services.web]\ncmd = \"x\\u0000\"\n") != "accepted"
+    assert machine_error("[services.Web]\ncmd = \"x\"\n[services.web]\ncmd = \"x\"\n").contains("same unit name")
+    assert machine_error("[services.a]\ncmd = \"x\"\n[services.b]\ncmd = \"x\"\nlabel = \"com.marrow.a\"\n").contains("same unit name")
+
+    assert machine_error("[darwin.defaults.\"-g\"]\nx = 1\n").contains("invalid domain")
+    assert machine_error("[darwin.defaults.d]\n\"-x\" = 1\n").contains("invalid key")
+    assert machine_error("[darwin.defaults.d]\nx = [1]\n").contains("[darwin.defaults.d].x")
+    assert machine_error("[darwin.casks]\nremove = []\n").contains("'remove'")
+    assert machine_error("[darwin.casks]\ninstall = \"x\"\n").contains("array")
+    assert machine_error("[darwin.casks]\ninstall = [\"--force\"]\n").contains("cask names")
+    assert machine_error("[darwin.casks]\ninstall = [\"a\", \"a\"]\n").contains("duplicate cask")
+    assert machine_error("[linux.sysctl]\n\"-a\" = 1\n").contains("invalid key")
+    assert machine_error("[linux.sysctl]\n\"a/../b\" = 1\n").contains("invalid key")
+    assert machine_error("[linux.sysctl]\n\"a.b\" = \"1\\nkernel.x = 2\"\n").contains("control characters")
+    assert machine_error("[linux.sysctl]\n\"a.b\" = true\n").contains("integer")
+}
+
+test "machine_paths_follow_overrides" {
+    provide { std.sys.Env.Test } {
+        assert resolve_machine_path(.None) == .Ok("/etc/marrow/marrow.machine.toml")
+        std.sys.Env.Test.set("MARROW_MACHINE_CONFIG", "/cfg/m.toml")
+        assert resolve_machine_path(.None) == .Ok("/cfg/m.toml")
+        assert resolve_machine_path(.Some("x.toml")) == .Ok("x.toml")
+        assert resolve_machine_path(.Some(" ")).is_err()
+
+        assert resolve_machine_state_dir().is_err()
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert resolve_machine_state_dir() == .Ok("/home/u/.local/state/marrow/machine")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/xdg")
+        assert resolve_machine_state_dir() == .Ok("/xdg/marrow/machine")
+        std.sys.Env.Test.set("MARROW_MACHINE_STATE_DIR", "/state")
+        assert resolve_machine_state_dir() == .Ok("/state")
+        std.sys.Env.Test.set("MARROW_MACHINE_STATE_DIR", "state")
+        assert resolve_machine_state_dir().is_err()
+    }
+}
+
+test "machine_renders_launchd_and_systemd_units" {
+    let .Ok(m) = parse_machine("""
+[services.web]
+cmd = 'run "a" <b> & echo $$HOME 50% \\d'
+restart = "always"
+cwd = "/srv/50%"
+env = { Q = 'a"b$$c%' }
+
+[services.once]
+cmd = "true"
+restart = "no"
+label = "com.example.once"
+env = { PATH = "/custom" }
+""") else {
+        assert false
+        return
+    }
+    let web: MachineService = m.services[1].clone()
+    assert render_launchd_plist(web, "/state", "digest") == """
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- generated by `marrow machine`; do not edit; packages: digest -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.marrow.web</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>run "a" &lt;b&gt; &amp; echo $$HOME 50% \\d</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>Q</key>
+    <string>a"b$$c%</string>
+    <key>PATH</key>
+    <string>/state/current/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/srv/50%</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+
+"""
+    assert render_systemd_unit(web, "/state", "digest") == """
+# generated by `marrow machine`; do not edit; packages: digest
+[Unit]
+Description=Marrow service web
+
+[Service]
+ExecStart=/bin/sh -c "run \\"a\\" <b> & echo $$$$HOME 50%% \\\\d"
+Restart=always
+WorkingDirectory=/srv/50%%
+Environment="Q=a\\"b$$c%%"
+Environment="PATH=/state/current/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+[Install]
+WantedBy=default.target
+
+"""
+    let once: MachineService = m.services[0].clone()
+    let plist: str = render_launchd_plist(once, "/state", "digest")
+    assert plist.contains("<string>com.example.once</string>")
+    assert plist.contains("<string>/custom</string>")
+    assert !plist.contains("current/bin")
+    assert !plist.contains("KeepAlive")
+    assert render_launchd_plist(MachineService { restart: "on-failure", ..once }, "/state", "d").contains("<key>SuccessfulExit</key>\n    <false/>")
+}
+
+test "machine_plan_is_read_only_and_cli_checks_usage" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-machine-plan-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.join("r")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, MachineTestRunner(root, "501") } {
+            seed_machine_host(root, "darwin-arm64")?
+            let manifest: str = "$root/m.toml"
+            std.sys.write_text(manifest, MACHINE_A.replace("[services.web]", "tool = \"1.0.0\"\n\n[services.web]"))?
+            std.sys.Env.Test.set("MARROW_MACHINE_CONFIG", manifest)
+            let sha: str = marrow.core.sha256_str("tool")
+            let skey: str = marrow.core.store_key("tool", "1.0.0", "darwin-arm64", sha)
+            marrow.store.remove_if_exists("$root/cache/store/tool-1.0.0-darwin-arm64-$skey")
+
+            assert dispatch(["machine", "plan", "--target", "darwin-arm64"].to_vec()) == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("machine:    $manifest\nhostname:   workstation-01\ntarget:     darwin-arm64\n")
+            assert out.contains("packages:   2 (cached: 1, download: 1)")
+            assert out.contains("  web  1.0.0  cached (store)")
+            assert out.contains("  tool  1.0.0  download")
+            assert out.contains("services:   3\n  off  disabled  restart=on-failure\n  old  enabled  restart=on-failure\n  web  enabled  restart=always  env: MODE\n")
+            assert out.contains("darwin.defaults: 2\ndarwin.casks: 2\n  ghostty\n  raycast\n")
+            assert out.contains("linux.sysctl: 1\n  fs.inotify.max_user_watches = 524288\n")
+            assert !out.contains("prod")
+
+            std.sys.Fs.make_dir_all("$root/cache/blobs/sha256")?
+            std.sys.write_text(marrow.store.blob_path("$root/cache", sha), "blob")?
+            assert must(plan_machine(manifest, .Some(marrow.core.Target.DarwinArm64))).contains("  tool  1.0.0  cached (blob)")
+
+            // No tool ran, and neither state nor host files exist.
+            assert take_log(root).is_empty()
+            for dir in ["state", "launchd", "systemd", "sysctl.d"] {
+                assert !path_exists("$root/$dir")
+            }
+
+            for args in [
+                ["machine"].to_vec(),
+                ["machine", "apply"].to_vec(),
+                ["machine", "plan", "--offline"].to_vec(),
+                ["machine", "plan", "--target"].to_vec(),
+                ["machine", "plan", "--target", "beos"].to_vec(),
+                ["machine", "sync", "--target", "linux-x86_64"].to_vec(),
+                ["machine", "switch", "--offline"].to_vec(),
+                ["machine", "switch", "a", "b"].to_vec(),
+                ["machine", "rollback", "x"].to_vec(),
+            ] {
+                assert dispatch(args) == 2u8
+            }
+            assert dispatch(["machine", "switch", "--help"].to_vec()) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: marrow machine switch [path] [--dry-run]")
+            assert help_text().contains("machine <plan|sync|switch|rollback> [path]")
+
+            // A target for another host stops sync and switch.
+            std.sys.write_text(manifest, "[machine]\ntarget = \"windows-x86_64\"\n")?
+            assert dispatch(["machine", "sync"].to_vec()) == 1u8
+            assert dispatch(["machine", "switch"].to_vec()) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("[machine].target is 'windows-x86_64', but this host is")
+            assert !path_exists("$root/state")
+        }
+    }
+}
+
+test "machine_sync_offline_restores_blobs_without_activation" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-machine-sync-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.join("r")?
+        let body: str = "#!/bin/sh\necho raw\n"
+        let sha: str = marrow.core.sha256_str(body)
+        let cfg: FakeSyncConfig = FakeSyncConfig {
+            log_file: "$root/log",
+            url1: "",
+            body1: "",
+            url2: "",
+            body2: "",
+            tar_bin_name: "",
+            tar_bin_body: "",
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileSyncFakeRunner(cfg) } {
+            let host: marrow.core.Target = marrow.core.Target.detect()
+            seed_machine_host(root, host.as_str())?
+            std.sys.write_text("$root/reg/raw.toml", host_raw_recipe_toml("raw", "1.0.0", "raw-{version}-bin", "[\"raw\"]", sha))?
+            let manifest: str = "$root/m.toml"
+            std.sys.write_text(manifest, MACHINE_A.replace("[services.web]", "raw = \"1.0.0\"\n\n[services.web]"))?
+
+            assert dispatch(["machine", "sync", manifest.clone(), "--offline"].to_vec()) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("offline mode")
+            assert prof_read_log("$root/log").is_empty()
+
+            std.sys.Fs.make_dir_all("$root/cache/blobs/sha256")?
+            std.sys.write_text(marrow.store.blob_path("$root/cache", sha), body)?
+            assert dispatch(["machine", "sync", "--offline", manifest.clone()].to_vec()) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "machine: synced 2 package(s) for ${host.as_str()} (store: 1, blob: 1, downloaded: 0)\n"
+            assert must(sync_machine(manifest, host, false)).contains("(store: 2, blob: 0, downloaded: 0)")
+            assert !path_exists("$root/state")
+            assert !prof_read_log("$root/log").contains("curl")
+        }
+    }
+}
+
+test "machine_linux_switch_is_idempotent_and_rolls_back" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-machine-linux-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.join("r")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, MachineTestRunner(root, "1000") } {
+            seed_machine_host(root, "linux-x86_64")?
+            let linux: marrow.core.Target = marrow.core.Target.LinuxX86_64
+            let manifest: str = "$root/m.toml"
+            let gen1: str = "$root/state/gen-1"
+            let conf: str = "$root/sysctl.d/99-marrow-machine.conf"
+            std.sys.write_text(manifest, MACHINE_A)?
+
+            // A dry run describes the changes and makes none.
+            let dry: str = must(switch_machine(manifest, linux, true))
+            assert dry.contains("would switch none -> new generation (2 bins, 2 services)")
+            assert dry.contains("  load $conf\n")
+            assert dry.contains("  write and start $root/systemd/marrow-web.service\n")
+            assert dry.contains("note: skipped [darwin.defaults] on linux-x86_64")
+            assert !path_exists("$root/state")
+            assert !path_exists("$root/systemd")
+            assert take_log(root).is_empty()
+
+            let first: str = must(switch_machine(manifest, linux, false))
+            assert first.starts_with("machine: switched none -> gen-1 (2 bins, 2 services)\n")
+            assert first.contains("note: skipped [darwin.casks] on linux-x86_64")
+            assert std.sys.Fs.read_link("$root/state/current")? == "gen-1"
+            assert path_exists("$gen1/bin/web")
+            assert std.sys.Fs.read_link("$gen1/bin/www")? == std.sys.Fs.read_link("$gen1/bin/web")?
+            for file in ["com.marrow.web.plist", "com.marrow.old.plist", "marrow-web.service", "marrow-old.service"] {
+                assert is_regular_file("$gen1/services/$file")
+            }
+            assert !path_exists("$gen1/services/marrow-off.service")
+            assert !path_exists("$gen1/darwin-defaults-prev.txt")
+            assert !path_exists("$root/launchd")
+            assert std.sys.Fs.read_text("$gen1/sysctl.conf")? == "# generated by `marrow machine`; do not edit\nfs.inotify.max_user_watches = 524288\n"
+            assert std.sys.Fs.read_text(conf)? == std.sys.Fs.read_text("$gen1/sysctl.conf")?
+            let web_unit: str = std.sys.Fs.read_text("$root/systemd/marrow-web.service")?
+            assert web_unit == std.sys.Fs.read_text("$gen1/services/marrow-web.service")?
+            assert web_unit.contains("PATH=$root/state/current/bin:")
+            let meta: str = std.sys.Fs.read_text("$gen1/generation")?
+            assert meta.starts_with("version=1\ntarget=linux-x86_64\nfingerprint=")
+            assert meta.contains("\nprev=\nscope=user\nunit.com.marrow.old.plist=")
+            assert meta.contains("\nunit.marrow-web.service=${marrow.core.sha256_str(web_unit)}\n")
+            assert meta.contains("\nsysctl=")
+            assert take_log(root).trim() == "sysctl -p $conf\nsystemctl --user daemon-reload\nsystemctl --user enable marrow-old.service\nsystemctl --user restart marrow-old.service\nsystemctl --user enable marrow-web.service\nsystemctl --user restart marrow-web.service"
+
+            // Unchanged input runs nothing and creates nothing.
+            assert must(switch_machine(manifest, linux, false)) == "machine: unchanged (gen-1, 2 bins, 2 services)\n"
+            assert take_log(root).is_empty()
+            assert !path_exists("$root/state/gen-2")
+            assert must_fail(rollback_machine(linux)).contains("no previous machine generation")
+
+            // The unchanged `web` keeps running; `old` stops; `new` starts.
+            std.sys.write_text(manifest, MACHINE_B)?
+            assert must(switch_machine(manifest, linux, false)).starts_with("machine: switched gen-1 -> gen-2 (2 bins, 2 services)\n")
+            assert !path_exists("$root/systemd/marrow-old.service")
+            assert is_regular_file("$root/systemd/com.example.new.service")
+            assert take_log(root).trim() == "sysctl -p $conf\nsystemctl --user stop marrow-old.service\nsystemctl --user disable marrow-old.service\nsystemctl --user daemon-reload\nsystemctl --user enable com.example.new.service\nsystemctl --user restart com.example.new.service"
+
+            // Rollback needs no manifest and restores gen-1 exactly.
+            std.sys.Fs.remove(manifest)?
+            assert must(rollback_machine(linux)) == "machine: rolled back gen-2 -> gen-1 (2 bins, 2 services)\n"
+            assert std.sys.Fs.read_link("$root/state/current")? == "gen-1"
+            assert is_regular_file("$root/systemd/marrow-old.service")
+            assert !path_exists("$root/systemd/com.example.new.service")
+            assert std.sys.Fs.read_text(conf)?.contains("= 524288")
+            let undo: str = take_log(root)
+            assert undo.contains("systemctl --user stop com.example.new.service")
+            assert undo.contains("systemctl --user restart marrow-old.service")
+            assert !undo.contains("marrow-web")
+            assert !path_exists("$root/state/.pending")
+
+            // Dropping [linux.sysctl] removes the drop-in. A package change
+            // restarts services whose own definition is the same.
+            std.sys.write_text(manifest, "[registries]\ndefault = \"reg\"\n[packages]\ntool = \"1.0.0\"\n[services.old]\ncmd = \"old\"\n")?
+            assert must(switch_machine(manifest, linux, false)).contains("gen-1 -> gen-3 (1 bins, 1 services)")
+            assert !path_exists(conf)
+            assert take_log(root).contains("systemctl --user restart marrow-old.service")
+        }
+    }
+}
+
+// Machines resolve packages like profiles, so `[wrap]` commands get launchers.
+test "machine_schema_v2_launchers_switch_and_roll_back" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-machine-wrap-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.join("r")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, MachineTestRunner(root, "1000") } {
+            seed_machine_host(root, "linux-x86_64")?
+            let linux: marrow.core.Target = marrow.core.Target.LinuxX86_64
+            let manifest: str = "$root/m.toml"
+            let sha: str = marrow.core.sha256_str("wrapped")
+            std.sys.write_text("$root/reg/wrapped.toml", """
+schema_version = 2
+name = "wrapped"
+version = "1.0.0"
+repo = "example/wrapped"
+
+[wrap]
+TOOL_DIR = "share"
+
+[target.linux-x86_64]
+asset = "wrapped.tar.gz"
+sha256 = "$sha"
+bins = ["wrapped=libexec/wrapped"]
+""")?
+            let dir: str = "$root/cache/store/wrapped-1.0.0-linux-x86_64-${marrow.core.store_key("wrapped", "1.0.0", "linux-x86_64", sha, 2u64)}"
+            marrow.store.ensure_dir("$dir/libexec")?
+            marrow.store.ensure_dir("$dir/share")?
+            marrow.store.write_executable_file("$dir/libexec/wrapped", "#!/bin/sh\n")?
+
+            let service: str = "[services.old]\ncmd = \"old\"\n"
+            std.sys.write_text(manifest, "[registries]\ndefault = \"reg\"\n[packages]\nwrapped = \"1.0.0\"\n$service")?
+            assert must(switch_machine(manifest, linux, false)).starts_with("machine: switched none -> gen-1 (1 bins, 1 services)\n")
+            let launcher: str = "$root/state/gen-1/bin/wrapped"
+            assert is_regular_file(launcher)
+            let text: str = std.sys.Fs.read_text(launcher)?
+            assert text.contains("TOOL_DIR") && text.contains("$dir/libexec/wrapped")
+            let meta: str = std.sys.Fs.read_text("$root/state/gen-1/generation")?
+            assert meta.starts_with("version=2\ntarget=linux-x86_64\nfingerprint=")
+            assert meta.contains("\nscope=user\nunit.com.marrow.old.plist=")
+            assert meta.contains("\nwrap=${marrow.core.sha256_str(text)}\n")
+            assert must(switch_machine(manifest, linux, false)) == "machine: unchanged (gen-1, 1 bins, 1 services)\n"
+
+            std.sys.write_text(manifest, "[registries]\ndefault = \"reg\"\n[packages]\ntool = \"1.0.0\"\n$service")?
+            assert must(switch_machine(manifest, linux, false)).contains("gen-1 -> gen-2 (1 bins, 1 services)")
+            assert std.sys.Fs.read_text("$root/state/gen-2/generation")?.starts_with("version=1\n")
+
+            // A modified launcher stops the rollback before the host changes.
+            let _ = take_log(root)
+            std.sys.Fs.remove(launcher)?
+            marrow.store.write_executable_file(launcher, "#!/bin/sh\necho changed\n")?
+            assert must_fail(rollback_machine(linux)).contains("binary 'wrapped' launcher does not match its recorded digest")
+            assert std.sys.Fs.read_link("$root/state/current")? == "gen-2"
+            assert take_log(root).is_empty()
+            std.sys.Fs.remove(launcher)?
+            marrow.store.write_executable_file(launcher, text)?
+            assert must(rollback_machine(linux)) == "machine: rolled back gen-2 -> gen-1 (1 bins, 1 services)\n"
+        }
+    }
+}
+
+test "machine_darwin_switch_snapshots_and_restores_preferences" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-machine-darwin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.join("r")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, MachineTestRunner(root, "501") } {
+            seed_machine_host(root, "darwin-arm64")?
+            let mac: marrow.core.Target = marrow.core.Target.DarwinArm64
+            let manifest: str = "$root/m.toml"
+            let dock: str = "$root/prefs/com.apple.dock"
+            std.sys.Fs.make_dir_all("$root/prefs")?
+            std.sys.write_text("$dock.tilesize", "float:64.5")?
+            std.sys.write_text("$dock.orientation", "string:bot\"tom\nedge")?
+            std.sys.write_text(manifest, MACHINE_A)?
+
+            let dry: str = must(switch_machine(manifest, mac, true))
+            assert dry.contains("  install cask ghostty\n")
+            assert !dry.contains("raycast")
+            assert dry.contains("  write preferences: 2\n")
+            assert dry.contains("note: skipped [linux.sysctl] on darwin-arm64")
+            assert take_log(root).trim() == "brew list --cask"
+
+            let _ = must(switch_machine(manifest, mac, false))
+            let plist: str = "$root/launchd/com.marrow.web.plist"
+            assert std.sys.Fs.read_text(plist)? == std.sys.Fs.read_text("$root/state/gen-1/services/com.marrow.web.plist")?
+            assert is_regular_file("$root/state/gen-1/services/marrow-web.service")
+            assert !path_exists("$root/systemd")
+            assert !path_exists("$root/sysctl.d")
+            assert prof_read_log("$dock.autohide") == "boolean:1"
+            assert prof_read_log("$dock.tilesize") == "integer:40"
+            assert std.sys.Fs.read_text("$root/state/gen-1/darwin-defaults-prev.txt")? == "[\"com.apple.dock\"]\nautohide = []\ntilesize = [\"float\", \"64.5\"]\n"
+            let log: str = take_log(root)
+            assert log.contains("brew install --cask ghostty")
+            assert !log.contains("--cask raycast")
+            assert log.contains("defaults write com.apple.dock autohide -bool true")
+            assert log.contains("launchctl bootstrap gui/501 $plist")
+            assert must(switch_machine(manifest, mac, false)).contains("unchanged (gen-1")
+            assert take_log(root).is_empty()
+
+            std.sys.write_text(manifest, MACHINE_B)?
+            let _ = must(switch_machine(manifest, mac, false))
+            assert prof_read_log("$dock.autohide") == "boolean:0"
+            assert prof_read_log("$dock.orientation") == "string:left"
+            let log2: str = take_log(root)
+            assert log2.contains("launchctl bootout gui/501/com.marrow.old")
+            assert log2.contains("launchctl bootstrap gui/501 $root/launchd/com.example.new.plist")
+            assert !log2.contains("com.marrow.web")
+
+            // Booleans and multi-line strings come back with their type.
+            let _ = must(rollback_machine(mac))
+            assert prof_read_log("$dock.autohide") == "boolean:1"
+            assert prof_read_log("$dock.orientation") == "string:bot\"tom\nedge"
+            assert prof_read_log("$dock.tilesize") == "integer:40"
+            assert is_regular_file("$root/launchd/com.marrow.old.plist")
+            assert !path_exists("$root/launchd/com.example.new.plist")
+            let _ = take_log(root)
+
+            // A value rollback could not restore stops the switch first.
+            std.sys.write_text("$dock.autohide", "array:(1)")?
+            assert must_fail(switch_machine(manifest, mac, false)).contains("could not restore")
+            // So does a failing cask.
+            std.sys.write_text("$dock.autohide", "boolean:1")?
+            std.sys.write_text("$root/fail", "brew install")?
+            std.sys.write_text(manifest, MACHINE_B.replace("[linux.sysctl]", "[darwin.casks]\ninstall = [\"ghostty\"]\n\n[linux.sysctl]"))?
+            assert must_fail(switch_machine(manifest, mac, false)).contains("nothing was switched")
+            assert std.sys.Fs.read_link("$root/state/current")? == "gen-1"
+            assert !path_exists("$root/state/gen-3")
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, MachineTestRunner(root, "0") } {
+            seed_machine_host(root, "darwin-arm64")?
+            std.sys.Env.Test.set("MARROW_MACHINE_STATE_DIR", "$root/root-state")
+            std.sys.write_text("$root/m.toml", MACHINE_A.replace("com.apple.dock", "com.apple.other"))?
+            assert must_fail(switch_machine("$root/m.toml", marrow.core.Target.DarwinArm64, false)).contains("Homebrew refuses to run as root")
+        }
+    }
+}
+
+test "machine_failed_switch_restores_and_interrupted_switch_recovers" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-machine-fail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.join("r")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, MachineTestRunner(root, "0") } {
+            seed_machine_host(root, "linux-x86_64")?
+            let linux: marrow.core.Target = marrow.core.Target.LinuxX86_64
+            let manifest: str = "$root/m.toml"
+            let current: str = "$root/state/current"
+
+            // The very first switch fails: nothing stays behind.
+            std.sys.write_text(manifest, MACHINE_A)?
+            std.sys.write_text("$root/fail", "restart marrow-web.service")?
+            let err: str = must_fail(switch_machine(manifest, linux, false))
+            assert err.contains("`systemctl restart marrow-web.service` failed: injected failure")
+            assert err.contains("previous state was restored")
+            assert !path_exists(current)
+            assert !path_exists("$root/state/gen-1")
+            assert !path_exists("$root/systemd/marrow-web.service")
+            assert !path_exists("$root/sysctl.d/99-marrow-machine.conf")
+
+            std.sys.Fs.remove("$root/fail")?
+            let _ = must(switch_machine(manifest, linux, false))
+            let _ = take_log(root)
+
+            // A later failure returns to gen-1 and restarts its services.
+            std.sys.write_text(manifest, MACHINE_B)?
+            std.sys.write_text("$root/fail", "restart com.example.new.service")?
+            assert must_fail(switch_machine(manifest, linux, false)).contains("previous state was restored")
+            assert std.sys.Fs.read_link(current)? == "gen-1"
+            assert !path_exists("$root/state/gen-2")
+            assert is_regular_file("$root/systemd/marrow-old.service")
+            assert !path_exists("$root/systemd/com.example.new.service")
+            assert take_log(root).contains("systemctl restart marrow-old.service")
+
+            // When restoring fails too, the marker stays and rollback resumes.
+            std.sys.write_text("$root/fail", "daemon-reload")?
+            assert must_fail(switch_machine(manifest, linux, false)).contains("restoring the previous state also failed")
+            assert std.sys.Fs.read_text("$root/state/.pending")? == "gen-2"
+            assert must_fail(rollback_machine(linux)).contains("rollback is incomplete")
+            std.sys.Fs.remove("$root/fail")?
+            assert must(rollback_machine(linux)) == "machine: rolled back gen-2 -> gen-1 (2 bins, 2 services)\n"
+            assert !path_exists("$root/state/.pending")
+            assert std.sys.Fs.read_link(current)? == "gen-1"
+
+            // A crash right after gen-3 went live: the next switch undoes it first.
+            let _ = must(switch_machine(manifest, linux, false))
+            assert std.sys.Fs.read_link(current)? == "gen-3"
+            std.sys.write_text("$root/state/.pending", "gen-3")?
+            std.sys.write_text(manifest, MACHINE_A)?
+            assert must(switch_machine(manifest, linux, true)).starts_with("machine: would first roll back interrupted gen-3\n")
+            let recovered: str = must(switch_machine(manifest, linux, false))
+            assert recovered == "machine: rolled back interrupted gen-3\nmachine: unchanged (gen-1, 2 bins, 2 services)\n"
+            assert !path_exists("$root/systemd/com.example.new.service")
+
+            std.sys.write_text("$root/state/.pending", "../evil")?
+            assert must_fail(switch_machine(manifest, linux, false)).contains("corrupt pending marker")
+        }
+    }
+}
+
+test "machine_refuses_foreign_files_tampering_and_other_scopes" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-machine-guard-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root: str = tmp.join("r")?
+        let linux: marrow.core.Target = marrow.core.Target.LinuxX86_64
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, MachineTestRunner(root, "1000") } {
+            seed_machine_host(root, "linux-x86_64")?
+            let manifest: str = "$root/m.toml"
+            let unit: str = "$root/systemd/marrow-web.service"
+            std.sys.write_text(manifest, MACHINE_A)?
+
+            // A foreign unit, or a symlink, is never replaced.
+            std.sys.Fs.make_dir_all("$root/systemd")?
+            std.sys.write_text(unit, "[Service]\nExecStart=/mine\n")?
+            assert must_fail(switch_machine(manifest, linux, false)).contains("was not written by `marrow machine`")
+            assert std.sys.Fs.read_text(unit)?.contains("/mine")
+            std.sys.Fs.remove(unit)?
+            std.sys.Fs.symlink("$root/m.toml", unit)?
+            assert must_fail(switch_machine(manifest, linux, false)).contains("was not written by `marrow machine`")
+            std.sys.Fs.remove(unit)?
+            assert !path_exists("$root/state/gen-1")
+            assert take_log(root).is_empty()
+
+            let _ = must(switch_machine(manifest, linux, false))
+            std.sys.write_text(manifest, MACHINE_B)?
+            let _ = must(switch_machine(manifest, linux, false))
+            let _ = take_log(root)
+
+            // Rollback validates both generations before touching the host.
+            for file in ["gen-1/services/marrow-web.service", "gen-1/sysctl.conf", "gen-2/services/com.example.new.plist"] {
+                let path: str = "$root/state/$file"
+                let good: str = std.sys.Fs.read_text(path)?
+                std.sys.write_text(path, "$good# edited\n")?
+                assert must_fail(rollback_machine(linux)).contains("does not match its recorded digest")
+                std.sys.write_text(path, good)?
+            }
+            std.sys.write_text("$root/state/gen-1/services/extra.service", "x")?
+            assert must_fail(rollback_machine(linux)).contains("metadata does not record")
+            std.sys.Fs.remove("$root/state/gen-1/services/extra.service")?
+            let meta_path: str = "$root/state/gen-1/generation"
+            let meta: str = std.sys.Fs.read_text(meta_path)?
+            std.sys.write_text(meta_path, meta.replace("unit.marrow-web.service=", "unit...-web.service="))?
+            assert must_fail(rollback_machine(linux)).contains("gen-1")
+            std.sys.write_text(meta_path, "${meta}sysctl=${marrow.core.sha256_str("x")}\n")?
+            assert must_fail(rollback_machine(linux)).contains("unexpected metadata line")
+            std.sys.write_text(meta_path, meta)?
+            assert std.sys.Fs.read_link("$root/state/current")? == "gen-2"
+            assert take_log(root).is_empty()
+
+            // One writer at a time.
+            let held: Result<ProfileWriteLock, str> = lock_machine_state("$root/state", false)
+            match move held {
+                .Ok(lock) => {
+                    assert must_fail(rollback_machine(linux)).contains("machine state '$root/state' is busy")
+                    assert must_fail(switch_machine(manifest, linux, false)).contains("is busy")
+                    release_profile_lock(move lock)
+                },
+                .Err(_) => assert false,
+            }
+
+            // Without root or an override there is nowhere to load sysctl from.
+            std.sys.Env.Test.set("MARROW_SYSCTL_DIR", "")
+            std.sys.Env.Test.set("MARROW_MACHINE_STATE_DIR", "$root/other")
+            assert must_fail(switch_machine(manifest, linux, false)).contains("requires root")
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, MachineTestRunner(root, "0") } {
+            seed_machine_host(root, "linux-x86_64")?
+            assert must_fail(rollback_machine(linux)).contains("has scope 'user', but this command runs in scope 'system'")
+            std.sys.Env.Test.set("MARROW_MACHINE_STATE_DIR", "$root/none")
+            assert must_fail(rollback_machine(linux)).contains("no active machine generation")
+            assert !path_exists("$root/none")
+        }
+    }
+}
+
+priv layer MissingDefaultsRunner(stderr_msg: str): marrow.store.CommandRunner {
+    fn run_capture(_program: str, _args: Vec<str>, _cwd: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        tool_exit(1u8, stderr_msg.clone())
+    }
+    fn run_capture_stdin(program: str, _args: Vec<str>, _cwd: str, _stdin: str) -> marrow.store.RunnerOutput fails { marrow.store.StoreError } {
+        fail marrow.store.StoreError.CommandFailed { program: program.clone(), code: 99u8, stderr: "forbidden" }
+    }
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { marrow.store.StoreError } {
+        1u8
+    }
+    fn download_blobs_batch(_tasks: Vec<marrow.store.BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { marrow.store.StoreError } {
+        false
+    }
+    fn self_path() -> str {
+        "/usr/local/bin/marrow"
+    }
+    fn pid() -> u32 {
+        77u32
+    }
+}
+
+test "machine_defaults_recognizes_modern_macos_missing_messages" {
+    for msg in [
+        "The domain/default pair of (com.example.app, Foo) does not exist",
+        "Error: Could not find key 'Foo' in domain 'com.example.app'.",
+        "Error: Domain 'com.example.app' not found.",
+    ] {
+        provide { MissingDefaultsRunner(msg) } {
+            assert read_pref_type("com.example.app", "Foo") == .Ok("")
+        }
+    }
+    provide { MissingDefaultsRunner("Error: permission denied") } {
+        assert read_pref_type("com.example.app", "Foo").is_err()
+    }
+}

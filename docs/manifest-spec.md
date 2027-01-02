@@ -1,14 +1,14 @@
 # Marrow Manifest Specification
 
-This document covers the TOML formats Marrow reads and the proposed machine format.
+This document covers the TOML formats Marrow reads.
 
 1. `marrow.toml` — Project environment manifest (Tier 1)
 2. `marrow.lock` — Deterministic project lockfile
 3. `packages/<name>.toml` — Package catalog manifest
-4. `marrow.profile.toml` — User profile manifest (Tier 2, packages only)
-5. `marrow.machine.toml` — Machine configuration manifest (Tier 3, planned)
+4. `marrow.profile.toml` — User profile manifest (Tier 2)
+5. `marrow.machine.toml` — Machine configuration manifest (Tier 3)
 
-Marrow reads UTF-8 and supports a subset of TOML, including strings, integers, booleans, arrays and inline tables. Validation varies by section. Project manifests can ignore unknown keys, while profile manifests reject them.
+Marrow reads UTF-8 and supports a subset of TOML, including strings, integers, booleans, arrays and inline tables. Validation varies by section. Project manifests can ignore unknown keys, while profile and machine manifests reject them.
 
 ---
 
@@ -647,10 +647,10 @@ ref = "refs/tags/{tag}"
 
 ### Field Rules
 
-- **Schema version (`schema_version`)** — Optional integer defaulting to `1`. Schema `1` rejects the schema `2` fields below. Higher versions fail with an upgrade message. Schema `2` recipes work in both project manifests and `marrow.profile.toml`.
+- **Schema version (`schema_version`)** — Optional integer defaulting to `1`. Schema `1` rejects the schema `2` fields below. Higher versions fail with an upgrade message. Schema `2` recipes work in project manifests, `marrow.profile.toml` and `marrow.machine.toml`.
 - **Per-target tables (`[target.<target>]`, schema 2)** — Replaces `[assets]` and `[sha256]` (which are rejected in schema 2) with one table per target containing required `asset` and optional `sha256`, `strip_components`, and `bins`. Command resolution precedence is exact `[bins_by_version]` match, then `[target.<target>].bins`, then top-level `bins`.
 - **Explicit command paths (`name=path`, schema 2)** — A `bins` entry may map a command name to a relative path inside the extracted package root (for example `"git=bin/git"` or `"lua-language-server=bin/lua-language-server"`). Plain names keep the default lookup.
-- **Command launchers (`[wrap]`, schema 2)** — When `[wrap]` is present (even empty), Marrow writes a POSIX `sh` launcher in `envs/<env-key>/bin/` (or a profile's `gen-<N>/bin/`) instead of a symlink. Each key is an environment variable set only if unset (`${VAR+x}`) to `<package-root>/<relative-path>`, and the launcher `exec`s the real binary with `"$@"`. Recipes with `[wrap]` must declare every command as `name=path`; neither `[wrap]` nor `name=path` can be combined with `[source_build]`.
+- **Command launchers (`[wrap]`, schema 2)** — When `[wrap]` is present (even empty), Marrow writes a POSIX `sh` launcher in `envs/<env-key>/bin/` (or a profile or machine generation's `bin/`) instead of a symlink. Each key is an environment variable set only if unset (`${VAR+x}`) to `<package-root>/<relative-path>`, and the launcher `exec`s the real binary with `"$@"`. Recipes with `[wrap]` must declare every command as `name=path`; neither `[wrap]` nor `name=path` can be combined with `[source_build]`.
 - **Template placeholders** in `[assets]`, `[target.<target>].asset`, `checksum_asset`, `[checksum_index].<target>.url`, and `[source_build].cmd` use `{version}` for the requested version and `{tag}` for the corresponding release tag. A source build can override the recipe version only if its command includes `{version}` or `{tag}`. In source commands, substituted versions (including overrides used to derive tags) and names must start with an ASCII letter or digit and may then include ASCII letters, digits, `.`, `_`, `+`, and `-`. Tags also allow `@` anywhere and `/` after the first character, as in `@biomejs/biome@2.6.12`.
 - **JSON checksum indices (`[checksum_index]`)** — Optional per-target table mapping `<target>` to an inline table for publishers that list archive digests in a JSON release manifest (`{ "base_url": "...", "releases": [ { "version": "...", "channel": "...", "<arch_key>": "...", "sha256": "..." } ] }`) rather than per-file checksum text. Supported keys are `url` (required HTTPS manifest URL), `channel` (optional exact `"channel"` value to match), `arch_key` (JSON key for CPU architecture, default `"arch"`), `arch` (optional exact architecture value to match), and `archive_key` (optional archive path key verified against the resolved asset URL, joined with `"base_url"` when relative). Matching is exact on `"version"` and every configured filter; missing, duplicate, malformed (not exactly 64 lowercase hex characters), or unparsable manifests fail closed without downloading the archive.
 - **`[provenance]`** pins the signer of the release's GitHub build provenance and makes `marrow lock` verify it. It requires `attestation = "github-provenance"`, `source_kind = "github-release"` and an `owner/name` `repo`. Unknown keys and non-string values are errors. Add it only after verifying the release, and read the identity from the certificate (`gh attestation verify <file> --repo <repo> --format json`), not from the repository's current workflow files.
@@ -807,30 +807,113 @@ Root keys, unknown keys or sections, and invalid or unavailable pins are rejecte
 
 ---
 
-## 5. `marrow.machine.toml` (Tier 3 — Machine Configuration, Planned)
+## 5. `marrow.machine.toml` (Tier 3 — Machine Configuration)
 
-The proposed machine manifest would live at `/etc/marrow/marrow.machine.toml` or in a host configuration repository. The CLI has no `machine` command today.
+Describes pinned tools, background services and system settings for one macOS or Linux machine. Marrow reads the explicit `[path]` argument, then `$MARROW_MACHINE_CONFIG`, then `/etc/marrow/marrow.machine.toml`.
 
 ```toml
 [machine]
 hostname = "workstation-01"
-target = "darwin-arm64" # or "linux-x86_64" / "linux-arm64"
+target = "darwin-arm64"
+
+[registries]
+default = "packages"
 
 [packages]
-git = "2.48.0"
-tailscale = "1.82.0"
+ripgrep = "16.0.0"
+neovim = { version = "0.13.0", aliases = { vim = "nvim" } }
 
 [services.caddy]
-enabled = true
 cmd = "caddy run --config /etc/caddy/Caddyfile"
 restart = "on-failure"
+cwd = "/srv/www"
+env = { XDG_DATA_HOME = "/var/lib/caddy" }
 
 [darwin.defaults."com.apple.dock"]
 autohide = true
 tilesize = 40
 
+[darwin.casks]
+install = ["ghostty", "raycast"]
+
 [linux.sysctl]
 "fs.inotify.max_user_watches" = 524288
 ```
 
-The plan is to stage a generation with its service units before switching and retain earlier generations for rollback.
+Parsing is strict. Root keys, unknown sections and keys, duplicate tables and keys, array tables, and floating package versions fail the whole command before anything changes. Errors name the key and never print `cmd`, `env` or preference values.
+
+### Sections
+
+| Section | Keys |
+| --- | --- |
+| `[machine]` | `hostname` labels the plan; Marrow does not rename the host. `target` must match the host for `sync` and `switch`. Both are optional. |
+| `[registries]`, `[packages]` | The same exact pins, `source`, `aliases` and local registries as [`marrow.profile.toml`](#4-marrowprofiletoml-tier-2--user-profile). Remote registries, `repo` and `from_source` are rejected. |
+| `[services.<name>]` | See below. Names use letters, digits, `-` and `_`. |
+| `[darwin.defaults.<domain>]` | Preference keys with a boolean, integer or string value, written with `defaults write`. |
+| `[darwin.casks]` | `install` lists Homebrew casks. Missing ones are installed. Marrow never uninstalls a cask. |
+| `[linux.sysctl]` | Kernel settings with an integer or string value. |
+
+#### `[services.<name>]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cmd` | `string` | required | Command run with `/bin/sh -c`. |
+| `enabled` | `bool` | `true` | A disabled service appears in `plan` only. Switching to `false` stops and removes its unit. |
+| `restart` | `string` | `"on-failure"` | `"no"`, `"on-failure"` or `"always"`. |
+| `cwd` | `string` | none | Absolute working directory. |
+| `env` | inline table | none | String variables. Do not put secrets here: installed unit files are world-readable. |
+| `label` | `string` | `com.marrow.<name>` (launchd), `marrow-<name>` (systemd) | Unit name for both systems, without an extension. |
+
+A service's `PATH` starts with the active generation's `bin` directory, followed by the system directories, unless `env` sets `PATH`. Control characters are rejected in every string.
+
+### Commands
+
+`marrow machine plan [path] [--target <triple>]` is read-only. It validates the manifest and lists packages with their state (`cached (store)`, `cached (blob)` or `download`), services, preference count, casks and sysctl entries. Without `--target` it uses `[machine].target`, then the host. It runs no host tools and uses no network.
+
+`marrow machine sync [path] [--offline]` prepares the pinned packages in the store with the same checks as `marrow profile sync`. It activates nothing.
+
+`marrow machine switch [path] [--dry-run]` activates the manifest. Packages must already be in the store, so run `sync` first. `--dry-run` prints the changes without making them.
+
+`marrow machine rollback` returns to the previous generation without reading the manifest.
+
+### Generations
+
+The state directory is `$MARROW_MACHINE_STATE_DIR`, then `$XDG_STATE_HOME/marrow/machine`, then `$HOME/.local/state/marrow/machine`. Add its `current/bin` to your `PATH` to use the tools.
+
+```text
+<state>/
+├── .lock                        # Writer lock (flock)
+├── current -> gen-2
+└── gen-2/
+    ├── bin/                     # Links to store binaries and aliases, or `[wrap]` launchers
+    ├── services/                # launchd .plist and systemd .service for each service
+    ├── sysctl.conf              # With [linux.sysctl]
+    ├── darwin-defaults-prev.txt # On macOS: preference values before this switch
+    └── generation               # Headers, scope, file digests and bins
+```
+
+The `generation` file uses the profile format (`version=1`, or `version=2` with launchers, then `target=`, `fingerprint=`, `prev=`, then bins), with `scope=`, one `unit.<file>=<sha256>` per service file, `sysctl=<sha256>` and `defaults=<sha256>` between them. Every load checks that the recorded files, and only those, are present and match.
+
+### Applying changes
+
+- **Scope** — Root manages system services. Other users manage their own. A generation records its scope, and the other scope cannot switch or roll it back.
+
+  | | System (root) | User | Override |
+  | --- | --- | --- | --- |
+  | launchd | `/Library/LaunchDaemons` | `~/Library/LaunchAgents` | `MARROW_LAUNCHD_DIR` |
+  | systemd | `/etc/systemd/system` | `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user` | `MARROW_SYSTEMD_DIR` |
+  | sysctl | `/etc/sysctl.d/99-marrow-machine.conf` | requires root or the override | `MARROW_SYSCTL_DIR` |
+
+- **Other platform** — macOS sections are skipped with a note on Linux, and `[linux.sysctl]` is skipped on macOS.
+- **Foreign files** — Marrow replaces or removes only regular files that carry its own marker comment. Anything else at a unit or sysctl path stops the command before the host changes.
+- **Services** — New and changed units are restarted. A change to any pinned package also restarts services. Unchanged services keep running, and units that left the manifest are stopped and removed.
+- **Order** — `switch` records current preference values, installs casks, stages the generation, writes preferences and sysctl, flips `current` atomically, then updates services. A repeated `switch` with the same inputs does nothing and does not check the host for drift.
+- **Failure** — If a step fails, Marrow restores the previous generation and reports the error. Installed casks stay. A `.pending` marker covers interruptions: the next `switch` or `rollback` first finishes undoing the interrupted generation.
+- **Rollback** — Both generations are validated first. Marrow then restores the recorded preference values, sysctl file and service units, and flips `current`. Keys that did not exist before are deleted.
+
+### Limits
+
+- A preference that currently holds an array, dictionary, date or data value stops `switch`, because it could not be restored.
+- Preferences belong to the user who runs the command. Some apps read them only after a restart (`killall Dock`).
+- Removing a preference from the manifest leaves its value in place. Removing a sysctl entry leaves the running kernel value until reboot.
+- Homebrew refuses to run as root, so `[darwin.casks]` needs a user-scope switch.
