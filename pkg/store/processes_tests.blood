@@ -65,3 +65,123 @@ cmd = "echo failed >&2; exit 17"
         }
     }
 }
+
+@timeout(ms: 10000)
+test "processes_colon_names_and_readiness_ordering" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-ready-ok-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/svc")?
+        let m = marrow.core.parse_manifest(r#"
+[processes.db:start]
+cwd = "svc"
+cmd = 'echo booting; sleep 0.1; printf ready > "$READY_FILE"; echo ready; sleep 0.3'
+env = { READY_FILE = "db.ready" }
+ready_cmd = 'test -f "$READY_FILE"'
+ready_interval_ms = 20
+ready_timeout_ms = 3000
+
+[processes."server:up"]
+cwd = "svc"
+cmd = 'if test -f db.ready; then echo seen; else echo missing; exit 9; fi'
+depends_on = ["db:start"]
+"#)?
+        let plan = process_plan(root, m.processes.view_of(), ["server:up"])?
+        assert plan.len() == 2u64
+        assert plan[0].name == "db:start" && plan[1].name == "server:up"
+        let env = std.sys.Env.snapshot()
+        provide { std.sys.Stdio.Capture } {
+            assert supervise(plan.view_of(), env, "/bin/sh")? == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("[db:start] booting\n")
+            assert out.contains("[db:start] ready\n")
+            assert out.contains("[server:up] seen\n")
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "processes_readiness_timeout_early_exit_and_sigint" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-ready-fail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let env = std.sys.Env.snapshot()
+
+        // 1. Timeout failure stops peers and skips dependents.
+        let m_timeout = marrow.core.parse_manifest(r#"
+[processes.db:slow]
+cmd = 'echo waiting; exec tail -f /dev/null'
+ready_cmd = 'false'
+ready_interval_ms = 20
+ready_timeout_ms = 120
+
+[processes.api:dev]
+cmd = 'printf ran > dep-timeout; echo should-not-run'
+depends_on = ["db:slow"]
+"#)?
+        let timeout_plan = process_plan(root, m_timeout.processes.view_of(), ["api:dev"])?
+        provide { std.sys.Stdio.Capture } {
+            assert supervise(timeout_plan.view_of(), env, "/bin/sh")? != 0u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("[db:slow] waiting\n")
+            assert !std.sys.Fs.exists("$root/dep-timeout")?
+        }
+
+        // 2. Early exit before readiness fails clearly and skips dependents.
+        let m_early = marrow.core.parse_manifest(r#"
+[processes.db:crash]
+cmd = 'echo boom; exit 23'
+ready_cmd = 'false'
+ready_interval_ms = 50
+ready_timeout_ms = 2000
+
+[processes.api:dev]
+cmd = 'printf ran > dep-early'
+depends_on = ["db:crash"]
+"#)?
+        let early_plan = process_plan(root, m_early.processes.view_of(), ["api:dev"])?
+        provide { std.sys.Stdio.Capture } {
+            assert supervise(early_plan.view_of(), env, "/bin/sh")? == 23u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("[db:crash] boom\n")
+            assert !std.sys.Fs.exists("$root/dep-early")?
+        }
+
+        // 3. Early exit with status 0 before readiness still fails non-zero.
+        let m_early_zero = marrow.core.parse_manifest(r#"
+[processes.db:gone]
+cmd = 'exit 0'
+ready_cmd = 'false'
+ready_interval_ms = 50
+ready_timeout_ms = 2000
+
+[processes.api:dev]
+cmd = 'printf ran > dep-early-zero'
+depends_on = ["db:gone"]
+"#)?
+        let early_zero_plan = process_plan(root, m_early_zero.processes.view_of(), ["api:dev"])?
+        provide { std.sys.Stdio.Capture } {
+            assert supervise(early_zero_plan.view_of(), env, "/bin/sh")? != 0u8
+            assert !std.sys.Fs.exists("$root/dep-early-zero")?
+        }
+
+        // 4. SIGINT during readiness wait shuts down started group and skips dependents.
+        let m_int = marrow.core.parse_manifest(r#"
+[processes.db:wait]
+cmd = 'echo intwait; sleep 0.08; kill -INT "$PPID"; exec tail -f /dev/null'
+ready_cmd = 'false'
+ready_interval_ms = 20
+ready_timeout_ms = 5000
+
+[processes.api:dev]
+cmd = 'printf ran > dep-int'
+depends_on = ["db:wait"]
+"#)?
+        let int_plan = process_plan(root, m_int.processes.view_of(), ["api:dev"])?
+        provide { std.sys.Stdio.Capture } {
+            assert supervise(int_plan.view_of(), env, "/bin/sh")? == 130u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("[db:wait] intwait\n")
+            assert !std.sys.Fs.exists("$root/dep-int")?
+        }
+    }
+}

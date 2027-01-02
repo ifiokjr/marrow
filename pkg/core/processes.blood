@@ -7,12 +7,17 @@ pub struct ProcessSpec {
     pub cwd: str = ".",
     pub env: Vec<EnvVar> = Vec.new<EnvVar>(),
     pub depends_on: Vec<str> = Vec.new<str>(),
+    pub ready_cmd: Option<str> = .None,
+    pub ready_interval_ms: u64 = 200u64,
+    pub ready_timeout_ms: u64 = 30000u64,
 }
 
 priv fn valid_process_name(name: str) -> bool {
-    if name.is_empty() || name.len() > 255u64 || name.starts_with("-") { return false }
+    if name.is_empty() || name.len() > 255u64 || name.starts_with("-")
+        || name.starts_with(":") || name.ends_with(":") { return false }
     for i in 0u64..name.len() {
-        if !is_bare_key_byte(name.byte(i)) { return false }
+        let b = name.byte(i)
+        if !is_bare_key_byte(b) && b != ':' { return false }
     }
     true
 }
@@ -24,6 +29,8 @@ priv fn parse_process(section: TomlSection) -> ProcessSpec fails { CoreError } {
         fail CoreError.InvalidManifest { message: "invalid process name '$name'" }
     }
     let spec = ProcessSpec { name, cmd: "" }
+    let has_ready_interval = false
+    let has_ready_timeout = false
     for entry in section.entries {
         match entry.key {
             "cmd" => {
@@ -57,11 +64,43 @@ priv fn parse_process(section: TomlSection) -> ProcessSpec fails { CoreError } {
                 }
                 spec.depends_on = move deps
             },
+            "ready_cmd" => {
+                let .Some(cmd) = entry_str(section.entries.view_of(), "ready_cmd") else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] ready_cmd must be a non-empty string" }
+                }
+                if cmd.trim().is_empty() || !is_representable_env_value(cmd) {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] ready_cmd must be a non-empty string" }
+                }
+                spec.ready_cmd = .Some(move cmd)
+            },
+            "ready_interval_ms" => {
+                let .Some(ms) = entry_i64(section.entries.view_of(), "ready_interval_ms") else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] ready_interval_ms must be an integer between 10 and 60000" }
+                }
+                if ms < 10 || ms > 60000 {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] ready_interval_ms must be between 10 and 60000" }
+                }
+                has_ready_interval = true
+                spec.ready_interval_ms = ms.to_u64()
+            },
+            "ready_timeout_ms" => {
+                let .Some(ms) = entry_i64(section.entries.view_of(), "ready_timeout_ms") else {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] ready_timeout_ms must be an integer between 100 and 600000" }
+                }
+                if ms < 100 || ms > 600000 {
+                    fail CoreError.InvalidManifest { message: "[${section.name}] ready_timeout_ms must be between 100 and 600000" }
+                }
+                has_ready_timeout = true
+                spec.ready_timeout_ms = ms.to_u64()
+            },
             _ => fail CoreError.InvalidManifest { message: "unknown [${section.name}] key '${entry.key}'" },
         }
     }
     if spec.cmd.trim().is_empty() || !is_representable_env_value(spec.cmd) {
         fail CoreError.InvalidManifest { message: "[${section.name}] requires a non-empty cmd string" }
+    }
+    if spec.ready_cmd.is_none() && (has_ready_interval || has_ready_timeout) {
+        fail CoreError.InvalidManifest { message: "[${section.name}] ready_interval_ms and ready_timeout_ms require ready_cmd" }
     }
     spec
 }
