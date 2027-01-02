@@ -1,0 +1,91 @@
+namespace marrow.store
+
+test "host_requirements_sync_and_doctor" {
+    provide { std.sys.Host, CommandRunner.Live } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("marrow-host-req-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let store = tmp.join("store")?
+            let root = tmp.join("proj")?
+            let bin = tmp.join("bin")?
+            std.sys.Fs.make_dir_all(store)?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.Fs.make_dir_all(bin)?
+
+            let saved_home = std.sys.Env.var("MARROW_HOME")
+            let saved_path = std.sys.Env.var("PATH")
+            defer {
+                match saved_home {
+                    .Some(v) => std.sys.Env.Test.set("MARROW_HOME", v),
+                    .None => {},
+                }
+                match saved_path {
+                    .Some(v) => std.sys.Env.Test.set("PATH", v),
+                    .None => {},
+                }
+            }
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("PATH", bin)
+
+            // Create an executable mock tool and a non-executable file.
+            let tool_a = "$bin/pkg-config"
+            std.sys.write_text(tool_a, "#!/bin/sh\nexit 0\n")?
+            let _ = CommandRunner.run_capture("chmod", ["+x", tool_a], "")?
+
+            let non_exec = "$bin/fake-openssl"
+            std.sys.write_text(non_exec, "not executable\n")?
+
+            // 1. Missing required host tool fails sync with hint and fails doctor.
+            std.sys.write_text("$root/marrow.toml", """
+[project]
+name = "host-test"
+
+[host]
+requires = ["pkg-config", "fake-openssl"]
+
+[host.hints]
+fake-openssl = "brew install openssl@3"
+""")?
+            let fail_sync = try sync_project_offline(root, marrow.core.Target.detect())
+            match fail_sync {
+                .Err(e) => {
+                    let msg = e.message()
+                    assert msg.contains("fake-openssl")
+                    assert msg.contains("brew install openssl@3")
+                    assert !msg.contains("missing required host tool 'pkg-config'")
+                },
+                .Ok(_) => assert false,
+            }
+
+            let doc_fail = run_doctor(root, marrow.core.Target.detect())
+            assert !doc_fail.ok
+            let saw_ok_pkg = false
+            let saw_fail_ssl = false
+            for i in 0u64..doc_fail.checks.len() {
+                let c = doc_fail.checks[i]
+                if c.name == "host:pkg-config" && c.ok {
+                    saw_ok_pkg = true
+                }
+                if c.name == "host:fake-openssl" && !c.ok && c.detail.contains("brew install openssl@3") {
+                    saw_fail_ssl = true
+                }
+            }
+            assert saw_ok_pkg
+            assert saw_fail_ssl
+
+            // 2. Making the tool executable lets sync and doctor pass.
+            let _ = CommandRunner.run_capture("chmod", ["+x", non_exec], "")?
+            let _ = sync_project_offline(root, marrow.core.Target.detect())?
+
+            let doc_ok = run_doctor(root, marrow.core.Target.detect())
+            let saw_ok_ssl = false
+            for i in 0u64..doc_ok.checks.len() {
+                let c = doc_ok.checks[i]
+                if c.name == "host:fake-openssl" && c.ok {
+                    saw_ok_ssl = true
+                }
+            }
+            assert saw_ok_ssl
+        }
+    }
+}

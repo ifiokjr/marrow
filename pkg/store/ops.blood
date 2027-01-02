@@ -1353,6 +1353,7 @@ priv fn sync_project_with_mode_due(
 
     let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
     check_env_references(manifest)?
+    check_host_requirements(manifest)?
     let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
     if !manifest.tools.is_empty() {
         if from_source {
@@ -2168,6 +2169,59 @@ priv fn resolve_prog_in_dirs(prog: str, dirs: [str]) -> Option<str> needs { std.
     .None
 }
 
+@cold
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .File && (st.mode & 73u16) != 0u16
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+@cold
+priv fn resolve_host_tool(tool: str, path_env: str) -> Option<str> needs { std.sys.Fs } {
+    if tool.is_empty() || tool.contains("/") || path_env.is_empty() {
+        return .None
+    }
+    let start: u64 = 0u64
+    let n: u64 = path_env.len()
+    for i in 0u64..=n {
+        if i == n || path_env.byte(i) == ':' {
+            if i > start {
+                let dir: str = path_env[start..i].clone()
+                let cand: str = std.path.join(dir, tool)
+                if is_executable_file(cand) {
+                    return .Some(cand)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    .None
+}
+
+@cold
+pub fn check_host_requirements(manifest: marrow.core.Manifest) needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    if manifest.host.r#requires.is_empty() {
+        return
+    }
+    let path_env: str = std.sys.Env.var("PATH") ?? ""
+    let missing: Vec<str> = Vec.new<str>()
+    for i in 0u64..manifest.host.r#requires.len() {
+        let tool: str = manifest.host.r#requires[i]
+        if resolve_host_tool(tool, path_env).is_none() {
+            match manifest.host.hint_for(tool) {
+                .Some(hint) => missing.push("missing required host tool '$tool' (hint: $hint)"),
+                .None => missing.push("missing required host tool '$tool'"),
+            }
+        }
+    }
+    if !missing.is_empty() {
+        fail StoreError.Core { detail: std.text.join(missing, "; ") }
+    }
+}
+
 pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let store_root: str = resolve_store_root()
     let .Some(project_root) = find_project_root(cwd) else {
@@ -2567,6 +2621,41 @@ pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { 
                 ok: true,
                 detail: if has_lock { lock_path } else { "not generated yet (run `marrow lock`)" },
             })
+            let manifest_path: str = std.path.join(root, "marrow.toml")
+            let mtext_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(manifest_path)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if mtext_opt is .Some(mtext) {
+                let parsed: Result<marrow.core.Manifest, marrow.core.CoreError> = try marrow.core.parse_manifest(mtext)
+                match parsed {
+                    .Ok(manifest) => {
+                        if !manifest.host.r#requires.is_empty() {
+                            let path_env: str = std.sys.Env.var("PATH") ?? ""
+                            for i in 0u64..manifest.host.r#requires.len() {
+                                let tool: str = manifest.host.r#requires[i]
+                                match resolve_host_tool(tool, path_env) {
+                                    .Some(p) => checks.push(DoctorCheck { name: "host:$tool", ok: true, detail: p }),
+                                    .None => {
+                                        all_ok = false
+                                        let detail: str = match manifest.host.hint_for(tool) {
+                                            .Some(hint) => "missing required host tool '$tool' (hint: $hint)",
+                                            .None => "missing required host tool '$tool'",
+                                        }
+                                        checks.push(DoctorCheck { name: "host:$tool", ok: false, detail })
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    .Err(e) => {
+                        all_ok = false
+                        checks.push(DoctorCheck { name: "host:manifest", ok: false, detail: e.message() })
+                    },
+                }
+            }
         },
         .None => {
             checks.push(DoctorCheck { name: "marrow.toml", ok: true, detail: "none in current directory tree" })
