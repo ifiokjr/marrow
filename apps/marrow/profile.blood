@@ -1,14 +1,18 @@
 namespace marrow
 
 pub struct ProfileManifest {
-    pub name: str,
-    pub shell: str,
-    pub registries: marrow.core.RegistriesConfig,
-    pub packages: Vec<marrow.core.PackageSpec>,
+    pub name: str = "",
+    pub shell: str = "",
+    pub registries: marrow.core.RegistriesConfig = marrow.core.RegistriesConfig {},
+    pub packages: Vec<marrow.core.PackageSpec> = Vec.new<marrow.core.PackageSpec>(),
     // Literal `[env]` exports, sorted by name.
-    pub env: Vec<marrow.core.EnvVar>,
+    pub env: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>(),
     // `[shell.init]` snippets: key is the shell (zsh|bash|fish|nu), value is trusted code.
-    pub shell_init: Vec<marrow.core.EnvVar>,
+    pub shell_init: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>(),
+    // `[files]` entries, sorted by path.
+    pub files: Vec<ProfileFile> = Vec.new<ProfileFile>(),
+    // `[activation.<name>]` steps, sorted by name.
+    pub activation: Vec<ProfileActivation> = Vec.new<ProfileActivation>(),
 }
 
 pub struct ProfilePlan {
@@ -30,6 +34,8 @@ pub struct ProfileSwitchResult {
     pub bin_count: u64,
     pub changed: bool,
     pub output: str,
+    // Activation steps the caller should run now that the lock is released.
+    pub activation: Option<ProfileActivationRun> = .None,
 }
 
 priv struct ResolvedProfilePkg {
@@ -46,6 +52,9 @@ priv struct ResolvedProfilePkg {
     source_kind: str,
     attestation: str,
     strip_components: u64,
+    schema_version: u64,
+    has_wrap: bool,
+    wrap: Vec<str>,
 }
 
 priv struct PlannedSyncPkg {
@@ -60,6 +69,22 @@ priv struct PlannedProfileBin {
     pkg_dir: str,
     link_path: str,
     owner: str,
+    // `[wrap]` commands are regular-file launchers instead of symlinks. The text
+    // is empty when loaded from metadata; the digest is empty for symlinks.
+    launcher: str = "",
+    launcher_sha: str = "",
+}
+
+// Generation content rendered from the manifest alone, before any package work.
+priv struct ProfileContent {
+    snapshots: Vec<str>,
+    files: Vec<PlannedProfileFile>,
+}
+
+priv struct GenerationPlan {
+    fingerprint: str,
+    bins: Vec<PlannedProfileBin>,
+    content: ProfileContent,
 }
 
 priv struct GenerationMeta {
@@ -70,6 +95,7 @@ priv struct GenerationMeta {
     // generation has no snapshots.
     shells: Vec<str>,
     bins: Vec<PlannedProfileBin>,
+    files: Vec<PlannedProfileFile>,
 }
 
 priv struct ProfileStoreCtx {
@@ -85,16 +111,11 @@ priv struct GenCheckCtx {
     store_pkgs_dir: str,
 }
 
-priv struct StageSpec {
-    target_str: str,
-    fingerprint: str,
-    prev_gen: str,
-}
-
 priv struct ActiveGenState {
-    name: str,
-    num: u64,
-    unchanged: bool,
+    name: str = "",
+    num: u64 = 0u64,
+    unchanged: bool = false,
+    files: Vec<PlannedProfileFile> = Vec.new<PlannedProfileFile>(),
 }
 
 priv struct ProfileLockError {
@@ -207,11 +228,16 @@ pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 }
 
 @inline(never)
-priv fn emit_profile_switch(res: Result<ProfileSwitchResult, str>) -> u8 needs { std.sys.Stdio } {
+priv fn emit_profile_switch(
+    res: Result<ProfileSwitchResult, str>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     match res {
         .Ok(r) => {
             write_stdout(r.output)
-            0u8
+            match r.activation {
+                .Some(run) => run_activation_steps(run),
+                .None => 0u8,
+            }
         },
         .Err(msg) => fail_profile(msg, 1u8),
     }
@@ -269,8 +295,11 @@ pub fn resolve_profile_path(explicit: Option<str>) -> Result<str, str> needs { s
     .Err("could not resolve default profile path: set XDG_CONFIG_HOME or HOME, or pass an explicit path")
 }
 
+// Parses the whole manifest and validates every section, then merges the ones
+// that apply: base, then `[target.<target>.*]`, then `[host.<host>.*]`, with
+// later layers winning. With no target or host, only the base layer is merged.
 @cold
-pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
+pub fn parse_profile(text: str, target: str = "", host: str = "") -> Result<ProfileManifest, str> {
     let doc: marrow.core.TomlDoc = try {
         marrow.core.parse_toml(text)?
     } catch {
@@ -281,92 +310,267 @@ pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
         return .Err(cat3("unsupported root key '", doc.root[0].key, "' in marrow.profile.toml"))
     }
 
-    let name: str = ""
-    let shell: str = ""
-    let reg_default: str = "packages"
-    let reg_mirrors: Vec<str> = Vec.new<str>()
-    let reg_sources: Vec<marrow.core.NamedRegistry> = Vec.new<marrow.core.NamedRegistry>()
-    let packages: Vec<marrow.core.PackageSpec> = Vec.new<marrow.core.PackageSpec>()
-    let env: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>()
-    let shell_init: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>()
-
-    for i in 0u64..doc.sections.len() {
-        let sname: str = doc.sections[i].name
-        let entries: [marrow.core.TomlEntry] = doc.sections[i].entries.view_of()
-        let err: Option<str> = if sname == "profile" {
-            parse_profile_section(entries, mut name, mut shell)
-        } else if sname == "registries" {
-            parse_registries_section(entries, mut reg_default, mut reg_mirrors)
-        } else if sname.starts_with("registries.") {
-            .None
-        } else if sname == "packages" {
-            parse_packages_section(entries, mut packages)
-        } else if sname == "env" {
-            parse_env_section(entries, mut env)
-        } else if sname == "shell.init" {
-            parse_shell_init_section(entries, mut shell_init)
-        } else {
-            let suffix: str = if sname.starts_with("env.") {
-                "]' in marrow.profile.toml: [env] values must be plain strings"
-            } else if sname == "files" || sname.starts_with("files.") {
-                "]' in marrow.profile.toml: [files] is not supported yet"
-            } else if sname == "shell" || sname.starts_with("shell.") {
-                "]' in marrow.profile.toml: only [shell.init] is supported"
-            } else {
-                "]' in marrow.profile.toml"
-            }
-            .Some(cat3("unsupported section '[", sname, suffix))
-        }
-        if err is .Some(msg) {
-            return .Err(msg)
-        }
-    }
-
+    let registries: marrow.core.RegistriesConfig = marrow.core.RegistriesConfig {}
     let parsed_regs: Result<(), marrow.core.CoreError> = try {
-        marrow.core.parse_named_registries_from_doc(doc, mut reg_sources)?
+        marrow.core.parse_named_registries_from_doc(doc, mut registries.sources)?
     }
     if parsed_regs is .Err(e) {
         return .Err(e.message())
     }
-    for i in 0u64..reg_sources.len() {
-        match reg_sources[i].source {
+    for i in 0u64..registries.sources.len() {
+        match registries.sources[i].source {
             .LocalPath { .. } => {},
             .GitHub { .. } | .HttpsUrl { .. } => {
                 return .Err(cat3(
                     "remote registry '",
-                    reg_sources[i].name,
+                    registries.sources[i].name,
                     "' is not supported in marrow.profile.toml yet (profiles require local pinned recipes)",
                 ))
             },
         }
     }
-    let registries: marrow.core.RegistriesConfig = marrow.core.RegistriesConfig {
-        default: reg_default,
-        mirrors: move reg_mirrors,
-        sources: move reg_sources,
+
+    let profile: ProfileManifest = ProfileManifest { registries: move registries }
+    for layer in 0u64..3u64 {
+        for i in 0u64..doc.sections.len() {
+            let scope: ProfileScope = profile_scope(doc.sections[i].name, target, host)?
+            if scope.layer != layer {
+                continue
+            }
+            let part: ProfileManifest = ProfileManifest {}
+            let err: Option<str> = parse_profile_part(scope, doc.sections[i].entries.view_of(), mut profile, mut part)
+            if err.is_none() {
+                err = check_package_sources(part.packages.view_of(), profile.registries)
+            }
+            if err is .Some(msg) {
+                return .Err(if layer == 0u64 { msg } else { cat3(msg, " at ", cat3("[", doc.sections[i].name, "]")) })
+            }
+            if scope.selected {
+                merge_profile_part(mut profile, part)
+            }
+        }
     }
-    for i in 0u64..packages.len() {
+
+    sort_packages(mut profile.packages)
+    sort_env_vars(mut profile.env)
+    if sort_profile_files(mut profile.files) is .Some(msg) {
+        return .Err(msg)
+    }
+    .Ok(move profile)
+}
+
+// Where a section applies. `section` is its name without the scope prefix.
+priv struct ProfileScope {
+    layer: u64,
+    selected: bool,
+    section: str,
+}
+
+@cold
+priv fn profile_scope(sname: str, target: str, host: str) -> Result<ProfileScope, str> {
+    let is_target: bool = sname.starts_with("target.")
+    let rest: str = if is_target {
+        sname[7u64..sname.len()].clone()
+    } else if sname.starts_with("host.") {
+        sname[5u64..sname.len()].clone()
+    } else {
+        return .Ok(ProfileScope { layer: 0u64, selected: true, section: sname.clone() })
+    }
+    let suffix: str = if rest.ends_with(".packages") {
+        ".packages"
+    } else if rest.ends_with(".env") {
+        ".env"
+    } else if rest.ends_with(".files") {
+        ".files"
+    } else if is_target && rest.ends_with(".shell.init") {
+        ".shell.init"
+    } else {
+        return .Err(cat3("unsupported section '[", sname, if is_target {
+            "]' in marrow.profile.toml (supported: [target.<target>.packages|env|files|shell.init])"
+        } else {
+            "]' in marrow.profile.toml (supported: [host.<hostname>.packages|env|files])"
+        }))
+    }
+    let name: str = rest[0u64..(rest.len() - suffix.len())].clone()
+    let section: str = suffix[1u64..suffix.len()].clone()
+    if is_target {
+        let parsed: Result<marrow.core.Target, marrow.core.CoreError> = try {
+            marrow.core.Target.parse(name)?
+        }
+        // `parse` trims, so also require the canonical spelling.
+        if parsed.is_err() || (parsed is .Ok(t) && t.as_str() != name) {
+            return .Err(cat3("unknown target '", name, cat3("' in section '[", sname, "]'")))
+        }
+        return .Ok(ProfileScope { layer: 1u64, selected: name == target, section })
+    }
+    if !is_valid_host_name(name) {
+        return .Err(cat3("invalid host name '", name, cat3("' in section '[", sname, "]'")))
+    }
+    // `target` is empty only when nothing is being selected.
+    if host.is_empty() && !target.is_empty() {
+        return .Err("could not determine this machine's host name for [host.*] sections (set MARROW_HOSTNAME)")
+    }
+    .Ok(ProfileScope { layer: 2u64, selected: std.text.eq_ignore_ascii_case(name, host), section })
+}
+
+// Dot-separated labels of letters, digits, '-' and '_', at most 253 bytes. A
+// label must not be empty or start or end with '-'.
+@cold
+priv fn is_valid_host_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n > 253u64 || !is_ascii_ident(name, true, true, false) {
+        return false
+    }
+    for i in 0u64..n {
+        let c: u8 = name.byte(i)
+        let at_start: bool = i == 0u64 || name.byte(i - 1u64) == '.'
+        let at_end: bool = i + 1u64 == n || name.byte(i + 1u64) == '.'
+        if (c == '.' && (at_start || at_end)) || (c == '-' && (at_start || at_end)) {
+            return false
+        }
+    }
+    true
+}
+
+// `MARROW_HOSTNAME`, then the system host name, then `/etc/hostname`. Empty when
+// none is known, which only matters to profiles with `[host.*]` sections.
+@cold
+priv fn resolve_profile_host() -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let forced: str = env_trimmed("MARROW_HOSTNAME")
+    if !forced.is_empty() {
+        return if is_valid_host_name(forced) { .Ok(forced) } else { .Err(cat3("MARROW_HOSTNAME '", forced, "' is not a valid host name")) }
+    }
+    let system: Option<str> = try {
+        .Some(std.sys.Env.hostname()?.trim())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if system is .Some(name) && !name.is_empty() {
+        return .Ok(name)
+    }
+    let configured: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/etc/hostname")?.trim())
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    .Ok(configured ?? "")
+}
+
+// Profile-wide sections go straight into `profile`; mergeable ones into `part`.
+@inline(never)
+priv fn parse_profile_part(
+    scope: ProfileScope,
+    entries: [marrow.core.TomlEntry],
+    mut profile: ProfileManifest,
+    mut part: ProfileManifest,
+) -> Option<str> {
+    let sname: str = scope.section
+    if sname == "packages" {
+        return parse_packages_section(entries, mut part.packages)
+    }
+    if sname == "env" {
+        return parse_env_section(entries, mut part.env)
+    }
+    if sname == "files" {
+        return parse_files_section(entries, mut part.files)
+    }
+    if sname == "shell.init" {
+        return parse_shell_init_section(entries, mut part.shell_init)
+    }
+    if sname == "profile" {
+        return parse_profile_section(entries, mut profile.name, mut profile.shell)
+    }
+    if sname == "registries" {
+        return parse_registries_section(entries, mut profile.registries.default, mut profile.registries.mirrors)
+    }
+    if sname.starts_with("registries.") {
+        return .None
+    }
+    if strip_prefix_str(sname, "activation.") is .Some(name) {
+        return parse_activation_section(name, entries, mut profile.activation)
+    }
+    let suffix: str = if sname.starts_with("env.") {
+        "]' in marrow.profile.toml: [env] values must be plain strings"
+    } else if sname.starts_with("files.") {
+        "]' in marrow.profile.toml: [files] entries must be inline tables"
+    } else if sname == "shell" || sname.starts_with("shell.") {
+        "]' in marrow.profile.toml: only [shell.init] is supported"
+    } else {
+        "]' in marrow.profile.toml"
+    }
+    .Some(cat3("unsupported section '[", sname, suffix))
+}
+
+@inline(never)
+priv fn check_package_sources(
+    packages: [marrow.core.PackageSpec],
+    registries: marrow.core.RegistriesConfig,
+) -> Option<str> {
+    for i in 0u64..packages.len {
         let src: str = packages[i].source
         if !src.is_empty() && src != "default" && registries.find_source(src).is_none() {
-            return .Err(cat3(
+            return .Some(cat3(
                 "package '",
                 packages[i].name,
                 cat3("' references unknown registry '", src, "' (declare it under [registries])"),
             ))
         }
     }
+    .None
+}
 
-    sort_packages(mut packages)
-    sort_env_vars(mut env)
+// A later layer replaces whole entries: a package pin, a variable, a file or
+// one shell's init snippet.
+@cold
+priv fn merge_profile_part(mut profile: ProfileManifest, part: ProfileManifest) {
+    for i in 0u64..part.packages.len() {
+        let at: u64 = for j in 0u64..profile.packages.len() {
+            if profile.packages[j].name == part.packages[i].name {
+                break j
+            }
+        } else {
+            profile.packages.len()
+        }
+        if at < profile.packages.len() {
+            profile.packages[at] = part.packages[i].clone()
+        } else {
+            profile.packages.push(part.packages[i].clone())
+        }
+    }
+    for i in 0u64..part.files.len() {
+        let at: u64 = for j in 0u64..profile.files.len() {
+            if profile.files[j].rel == part.files[i].rel {
+                break j
+            }
+        } else {
+            profile.files.len()
+        }
+        if at < profile.files.len() {
+            profile.files[at] = part.files[i].clone()
+        } else {
+            profile.files.push(part.files[i].clone())
+        }
+    }
+    merge_env_vars(mut profile.env, part.env.view_of())
+    merge_env_vars(mut profile.shell_init, part.shell_init.view_of())
+}
 
-    .Ok(ProfileManifest {
-        name,
-        shell,
-        registries: move registries,
-        packages: move packages,
-        env: move env,
-        shell_init: move shell_init,
-    })
+@cold
+priv fn merge_env_vars(mut dst: Vec<marrow.core.EnvVar>, src: [marrow.core.EnvVar]) {
+    for i in 0u64..src.len {
+        let at: u64 = for j in 0u64..dst.len() {
+            if dst[j].key == src[i].key {
+                break j
+            }
+        } else {
+            dst.len()
+        }
+        if at < dst.len() {
+            dst[at] = src[i].clone()
+        } else {
+            dst.push(src[i].clone())
+        }
+    }
 }
 
 // Names are literal POSIX identifiers. PATH/PWD/OLDPWD/_ and MARROW_* are
@@ -605,7 +809,10 @@ priv fn parse_profile_pkg_table(
 }
 
 @inline(never)
-priv fn load_profile_manifest(profile_path: str) -> Result<ProfileManifest, str> needs { std.sys.Fs } {
+priv fn load_profile_manifest(
+    profile_path: str,
+    target: marrow.core.Target,
+) -> Result<ProfileManifest, str> needs { std.sys.Fs, std.sys.Env } {
     let text: str = try {
         std.sys.Fs.read_text(profile_path)?
     } catch {
@@ -617,7 +824,7 @@ priv fn load_profile_manifest(profile_path: str) -> Result<ProfileManifest, str>
             return .Err(finish_s(move b))
         },
     }
-    parse_profile(text)
+    parse_profile(text, target.as_str(), resolve_profile_host()?)
 }
 
 @inline(never)
@@ -637,7 +844,7 @@ pub fn build_profile_plan(
     profile_path: str,
     target: marrow.core.Target,
 ) -> Result<ProfilePlan, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
-    let profile: ProfileManifest = load_profile_manifest(profile_path)?
+    let profile: ProfileManifest = load_profile_manifest(profile_path, target)?
     let manifest_dir: str = manifest_parent_dir(profile_path)
     let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
         manifest_dir,
@@ -645,6 +852,8 @@ pub fn build_profile_plan(
         marrow.store.CommandRunner.self_path(),
     )
     let ctx: ProfileStoreCtx = build_store_ctx(target, manifest_dir)
+    // Reading the sources here reports a missing one before `switch` would.
+    let _ = read_profile_files(profile.files.view_of(), manifest_dir)?
 
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     let cached_count: u64 = 0u64
@@ -694,6 +903,12 @@ pub fn build_profile_plan(
     if !profile.shell_init.is_empty() {
         push_s(mut out, "shell.init: ")
         push_env_keys(mut out, profile.shell_init.view_of())
+    }
+    for i in 0u64..profile.files.len() {
+        push3(mut out, if i == 0u64 { "files:      " } else { ", " }, profile.files[i].rel, if i + 1u64 == profile.files.len() { "\n" } else { "" })
+    }
+    for i in 0u64..profile.activation.len() {
+        push3(mut out, if i == 0u64 { "activation: " } else { ", " }, profile.activation[i].name, if i + 1u64 == profile.activation.len() { "\n" } else { "" })
     }
     push3(mut out, "target:     ", ctx.target_str, "\nstore:      ")
     push3(mut out, ctx.store_root, "\npackages:   ", "")
@@ -747,20 +962,21 @@ priv fn resolve_profile_package(
             e => return .Err(e.message()),
         }
     }
-    if recipe.schema_version > 1u64 {
-        return .Err(cat3("package '", pin.name, "' uses recipe schema_version 2, which is not supported in profiles yet"))
-    }
-
     if recipe.name != pin.name {
         return .Err(cat3("recipe name mismatch for pin '", pin.name, cat3("': recipe declares '", recipe.name, "'")))
     }
     if recipe.version != pin.version {
         return .Err(cat3("package '", pin.name, cat3("' pinned to '", pin.version, cat3("', but registry recipe provides '", recipe.version, "'"))))
     }
+    let bins: Vec<str> = recipe.prebuilt_bins_for(target, pin.version)
+    let commands: Vec<str> = Vec.new<str>()
+    for i in 0u64..bins.len() {
+        commands.push(marrow.core.bin_command_name(bins[i]))
+    }
     for i in 0u64..pin.aliases.len() {
         let a: marrow.core.BinAlias = pin.aliases[i]
-        if !recipe.bins.contains(a.target) {
-            let avail: str = if recipe.bins.is_empty() { "none" } else { std.text.join(recipe.bins, ", ") }
+        if !commands.contains(a.target) {
+            let avail: str = if commands.is_empty() { "none" } else { std.text.join(commands, ", ") }
             return .Err(cat3("alias '", a.name, cat3("' for package '", pin.name, cat3("' targets unknown binary '", a.target, cat3("' (available: ", avail, ")")))))
         }
     }
@@ -788,7 +1004,7 @@ priv fn resolve_profile_package(
     }
 
     let sha: str = std.text.ascii_lower_str(raw_sha)
-    let skey: str = marrow.core.store_key(recipe.name, pin.version, ctx.target_str, sha)
+    let skey: str = marrow.core.store_key(recipe.name, pin.version, ctx.target_str, sha, recipe.schema_version)
     let dnb: std.bytes.Bytes = std.bytes.Bytes.new()
     push3(mut dnb, recipe.name, "-", pin.version)
     push3(mut dnb, "-", ctx.target_str, "-")
@@ -800,7 +1016,7 @@ priv fn resolve_profile_package(
     .Ok(ResolvedProfilePkg {
         name: recipe.name.clone(),
         version: pin.version.clone(),
-        bins: recipe.bins.clone(),
+        bins: move bins,
         aliases: pin.aliases.clone(),
         sha,
         skey,
@@ -810,7 +1026,10 @@ priv fn resolve_profile_package(
         urls: move resolved.urls,
         source_kind: recipe.source_kind.clone(),
         attestation: recipe.attestation.clone(),
-        strip_components: recipe.strip_components,
+        strip_components: recipe.strip_components_for(target),
+        schema_version: recipe.schema_version,
+        has_wrap: recipe.has_wrap,
+        wrap: recipe.wrap.clone(),
     })
 }
 
@@ -825,7 +1044,7 @@ pub fn sync_profile(
         return .Err(cat3("profile sync only supports host target '", host.as_str(), cat3("' (got '", target.as_str(), "')")))
     }
 
-    let profile: ProfileManifest = load_profile_manifest(profile_path)?
+    let profile: ProfileManifest = load_profile_manifest(profile_path, target)?
     let manifest_dir: str = manifest_parent_dir(profile_path)
     let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
         manifest_dir,
@@ -833,10 +1052,11 @@ pub fn sync_profile(
         marrow.store.CommandRunner.self_path(),
     )
     let ctx: ProfileStoreCtx = build_store_ctx(target, manifest_dir)
-    // Package-only profiles never touch profile state. With [env]/[shell.init],
-    // resolve the state dir before any network so bad config fails early.
-    let snapshots: Vec<str> = render_profile_snapshots(profile)
-    let state_dir: str = if snapshots.is_empty() { "" } else { resolve_profile_state_dir()? }
+    // Package-only profiles never touch profile state. With [env], [shell.init]
+    // or [files], resolve the state dir and read file sources before any network
+    // so bad config fails early.
+    let content: ProfileContent = plan_profile_content(profile, manifest_dir)?
+    let state_dir: str = if content.is_empty() { "" } else { resolve_profile_state_dir()? }
 
     let planned: Vec<PlannedSyncPkg> = preflight_profile_sync(profile, reg_dirs.view_of(), ctx, target)?
     let verified_blobs: Vec<Option<str>> = preflight_sync_blobs(planned.view_of(), ctx, offline)?
@@ -878,26 +1098,23 @@ pub fn sync_profile(
             .Downloaded => downloaded += 1u64,
         }
     }
-    let prepared: str = if snapshots.is_empty() {
+    let prepared: str = if content.is_empty() {
         ""
     } else {
-        prepare_profile_generation(state_dir, profile, reg_dirs.view_of(), ctx, target, snapshots.view_of())?
+        prepare_profile_generation(state_dir, plan_profile_generation(profile, reg_dirs.view_of(), ctx, target, move content)?, ctx)?
     }
     .Ok(format_sync_result(ctx.target_str, planned.len(), cached_store, restored_blob, downloaded, prepared))
 }
 
 // Stage (never activate) a generation carrying the pre-rendered shell
-// snapshots, reusing the switch planning, validation, lock and commit path.
+// snapshots and managed files, reusing the switch validation, lock and commit
+// path. `$HOME` is not touched.
 @inline(never)
 priv fn prepare_profile_generation(
     state_dir: str,
-    profile: ProfileManifest,
-    reg_dirs: [str],
+    plan: GenerationPlan,
     ctx: ProfileStoreCtx,
-    target: marrow.core.Target,
-    snapshots: [str],
 ) -> Result<str, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
-    let (planned_bins, fingerprint) = plan_profile_bins(profile, reg_dirs, ctx, target, snapshots)?
     let lock: ProfileWriteLock = try {
         acquire_profile_lock(state_dir, true)?
     } catch {
@@ -905,25 +1122,35 @@ priv fn prepare_profile_generation(
     }
     defer release_profile_lock(move lock)
 
-    let check_ctx: GenCheckCtx = GenCheckCtx {
+    let check_ctx: GenCheckCtx = gen_check_ctx(state_dir, ctx)
+    let active: ActiveGenState = check_active_state(check_ctx, plan)?
+    if active.unchanged {
+        return .Ok(cat3("profile: generation content already active (", active.name, ")\n"))
+    }
+    if find_prepared_generation(check_ctx, active, plan) is .Some(prep) {
+        return .Ok(cat3("profile: prepared ", prep, " (existing; current unchanged, run `marrow profile switch` to activate)\n"))
+    }
+    let gen_name: str = commit_profile_generation(check_ctx, active, plan)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push3(mut out, "profile: prepared ", gen_name, if plan.content.snapshots.is_empty() { " with " } else { " with zsh/bash/fish/nu snapshots" })
+    if !plan.content.files.is_empty() {
+        if !plan.content.snapshots.is_empty() {
+            push_s(mut out, " and ")
+        }
+        push_u(mut out, plan.content.files.len())
+        push_s(mut out, " managed file(s)")
+    }
+    push_s(mut out, " (current unchanged, run `marrow profile switch` to activate)\n")
+    .Ok(finish_s(move out))
+}
+
+@inline(never)
+priv fn gen_check_ctx(state_dir: str, ctx: ProfileStoreCtx) -> GenCheckCtx {
+    GenCheckCtx {
         state_dir: state_dir.clone(),
         target_str: ctx.target_str.clone(),
         store_pkgs_dir: ctx.store_pkgs_dir.clone(),
     }
-    let active: ActiveGenState = check_active_state(check_ctx, fingerprint, planned_bins.view_of(), snapshots)?
-    if active.unchanged {
-        return .Ok(cat3("profile: shell snapshots already active (", active.name, ")\n"))
-    }
-    if find_prepared_generation(check_ctx, active.name, active.num, fingerprint, planned_bins.view_of(), snapshots) is .Some(prep) {
-        return .Ok(cat3("profile: prepared ", prep, " (existing; current unchanged, run `marrow profile switch` to activate)\n"))
-    }
-    let spec: StageSpec = StageSpec {
-        target_str: ctx.target_str.clone(),
-        fingerprint,
-        prev_gen: active.name.clone(),
-    }
-    let gen_name: str = commit_profile_generation(state_dir, active.num, spec, planned_bins.view_of(), snapshots, false)?
-    .Ok(cat3("profile: prepared ", gen_name, " with zsh/bash/fish/nu snapshots (current unchanged, run `marrow profile switch` to activate)\n"))
 }
 
 @cold
@@ -951,9 +1178,10 @@ priv fn preflight_profile_sync(
         )?
         let owner: str = cat3("package '", pkg.name, "'")
         for j in 0u64..pkg.bins.len() {
+            let bname: str = marrow.core.bin_command_name(pkg.bins[j])
             try {
-                marrow.store.validate_bin_name(owner, pkg.bins[j])?
-                marrow.store.claim_bin_name(mut claimed, pkg.bins[j], owner)?
+                marrow.store.validate_bin_name(owner, bname)?
+                marrow.store.claim_bin_name(mut claimed, bname, owner)?
             } catch {
                 e => return .Err(e.message()),
             }
@@ -968,7 +1196,10 @@ priv fn preflight_profile_sync(
         }
         if pkg.bins.is_empty() {
             let kind: marrow.store.ArchiveKind = marrow.store.detect_archive_kind(marrow.store.url_basename(pkg.urls[0]))
-            if kind == marrow.store.ArchiveKind.RawBinary || kind == marrow.store.ArchiveKind.Gzip {
+            if kind == marrow.store.ArchiveKind.RawBinary
+                || kind == marrow.store.ArchiveKind.Gzip
+                || kind == marrow.store.ArchiveKind.Bzip2
+            {
                 try {
                     marrow.store.validate_bin_name(owner, pkg.name)?
                     marrow.store.claim_bin_name(mut claimed, pkg.name, owner)?
@@ -1002,6 +1233,9 @@ priv fn preflight_profile_sync(
             bins: move pkg.bins,
             strip_components: pkg.strip_components,
             store_key: pkg.skey,
+            schema_version: pkg.schema_version,
+            has_wrap: pkg.has_wrap,
+            wrap: move pkg.wrap,
         }
         planned.push(PlannedSyncPkg {
             lock_pkg: move lock_pkg,
@@ -1084,7 +1318,7 @@ pub fn switch_profile(
     profile_path: str,
     target: marrow.core.Target,
 ) -> Result<ProfileSwitchResult, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
-    let profile: ProfileManifest = load_profile_manifest(profile_path)?
+    let profile: ProfileManifest = load_profile_manifest(profile_path, target)?
     let state_dir: str = resolve_profile_state_dir()?
     let manifest_dir: str = manifest_parent_dir(profile_path)
     let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
@@ -1093,9 +1327,13 @@ pub fn switch_profile(
         marrow.store.CommandRunner.self_path(),
     )
     let ctx: ProfileStoreCtx = build_store_ctx(target, manifest_dir)
-    let snapshots: Vec<str> = render_profile_snapshots(profile)
-
-    let (planned_bins, fingerprint) = plan_profile_bins(profile, reg_dirs.view_of(), ctx, target, snapshots.view_of())?
+    let plan: GenerationPlan = plan_profile_generation(
+        profile,
+        reg_dirs.view_of(),
+        ctx,
+        target,
+        plan_profile_content(profile, manifest_dir)?,
+    )?
 
     let lock: ProfileWriteLock = try {
         acquire_profile_lock(state_dir, true)?
@@ -1104,42 +1342,69 @@ pub fn switch_profile(
     }
     defer release_profile_lock(move lock)
 
-    let check_ctx: GenCheckCtx = GenCheckCtx {
-        state_dir: state_dir.clone(),
-        target_str: ctx.target_str.clone(),
-        store_pkgs_dir: ctx.store_pkgs_dir.clone(),
-    }
-    let active: ActiveGenState = check_active_state(check_ctx, fingerprint, planned_bins.view_of(), snapshots.view_of())?
+    let check_ctx: GenCheckCtx = gen_check_ctx(state_dir, ctx)
+    let active: ActiveGenState = check_active_state(check_ctx, plan)?
+    // Conflicts under $HOME fail here, before anything is staged or switched.
+    let links: HomeLinkPlan = plan_home_links(check_ctx, plan.content.files.view_of())?
+    let bin_count: u64 = plan.bins.len()
     if active.unchanged {
-        return .Ok(format_switch_result(active.name, planned_bins.len(), false, "profile: unchanged (", ""))
+        apply_home_links(state_dir, links, active.name, plan.content.files.view_of(), marrow.store.CommandRunner.pid())?
+        let same: ProfileSwitchResult = format_switch_result(active.name, bin_count, false, "profile: unchanged (", "")
+        same.activation = plan_activation_run(profile, state_dir, manifest_dir, active.name, false)
+        return .Ok(move same)
+    }
+
+    let prepared: Option<str> = if plan.content.is_empty() { .None } else { find_prepared_generation(check_ctx, active, plan) }
+    let gen_name: str = match prepared {
+        .Some(prep) => prep,
+        .None => commit_profile_generation(check_ctx, active, plan)?,
+    }
+    let activated: Result<(), str> = mark_activation_pending(state_dir, gen_name, profile.activation.view_of())
+    if activated.is_ok() {
+        activated = activate_generation(
+            check_ctx,
+            links,
+            gen_name,
+            plan.content.files.view_of(),
+            active.name,
+            active.files.view_of(),
+        )
+    }
+    if activated is .Err(msg) {
+        if prepared.is_none() {
+            marrow.store.remove_if_exists(std.path.join(state_dir, gen_name))
+        }
+        return .Err(msg)
     }
     let from_label: str = if active.name.is_empty() { "none" } else { active.name.clone() }
+    let res: ProfileSwitchResult = format_switch_result(gen_name, bin_count, true, "profile: switched ", from_label)
+    res.activation = plan_activation_run(profile, state_dir, manifest_dir, gen_name, true)
+    .Ok(move res)
+}
 
-    if !snapshots.is_empty() {
-        if find_prepared_generation(check_ctx, active.name, active.num, fingerprint, planned_bins.view_of(), snapshots.view_of()) is .Some(prep) {
-            let current_link: str = std.path.join(state_dir, "current")
-            atomic_replace_current_symlink(state_dir, current_link, prep, marrow.store.CommandRunner.pid())?
-            return .Ok(format_switch_result(prep, planned_bins.len(), true, "profile: switched ", from_label))
-        }
-    }
+@inline(never)
+priv fn plan_profile_content(
+    profile: ProfileManifest,
+    manifest_dir: str,
+) -> Result<ProfileContent, str> needs { std.sys.Fs } {
+    .Ok(ProfileContent {
+        snapshots: render_profile_snapshots(profile),
+        files: read_profile_files(profile.files.view_of(), manifest_dir)?,
+    })
+}
 
-    let spec: StageSpec = StageSpec {
-        target_str: ctx.target_str,
-        fingerprint,
-        prev_gen: active.name.clone(),
-    }
-    let gen_name: str = commit_profile_generation(state_dir, active.num, spec, planned_bins.view_of(), snapshots.view_of(), true)?
-    .Ok(format_switch_result(gen_name, planned_bins.len(), true, "profile: switched ", from_label))
+priv fn ProfileContent.is_empty(c: ProfileContent) -> bool {
+    c.snapshots.is_empty() && c.files.is_empty()
 }
 
 @cold
-priv fn plan_profile_bins(
+priv fn plan_profile_generation(
     profile: ProfileManifest,
     reg_dirs: [str],
     ctx: ProfileStoreCtx,
     target: marrow.core.Target,
-    snapshots: [str],
-) -> Result<(Vec<PlannedProfileBin>, str), str> needs { std.sys.Fs, marrow.store.CommandRunner } {
+    move content: ProfileContent,
+) -> Result<GenerationPlan, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
     let resolved_store_pkgs: Option<str> = resolve_path(ctx.store_pkgs_dir)
     let missing: Vec<str> = Vec.new<str>()
     let claimed: Vec<marrow.store.ClaimedBin> = Vec.new<marrow.store.ClaimedBin>()
@@ -1169,12 +1434,16 @@ priv fn plan_profile_bins(
     for i in 0u64..planned_bins.len() {
         append_bin_meta(mut fp_buf, planned_bins[i])
     }
-    for i in 0u64..snapshots.len {
-        push3(mut fp_buf, "shell.", profile_shell_name(i), "=")
-        push3(mut fp_buf, marrow.core.sha256_str(snapshots[i]), "\n", "")
+    append_snapshot_meta(mut fp_buf, content.snapshots.view_of())
+    for i in 0u64..content.files.len() {
+        append_file_meta(mut fp_buf, content.files[i])
     }
-    let fingerprint: str = marrow.core.sha256_str(finish_s(move fp_buf))
-    .Ok((move planned_bins, fingerprint))
+    append_activation_fingerprint(mut fp_buf, profile.activation.view_of())
+    .Ok(GenerationPlan {
+        fingerprint: marrow.core.sha256_str(finish_s(move fp_buf)),
+        bins: move planned_bins,
+        content: move content,
+    })
 }
 
 @inline(never)
@@ -1188,7 +1457,7 @@ priv fn collect_pkg_bins(
 ) -> Result<(), str> needs { std.sys.Fs, marrow.store.CommandRunner } {
     let owner: str = cat3("package '", pkg.name, "'")
     for j in 0u64..pkg.bins.len() {
-        let bname: str = pkg.bins[j]
+        let bname: str = marrow.core.bin_command_name(pkg.bins[j])
         try {
             marrow.store.validate_bin_name(owner, bname)?
             marrow.store.claim_bin_name(mut claimed, bname, owner)?
@@ -1225,16 +1494,12 @@ priv fn collect_pkg_bins(
     let canon_pdir: str = validate_store_pkg_dir(pkg, store_base, store_pkgs_dir, owner)?
 
     for j in 0u64..pkg.bins.len() {
-        let bname: str = pkg.bins[j]
-        let planned: PlannedProfileBin = validate_store_pkg_bin(pkg, canon_pdir, bname, owner)?
+        let planned: PlannedProfileBin = validate_store_pkg_bin(pkg, canon_pdir, pkg.bins[j], owner)?
         for k in 0u64..pkg.aliases.len() {
-            if pkg.aliases[k].target == bname {
-                planned_bins.push(PlannedProfileBin {
-                    name: pkg.aliases[k].name.clone(),
-                    pkg_dir: planned.pkg_dir.clone(),
-                    link_path: planned.link_path.clone(),
-                    owner: owner.clone(),
-                })
+            if pkg.aliases[k].target == planned.name {
+                let alias: PlannedProfileBin = planned.clone()
+                alias.name = pkg.aliases[k].name.clone()
+                planned_bins.push(move alias)
             }
         }
         planned_bins.push(move planned)
@@ -1269,10 +1534,11 @@ priv fn validate_store_pkg_dir(
 priv fn validate_store_pkg_bin(
     pkg: ResolvedProfilePkg,
     canon_pdir: str,
-    bname: str,
+    entry: str,
     owner: str,
 ) -> Result<PlannedProfileBin, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
-    let .Some(store_bin) = marrow.store.find_binary_in_dir(canon_pdir, bname) else {
+    let bname: str = marrow.core.bin_command_name(entry)
+    let .Some(store_bin) = marrow.store.find_package_bin(canon_pdir, entry) else {
         return .Err(cat3("missing or dangling declared binary '", bname, cat3("' for ", owner, cat3(" in store directory '", pkg.pdir, "'"))))
     }
     let .Some(canon_bin) = resolve_path(store_bin) else {
@@ -1290,59 +1556,70 @@ priv fn validate_store_pkg_bin(
     if has_meta_line_break(canon_bin) {
         return .Err(cat3("binary path contains unsupported control characters for '", bname, "'"))
     }
+    if !pkg.has_wrap {
+        return .Ok(PlannedProfileBin {
+            name: bname,
+            pkg_dir: canon_pdir.clone(),
+            link_path: canon_bin,
+            owner: owner.clone(),
+        })
+    }
+    // As in project environments, a launcher runs the declared path itself so
+    // tools that inspect their own name keep working.
+    let launcher: str = marrow.store.render_package_wrapper(canon_pdir, store_bin, pkg.wrap.view_of())
     .Ok(PlannedProfileBin {
-        name: bname.clone(),
+        name: bname,
         pkg_dir: canon_pdir.clone(),
-        link_path: canon_bin,
+        link_path: store_bin,
         owner: owner.clone(),
+        launcher_sha: marrow.core.sha256_str(launcher),
+        launcher,
     })
 }
 
 @inline(never)
 priv fn check_active_state(
     ctx: GenCheckCtx,
-    fingerprint: str,
-    planned_bins: [PlannedProfileBin],
-    snapshots: [str],
+    plan: GenerationPlan,
 ) -> Result<ActiveGenState, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
     if stat_path(ctx.state_dir).is_none() {
-        return .Ok(ActiveGenState { name: "", num: 0u64, unchanged: false })
+        return .Ok(ActiveGenState {})
     }
     if !is_real_dir(ctx.state_dir) {
         return .Err(cat3("profile state path '", ctx.state_dir, "' is not a real directory"))
     }
     let current_link: str = std.path.join(ctx.state_dir, "current")
     if stat_path(current_link).is_none() {
-        return .Ok(ActiveGenState { name: "", num: 0u64, unchanged: false })
+        return .Ok(ActiveGenState {})
     }
     let cur_name: str = read_managed_current_target(current_link)?
     let .Some(cnum) = parse_gen_number(cur_name) else {
         return .Err(cat3("foreign 'current' symlink target '", cur_name, "'"))
     }
-    let cur_meta: GenerationMeta = load_and_validate_generation(ctx, cur_name)?
-    if cur_meta.fingerprint == fingerprint {
-        if !planned_bins_match(cur_meta.bins.view_of(), planned_bins) {
+    let cur_meta: GenerationMeta = load_and_validate_generation(ctx, cur_name, plan.content.files.view_of())?
+    let unchanged: bool = cur_meta.fingerprint == plan.fingerprint
+    if unchanged {
+        if !planned_bins_match(cur_meta.bins.view_of(), plan.bins.view_of()) {
             return .Err(gen_err(cur_name, "fingerprint matches target profile but metadata bin list does not match"))
         }
-        if !snapshots_match(cur_meta.shells.view_of(), snapshots) {
+        if !snapshots_match(cur_meta.shells.view_of(), plan.content.snapshots.view_of()) {
             return .Err(gen_err(cur_name, "fingerprint matches target profile but shell snapshots are missing or modified"))
         }
-        return .Ok(ActiveGenState { name: cur_name, num: cnum, unchanged: true })
+        if !planned_files_match(cur_meta.files.view_of(), plan.content.files.view_of()) {
+            return .Err(gen_err(cur_name, "fingerprint matches target profile but metadata file list does not match"))
+        }
     }
-    .Ok(ActiveGenState { name: cur_name, num: cnum, unchanged: false })
+    .Ok(ActiveGenState { name: cur_name, num: cnum, unchanged, files: move cur_meta.files })
 }
 
 // A generation staged by `profile sync` after the active one, for exactly this
-// plan, with intact snapshots and recorded against the same active generation.
+// plan, with intact snapshots and files and recorded against the same active generation.
 // Anything else is ignored and a fresh generation is staged instead.
 @inline(never)
 priv fn find_prepared_generation(
     ctx: GenCheckCtx,
-    active_name: str,
-    active_num: u64,
-    fingerprint: str,
-    planned_bins: [PlannedProfileBin],
-    snapshots: [str],
+    active: ActiveGenState,
+    plan: GenerationPlan,
 ) -> Option<str> needs { std.sys.Fs, marrow.store.CommandRunner } {
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(ctx.state_dir)?
@@ -1356,17 +1633,18 @@ priv fn find_prepared_generation(
         let .Some(n) = parse_gen_number(name) else {
             continue
         }
-        if n <= active_num || n <= best {
+        if n <= active.num || n <= best {
             continue
         }
-        let meta: GenerationMeta = match load_and_validate_generation(ctx, name) {
+        let meta: GenerationMeta = match load_and_validate_generation(ctx, name, []) {
             .Ok(m) => m,
             .Err(_) => continue,
         }
-        if meta.fingerprint == fingerprint
-            && meta.prev == active_name
-            && planned_bins_match(meta.bins.view_of(), planned_bins)
-            && snapshots_match(meta.shells.view_of(), snapshots)
+        if meta.fingerprint == plan.fingerprint
+            && meta.prev == active.name
+            && planned_bins_match(meta.bins.view_of(), plan.bins.view_of())
+            && snapshots_match(meta.shells.view_of(), plan.content.snapshots.view_of())
+            && planned_files_match(meta.files.view_of(), plan.content.files.view_of())
         {
             best = n
             best_name = name.clone()
@@ -1375,16 +1653,15 @@ priv fn find_prepared_generation(
     if best_name.is_empty() { .None } else { .Some(best_name) }
 }
 
+// Stages the plan and renames it to the next `gen-<N>` without activating it.
 @inline(never)
 priv fn commit_profile_generation(
-    state_dir: str,
-    cur_gen_num: u64,
-    spec: StageSpec,
-    planned_bins: [PlannedProfileBin],
-    snapshots: [str],
-    activate: bool,
+    ctx: GenCheckCtx,
+    active: ActiveGenState,
+    plan: GenerationPlan,
 ) -> Result<str, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
-    let max_num: u64 = max_gen_number_in_dir(state_dir, cur_gen_num)
+    let state_dir: str = ctx.state_dir
+    let max_num: u64 = max_gen_number_in_dir(state_dir, active.num)
     if max_num == 18446744073709551615u64 {
         return .Err("profile generation counter exhausted")
     }
@@ -1397,7 +1674,7 @@ priv fn commit_profile_generation(
     let pid: u32 = marrow.store.CommandRunner.pid()
     let stage_dir: str = create_unique_stage_dir(state_dir, gen_name, pid)?
 
-    if stage_generation(stage_dir, spec, planned_bins, snapshots) is .Err(msg) {
+    if stage_generation(stage_dir, ctx.target_str, active.name, plan) is .Err(msg) {
         marrow.store.remove_if_exists(stage_dir)
         return .Err(msg)
     }
@@ -1410,16 +1687,6 @@ priv fn commit_profile_generation(
             return .Err(cat3("failed to commit profile generation '", gen_name, cat2("': ", e.kind.message())))
         },
     }
-    if !activate {
-        return .Ok(gen_name)
-    }
-
-    let current_link: str = std.path.join(state_dir, "current")
-    if atomic_replace_current_symlink(state_dir, current_link, gen_name, pid) is .Err(msg) {
-        marrow.store.remove_if_exists(final_gen_dir)
-        return .Err(msg)
-    }
-
     .Ok(gen_name)
 }
 
@@ -1471,9 +1738,16 @@ pub fn rollback_profile(
         target_str: ctx.target_str,
         store_pkgs_dir: ctx.store_pkgs_dir,
     }
-    let prev_meta: GenerationMeta = load_and_validate_generation(check_ctx, cur_meta.prev)?
-    let pid: u32 = marrow.store.CommandRunner.pid()
-    atomic_replace_current_symlink(state_dir, current_link, cur_meta.prev, pid)?
+    let prev_meta: GenerationMeta = load_and_validate_generation(check_ctx, cur_meta.prev, [])?
+    let links: HomeLinkPlan = plan_home_links(check_ctx, prev_meta.files.view_of())?
+    activate_generation(
+        check_ctx,
+        links,
+        cur_meta.prev,
+        prev_meta.files.view_of(),
+        cur_gen_name,
+        cur_meta.files.view_of(),
+    )?
 
     .Ok(format_switch_result(cur_meta.prev, prev_meta.bins.len(), true, "profile: rolled back ", cur_gen_name))
 }
@@ -1627,9 +1901,9 @@ priv fn create_unique_stage_dir(state_dir: str, gen_name: str, pid: u32) -> Resu
 @cold
 priv fn stage_generation(
     stage_dir: str,
-    spec: StageSpec,
-    bins: [PlannedProfileBin],
-    snapshots: [str],
+    target_str: str,
+    prev_gen: str,
+    plan: GenerationPlan,
 ) -> Result<(), str> needs { std.sys.Fs } {
     let stage_bin: str = std.path.join(stage_dir, "bin")
     try {
@@ -1639,17 +1913,20 @@ priv fn stage_generation(
     }
 
     let meta: std.bytes.Bytes = std.bytes.Bytes.new()
-    push3(mut meta, "version=1\ntarget=", spec.target_str, "\nfingerprint=")
-    push3(mut meta, spec.fingerprint, "\nprev=", spec.prev_gen)
-    push_s(mut meta, "\n")
-    for i in 0u64..snapshots.len {
-        push3(mut meta, "shell.", profile_shell_name(i), "=")
-        push3(mut meta, marrow.core.sha256_str(snapshots[i]), "\n", "")
-    }
+    push3(mut meta, "version=", if plan.needs_meta_v2() { "2" } else { "1" }, "\ntarget=")
+    push3(mut meta, target_str, "\nfingerprint=", plan.fingerprint)
+    push3(mut meta, "\nprev=", prev_gen, "\n")
+    append_snapshot_meta(mut meta, plan.content.snapshots.view_of())
 
-    for i in 0u64..bins.len {
-        let b: PlannedProfileBin = bins[i]
+    for i in 0u64..plan.bins.len() {
+        let b: PlannedProfileBin = plan.bins[i]
         let link_dest: str = std.path.join(stage_bin, b.name)
+        append_bin_meta(mut meta, b)
+        if !b.launcher_sha.is_empty() {
+            // 0o755 == 493
+            write_new_file(link_dest, std.bytes.of_str(b.launcher).view_of(), 493u32, "command launcher")?
+            continue
+        }
         try {
             std.sys.Fs.symlink(b.link_path, link_dest)?
         } catch {
@@ -1658,7 +1935,9 @@ priv fn stage_generation(
             },
             e => return .Err(cat3("failed to symlink binary '", b.name, cat2("': ", e.kind.message()))),
         }
-        append_bin_meta(mut meta, b)
+    }
+    for i in 0u64..plan.content.files.len() {
+        append_file_meta(mut meta, plan.content.files[i])
     }
 
     let meta_path: str = std.path.join(stage_dir, "generation")
@@ -1667,10 +1946,31 @@ priv fn stage_generation(
     } catch {
         e => return .Err(cat3("failed to write generation metadata '", meta_path, cat2("': ", e.kind.message()))),
     }
-    for i in 0u64..snapshots.len {
-        write_private_file(std.path.join(stage_dir, cat2("shell.", profile_shell_name(i))), snapshots[i])?
+    for i in 0u64..plan.content.snapshots.len() {
+        // Snapshots may hold secrets: owner-only. 0o600 == 384
+        let path: str = std.path.join(stage_dir, cat2("shell.", profile_shell_name(i)))
+        write_new_file(path, std.bytes.of_str(plan.content.snapshots[i]).view_of(), 384u32, "shell snapshot")?
     }
-    .Ok(())
+    stage_profile_files(stage_dir, plan.content.files.view_of())
+}
+
+// Launchers and managed files need metadata version 2. Everything else keeps
+// writing version 1, byte for byte as before.
+priv fn GenerationPlan.needs_meta_v2(p: GenerationPlan) -> bool {
+    for i in 0u64..p.bins.len() {
+        if !p.bins[i].launcher_sha.is_empty() {
+            return true
+        }
+    }
+    !p.content.files.is_empty()
+}
+
+@inline(never)
+priv fn append_snapshot_meta(mut b: std.bytes.Bytes, snapshots: [str]) {
+    for i in 0u64..snapshots.len {
+        push3(mut b, "shell.", profile_shell_name(i), "=")
+        push3(mut b, marrow.core.sha256_str(snapshots[i]), "\n", "")
+    }
 }
 
 // Snapshot order is fixed: zsh, bash, fish, nu.
@@ -1779,27 +2079,28 @@ priv fn snapshots_match(digests: [str], snapshots: [str]) -> bool {
     true
 }
 
-// Snapshots may hold secrets: owner-only, and never over an existing path.
+// Creates `path` with exactly `mode`, whatever the umask, and never over an
+// existing path. It stays owner-only until the content is complete.
 @inline(never)
-priv fn write_private_file(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn write_new_file(path: str, bytes: [u8], mode: u32, what: str) -> Result<(), str> needs { std.sys.Fs } {
     // 0o600 == 384
     let fd: std.os.Fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)?
     } catch {
-        e => return .Err(cat3("failed to create shell snapshot '", path, cat2("': ", e.kind.message()))),
+        e => return .Err(cat3(cat3("failed to create ", what, " '"), path, cat2("': ", e.kind.message()))),
     }
-    let bytes: Vec<u8> = std.bytes.of_str(content)
     let write_res: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.set_file_mode(fd, mode)?
     }
     let close_res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.close(move fd)?
     }
-    if write_res is .Err(e) {
-        return .Err(cat3("failed to write shell snapshot '", path, cat2("': ", e.kind.message())))
+    if write_res.is_ok() {
+        write_res = move close_res
     }
-    if close_res is .Err(e) {
-        return .Err(cat3("failed to write shell snapshot '", path, cat2("': ", e.kind.message())))
+    if write_res is .Err(e) {
+        return .Err(cat3(cat3("failed to write ", what, " '"), path, cat2("': ", e.kind.message())))
     }
     .Ok(())
 }
@@ -1856,6 +2157,8 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
     let seen: u8 = 0u8
     let shells: Vec<str> = Vec.new<str>()
     let bins: Vec<PlannedProfileBin> = Vec.new<PlannedProfileBin>()
+    let files: Vec<PlannedProfileFile> = Vec.new<PlannedProfileFile>()
+    let has_launcher: bool = false
     let claimed: Vec<marrow.store.ClaimedBin> = Vec.new<marrow.store.ClaimedBin>()
     let pending_bin: str = ""
     let pending_pkg: str = ""
@@ -1909,7 +2212,7 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
             }
             shells.push(digest)
         } else if strip_prefix_str(line, "bin=") is .Some(v) {
-            if (seen & 15u8) != 15u8 || !pending_bin.is_empty() || !pending_pkg.is_empty() || v.is_empty() {
+            if (seen & 15u8) != 15u8 || !pending_bin.is_empty() || !pending_pkg.is_empty() || v.is_empty() || !files.is_empty() {
                 err = "has malformed or incomplete binary entry"
                 break
             }
@@ -1942,6 +2245,20 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
             })
             pending_bin = ""
             pending_pkg = ""
+        } else if strip_prefix_str(line, "wrap=") is .Some(digest) {
+            // Belongs to the binary entry directly above it.
+            if i == 0u64 || !lines[i - 1u64].starts_with("link=") || !marrow.core.is_valid_sha256_hex(digest) {
+                err = "has malformed or misplaced launcher digest"
+                break
+            }
+            let last: u64 = bins.len() - 1u64
+            bins[last].launcher_sha = digest
+            has_launcher = true
+        } else if strip_prefix_str(line, "file=") is .Some(v) {
+            if (seen & 15u8) != 15u8 || !pending_bin.is_empty() || !parse_file_meta(v, mut files) {
+                err = "has malformed or misplaced managed file entry"
+                break
+            }
         } else {
             err = "has unexpected metadata line"
             break
@@ -1953,8 +2270,10 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
             err = "has truncated binary entry"
         } else if (seen & 15u8) != 15u8 {
             err = "is missing required metadata headers"
-        } else if version != "1" {
+        } else if version != "1" && version != "2" {
             err = cat3("has unsupported metadata version '", version, "'")
+        } else if version == "1" && (has_launcher || !files.is_empty()) {
+            err = "has launcher or managed file entries that require metadata version 2"
         } else if target != expected_target {
             err = cat3("targets '", target, cat3("', expected host target '", expected_target, "'"))
         } else if !marrow.core.is_valid_sha256_hex(fingerprint) {
@@ -1975,13 +2294,16 @@ priv fn parse_generation_meta(text: str, gen_name: str, expected_target: str) ->
         prev,
         shells: move shells,
         bins: move bins,
+        files: move files,
     })
 }
 
+// `wanted` lists the files about to be installed; see `check_gen_files`.
 @inline(never)
 priv fn load_and_validate_generation(
     ctx: GenCheckCtx,
     gen_name: str,
+    wanted: [PlannedProfileFile],
 ) -> Result<GenerationMeta, str> needs { std.sys.Fs, marrow.store.CommandRunner } {
     let gen_dir: str = std.path.join(ctx.state_dir, gen_name)
     if !is_real_dir(gen_dir) {
@@ -2015,6 +2337,9 @@ priv fn load_and_validate_generation(
         }
     }
     if check_gen_snapshots(gen_dir, meta.shells.view_of()) is .Some(detail) {
+        return .Err(gen_err(gen_name, detail))
+    }
+    if check_gen_files(gen_dir, meta.files.view_of(), wanted) is .Some(detail) {
         return .Err(gen_err(gen_name, detail))
     }
 
@@ -2097,16 +2422,14 @@ priv fn check_gen_bin_entry(
     }
 
     let link_path: str = std.path.join(gen_bin_dir, b.name)
-    if !is_symlink(link_path) {
-        return .Some("is missing or not a symlink")
+    let is_launcher: bool = !b.launcher_sha.is_empty()
+    let entry_err: Option<str> = if is_launcher {
+        check_gen_launcher(link_path, b.launcher_sha)
+    } else {
+        check_gen_symlink(link_path, b.link_path)
     }
-    let raw_target: str = try {
-        std.sys.Fs.read_link(link_path)?
-    } catch {
-        e => return .Some(cat2("cannot read symlink: ", e.kind.message())),
-    }
-    if raw_target != b.link_path {
-        return .Some("target does not match metadata")
+    if entry_err is .Some(detail) {
+        return .Some(detail)
     }
     let .Some(canon_target) = resolve_path(b.link_path) else {
         return .Some("is dangling")
@@ -2117,6 +2440,9 @@ priv fn check_gen_bin_entry(
     if check_effectively_executable(canon_target) is .Some(detail) {
         return .Some(detail)
     }
+    if is_launcher {
+        return .None
+    }
     let .Some(canon_link) = resolve_path(link_path) else {
         return .Some("symlink is dangling")
     }
@@ -2124,6 +2450,39 @@ priv fn check_gen_bin_entry(
         return .Some("resolves to an unexpected target")
     }
     .None
+}
+
+@inline(never)
+priv fn check_gen_symlink(path: str, expected: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_symlink(path) {
+        return .Some("is missing or not a symlink")
+    }
+    let raw_target: str = try {
+        std.sys.Fs.read_link(path)?
+    } catch {
+        e => return .Some(cat2("cannot read symlink: ", e.kind.message())),
+    }
+    if raw_target != expected { .Some("target does not match metadata") } else { .None }
+}
+
+@cold
+priv fn check_gen_launcher(path: str, digest: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(st) = stat_path(path) else {
+        return .Some("launcher is missing")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Some("launcher is not a regular file")
+    }
+    // 0o755
+    if (st.mode & 0x0fffu16) != 0x01edu16 {
+        return .Some("launcher does not have mode 0755")
+    }
+    let actual: str = try {
+        marrow.core.sha256_bytes(std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PROFILE_FILE_BYTES)?.view_of())
+    } catch {
+        e => return .Some(cat2("launcher could not be read: ", e.kind.message())),
+    }
+    if actual != digest { .Some("launcher does not match its recorded digest") } else { .None }
 }
 
 @inline(never)
@@ -2174,35 +2533,38 @@ priv fn find_os_test_helper() -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+// Creates the symlink under an unused temporary name beside `link`, then
+// renames it over `link`.
 @inline(never)
-priv fn atomic_replace_current_symlink(
-    state_dir: str,
-    current_link: str,
-    gen_name: str,
+priv fn atomic_replace_symlink(
+    link: str,
+    target: str,
+    tmp_prefix: str,
     pid: u32,
 ) -> Result<(), str> needs { std.sys.Fs } {
+    let dir: str = parent_or_self(link)
     for attempt in 0u64..64u64 {
-        let tmp_link: str = format_tmp_path(state_dir, ".current.tmp-", pid, attempt)
+        let tmp_link: str = format_tmp_path(dir, tmp_prefix, pid, attempt)
         let mk_res: Result<(), std.sys.IoError> = try {
-            std.sys.Fs.symlink(gen_name, tmp_link)?
+            std.sys.Fs.symlink(target, tmp_link)?
         }
         match mk_res {
             .Ok(_) => {
                 try {
-                    std.sys.Fs.rename(tmp_link, current_link)?
+                    std.sys.Fs.rename(tmp_link, link)?
                 } catch {
                     e => {
                         marrow.store.remove_file_if_exists(tmp_link)
-                        return .Err(cat2("failed to replace 'current' symlink atomically: ", e.kind.message()))
+                        return .Err(cat3("failed to replace symlink '", link, cat2("' atomically: ", e.kind.message())))
                     },
                 }
                 return .Ok(())
             },
             .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => continue,
-            .Err(e) => return .Err(cat3("failed to create temporary current symlink '", tmp_link, cat2("': ", e.kind.message()))),
+            .Err(e) => return .Err(cat3("failed to create temporary symlink '", tmp_link, cat2("': ", e.kind.message()))),
         }
     }
-    .Err(cat3("could not allocate temporary current symlink in '", state_dir, "' (existing paths left untouched)"))
+    .Err(cat3("could not allocate a temporary symlink in '", dir, "' (existing paths left untouched)"))
 }
 
 priv fn planned_bins_match(a: [PlannedProfileBin], b: [PlannedProfileBin]) -> bool {
@@ -2210,7 +2572,7 @@ priv fn planned_bins_match(a: [PlannedProfileBin], b: [PlannedProfileBin]) -> bo
         return false
     }
     for i in 0u64..a.len {
-        if a[i].name != b[i].name || a[i].pkg_dir != b[i].pkg_dir || a[i].link_path != b[i].link_path {
+        if a[i].name != b[i].name || a[i].pkg_dir != b[i].pkg_dir || a[i].link_path != b[i].link_path || a[i].launcher_sha != b[i].launcher_sha {
             return false
         }
     }
@@ -2253,6 +2615,9 @@ priv fn append_bin_meta(mut buf: std.bytes.Bytes, b: PlannedProfileBin) {
     push3(mut buf, "bin=", b.name, "\npkg=")
     push3(mut buf, b.pkg_dir, "\nlink=", b.link_path)
     push_s(mut buf, "\n")
+    if !b.launcher_sha.is_empty() {
+        push3(mut buf, "wrap=", b.launcher_sha, "\n")
+    }
 }
 
 priv fn max_gen_number_in_dir(state_dir: str, initial: u64) -> u64 needs { std.sys.Fs } {

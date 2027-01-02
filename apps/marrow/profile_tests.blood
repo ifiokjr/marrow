@@ -215,10 +215,10 @@ test "profile_rejects_unsupported_sections_and_invalid_pins" {
         assert !m.contains("secret-value")
     }
 
-    let r_files: Result<ProfileManifest, str> = parse_profile("[files]\n\".gitconfig\" = { source = \"dotfiles/gitconfig\", mode = \"0644\" }\n")
+    let r_files: Result<ProfileManifest, str> = parse_profile("[files.\".gitconfig\"]\nsource = \"dotfiles/gitconfig\"\n")
     assert r_files.is_err()
     if r_files is .Err(m) {
-        assert m.contains("[files]")
+        assert m.contains("[files] entries must be inline tables")
     }
 
     let r_shell: Result<ProfileManifest, str> = parse_profile("[shell.init]\nelvish = \"eval foo\"\n")
@@ -2166,7 +2166,7 @@ fish = "set -g fish_greeting ''"
     assert expect_profile_err(with_nul_byte("[shell.init]\nbash = \"s3cr3t", "x\"\n"), "")
     assert expect_profile_err("[shell]\ninit = \"s3cr3t\"\n", "only [shell.init] is supported")
     assert expect_profile_err("[shell.other]\nzsh = \"s3cr3t\"\n", "[shell.other]")
-    assert expect_profile_err("[files]\n\".gitconfig\" = \"s3cr3t\"\n", "[files] is not supported yet")
+    assert expect_profile_err("[files]\n\".gitconfig\" = \"s3cr3t\"\n", "[files].'.gitconfig' must be an inline table")
 
     // [profile].shell is limited to the same four shells as [shell.init].
     assert expect_profile_err("[profile]\nshell = \"elvish\"\n", "unsupported [profile].shell 'elvish' (supported: zsh, bash, fish, nu)")
@@ -2482,44 +2482,698 @@ test "profile_rollback_validates_recorded_snapshot_digests" {
     }
 }
 
-test "profile_rejects_schema_v2_recipe_clearly" {
-    provide { std.sys.Host } {
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+priv struct ProfFixture {
+    root: str,
+    home: str,
+    reg: str,
+    store: str,
+    manifest: str,
+    state_dir: str,
+    current: str,
+}
+
+priv fn prof_fixture(
+    tmp: std.r#test.TempDir,
+) -> ProfFixture needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let root: str = std.sys.Fs.resolve(tmp.join(".")?)?
+    let state_home: str = std.path.join(root, "state")
+    let state_dir: str = std.path.join(state_home, "marrow/profile")
+    let fx: ProfFixture = ProfFixture {
+        home: std.path.join(root, "home"),
+        reg: std.path.join(root, "reg"),
+        store: std.path.join(root, "marrow-home"),
+        manifest: std.path.join(root, "marrow.profile.toml"),
+        current: std.path.join(state_dir, "current"),
+        state_dir,
+        root,
+    }
+    std.sys.Env.Test.set("HOME", fx.home)
+    std.sys.Env.Test.set("XDG_STATE_HOME", state_home)
+    std.sys.Env.Test.set("MARROW_HOME", fx.store)
+    std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+    std.sys.Fs.make_dir_all(fx.home)?
+    std.sys.Fs.make_dir_all(fx.reg)?
+    fx
+}
+
+// Runs `switch` and returns the generation, or the error text prefixed with "error: ".
+priv fn prof_switch(fx: ProfFixture, text: str) -> str needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } fails { std.sys.IoError } {
+    std.sys.write_text(fx.manifest, text)?
+    match switch_profile(fx.manifest, marrow.core.Target.detect()) {
+        .Ok(r) => if r.changed { r.generation } else { cat3(r.generation, " unchanged", "") },
+        .Err(m) => cat2("error: ", m),
+    }
+}
+
+priv fn prof_rollback() -> str needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
+    match rollback_profile(marrow.core.Target.detect()) {
+        .Ok(r) => r.generation,
+        .Err(m) => cat2("error: ", m),
+    }
+}
+
+priv fn prof_dispatch(
+    sub: str,
+    manifest: str,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, marrow.store.CommandRunner } {
+    let args: Vec<str> = ["profile", sub.clone(), manifest.clone()]
+    dispatch(args)
+}
+
+priv fn prof_sh(script: str, arg: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, arg)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    cat2(out.stdout, out.stderr)
+}
+
+priv fn prof_mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 0x0fffu16
+}
+
+test "profile_schema_v2_wrapped_and_name_path_lifecycle" {
+    provide { std.sys.Host, marrow.store.CommandRunner.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-v2-")?
             defer std.r#test.TempDir.close(move tmp)?
-
-            let reg_dir: str = tmp.join("reg")?
-            let manifest_path: str = tmp.join("marrow.profile.toml")?
-            let store_root: str = tmp.join("marrow-home")?
+            let fx: ProfFixture = prof_fixture(tmp)?
             let host: marrow.core.Target = marrow.core.Target.detect()
+            let t: str = host.as_str()
 
-            std.sys.Env.Test.set("MARROW_HOME", store_root)
-            std.sys.Fs.make_dir_all(reg_dir)?
+            // A real archive with one leading directory. Each tool sits where the
+            // default lookup would not find it, next to a decoy it would.
+            let built: str = prof_sh(r#"
+set -e
+cd "$1"
+mkdir -p src/pkg/libexec/deep src/pkg/share src/pkg/bin blobs
+printf '#!/bin/sh\necho "wrapped:${TOOL_DIR}:$#:$1"\n' > src/pkg/libexec/deep/wrapped
+printf '#!/bin/sh\necho decoy\n' > src/pkg/bin/wrapped
+printf '#!/bin/sh\necho plain\n' > src/pkg/libexec/deep/plain-impl
+chmod +x src/pkg/libexec/deep/* src/pkg/bin/wrapped
+tar -czf tool.tar.gz -C src pkg
+mkdir -p marrow-home/blobs/sha256
+"#, fx.root)?
+            assert built == ""
+            let archive: str = std.path.join(fx.root, "tool.tar.gz")
+            let sha: str = marrow.core.sha256_bytes(std.sys.Fs.read(archive)?.view_of())
+            let _ = std.sys.Fs.copy_file(archive, marrow.store.blob_path(fx.store, sha))?
 
-            let sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            let v2_recipe: str = """
+            let wrapped: str = """
 schema_version = 2
 name = "wrapped-v2"
 version = "1.0.0"
 repo = "org/wrapped-v2"
-bins = ["wrapped-v2=bin/wrapped-v2"]
 
 [wrap]
 TOOL_DIR = "share"
 
-[target.${host.as_str()}]
+[target.$t]
 asset = "wrapped-v2.tar.gz"
 sha256 = "$sha"
+strip_components = 1
+bins = ["wrapped=libexec/deep/wrapped"]
 """
-            std.sys.write_text(std.path.join(reg_dir, "wrapped-v2.toml"), v2_recipe)?
-            std.sys.write_text(manifest_path, "[registries]\ndefault = \"reg\"\n\n[packages]\nwrapped-v2 = \"1.0.0\"\n")?
+            let plain: str = """
+schema_version = 2
+name = "plain-v2"
+version = "2.0.0"
+repo = "org/plain-v2"
+bins = ["plain=missing/path"]
+strip_components = 0
 
-            let res: Result<ProfilePlan, str> = build_profile_plan(manifest_path, host)
-            assert res.is_err()
-            if res is .Err(m) {
-                assert m.contains("schema_version 2")
-                assert m.contains("profiles")
+[target.$t]
+asset = "plain-v2.tar.gz"
+sha256 = "$sha"
+strip_components = 1
+bins = ["plain=libexec/deep/plain-impl"]
+"""
+            std.sys.write_text(std.path.join(fx.reg, "wrapped-v2.toml"), wrapped)?
+            std.sys.write_text(std.path.join(fx.reg, "plain-v2.toml"), plain)?
+            let both: str = """
+[registries]
+default = "reg"
+
+[packages]
+wrapped-v2 = { version = "1.0.0", aliases = { w = "wrapped" } }
+plain-v2 = { version = "2.0.0", aliases = { p = "plain" } }
+"""
+            std.sys.write_text(fx.manifest, both)?
+
+            // plan resolves both; an alias must name a command, not its `name=path` entry.
+            let .Ok(plan) = build_profile_plan(fx.manifest, host) else { assert false; return }
+            assert plan.output.contains("plain-v2  2.0.0  cached (blob)")
+            assert plan.output.contains("wrapped-v2  1.0.0  cached (blob)")
+
+            // sync extracts with the target's strip_components into v2 store keys.
+            let synced: Result<ProfileSyncResult, str> = sync_profile(fx.manifest, host, true)
+            assert synced.is_ok()
+            if synced is .Ok(r) {
+                assert r.restored_blob == 2u64
             }
+            let skey: str = marrow.core.store_key("plain-v2", "2.0.0", t, sha, 2u64)
+            let plain_bin: str = std.path.join(marrow.store.store_packages_dir(fx.store), "plain-v2-2.0.0-$t-$skey/libexec/deep/plain-impl")
+            assert std.sys.Fs.exists(plain_bin)?
+            assert !std.sys.Fs.exists(fx.state_dir)?
+
+            // switch: unwrapped commands are symlinks, wrapped ones are launchers.
+            assert prof_switch(fx, both)? == "gen-1"
+            let bin: str = std.path.join(fx.current, "bin")
+            assert std.sys.Fs.read_link(std.path.join(bin, "plain"))? == plain_bin
+            assert std.sys.Fs.read_link(std.path.join(bin, "p"))? == plain_bin
+            let wkey: str = marrow.core.store_key("wrapped-v2", "1.0.0", t, sha, 2u64)
+            let wroot: str = std.path.join(marrow.store.store_packages_dir(fx.store), "wrapped-v2-1.0.0-$t-$wkey")
+            for name in ["wrapped", "w"] {
+                let launcher: str = std.path.join(bin, name)
+                assert std.sys.Fs.stat(launcher)?.kind == std.sys.FileKind.File
+                assert prof_mode(launcher)? == 493u16
+                assert prof_sh(r#"unset TOOL_DIR; "$1" 'a b'"#, launcher)? == "wrapped:$wroot/share:1:a b\n"
+                assert prof_sh(r#"TOOL_DIR=mine "$1""#, launcher)? == "wrapped:mine:0:\n"
+            }
+            let meta: str = std.sys.Fs.read_text(std.path.join(fx.current, "generation"))?
+            assert meta.starts_with("version=2\n")
+            let launcher_sha: str = marrow.core.sha256_str(std.sys.Fs.read_text(std.path.join(bin, "wrapped"))?)
+            assert meta.contains("\nbin=wrapped\npkg=$wroot\nlink=$wroot/libexec/deep/wrapped\nwrap=$launcher_sha\n")
+            assert prof_switch(fx, both)? == "gen-1 unchanged"
+
+            // A generation without launchers keeps metadata version 1.
+            let only_plain: str = "[registries]\ndefault = \"reg\"\n\n[packages]\nplain-v2 = \"2.0.0\"\n"
+            assert prof_switch(fx, only_plain)? == "gen-2"
+            let meta2: str = std.sys.Fs.read_text(std.path.join(fx.current, "generation"))?
+            assert meta2.starts_with("version=1\n") && !meta2.contains("wrap=")
+
+            // rollback revalidates launchers: content, mode and type.
+            let gen1_w: str = std.path.join(fx.state_dir, "gen-1/bin/wrapped")
+            let original: str = std.sys.Fs.read_text(gen1_w)?
+            std.sys.write_text(gen1_w, "#!/bin/sh\necho tampered\n")?
+            assert prof_rollback().contains("binary 'wrapped' launcher does not match its recorded digest")
+            std.sys.write_text(gen1_w, original)?
+            set_path_mode(gen1_w, 511u32)?
+            assert prof_rollback().contains("launcher does not have mode 0755")
+            marrow.store.remove_file_if_exists(gen1_w)
+            std.sys.Fs.symlink(std.path.join(wroot, "libexec/deep/wrapped"), gen1_w)?
+            assert prof_rollback().contains("launcher is not a regular file")
+            assert std.sys.Fs.read_link(fx.current)? == "gen-2"
+            marrow.store.remove_file_if_exists(gen1_w)
+            write_mode_file(gen1_w, original, 493u32)?
+            assert prof_rollback() == "gen-1"
+            assert prof_sh(r#""$1""#, std.path.join(bin, "w"))?.starts_with("wrapped:")
+
+            // A modified active launcher is never reported as unchanged.
+            std.sys.write_text(std.path.join(bin, "w"), "#!/bin/sh\necho tampered\n")?
+            assert prof_switch(fx, both)?.contains("binary 'w' launcher does not match its recorded digest")
+
+            // Aliases that name the raw entry, and paths missing from the archive, fail.
+            let bad_alias: str = "[registries]\ndefault = \"reg\"\n[packages]\nplain-v2 = { version = \"2.0.0\", aliases = { x = \"plain-impl\" } }\n"
+            assert prof_switch(fx, bad_alias)?.contains("targets unknown binary 'plain-impl' (available: plain)")
+            std.sys.write_text(std.path.join(fx.reg, "plain-v2.toml"), plain.replace("deep/plain-impl", "deep/absent"))?
+            assert prof_switch(fx, only_plain)?.contains("missing or dangling declared binary 'plain'")
+        }
+    }
+}
+
+test "profile_files_parse_validates_paths_fields_and_modes" {
+    let m: ProfileManifest = match parse_profile("""
+[files]
+".gitconfig" = { source = "dotfiles/gitconfig", mode = "0600" }
+".config/foo/bar.conf" = { text = "key = value\\n" }
+".local/bin/hi" = { text = "", mode = "755" }
+""") {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert m.files.len() == 3u64
+    assert m.files[0].rel == ".config/foo/bar.conf" && m.files[0].text == "key = value\n" && m.files[0].mode == 420u32
+    assert m.files[1].rel == ".gitconfig" && m.files[1].source == "dotfiles/gitconfig" && m.files[1].mode == 384u32
+    assert m.files[2].rel == ".local/bin/hi" && m.files[2].mode == 493u32
+
+    for bad in ["", "/etc/passwd", "..", "../x", "a/../../x", "./x", "a/.", "a//b", "a/", "~", "~/.gitconfig", "a\\nb", "a\\rb", "a\\\\b"] {
+        assert expect_profile_err("[files]\n\"$bad\" = { text = \"s3cr3t\" }\n", "in [files] (expected a path relative to")
+    }
+    assert expect_profile_err(with_nul_byte("[files]\n\"a", "b\" = { text = \"s3cr3t\" }\n"), "")
+    assert expect_profile_err("[files]\na = \"s3cr3t\"\n", "must be an inline table")
+    assert expect_profile_err("[files]\na = { source = \"x\", text = \"s3cr3t\" }\n", "exactly one of 'source' or 'text'")
+    assert expect_profile_err("[files]\na = { mode = \"0644\" }\n", "exactly one of 'source' or 'text'")
+    assert expect_profile_err("[files]\na = { text = \"s3cr3t\", owner = \"me\" }\n", "unsupported key 'owner'")
+    assert expect_profile_err("[files]\na = { text = 1 }\n", "field 'text' must be a string")
+    assert expect_profile_err("[files]\na = { source = \"/etc/passwd\" }\n", "relative to the profile manifest")
+    assert expect_profile_err("[files]\na = { source = \"\" }\n", "relative to the profile manifest")
+    for mode in ["", "0", "44", "0888", "4755", "1777", "00644", "0044", "rw-", "0o644"] {
+        assert expect_profile_err("[files]\na = { text = \"s3cr3t\", mode = \"$mode\" }\n", "invalid mode '$mode'")
+    }
+    assert expect_profile_err("[files]\na = { text = \"x\", mode = 644 }\n", "field 'mode' must be a string")
+
+    // Entries that cannot coexist on disk.
+    assert expect_profile_err("[files]\n\"a\" = { text = \"1\" }\n\"a/b\" = { text = \"2\" }\n", "paths 'a' and 'a/b' conflict")
+    assert expect_profile_err("[files]\n\"A\" = { text = \"1\" }\n\"a\" = { text = \"2\" }\n", "conflict")
+    assert parse_profile("[files]\n\"a\" = { text = \"1\" }\n\"ab/c\" = { text = \"2\" }\n").is_ok()
+}
+
+test "profile_files_switch_update_remove_and_rollback" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-files-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let fx: ProfFixture = prof_fixture(tmp)?
+            let host: marrow.core.Target = marrow.core.Target.detect()
+            std.sys.Fs.make_dir_all(std.path.join(fx.root, "dotfiles"))?
+            let source: str = std.path.join(fx.root, "dotfiles/gitconfig")
+            std.sys.write_text(source, "[user]\nname = one\n")?
+            let gitconfig: str = std.path.join(fx.home, ".gitconfig")
+            let conf: str = std.path.join(fx.home, ".config/foo/bar.conf")
+            let extra: str = std.path.join(fx.home, ".extra")
+
+            let base: str = """
+[files]
+".gitconfig" = { source = "dotfiles/gitconfig", mode = "0640" }
+".config/foo/bar.conf" = { text = "token = s3cr3t\\n", mode = "0600" }
+"""
+            // plan names files only and writes nothing.
+            std.sys.write_text(fx.manifest, base)?
+            let .Ok(plan) = build_profile_plan(fx.manifest, host) else { assert false; return }
+            assert plan.output.contains("files:      .config/foo/bar.conf, .gitconfig\n")
+            assert !plan.output.contains("s3cr3t")
+            assert !std.sys.Fs.exists(fx.state_dir)?
+
+            // sync stages a generation but leaves $HOME and current alone.
+            let .Ok(synced) = sync_profile(fx.manifest, host, true) else { assert false; return }
+            assert synced.output.contains("prepared gen-1 with 2 managed file(s)")
+            assert stat_path(fx.current).is_none() && stat_path(gitconfig).is_none()
+
+            // switch adopts it, creates parents and links with the exact modes.
+            assert prof_switch(fx, base)? == "gen-1"
+            assert std.sys.Fs.read_link(gitconfig)? == std.path.join(fx.state_dir, "gen-1/files/.gitconfig")
+            assert std.sys.Fs.read_link(conf)? == std.path.join(fx.state_dir, "gen-1/files/.config/foo/bar.conf")
+            assert std.sys.Fs.read_text(gitconfig)? == "[user]\nname = one\n"
+            assert prof_mode(std.path.join(fx.state_dir, "gen-1/files/.gitconfig"))? == 416u16
+            assert prof_mode(std.path.join(fx.state_dir, "gen-1/files/.config/foo/bar.conf"))? == 384u16
+            let meta: str = std.sys.Fs.read_text(std.path.join(fx.current, "generation"))?
+            assert meta.starts_with("version=2\n")
+            assert meta.contains(cat3("\nfile=0640 ", marrow.core.sha256_str("[user]\nname = one\n"), " .gitconfig\n"))
+            assert !meta.contains("s3cr3t")
+
+            // Repeating it changes nothing, and restores a link that went missing.
+            assert prof_switch(fx, base)? == "gen-1 unchanged"
+            marrow.store.remove_file_if_exists(conf)
+            assert prof_switch(fx, base)? == "gen-1 unchanged"
+            assert std.sys.Fs.read_text(conf)? == "token = s3cr3t\n"
+
+            // Update one file, drop one, add one.
+            std.sys.write_text(source, "[user]\nname = two\n")?
+            let next: str = """
+[files]
+".gitconfig" = { source = "dotfiles/gitconfig" }
+".extra" = { text = "extra\\n" }
+"""
+            assert prof_switch(fx, next)? == "gen-2"
+            assert std.sys.Fs.read_text(gitconfig)? == "[user]\nname = two\n"
+            assert std.sys.Fs.read_text(extra)? == "extra\n"
+            assert stat_path(conf).is_none()
+
+            // Rollback restores the old content and removes what gen-2 introduced,
+            // without reading the manifest or its sources.
+            marrow.store.remove_file_if_exists(source)
+            marrow.store.remove_file_if_exists(fx.manifest)
+            assert prof_rollback() == "gen-1"
+            assert std.sys.Fs.read_text(gitconfig)? == "[user]\nname = one\n"
+            assert std.sys.Fs.read_text(conf)? == "token = s3cr3t\n"
+            assert stat_path(extra).is_none()
+
+            // A missing source fails plan, sync and switch before anything changes.
+            std.sys.write_text(fx.manifest, base)?
+            assert build_profile_plan(fx.manifest, host).is_err()
+            assert sync_profile(fx.manifest, host, true).is_err()
+            assert prof_switch(fx, base)?.contains("[files].'.gitconfig' source '")
+            assert std.sys.Fs.read_link(fx.current)? == "gen-1"
+
+            // A former file can become a directory, and dropping [files] removes every link.
+            assert prof_switch(fx, "[files]\n\".extra/nested\" = { text = \"n\" }\n\"z\" = { text = \"z\" }\n")? == "gen-3"
+            assert prof_switch(fx, "[files]\n\"z/inner\" = { text = \"i\" }\n")? == "gen-4"
+            assert std.sys.Fs.read_text(std.path.join(fx.home, "z/inner"))? == "i"
+            assert prof_switch(fx, "[profile]\nname = \"empty\"\n")? == "gen-5"
+            assert stat_path(std.path.join(fx.home, "z/inner")).is_none()
+            assert stat_path(std.path.join(fx.home, ".extra/nested")).is_none()
+            assert !std.sys.Fs.exists(std.path.join(fx.state_dir, "gen-5/files"))?
+            assert_no_profile_temp_residue(fx.state_dir)?
+
+            // A program that saves by renaming turns the link into the user's own
+            // file, so even an otherwise unchanged switch refuses to replace it.
+            let saved: str = std.path.join(fx.home, "saved")
+            let with_saved: str = "[files]\n\"saved\" = { text = \"original\" }\n"
+            assert prof_switch(fx, with_saved)? == "gen-6"
+            std.sys.write_text(saved, "saved over")?
+            assert prof_switch(fx, with_saved)?.contains("refusing to replace '$saved'")
+            assert std.sys.Fs.read_text(saved)? == "saved over"
+        }
+    }
+}
+
+test "profile_files_never_replace_unmanaged_paths_or_lose_edits" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-conflict-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let fx: ProfFixture = prof_fixture(tmp)?
+            let a: str = std.path.join(fx.home, ".a")
+            let b: str = std.path.join(fx.home, ".b")
+            let one_a: str = "[files]\n\".a\" = { text = \"one\" }\n"
+            let two: str = "[files]\n\".a\" = { text = \"two\" }\n\".b\" = { text = \"two\" }\n"
+
+            // Before any generation exists: a file, a directory and a foreign link all block.
+            std.sys.write_text(a, "mine")?
+            let refused: str = prof_switch(fx, one_a)?
+            assert refused.contains("refusing to replace '$a'") && refused.contains("not managed by this profile")
+            assert std.sys.Fs.read_text(a)? == "mine"
+            assert stat_path(fx.current).is_none() && !std.sys.Fs.exists(std.path.join(fx.state_dir, "gen-1"))?
+            marrow.store.remove_file_if_exists(a)
+            std.sys.Fs.make_dir_all(a)?
+            assert prof_switch(fx, one_a)?.contains("refusing to replace '$a'")
+            marrow.store.remove_if_exists(a)
+            std.sys.Fs.symlink("/nonexistent/target", a)?
+            assert prof_switch(fx, one_a)?.contains("refusing to replace '$a'")
+            assert std.sys.Fs.read_link(a)? == "/nonexistent/target"
+            marrow.store.remove_file_if_exists(a)
+            assert prof_switch(fx, one_a)? == "gen-1"
+
+            // A later conflict leaves the active generation and its links in place.
+            std.sys.write_text(b, "mine")?
+            assert prof_switch(fx, two)?.contains("refusing to replace '$b'")
+            assert std.sys.Fs.read_link(fx.current)? == "gen-1"
+            assert std.sys.Fs.read_text(a)? == "one" && std.sys.Fs.read_text(b)? == "mine"
+            assert !std.sys.Fs.exists(std.path.join(fx.state_dir, "gen-2"))?
+            marrow.store.remove_file_if_exists(b)
+
+            // Rollback fails closed too when the user replaced a link it must restore.
+            assert prof_switch(fx, "[files]\n\".b\" = { text = \"two\" }\n")? == "gen-2"
+            std.sys.write_text(a, "mine")?
+            assert prof_rollback().contains("refusing to replace '$a'")
+            assert std.sys.Fs.read_link(fx.current)? == "gen-2"
+            assert std.sys.Fs.read_text(a)? == "mine" && std.sys.Fs.read_text(b)? == "two"
+            marrow.store.remove_file_if_exists(a)
+
+            // If linking fails halfway, earlier links return to the active generation.
+            let locked: str = std.path.join(fx.home, "locked")
+            std.sys.Fs.make_dir_all(locked)?
+            set_path_mode(locked, 365u32)?
+            let halfway: str = prof_switch(fx, "[files]\n\".b\" = { text = \"three\" }\n\"locked/c\" = { text = \"three\" }\n")?
+            set_path_mode(locked, 493u32)?
+            assert halfway.contains("failed to link")
+            assert std.sys.Fs.read_link(fx.current)? == "gen-2"
+            assert std.sys.Fs.read_text(b)? == "two"
+            assert !std.sys.Fs.exists(std.path.join(fx.state_dir, "gen-3"))?
+
+            // Edits written through the link are reported, not discarded ...
+            std.sys.write_text(std.sys.Fs.resolve(b)?, "edited")?
+            let drifted: str = prof_switch(fx, two)?
+            assert drifted.contains("managed file '.b' was modified") && drifted.contains("copy the edits from")
+            assert prof_switch(fx, "[files]\n\".b\" = { text = \"two\" }\n")?.contains("was modified")
+            assert std.sys.Fs.read_text(b)? == "edited"
+            // ... and accepted once the profile carries the same bytes.
+            assert prof_switch(fx, "[files]\n\".b\" = { text = \"edited\" }\n")? == "gen-3"
+            assert std.sys.Fs.read_link(b)? == std.path.join(fx.state_dir, "gen-3/files/.b")
+            // The edited generation no longer matches its record, so it is no rollback target.
+            assert prof_rollback().contains("generation 'gen-2' managed file '.b' was modified")
+
+            // Recorded modes and file types are checked as well.
+            assert prof_switch(fx, one_a)? == "gen-4"
+            let staged: str = std.path.join(fx.state_dir, "gen-4/files/.a")
+            set_path_mode(staged, 511u32)?
+            assert prof_switch(fx, one_a)?.contains("does not have its recorded mode")
+            marrow.store.remove_file_if_exists(staged)
+            assert prof_switch(fx, one_a)?.contains("managed file '.a' is missing or not a regular file")
+        }
+    }
+}
+
+test "profile_files_stay_inside_home_and_out_of_profile_state" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-home-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let fx: ProfFixture = prof_fixture(tmp)?
+            let outside: str = std.path.join(fx.root, "outside")
+            std.sys.Fs.make_dir_all(outside)?
+
+            // A parent that links out of $HOME is refused; one that stays inside works.
+            std.sys.Fs.symlink(outside, std.path.join(fx.home, "out"))?
+            assert prof_switch(fx, "[files]\n\"out/x\" = { text = \"x\" }\n")?.contains("leads outside HOME")
+            assert stat_path(std.path.join(outside, "x")).is_none()
+            std.sys.Fs.make_dir_all(std.path.join(fx.home, "real"))?
+            std.sys.Fs.symlink("real", std.path.join(fx.home, "in"))?
+            assert prof_switch(fx, "[files]\n\"in/x\" = { text = \"x\" }\n")? == "gen-1"
+            assert std.sys.Fs.read_text(std.path.join(fx.home, "real/x"))? == "x"
+
+            // A parent that is a regular file is a clear error.
+            std.sys.write_text(std.path.join(fx.home, "plain"), "mine")?
+            assert prof_switch(fx, "[files]\n\"plain/x\" = { text = \"x\" }\n")?.contains("is not a directory")
+
+            // Marrow's own state directory is off limits.
+            std.sys.Env.Test.unset("XDG_STATE_HOME")
+            assert prof_switch(fx, "[profile]\nname = \"a\"\n")? == "gen-1"
+            assert prof_switch(fx, "[files]\n\".local/state/marrow/profile/gen-9/bin/x\" = { text = \"x\" }\n")?.contains("inside Marrow's profile state directory")
+
+            // Without a usable HOME nothing is staged.
+            std.sys.Env.Test.set("XDG_STATE_HOME", std.path.join(fx.root, "state2"))
+            for home in ["", "relative", "/nonexistent-marrow-home"] {
+                std.sys.Env.Test.set("HOME", home)
+                assert prof_switch(fx, "[files]\n\"x\" = { text = \"x\" }\n")?.contains("requires HOME")
+            }
+            assert stat_path(std.path.join(fx.root, "state2/marrow/profile/gen-1")).is_none()
+        }
+    }
+}
+
+test "profile_generation_metadata_v2_entries_are_strict" {
+    let d: str = "2222222222222222222222222222222222222222222222222222222222222222"
+    let t: str = "linux-x86_64"
+    let hdr: str = "target=$t\nfingerprint=$d\nprev=\n"
+    let bin: str = "bin=a\npkg=/s/a\nlink=/s/a/a\n"
+    assert parse_generation_meta("version=2\n$hdr${bin}wrap=$d\nfile=0644 $d .a b\nfile=0600 $d c\n", "gen-9", t).is_ok()
+    for bad in [
+        "version=1\n$hdr${bin}wrap=$d\n",
+        "version=1\n${hdr}file=0644 $d a\n",
+        "version=3\n$hdr",
+        "version=2\n${hdr}wrap=$d\n",
+        "version=2\n$hdr${bin}wrap=$d\nwrap=$d\n",
+        "version=2\n$hdr${bin}wrap=nothex\n",
+        "version=2\n${hdr}file=0644 $d b\nfile=0644 $d a\n",
+        "version=2\n${hdr}file=0644 $d a\nfile=0644 $d a\n",
+        "version=2\n${hdr}file=0644 $d ../a\n",
+        "version=2\n${hdr}file=0644 $d /a\n",
+        "version=2\n${hdr}file=0644 $d \n",
+        "version=2\n${hdr}file=4755 $d a\n",
+        "version=2\n${hdr}file=644 $d a\n",
+        "version=2\n${hdr}file=0644 nothex a\n",
+        "version=2\n${hdr}file=0644 $d a\n$bin",
+        "file=0644 $d a\nversion=2\n$hdr",
+    ] {
+        assert parse_generation_meta(bad, "gen-9", t).is_err()
+    }
+}
+
+test "profile_target_and_host_sections_select_and_override" {
+    let text: str = """
+[packages]
+a = "1.0"
+b = "1.0"
+c = "1.0"
+
+[env]
+WHERE = "base"
+BASE = "1"
+
+[files]
+"f" = { text = "base" }
+
+[shell.init]
+zsh = "base"
+bash = "base"
+
+[host.work-laptop.packages]
+c = "3.0"
+
+[host."work-laptop".env]
+WHERE = "host"
+
+[host."mac.example.com".files]
+"f" = { text = "mac" }
+
+[target.linux-x86_64.packages]
+b = "2.0"
+c = "2.0"
+linux-only = "1.0"
+
+[target.linux-x86_64.env]
+WHERE = "linux"
+LINUX = "1"
+
+[target.linux-x86_64.files]
+"f" = { text = "linux", mode = "0600" }
+"g" = { text = "linux" }
+
+[target.linux-x86_64.shell.init]
+zsh = "linux"
+
+[target.darwin-arm64.packages]
+mac-only = "1.0"
+"""
+    // Host beats target beats base, whatever the order in the file.
+    let .Ok(m) = parse_profile(text, "linux-x86_64", "Work-Laptop") else { assert false; return }
+    assert m.packages.len() == 4u64
+    assert m.packages[0].name == "a" && m.packages[0].version == "1.0"
+    assert m.packages[1].name == "b" && m.packages[1].version == "2.0"
+    assert m.packages[2].name == "c" && m.packages[2].version == "3.0"
+    assert m.packages[3].name == "linux-only"
+    assert m.env.len() == 3u64
+    assert m.env[0].key == "BASE" && m.env[1].key == "LINUX" && m.env[2].value == "host"
+    assert m.files.len() == 2u64 && m.files[0].text == "linux" && m.files[0].mode == 384u32
+    assert m.shell_init[0].value == "linux" && m.shell_init[1].value == "base"
+
+    let .Ok(mac) = parse_profile(text, "darwin-arm64", "mac.example.com") else { assert false; return }
+    assert mac.packages.len() == 4u64 && mac.packages[3].name == "mac-only" && mac.packages[2].version == "1.0"
+    assert mac.files.len() == 1u64 && mac.files[0].text == "mac"
+    assert mac.env.len() == 2u64 && mac.env[1].value == "base"
+
+    // Sections that do not apply are still validated.
+    assert expect_profile_err("[target.plan9-mips.packages]\na = \"1.0\"\n", "unknown target 'plan9-mips'")
+    assert expect_profile_err("[target.\" linux-x86_64\".env]\nA = \"s3cr3t\"\n", "unknown target")
+    assert expect_profile_err("[target.linux-x86_64]\na = \"1.0\"\n", "unsupported section '[target.linux-x86_64]'")
+    assert expect_profile_err("[target.linux-x86_64.activation]\na = \"1.0\"\n", "unsupported section")
+    assert expect_profile_err("[host.mybox.shell.init]\nzsh = \"s3cr3t\"\n", "unsupported section '[host.mybox.shell.init]'")
+    for bad in ["", "a b", "-a", "a-", "a..b", ".a", "a/b", "a$$b", "a.-b"] {
+        assert expect_profile_err("[host.\"$bad\".env]\nA = \"s3cr3t\"\n", "invalid host name '$bad'")
+    }
+    assert expect_profile_err("[target.darwin-arm64.env]\nPATH = \"s3cr3t\"\n", "'PATH' in [env] at [target.darwin-arm64.env]")
+    assert expect_profile_err("[host.other.packages]\na = \"latest\"\n", "at [host.other.packages]")
+    assert expect_profile_err("[host.other.packages]\na = { version = \"1.0\", source = \"nope\" }\n", "unknown registry 'nope'")
+    // Overlapping files are checked after merging.
+    assert parse_profile("[files]\n\"d\" = { text = \"1\" }\n[host.h.files]\n\"d/e\" = { text = \"2\" }\n", "linux-arm64", "other").is_ok()
+    assert parse_profile("[files]\n\"d\" = { text = \"1\" }\n[host.h.files]\n\"d/e\" = { text = \"2\" }\n", "linux-arm64", "h").is_err()
+    // An unknown host name only matters when a [host.*] section exists.
+    assert parse_profile("[env]\nA = \"1\"\n", "linux-arm64", "").is_ok()
+    assert parse_profile("[host.h.env]\nA = \"1\"\n", "linux-arm64", "").is_err()
+
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-sel-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let fx: ProfFixture = prof_fixture(tmp)?
+            let f: str = std.path.join(fx.home, "f")
+            let t: str = marrow.core.Target.detect().as_str()
+            let other: str = non_host_target(marrow.core.Target.detect()).as_str()
+            let sel: str = """
+[files]
+"f" = { text = "base" }
+[target.$other.files]
+"f" = { text = "other target" }
+[target.$t.files]
+"f" = { text = "target" }
+[host.alpha.files]
+"f" = { text = "alpha" }
+"only-alpha" = { text = "alpha" }
+"""
+            // The system host name applies until MARROW_HOSTNAME overrides it.
+            std.sys.Env.Test.set_hostname("alpha")
+            assert prof_switch(fx, sel)? == "gen-1"
+            assert std.sys.Fs.read_text(f)? == "alpha"
+            std.sys.Env.Test.set("MARROW_HOSTNAME", "beta")
+            assert prof_switch(fx, sel)? == "gen-2"
+            assert std.sys.Fs.read_text(f)? == "target"
+            assert stat_path(std.path.join(fx.home, "only-alpha")).is_none()
+            std.sys.Env.Test.set("MARROW_HOSTNAME", "not a host")
+            assert prof_switch(fx, sel)?.contains("MARROW_HOSTNAME 'not a host' is not a valid host name")
+
+            // `plan --target` previews another target's sections.
+            std.sys.Env.Test.set("MARROW_HOSTNAME", "beta")
+            std.sys.write_text(fx.manifest, "[target.$other.env]\nONLY_OTHER = \"1\"\n")?
+            let .Ok(here) = build_profile_plan(fx.manifest, marrow.core.Target.detect()) else { assert false; return }
+            let .Ok(there) = build_profile_plan(fx.manifest, non_host_target(marrow.core.Target.detect())) else { assert false; return }
+            assert !here.output.contains("ONLY_OTHER") && there.output.contains("env:        ONLY_OTHER\n")
+        }
+    }
+}
+
+test "profile_activation_steps_run_only_after_switch" {
+    assert expect_profile_err("[activation]\ncmd = \"s3cr3t\"\n", "unsupported section '[activation]'")
+    assert expect_profile_err("[activation.x]\nwhen = \"always\"\n", "[activation.x] is missing 'cmd'")
+    assert expect_profile_err("[activation.x]\ncmd = \"  \"\n", "must not be empty")
+    assert expect_profile_err("[activation.x]\ncmd = [\"s3cr3t\"]\n", "[activation.x].cmd must be a string")
+    assert expect_profile_err("[activation.x]\ncmd = \"s3cr3t\"\nwhen = \"never\"\n", "must be \"changed\" or \"always\"")
+    assert expect_profile_err("[activation.x]\ncmd = \"s3cr3t\"\nshell = \"zsh\"\n", "unsupported key 'shell' in [activation.x]")
+    assert expect_profile_err("[activation.\"a b\"]\ncmd = \"s3cr3t\"\n", "invalid activation step name 'a b'")
+    assert expect_profile_err("[activation.a.b]\ncmd = \"s3cr3t\"\n", "invalid activation step name 'a.b'")
+
+    provide { std.sys.Host, marrow.store.CommandRunner.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-act-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let fx: ProfFixture = prof_fixture(tmp)?
+            let sha: str = "1111111111111111111111111111111111111111111111111111111111111111"
+            std.sys.write_text(std.path.join(fx.reg, "tool-a.toml"), host_recipe_toml("tool-a", "1.0.0", "[\"tool-a\"]", sha))?
+            let (_, _) = seed_store_pkg(fx.store, "tool-a", "1.0.0", sha, "tool-a", "#!/bin/sh\necho from-tool-a\n")?
+            let log: str = std.path.join(fx.root, "log")
+
+            // Steps find the new generation's tools, see [env], and run beside the manifest.
+            let text: str = """
+[registries]
+default = "reg"
+
+[packages]
+tool-a = "1.0.0"
+
+[env]
+GREETING = "it's"
+
+[activation.b-always]
+cmd = "echo always >> log"
+when = "always"
+
+[activation.a-changed]
+cmd = 'echo "$$0 $$(tool-a) $$GREETING s3cr3t" >> log'
+"""
+            std.sys.write_text(fx.manifest, text)?
+            assert prof_dispatch("plan", fx.manifest) == 0u8
+            let planned: str = std.sys.Stdio.Capture.stdout_text()?
+            assert planned.contains("activation: a-changed, b-always\n") && !planned.contains("s3cr3t")
+            assert prof_dispatch("sync", fx.manifest) == 0u8
+            assert !std.sys.Fs.exists(log)?
+
+            assert prof_dispatch("switch", fx.manifest) == 0u8
+            assert std.sys.Fs.read_text(log)? == "a-changed from-tool-a it's s3cr3t\nalways\n"
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("s3cr3t")
+            assert !std.sys.Fs.read_text(std.path.join(fx.current, "generation"))?.contains("activation")
+
+            // Unchanged: only `always` steps run.
+            assert prof_dispatch("switch", fx.manifest) == 0u8
+            assert std.sys.Fs.read_text(log)? == "a-changed from-tool-a it's s3cr3t\nalways\nalways\n"
+
+            // Editing a step counts as a change. A failure stops later steps, keeps
+            // the generation, and is retried by the next switch until it succeeds.
+            std.sys.write_text(log, "")?
+            let failing: str = text.replace("echo \"$$0", "echo tried >> log; test -e ready || exit 7; echo \"$$0")
+            std.sys.write_text(fx.manifest, failing)?
+            assert prof_dispatch("switch", fx.manifest) == 7u8
+            assert std.sys.Fs.read_link(fx.current)? == "gen-2"
+            assert std.sys.Fs.read_text(log)? == "tried\n"
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("activation step 'a-changed' failed (exit 7); gen-2 stays active") && !err.contains("s3cr3t")
+            std.sys.write_text(std.path.join(fx.root, "ready"), "")?
+            assert prof_dispatch("switch", fx.manifest) == 0u8
+            assert std.sys.Fs.read_text(log)? == "tried\ntried\na-changed from-tool-a it's s3cr3t\nalways\n"
+            assert prof_dispatch("switch", fx.manifest) == 0u8
+            assert std.sys.Fs.read_text(log)? == "tried\ntried\na-changed from-tool-a it's s3cr3t\nalways\nalways\n"
+
+            // Rollback runs nothing.
+            std.sys.write_text(log, "")?
+            let back: Vec<str> = ["profile", "rollback"]
+            assert dispatch(back) == 0u8
+            assert std.sys.Fs.read_link(fx.current)? == "gen-1"
+            assert std.sys.Fs.read_text(log)? == ""
         }
     }
 }

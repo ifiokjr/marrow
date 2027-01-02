@@ -1,0 +1,193 @@
+namespace marrow
+
+// `[activation.<name>]` steps: commands run after `profile switch`, never by
+// `plan`, `sync` or `rollback`.
+
+pub struct ProfileActivation {
+    pub name: str,
+    pub cmd: str,
+    // `when = "always"`: also run when the switch changed nothing.
+    pub always: bool,
+}
+
+// Steps due after a switch, with everything needed to run them once the writer
+// lock is released.
+pub struct ProfileActivationRun {
+    pub steps: Vec<ProfileActivation>,
+    pub env: Vec<marrow.core.EnvVar>,
+    pub bin_dir: str,
+    pub cwd: str,
+    // Records that `generation`'s `changed` steps have not all succeeded yet.
+    pub marker: str,
+    pub generation: str,
+}
+
+@cold
+priv fn parse_activation_section(
+    name: str,
+    entries: [marrow.core.TomlEntry],
+    mut steps: Vec<ProfileActivation>,
+) -> Option<str> {
+    if !is_ascii_ident(name, true, false, false) {
+        return .Some(cat3("invalid activation step name '", name, "' (use letters, digits, '-' and '_')"))
+    }
+    let label: str = cat3("[activation.", name, "]")
+    let cmd: str = ""
+    let always: bool = false
+    for j in 0u64..entries.len {
+        let k: str = entries[j].key
+        if k != "cmd" && k != "when" {
+            return .Some(cat3("unsupported key '", k, cat2("' in ", label)))
+        }
+        let .Str(v) = entries[j].value else {
+            return .Some(cat3(label, cat2(".", k), " must be a string"))
+        }
+        if k == "cmd" {
+            // Never echo the command: it may hold a secret.
+            if v.trim().is_empty() || has_nul(v) {
+                return .Some(cat2(label, ".cmd must not be empty or contain NUL bytes"))
+            }
+            cmd = v.clone()
+        } else if v == "always" || v == "changed" {
+            always = v == "always"
+        } else {
+            return .Some(cat3(label, ".when must be \"changed\" or \"always\", got '", cat2(v, "'")))
+        }
+    }
+    if cmd.is_empty() {
+        return .Some(cat2(label, " is missing 'cmd'"))
+    }
+    let at: u64 = steps.len()
+    steps.push(ProfileActivation { name: name.clone(), cmd, always })
+    while at > 0u64 && std.text.cmp(steps[at - 1u64].name, steps[at].name) == Ordering.Greater {
+        steps.swap(at - 1u64, at)
+        at -= 1u64
+    }
+    .None
+}
+
+// Steps are part of the fingerprint, so editing one counts as a change.
+@cold
+priv fn append_activation_fingerprint(mut b: std.bytes.Bytes, steps: [ProfileActivation]) {
+    for i in 0u64..steps.len {
+        push3(mut b, "activation.", steps[i].name, if steps[i].always { "=always " } else { "=changed " })
+        push3(mut b, marrow.core.sha256_str(steps[i].cmd), "\n", "")
+    }
+}
+
+priv fn activation_marker_path(state_dir: str) -> str {
+    std.path.join(state_dir, ".activation-pending")
+}
+
+// Called before `current` flips. A later switch retries the steps if they fail
+// or the process dies before they finish.
+@cold
+priv fn mark_activation_pending(
+    state_dir: str,
+    gen_name: str,
+    steps: [ProfileActivation],
+) -> Result<(), str> needs { std.sys.Fs } {
+    let marker: str = activation_marker_path(state_dir)
+    let needed: bool = false
+    for i in 0u64..steps.len {
+        if !steps[i].always {
+            needed = true
+        }
+    }
+    if !needed {
+        marrow.store.remove_file_if_exists(marker)
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.write_atomic(marker, std.bytes.of_str(gen_name).view_of())?
+    } catch {
+        e => return .Err(cat3("failed to record pending activation steps at '", marker, cat2("': ", e.kind.message()))),
+    }
+    .Ok(())
+}
+
+@cold
+priv fn is_activation_pending(marker: str, gen_name: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_regular_bounded_nofollow(marker, 64u64)?.to_str()? == gen_name
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false,
+    }
+}
+
+@cold
+priv fn plan_activation_run(
+    profile: ProfileManifest,
+    state_dir: str,
+    manifest_dir: str,
+    gen_name: str,
+    changed: bool,
+) -> Option<ProfileActivationRun> needs { std.sys.Fs } {
+    let marker: str = activation_marker_path(state_dir)
+    let run_changed: bool = changed || is_activation_pending(marker, gen_name)
+    let steps: Vec<ProfileActivation> = Vec.new<ProfileActivation>()
+    for i in 0u64..profile.activation.len() {
+        if run_changed || profile.activation[i].always {
+            steps.push(profile.activation[i].clone())
+        }
+    }
+    if steps.is_empty() {
+        return .None
+    }
+    .Some(ProfileActivationRun {
+        steps: move steps,
+        env: profile.env.clone(),
+        bin_dir: std.path.join(std.path.join(state_dir, gen_name), "bin"),
+        cwd: manifest_dir.clone(),
+        marker,
+        generation: gen_name.clone(),
+    })
+}
+
+// Runs steps in name order and stops at the first failure. The generation stays
+// active either way.
+@cold
+priv fn run_activation_steps(
+    run: ProfileActivationRun,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
+    let path: str = cat3(run.bin_dir, ":", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+    let env: std.sys.EnvMap = std.sys.Env.snapshot()
+    try {
+        env = env.set("PATH", path)?
+        for i in 0u64..run.env.len() {
+            env = env.set(run.env[i].key, run.env[i].value)?
+        }
+    } catch {
+        std.Malformed { .. } => return fail_profile("could not build the environment for activation steps", 1u8),
+    }
+    for i in 0u64..run.steps.len() {
+        let name: str = run.steps[i].name
+        write_stderr(cat2("profile: activation ", name))
+        let args: Vec<str> = Vec.new<str>()
+        args.push("-c")
+        args.push(run.steps[i].cmd.clone())
+        args.push(name.clone())
+        let detail: str = ""
+        let code: u8 = try {
+            marrow.store.CommandRunner.run_inherit("/bin/sh", args, run.cwd, .Some(env.clone()))?
+        } catch {
+            e => {
+                detail = e.message()
+                1u8
+            },
+        }
+        if code != 0u8 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            push3(mut b, "activation step '", name, "' failed (exit ")
+            push_u(mut b, code.to_u64())
+            push3(mut b, if detail.is_empty() { "" } else { ": " }, detail, "); ")
+            push_s(mut b, run.generation)
+            push_s(mut b, " stays active and later steps did not run (fix the step, then run `marrow profile switch` again)")
+            return fail_profile(finish_s(move b), code)
+        }
+    }
+    if is_activation_pending(run.marker, run.generation) {
+        marrow.store.remove_file_if_exists(run.marker)
+    }
+    0u8
+}

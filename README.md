@@ -30,7 +30,7 @@
 - **Direct commands** — Run package binaries and project scripts by name. Use `marrow run` for scripts that share a name with a shell builtin. You can also expose `node_modules/.bin` and Deno bin directories.
 - **Cached downloads** — Marrow checks prebuilt artifacts against locked SHA-256 digests before extraction. Recipes can specify mirrors. Source builds require explicit opt-in.
 - **Local activation** — Marrow parses the manifest and reads a saved shell snapshot without downloading or installing tools.
-- **Scope** — Projects and package-only user profiles are available on macOS and Linux. Package coverage varies by target. Windows support, dotfile management and machine configuration are planned.
+- **Scope** — Projects and user profiles are available on macOS and Linux. A [user profile](docs/manifest-spec.md#4-marrowprofiletoml-tier-2--user-profile) manages packages, environment variables, shell setup and dotfiles, with per-machine overrides and rollback. Package coverage varies by target. Windows support and machine configuration are planned.
 
 ## Install
 
@@ -179,7 +179,7 @@ dev = "pnpm run dev"
 | `marrow status [--json]` | Show project, environment key and readiness. |
 | `marrow pkg <list\|info <name>\|search <query>> [--json]` | Inspect local package recipes. |
 | `marrow cache <status\|path\|verify\|gc> [--json]` | Inspect the cache, verify blobs or remove temporary entries, incomplete environments and corrupt blobs. |
-| `marrow profile <plan\|sync\|switch\|rollback>` | Plan packages with `plan [path] [--target <triple>]`, prepare them with `sync [path] [--offline]`, activate installed binaries with `switch [path]` or restore the previous generation with `rollback`. |
+| `marrow profile <plan\|sync\|switch\|rollback>` | Plan packages with `plan [path] [--target <triple>]`, prepare them with `sync [path] [--offline]`, activate packages, environment and dotfiles with `switch [path]`, which then runs any `[activation]` steps, or restore the previous generation with `rollback`. |
 | `marrow hooks <install [--force]\|uninstall>` | Install one shim per `[hooks]` entry where Git reads hooks, leaving any hook Marrow did not write alone unless `--force` saves it, or remove the shims and restore what was saved. |
 | `marrow migrate devenv [path] [--write] [--target <triple>] [--json] [--check]` | Print a starter manifest or overwrite `./marrow.toml` with `--write`, then report every DevEnv construct and what happened to it. `--json` prints the report as data; `--check` exits 1 when anything was not translated. |
 | `marrow bench [--iterations N] [--json]` | Time manifest parsing, key computation and snapshot lookup in a project. |
