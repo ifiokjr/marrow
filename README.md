@@ -161,10 +161,15 @@ dev = "pnpm run dev"
 "pre-commit" = "lint:format"
 ```
 
+## Use with a coding agent
+
+[`skills/marrow`](skills/marrow/SKILL.md) is an [Agent Skill](https://agentskills.io) that teaches an agent to install Marrow, set up a project, migrate one from DevEnv and recover when something fails. Copy the directory to where your agent reads skills, for example `.claude/skills/` in a project. It relies on `marrow help --json` and `marrow doctor --json`, so it stays short. [`evals/`](evals/README.md) measures whether agents succeed with it.
+
 ## CLI overview
 
 | Command | Description |
 | --- | --- |
+| `marrow help [command\|manifest] [--json]` | Show help for Marrow, one command or the `marrow.toml` tables. `--json` prints the same as data. |
 | `marrow init [--template rust\|deno\|pnpm\|minimal] [--force]` | Create `marrow.toml` (default `minimal`). Use `--force` to overwrite it. |
 | `marrow lock [--offline] [--target <triple>]` | Resolve versions and digests into `marrow.lock` for one target. Standalone tools require the native host. Verifies build provenance for recipes that pin a signer. |
 | `marrow sync [--offline\|--from-source] [--target <triple>]` | Prepare packages and the project environment. Offline mode requires local artifacts or installations. |
@@ -176,7 +181,7 @@ dev = "pnpm run dev"
 | `marrow setup [--check \| --force] [name...]` | Run due `[setup]` steps to prepare a fresh checkout. |
 | `marrow up [name...]` | Start all [project processes](docs/manifest-spec.md#processesname) or the named processes and their dependencies in the foreground. |
 | `marrow which <tool>` | Search project bin directories, then the system paths allowed by the isolation mode. |
-| `marrow status [--json]` | Show project, environment key and readiness. |
+| `marrow status [--json]` | Show project, lock and environment state, and the command to run next. |
 | `marrow pkg <list\|info <name>\|search <query>> [--json]` | Inspect local package recipes. |
 | `marrow cache <status\|path\|verify\|gc> [--json]` | Inspect the cache, verify blobs or remove temporary entries, incomplete environments and corrupt blobs. |
 | `marrow profile <plan\|sync\|switch\|rollback>` | Plan packages with `plan [path] [--target <triple>]`, prepare them with `sync [path] [--offline]`, activate packages, environment and dotfiles with `switch [path]`, which then runs any `[activation]` steps, or restore the previous generation with `rollback`. |
@@ -184,9 +189,9 @@ dev = "pnpm run dev"
 | `marrow hooks <install [--force]\|uninstall>` | Install one shim per `[hooks]` entry where Git reads hooks, leaving any hook Marrow did not write alone unless `--force` saves it, or remove the shims and restore what was saved. |
 | `marrow migrate devenv [path] [--write] [--target <triple>] [--json] [--check]` | Print a starter manifest or overwrite `./marrow.toml` with `--write`, then report every DevEnv construct and what happened to it. `--json` prints the report as data; `--check` exits 1 when anything was not translated. |
 | `marrow bench [--iterations N] [--json]` | Time manifest parsing, key computation and snapshot lookup in a project. |
-| `marrow doctor [--json]` | Report the target, host tools, project files and cache integrity. |
+| `marrow doctor [--json]` | Report the target, host tools, project setup and cache integrity, with a fix for each unfinished or failed check. |
 
-Use `marrow --help` (`-h`) for the command list and `marrow --version` (`-V`) for the version. Short options include `-t` for `--template`, `-f` for `--force`, `-s` for `--shell`, `-w` for `--write` and `-n` for `--iterations`.
+`marrow <command> --help` shows the same help as `marrow help <command>`. Use `marrow --help` (`-h`) for the command list and `marrow --version` (`-V`) for the version. Short options include `-t` for `--template`, `-f` for `--force`, `-s` for `--shell`, `-w` for `--write` and `-n` for `--iterations`.
 
 ## Package catalog
 

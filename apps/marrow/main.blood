@@ -10,9 +10,8 @@ pub fn main() -> u8 {
             let i: u64 = 1u64
             while i < args.len() {
                 let a: str = args[i]
-                if a == "--help" || a == "-h" {
-                    write_stdout("usage: marrow up [--group <name>...] [name...]\n")
-                    return 0u8
+                if is_help_flag(a) {
+                    return print_help("up")
                 } else if a == "--group" {
                     if i + 1u64 >= args.len() {
                         write_stderr("error: --group requires a group name")

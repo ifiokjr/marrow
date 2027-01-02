@@ -27,6 +27,10 @@ pub struct ProjectStatus {
     pub script_count: u64,
     pub hook_count: u64,
     pub store_root: str,
+    /// `missing`, `stale` when it no longer matches marrow.toml, or `current`.
+    pub lock_state: str = "missing",
+    /// The command that makes the environment ready; empty when it already is.
+    pub next: str = "",
 }
 
 @derive(Eq, Show)
@@ -69,8 +73,12 @@ pub struct BenchReport {
 @derive(Eq, Show)
 pub struct DoctorCheck {
     pub name: str,
+    /// False only when something is broken. Setup that is merely unfinished stays
+    /// true and carries a `fix`.
     pub ok: bool,
     pub detail: str,
+    /// The command to run next; empty when there is nothing to do.
+    pub fix: str = "",
 }
 
 @derive(Eq, Show)
@@ -892,7 +900,13 @@ priv fn resolve_package_sha256(
         }
     }
     if release_tag is .Some(tag) {
-        return fetch_release_digest(recipe, tag, resolved, github_token)?
+        return try {
+            fetch_release_digest(recipe, tag, resolved, github_token)?
+        } catch {
+            e => fail StoreError.Core {
+                detail: "cannot pin '$pkg_name' $version: ${e.message()}; the catalog pins ${recipe.version} (`marrow pkg info $pkg_name`), and another version needs a GitHub release that publishes a SHA-256 digest (set GITHUB_TOKEN if the lookup was rate-limited)",
+            },
+        }
     }
     // Fallback: download artifact to temp file, compute SHA-256, and store in blobs/sha256
     ensure_dir(blobs_dir(store_root))?
@@ -2345,6 +2359,56 @@ pub fn which_tool_with_groups(
     std.sys.which(tool_name, std.sys.WhichMode.AllowScripts)
 }
 
+/// True inside a project whose current `marrow.toml` and `marrow.lock` were
+/// never synced. `exec`, `run` and `which` then resolve tools from the caller's
+/// `PATH`, so the caller should say so. Unreadable files count as synced: the
+/// command that follows reports them.
+pub fn project_is_unsynced(cwd: str, target: marrow.core.Target) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let empty: [str; 0] = []
+    project_is_unsynced_with_groups(cwd, target, empty)
+}
+
+@cold
+pub fn project_is_unsynced_with_groups(
+    cwd: str,
+    target: marrow.core.Target,
+    groups: [str],
+) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if (std.sys.Env.var("MARROW_USE_CI_SDK") ?? "").trim() == "1" {
+        return false
+    }
+    let .Some(project_root) = find_project_root(cwd) else {
+        return false
+    }
+    let manifest_text: str = try {
+        project_text(std.path.join(project_root, "marrow.toml"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false,
+    }
+    let lock_path: str = std.path.join(project_root, "marrow.lock")
+    let has_lock: bool = try {
+        std.sys.Fs.exists(lock_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let lock_text: str = if has_lock {
+        try {
+            project_text(lock_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return false,
+        }
+    } else {
+        ""
+    }
+    let ekey: str = marrow.core.env_key_with_groups(manifest_text, lock_text, target.as_str(), project_root, groups)
+    let ready: bool = try {
+        std.sys.Fs.exists(env_ready_path(resolve_store_root(), ekey))?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    !ready
+}
+
 priv fn resolve_prog_in_dirs(prog: str, dirs: [str]) -> Option<str> needs { std.sys.Fs } {
     if prog.contains("/") {
         return .None
@@ -2442,6 +2506,7 @@ pub fn project_status_with_groups(
             script_count: 0u64,
             hook_count: 0u64,
             store_root,
+            next: "marrow init",
         }
     }
 
@@ -2458,6 +2523,17 @@ pub fn project_status_with_groups(
             std.sys.IoError { .. } => false,
         }
     }
+    let lock_state: str = match maybe_lock {
+        .Some(lock) => if marrow.core.lockfile_matches_manifest(lock, manifest, target, false) { "current" } else { "stale" },
+        .None => "missing",
+    }
+    let next: str = if lock_state != "current" {
+        "marrow lock && marrow sync"
+    } else if ready {
+        ""
+    } else {
+        "marrow sync"
+    }
     ProjectStatus {
         found: true,
         project_root,
@@ -2471,6 +2547,8 @@ pub fn project_status_with_groups(
         script_count: manifest.scripts.len(),
         hook_count: manifest.hooks.len(),
         store_root,
+        lock_state,
+        next,
     }
 }
 
@@ -2770,7 +2848,7 @@ APP_ENV = "bench"
 }
 
 @cold
-pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { std.sys.Fs, std.sys.Env } {
+pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { std.sys.Fs, std.sys.Env, CommandRunner } {
     let store_root: str = resolve_store_root()
     let checks: Vec<DoctorCheck> = Vec.new<DoctorCheck>()
     let all_ok: bool = true
@@ -2812,59 +2890,20 @@ pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { 
         },
     }
 
-    match find_project_root(cwd) {
-        .Some(root) => {
-            checks.push(DoctorCheck { name: "marrow.toml", ok: true, detail: std.path.join(root, "marrow.toml") })
-            let lock_path: str = std.path.join(root, "marrow.lock")
-            let has_lock: bool = try {
-                std.sys.Fs.exists(lock_path)?
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            checks.push(DoctorCheck {
-                name: "marrow.lock",
-                ok: true,
-                detail: if has_lock { lock_path } else { "not generated yet (run `marrow lock`)" },
-            })
-            let manifest_path: str = std.path.join(root, "marrow.toml")
-            let mtext_opt: Option<str> = try {
-                .Some(std.sys.Fs.read_text(manifest_path)?)
-            } catch {
-                std.sys.IoError { .. } => .None,
-                std.Malformed { .. } => .None,
-            }
-            if mtext_opt is .Some(mtext) {
-                let parsed: Result<marrow.core.Manifest, marrow.core.CoreError> = try marrow.core.parse_manifest(mtext)
-                match parsed {
-                    .Ok(manifest) => {
-                        if !manifest.host.r#requires.is_empty() {
-                            let path_env: str = std.sys.Env.var("PATH") ?? ""
-                            for i in 0u64..manifest.host.r#requires.len() {
-                                let tool: str = manifest.host.r#requires[i]
-                                match resolve_host_tool(tool, path_env) {
-                                    .Some(p) => checks.push(DoctorCheck { name: "host:$tool", ok: true, detail: p }),
-                                    .None => {
-                                        all_ok = false
-                                        let detail: str = match manifest.host.hint_for(tool) {
-                                            .Some(hint) => "missing required host tool '$tool' (hint: $hint)",
-                                            .None => "missing required host tool '$tool'",
-                                        }
-                                        checks.push(DoctorCheck { name: "host:$tool", ok: false, detail })
-                                    },
-                                }
-                            }
-                        }
-                    },
-                    .Err(e) => {
-                        all_ok = false
-                        checks.push(DoctorCheck { name: "host:manifest", ok: false, detail: e.message() })
-                    },
-                }
-            }
-        },
-        .None => {
-            checks.push(DoctorCheck { name: "marrow.toml", ok: true, detail: "none in current directory tree" })
-        },
+    if find_project_root(cwd) is .Some(root) {
+        let status: Result<ProjectStatus, StoreError> = try project_status(cwd, target)
+        match status {
+            .Ok(st) => push_project_checks(mut checks, root, st),
+            .Err(e) => {
+                all_ok = false
+                checks.push(DoctorCheck { name: "marrow.toml", ok: false, detail: e.message(), fix: "marrow help manifest" })
+            },
+        }
+        if !push_host_checks(mut checks, root) {
+            all_ok = false
+        }
+    } else {
+        checks.push(DoctorCheck { name: "marrow.toml", ok: true, detail: "none in current directory tree" })
     }
 
     let ver: CacheVerifyReport = cache_verify()
@@ -2876,6 +2915,7 @@ pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { 
         name: "cache_integrity",
         ok: cache_ok,
         detail: "${ver.valid}/${ver.checked} blobs verified",
+        fix: if cache_ok { "" } else { "marrow cache gc" },
     })
 
     DoctorReport {
@@ -2884,4 +2924,95 @@ pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { 
         store_root,
         checks: move checks,
     }
+}
+
+/// Reports how far a readable project is from a working environment. Unfinished
+/// setup is not a failure: each such check stays `ok` and names its `fix`.
+@cold
+priv fn push_project_checks(mut checks: Vec<DoctorCheck>, root: str, st: ProjectStatus) needs { std.sys.Fs, std.sys.Env, CommandRunner } {
+    checks.push(DoctorCheck { name: "marrow.toml", ok: true, detail: std.path.join(root, "marrow.toml") })
+    checks.push(DoctorCheck {
+        name: "marrow.lock",
+        ok: true,
+        detail: match st.lock_state {
+            "current" => std.path.join(root, "marrow.lock"),
+            "stale" => "stale: it no longer matches marrow.toml",
+            _ => "not generated yet (run `marrow lock`)",
+        },
+        fix: if st.lock_state == "current" { "" } else { st.next.clone() },
+    })
+    checks.push(DoctorCheck {
+        name: "environment",
+        ok: true,
+        detail: if st.env_ready { "synced as ${st.env_key}" } else { "not synced: project tools are not installed, so commands fall back to PATH" },
+        fix: st.next.clone(),
+    })
+    if st.env_ready {
+        let active: bool = (std.sys.Env.var("MARROW_ACTIVE_ENV") ?? "") == st.env_key
+        let shell: str = hook_shell_name(std.sys.Env.var("SHELL") ?? "")
+        checks.push(DoctorCheck {
+            name: "shell_hook",
+            ok: true,
+            detail: if active { "environment is active in this shell" } else { "environment is not active in this shell; load the hook or prefix commands with `marrow exec --`" },
+            fix: if active { "" } else { "eval \"$$(marrow hook $shell)\"" },
+        })
+    }
+    if st.hook_count > 0u64 {
+        let missing: Vec<str> = missing_git_hooks(root)
+        checks.push(DoctorCheck {
+            name: "git_hooks",
+            ok: true,
+            detail: if missing.is_empty() { "${st.hook_count} installed" } else { "not installed: ${std.text.join(missing, ", ")}" },
+            fix: if missing.is_empty() { "" } else { "marrow hooks install" },
+        })
+    }
+}
+
+/// Checks `[host].requires` tools on PATH when `marrow.toml` is readable.
+@cold
+priv fn push_host_checks(mut checks: Vec<DoctorCheck>, root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let manifest_path: str = std.path.join(root, "marrow.toml")
+    let mtext: str = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return true,
+    }
+    let parsed: Result<marrow.core.Manifest, marrow.core.CoreError> = try marrow.core.parse_manifest(mtext)
+    let .Ok(manifest) = parsed else {
+        return true
+    }
+    if manifest.host.r#requires.is_empty() {
+        return true
+    }
+    let ok: bool = true
+    let path_env: str = std.sys.Env.var("PATH") ?? ""
+    for i in 0u64..manifest.host.r#requires.len() {
+        let tool: str = manifest.host.r#requires[i]
+        match resolve_host_tool(tool, path_env) {
+            .Some(p) => checks.push(DoctorCheck { name: "host:$tool", ok: true, detail: p }),
+            .None => {
+                ok = false
+                let hint: str = manifest.host.hint_for(tool) ?? ""
+                let detail: str = if hint.is_empty() {
+                    "missing required host tool '$tool'"
+                } else {
+                    "missing required host tool '$tool' (hint: $hint)"
+                }
+                checks.push(DoctorCheck { name: "host:$tool", ok: false, detail, fix: hint })
+            },
+        }
+    }
+    ok
+}
+
+/// The shell whose hook to suggest, from a `SHELL` path; bash when unknown.
+@cold
+priv fn hook_shell_name(shell_path: str) -> str {
+    let names: [str; 3] = ["zsh", "fish", "nu"]
+    for i in 0u64..3u64 {
+        if shell_path.ends_with(names[i]) {
+            return names[i].clone()
+        }
+    }
+    "bash"
 }

@@ -204,6 +204,27 @@ pub fn uninstall_git_hooks(cwd: str) -> HookUninstallReport needs { std.sys.Fs, 
     HookUninstallReport { hooks_dir, removed: move removed, restored: move restored, kept: move kept }
 }
 
+/// Names the `[hooks]` entries without a shim where Git reads hooks. Outside a
+/// Git repository that is all of them.
+priv fn missing_git_hooks(root: str) -> Vec<str> needs { std.sys.Fs, CommandRunner } {
+    let missing: Vec<str> = Vec.new<str>()
+    let loaded: Result<(str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>), StoreError> = try load_project_files(root)
+    let .Ok((_, manifest, _, _)) = loaded else {
+        return missing
+    }
+    let hooks_dir: Result<str, StoreError> = try git_hooks_dir(root, false)
+    for hook in manifest.hooks {
+        let installed: bool = match hooks_dir {
+            .Ok(dir) => hook_owner(std.path.join(dir, hook.name)) == .Marrow,
+            .Err(_) => false,
+        }
+        if !installed {
+            missing.push(hook.name.clone())
+        }
+    }
+    missing
+}
+
 /// Git writes to the standard input of these hooks. Each check gets a copy.
 priv fn git_hook_reads_stdin(hook: str) -> bool {
     hook == "pre-push" || hook == "post-rewrite" || hook == "pre-receive" || hook == "post-receive"

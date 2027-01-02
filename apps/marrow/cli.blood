@@ -16,45 +16,6 @@ pub fn write_stderr(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
-priv const DEPS_USAGE: str = "deps [npm [--offline]|pnpm|deno|cargo [--offline]|go [--offline]]"
-
-pub fn help_text() -> str {
-    """
-marrow ${marrow.core.VERSION} - isolated, deterministic project development environments
-
-USAGE:
-  marrow <command> [options]
-
-COMMANDS:
-  init [--template rust|deno|pnpm|minimal]   Create a starter marrow.toml
-  lock [--offline]                           Resolve and write deterministic marrow.lock
-  sync [--offline] [--from-source]           Fetch, verify, extract, and materialize env
-  $DEPS_USAGE
-                                             Install frozen deps or fetch locked Cargo or Go deps
-  env [--shell <shell>] [--synced-only]      Emit fast activation/deactivation script
-  hook <zsh|bash|fish|nu>                    Emit shell hook for automatic cd activation
-  exec -- <cmd...>                           Run a command inside the isolated env
-  run <script> [args...]                     Run a named [scripts] entry in the env
-  setup [--check | --force] [name...]        Prepare a fresh checkout by running due [setup] steps
-  up [name...]                               Start project processes and their dependencies
-  which <tool>                               Resolve a binary inside the isolated env
-  status [--json]                            Show current project and env status
-  pkg <list|info|search> [...] [--json]      Inspect package recipes in configured registries
-  cache <status|path|verify|gc> [--json]     Inspect, verify, or clean the content-addressed store
-  profile <plan|sync|switch|rollback> [path] Plan, sync, switch, or roll back user profile packages
-  machine <plan|sync|switch|rollback> [path] Plan, sync, switch, or roll back packages, services, and settings
-  hooks <install [--force]|uninstall>        Install or remove Git hook shims for [hooks]
-  migrate devenv [path] [--json] [--check]   Convert a DevEnv project into starter marrow.toml and report what was not translated
-  bench [--iterations N] [--json]            Benchmark manifest/lock parse + env activation
-  doctor [--json]                            Check host target, tools, project, and cache health
-
-OPTIONS:
-  -h, --help                                 Show this help message
-  -V, --version                              Print version information
-
-"""
-}
-
 pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, marrow.store.CommandRunner } {
     if args.is_empty() {
         write_stdout(help_text())
@@ -65,10 +26,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     let rest: Vec<str> = slice_args(args.view_of(), 1u64)
 
     match cmd {
-        "-h" | "--help" | "help" => {
-            write_stdout(help_text())
-            0u8
-        },
+        "-h" | "--help" | "help" => cmd_help(rest.view_of()),
         "-V" | "--version" | "version" => {
             write_stdout("marrow ${marrow.core.VERSION}\n")
             0u8
@@ -91,10 +49,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         "migrate" => cmd_migrate(rest.view_of()),
         "bench" => cmd_bench(rest.view_of()),
         "doctor" => cmd_doctor(rest.view_of()),
-        other => {
-            write_stderr("error: unknown command '$other' (run `marrow --help`)")
-            2u8
-        },
+        other => unknown_command(other),
     }
 }
 
@@ -142,12 +97,10 @@ priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         } else if a == "--force" || a == "-f" {
             force = true
             i += 1u64
-        } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow init [--template rust|deno|pnpm|minimal] [--force]\n")
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help("init")
         } else {
-            write_stderr("error: unexpected argument '$a' for `marrow init`")
-            return 2u8
+            return bad_argument("init", a)
         }
     }
 
@@ -177,7 +130,7 @@ priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         },
     }
     try {
-        std.sys.write_text(dest, content)?
+        std.sys.write_text(dest, cat2(content, "\n"))?
     } catch {
         e => {
             write_stderr("error: failed to write '$dest': ${e.kind.message()}")
@@ -243,12 +196,10 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         } else if a.starts_with("--group=") {
             cli_groups.push(a[8..a.len()].clone())
             i += 1u64
-        } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow lock [--offline] [--target <triple>] [--group <name>...] [${marrow.store.SKIP_ATTESTATION_FLAG}]\n")
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help("lock")
         } else {
-            write_stderr("error: unexpected argument '$a' for `marrow lock`")
-            return 2u8
+            return bad_argument("lock", a)
         }
     }
 
@@ -270,7 +221,7 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 
     let cwd: str = marrow.store.current_dir()
     let .Some(project_root) = marrow.store.find_project_root(cwd) else {
-        write_stderr("error: no marrow.toml found in '$cwd' or parent directories")
+        write_stderr("error: ${marrow.store.StoreError.NoProject { start_dir: cwd.clone() }.message()}")
         return 1u8
     }
 
@@ -296,6 +247,7 @@ priv fn cmd_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     let counts = lock_counts(lock.packages.len(), lock.python_tools.len() + lock.npm_tools.len() + lock.go_tools.len())
     let path = std.path.join(project_root, "marrow.lock")
     write_stdout("locked $counts for ${lock.target} -> $path\n")
+    warn_ignored_tables(cwd)
     0u8
 }
 
@@ -336,12 +288,10 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         } else if a.starts_with("--group=") {
             cli_groups.push(a[8..a.len()].clone())
             i += 1u64
-        } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow sync [--offline] [--from-source] [--target <triple>] [--group <name>...]\n")
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help("sync")
         } else {
-            write_stderr("error: unexpected argument '$a' for `marrow sync`")
-            return 2u8
+            return bad_argument("sync", a)
         }
     }
 
@@ -368,7 +318,7 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 
     let cwd: str = marrow.store.current_dir()
     let .Some(project_root) = marrow.store.find_project_root(cwd) else {
-        write_stderr("error: no marrow.toml found in '$cwd' or parent directories")
+        write_stderr("error: ${marrow.store.StoreError.NoProject { start_dir: cwd.clone() }.message()}")
         return 1u8
     }
 
@@ -422,33 +372,27 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
 
 @cold
 priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
-    let usage: str = "usage: marrow $DEPS_USAGE"
     if args.len == 0u64 {
         let cwd: str = marrow.store.current_dir()
         let target: marrow.core.Target = marrow.core.Target.detect()
         return run_deps(cwd, target, .None)
     }
     let first: str = args[0]
-    if args.len == 1u64 && (first == "-h" || first == "--help") {
-        write_stdout("$usage\n")
-        return 0u8
+    if args.len == 1u64 && is_help_flag(first) {
+        return print_help("deps")
     }
     if first.starts_with("-") {
-        write_stderr(usage)
-        return 2u8
+        return usage_error("deps")
     }
     if args.len > 1u64 {
-        if args.len != 2u64 || (first != "npm" && first != "cargo" && first != "go") {
-            write_stderr(usage)
-            return 2u8
+        if args.len == 2u64 && is_help_flag(args[1]) {
+            return print_help("deps $first")
         }
-        if args[1] == "-h" || args[1] == "--help" {
-            write_stdout("usage: marrow deps $first [--offline]\n")
-            return 0u8
+        if args.len != 2u64 || (first != "npm" && first != "cargo" && first != "go") {
+            return usage_error("deps")
         }
         if args[1] != "--offline" {
-            write_stderr(usage)
-            return 2u8
+            return usage_error("deps")
         }
     }
     let offline: bool = args.len == 2u64
@@ -506,12 +450,10 @@ priv fn cmd_env(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         } else if a == "--synced-only" {
             synced_only = true
             i += 1u64
-        } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow env [--shell sh|zsh|bash|fish|nu|json] [--synced-only] [--group <name>...]\n")
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help("env")
         } else {
-            write_stderr("error: unexpected argument '$a' for `marrow env`")
-            return 2u8
+            return bad_argument("env", a)
         }
     }
 
@@ -569,13 +511,11 @@ priv fn detect_default_shell() -> str needs { std.sys.Env } {
 
 priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env } {
     if args.len != 1u64 {
-        write_stderr("usage: marrow hook <zsh|bash|fish|nu>")
-        return 2u8
+        return usage_error("hook")
     }
     let sh: str = args[0]
-    if sh == "-h" || sh == "--help" {
-        write_stdout("usage: marrow hook <zsh|bash|fish|nu>\n")
-        return 0u8
+    if is_help_flag(sh) {
+        return print_help("hook")
     }
     let body: str = try {
         marrow.store.render_shell_hook(sh)?
@@ -592,14 +532,21 @@ priv fn cmd_hook(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env } {
     0u8
 }
 
+/// Says so on stderr when the project was never synced: `exec`, `run` and `which`
+/// would otherwise hand back whatever the caller's PATH holds without a word.
+priv fn warn_if_unsynced(cwd: str, target: marrow.core.Target, groups: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if marrow.store.project_is_unsynced_with_groups(cwd, target, groups) {
+        write_stderr("warning: this project is not synced, so commands come from your PATH, not from marrow.toml; run `marrow lock && marrow sync`")
+    }
+}
+
 priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let cli_groups: Vec<str> = Vec.new<str>()
     let start: u64 = 0u64
     while start < args.len {
         let a: str = args[start]
-        if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow exec [--group <name>...] -- <cmd...>\n")
-            return 0u8
+        if is_help_flag(a) {
+            return print_help("exec")
         } else if a == "--group" {
             if start + 1u64 >= args.len {
                 write_stderr("error: --group requires a group name")
@@ -618,8 +565,7 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         }
     }
     if start >= args.len {
-        write_stderr("usage: marrow exec [--group <name>...] -- <cmd...>")
-        return 2u8
+        return usage_error("exec")
     }
     let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
         .Ok(g) => g,
@@ -632,6 +578,7 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     let prog_args: Vec<str> = slice_args(args, start + 1u64)
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
+    warn_if_unsynced(cwd, target, groups.view_of())
     try {
         if groups.is_empty() {
             marrow.store.exec_in_env(cwd, target, prog, prog_args)?
@@ -651,9 +598,8 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let start: u64 = 0u64
     while start < args.len {
         let a: str = args[start]
-        if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow run [--group <name>...] <script> [args...]\n")
-            return 0u8
+        if is_help_flag(a) {
+            return print_help("run")
         } else if a == "--group" {
             if start + 1u64 >= args.len {
                 write_stderr("error: --group requires a group name")
@@ -669,8 +615,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         }
     }
     if start >= args.len {
-        write_stderr("usage: marrow run [--group <name>...] <script> [args...]")
-        return 2u8
+        return usage_error("run")
     }
     let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
         .Ok(g) => g,
@@ -683,6 +628,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let extra: Vec<str> = slice_args(args, start + 1u64)
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
+    warn_if_unsynced(cwd, target, groups.view_of())
     try {
         if groups.is_empty() {
             marrow.store.run_script(cwd, target, script_name, extra)?
@@ -697,14 +643,14 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     }
 }
 
+@cold
 priv fn cmd_setup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, marrow.store.CommandRunner } {
     let check: bool = false
     let force: bool = false
     let names: Vec<str> = Vec.new<str>()
     for a in args {
-        if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow setup [--check | --force] [name...]\n")
-            return 0u8
+        if is_help_flag(a) {
+            return print_help("setup")
         } else if a == "--check" {
             check = true
         } else if a == "--force" {
@@ -739,9 +685,8 @@ priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     let i: u64 = 0u64
     while i < args.len {
         let a: str = args[i]
-        if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow which [--group <name>...] <tool>\n")
-            return 0u8
+        if is_help_flag(a) {
+            return print_help("which")
         } else if a == "--group" {
             if i + 1u64 >= args.len {
                 write_stderr("error: --group requires a group name")
@@ -756,13 +701,11 @@ priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
             tool = .Some(a.clone())
             i += 1u64
         } else {
-            write_stderr("usage: marrow which [--group <name>...] <tool>")
-            return 2u8
+            return usage_error("which")
         }
     }
     let .Some(tool_name) = tool else {
-        write_stderr("usage: marrow which [--group <name>...] <tool>")
-        return 2u8
+        return usage_error("which")
     }
     let groups: Vec<str> = match resolve_active_groups(cli_groups.view_of()) {
         .Ok(g) => g,
@@ -773,6 +716,7 @@ priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
+    warn_if_unsynced(cwd, target, groups.view_of())
     let found: Option<str> = try {
         if groups.is_empty() {
             marrow.store.which_tool(cwd, target, tool_name)?
@@ -791,7 +735,7 @@ priv fn cmd_which(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
             0u8
         },
         .None => {
-            write_stderr("error: '$tool_name' not found in marrow environment")
+            write_stderr("error: '$tool_name' not found in marrow environment; add its package under [packages] in marrow.toml (`marrow pkg search $tool_name`), then run `marrow lock && marrow sync`")
             1u8
         },
     }
@@ -816,12 +760,10 @@ priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         } else if a.starts_with("--group=") {
             cli_groups.push(a[8..a.len()].clone())
             i += 1u64
-        } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow status [--json] [--group <name>...]\n")
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help("status")
         } else {
-            write_stderr("error: unexpected argument '$a' for `marrow status`")
-            return 2u8
+            return bad_argument("status", a)
         }
     }
 
@@ -872,7 +814,7 @@ priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
             marrow.core.buf_push_str(mut b, " (ready: ")
             marrow.core.buf_push_str(mut b, if st.env_ready { "true" } else { "false" })
             marrow.core.buf_push_str(mut b, ")\nlockfile:   ")
-            marrow.core.buf_push_str(mut b, if st.has_lockfile { "true" } else { "false" })
+            marrow.core.buf_push_str(mut b, st.lock_state)
             marrow.core.buf_push_str(mut b, "\npackages:   ")
             b.push_u64(st.package_count)
             marrow.core.buf_push_str(mut b, "\nscripts:    ")
@@ -881,6 +823,11 @@ priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
             b.push_u64(st.hook_count)
             marrow.core.buf_push_str(mut b, "\nstore:      ")
             marrow.core.buf_push_str(mut b, st.store_root)
+            marrow.core.buf_push_byte(mut b, '\n')
+        }
+        if !st.next.is_empty() {
+            marrow.core.buf_push_str(mut b, "next:       ")
+            marrow.core.buf_push_str(mut b, st.next)
             marrow.core.buf_push_byte(mut b, '\n')
         }
         write_stdout(b.to_str() ?? "")
@@ -914,6 +861,10 @@ pub fn format_status_json(st: marrow.store.ProjectStatus) -> str {
     b.push_u64(st.hook_count)
     marrow.core.buf_push_str(mut b, ",\"store_root\":")
     marrow.core.buf_push_str(mut b, marrow.core.json_str(st.store_root))
+    marrow.core.buf_push_str(mut b, ",\"lock_state\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(st.lock_state))
+    marrow.core.buf_push_str(mut b, ",\"next\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(st.next))
     marrow.core.buf_push_str(mut b, "}\n")
     b.to_str() ?? "{}\n"
 }
@@ -921,13 +872,11 @@ pub fn format_status_json(st: marrow.store.ProjectStatus) -> str {
 @cold
 priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
-        write_stderr("usage: marrow pkg <list|info|search> [...] [--source <name>] [--json]")
-        return 2u8
+        return usage_error("pkg")
     }
     let sub: str = args[0]
-    if sub == "-h" || sub == "--help" {
-        write_stdout("usage: marrow pkg <list|info <name>|search <query>> [--source <name>] [--json]\n")
-        return 0u8
+    if is_help_flag(sub) {
+        return print_help("pkg")
     }
 
     let as_json: bool = false
@@ -949,6 +898,8 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         } else if a.starts_with("--source=") {
             source_name = a[9..a.len()].clone()
             ai += 1u64
+        } else if is_help_flag(a) {
+            return print_help("pkg $sub")
         } else {
             pos.push(a.clone())
             ai += 1u64
@@ -1007,8 +958,7 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         },
         "search" => {
             if pos.is_empty() {
-                write_stderr("usage: marrow pkg search <query> [--json]")
-                return 2u8
+                return usage_error("pkg search")
             }
             let query: str = pos[0].clone()
             let list: Vec<marrow.registry.Recipe> = try {
@@ -1030,8 +980,7 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         },
         "info" => {
             if pos.is_empty() {
-                write_stderr("usage: marrow pkg info <name> [--source <name>] [--json]")
-                return 2u8
+                return usage_error("pkg info")
             }
             let name: str = pos[0].clone()
             let r: marrow.registry.Recipe = match named_reg {
@@ -1168,21 +1117,20 @@ priv fn format_recipes_json(list: [marrow.registry.Recipe]) -> str {
 @cold
 priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if args.len == 0u64 {
-        write_stderr("usage: marrow cache <status|path|verify|gc> [--json]")
-        return 2u8
+        return usage_error("cache")
     }
     let sub: str = args[0]
-    if sub == "-h" || sub == "--help" {
-        write_stdout("usage: marrow cache <status|path|verify|gc> [--json]\n")
-        return 0u8
+    if is_help_flag(sub) {
+        return print_help("cache")
     }
     let as_json: bool = false
     for i in 1u64..args.len {
         if args[i] == "--json" {
             as_json = true
+        } else if is_help_flag(args[i]) {
+            return print_help("cache $sub")
         } else {
-            write_stderr("error: unexpected argument '${args[i]}' for `marrow cache $sub`")
-            return 2u8
+            return bad_argument("cache $sub", args[i])
         }
     }
 
@@ -1293,12 +1241,13 @@ priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
 }
 
-priv const HOOKS_USAGE: str = "usage: marrow hooks <install [--force] | uninstall | run <hook> [args...]>"
-
 @cold
 priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let sub: str = if args.len > 0u64 { args[0].clone() } else { "" }
     let force: bool = args.len == 2u64 && args[1] == "--force"
+    if args.len > 0u64 && is_help_flag(args[args.len - 1u64]) && args.len <= 2u64 {
+        return print_help(if args.len == 1u64 { "hooks" } else { "hooks $sub" })
+    }
     let cwd: str = marrow.store.current_dir()
     let done: Result<u8, marrow.store.StoreError> = try {
         if sub == "run" && args.len >= 2u64 {
@@ -1333,12 +1282,8 @@ priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                 write_stdout("kept $name: another hook now has its name\n")
             }
             0u8
-        } else if sub == "-h" || sub == "--help" {
-            write_stdout("$HOOKS_USAGE\n")
-            0u8
         } else {
-            write_stderr(HOOKS_USAGE)
-            2u8
+            usage_error("hooks")
         }
     }
     match done {
@@ -1350,17 +1295,13 @@ priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
 }
 
-priv const MIGRATE_USAGE: str = "usage: marrow migrate devenv [path] [--write] [--target <triple>] [--json] [--check]"
-
 @cold
 priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
-        write_stderr(MIGRATE_USAGE)
-        return 2u8
+        return usage_error("migrate")
     }
-    if args[0] == "-h" || args[0] == "--help" {
-        write_stdout("$MIGRATE_USAGE\n")
-        return 0u8
+    if is_help_flag(args[0]) {
+        return print_help("migrate")
     }
     if args[0] != "devenv" {
         write_stderr("error: unsupported migration source '${args[0]}' (supported: devenv)")
@@ -1394,15 +1335,13 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         } else if a.starts_with("--target=") {
             target_override = .Some(a[9..a.len()].clone())
             i += 1u64
-        } else if a == "-h" || a == "--help" {
-            write_stdout("$MIGRATE_USAGE\n")
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help("migrate devenv")
         } else if !a.starts_with("-") {
             src_path = a.clone()
             i += 1u64
         } else {
-            write_stderr("error: unexpected flag '$a' for `marrow migrate devenv`")
-            return 2u8
+            return bad_argument("migrate devenv", a)
         }
     }
     if check && write_out {
@@ -1559,12 +1498,10 @@ priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
         } else if a == "--json" {
             as_json = true
             i += 1u64
-        } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow bench [--iterations N] [--json]\n")
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help("bench")
         } else {
-            write_stderr("error: unexpected argument '$a' for `marrow bench`")
-            return 2u8
+            return bad_argument("bench", a)
         }
     }
 
@@ -1642,24 +1579,31 @@ pub fn format_bench_json(rep: marrow.store.BenchReport) -> str {
 }
 
 @cold
-priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let as_json: bool = false
     for i in 0u64..args.len {
         let a: str = args[i]
         if a == "--json" {
             as_json = true
-        } else if a == "-h" || a == "--help" {
-            write_stdout("usage: marrow doctor [--json]\n")
-            return 0u8
+        } else if is_help_flag(a) {
+            return print_help("doctor")
         } else {
-            write_stderr("error: unexpected argument '$a' for `marrow doctor`")
-            return 2u8
+            return bad_argument("doctor", a)
         }
     }
 
     let cwd: str = marrow.store.current_dir()
     let target: marrow.core.Target = marrow.core.Target.detect()
     let rep: marrow.store.DoctorReport = marrow.store.run_doctor(cwd, target)
+    let ignored: Vec<str> = ignored_manifest_tables(cwd)
+    if !ignored.is_empty() {
+        rep.checks.push(marrow.store.DoctorCheck {
+            name: "marrow.toml tables",
+            ok: true,
+            detail: "ignored by Marrow, so without effect: ${table_list(ignored.view_of())}",
+            fix: "marrow help manifest",
+        })
+    }
     if as_json {
         write_stdout(format_doctor_json(rep))
     } else {
@@ -1669,10 +1613,14 @@ priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         marrow.core.buf_push_str(mut b, ")\n")
         for i in 0u64..rep.checks.len() {
             let c: marrow.store.DoctorCheck = rep.checks[i].clone()
-            marrow.core.buf_push_str(mut b, if c.ok { "  [ok] " } else { "  [FAIL] " })
+            marrow.core.buf_push_str(mut b, if !c.ok { "  [FAIL] " } else if c.fix.is_empty() { "  [ok] " } else { "  [todo] " })
             marrow.core.buf_push_str(mut b, c.name)
             marrow.core.buf_push_str(mut b, ": ")
             marrow.core.buf_push_str(mut b, c.detail)
+            if !c.fix.is_empty() {
+                marrow.core.buf_push_str(mut b, "\n         run: ")
+                marrow.core.buf_push_str(mut b, c.fix)
+            }
             marrow.core.buf_push_byte(mut b, '\n')
         }
         write_stdout(b.to_str() ?? "")
@@ -1689,6 +1637,7 @@ pub fn format_doctor_json(rep: marrow.store.DoctorReport) -> str {
     marrow.core.buf_push_str(mut b, ",\"store_root\":")
     marrow.core.buf_push_str(mut b, marrow.core.json_str(rep.store_root))
     marrow.core.buf_push_str(mut b, ",\"checks\":[")
+    let next: str = ""
     for i in 0u64..rep.checks.len() {
         if i > 0u64 {
             marrow.core.buf_push_byte(mut b, ',')
@@ -1700,10 +1649,66 @@ pub fn format_doctor_json(rep: marrow.store.DoctorReport) -> str {
         marrow.core.buf_push_str(mut b, if c.ok { "true" } else { "false" })
         marrow.core.buf_push_str(mut b, ",\"detail\":")
         marrow.core.buf_push_str(mut b, marrow.core.json_str(c.detail))
+        marrow.core.buf_push_str(mut b, ",\"fix\":")
+        marrow.core.buf_push_str(mut b, marrow.core.json_str(c.fix))
         marrow.core.buf_push_byte(mut b, '}')
+        if next.is_empty() {
+            next = c.fix
+        }
     }
-    marrow.core.buf_push_str(mut b, "]}\n")
+    marrow.core.buf_push_str(mut b, "],\"next\":")
+    marrow.core.buf_push_str(mut b, marrow.core.json_str(next))
+    marrow.core.buf_push_str(mut b, "}\n")
     b.to_str() ?? "{}\n"
+}
+
+/// The tables in the project's `marrow.toml` that Marrow does not read. Empty
+/// outside a project or when the file does not parse: other commands report that.
+@cold
+priv fn ignored_manifest_tables(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new<str>()
+    let .Some(root) = marrow.store.find_project_root(cwd) else {
+        return names
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(std.path.join(root, "marrow.toml"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return names,
+    }
+    let doc: marrow.core.TomlDoc = try {
+        marrow.core.parse_toml(text)?
+    } catch {
+        marrow.core.CoreError.Toml { .. }
+        | marrow.core.CoreError.InvalidManifest { .. }
+        | marrow.core.CoreError.InvalidLockfile { .. }
+        | marrow.core.CoreError.UnsupportedTarget { .. }
+        | marrow.core.CoreError.UnknownTemplate { .. } => return names,
+    }
+    for i in 0u64..doc.sections.len() {
+        names.push(doc.sections[i].name.clone())
+    }
+    unknown_manifest_tables(names.view_of())
+}
+
+@cold
+priv fn table_list(tables: [str]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..tables.len {
+        marrow.core.buf_push_str(mut b, if i == 0u64 { "[" } else { ", [" })
+        marrow.core.buf_push_str(mut b, tables[i])
+        marrow.core.buf_push_byte(mut b, ']')
+    }
+    b.to_str() ?? ""
+}
+
+/// Warns on stderr about tables Marrow ignores, so a manifest that asks for
+/// something Marrow cannot do is not mistaken for one that works.
+@cold
+priv fn warn_ignored_tables(cwd: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let ignored: Vec<str> = ignored_manifest_tables(cwd)
+    if !ignored.is_empty() {
+        write_stderr("warning: marrow.toml tables ignored by Marrow, so without effect: ${table_list(ignored.view_of())} (run `marrow help manifest` for the tables it reads)")
+    }
 }
 
 priv fn resolve_target_arg(target_override: Option<str>) -> Result<marrow.core.Target, str> needs { std.sys.Env } {
