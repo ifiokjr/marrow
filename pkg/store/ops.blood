@@ -349,6 +349,95 @@ priv fn write_lockfile_text(project_root: str, serialized: str) needs { std.sys.
     }
 }
 
+priv const REMOTE_RECIPE_MAX_BYTES: u64 = 262144u64
+
+@cold
+priv fn resolve_local_registry_dir(manifest_root: str, path: str) -> str {
+    if path.starts_with("/") {
+        std.path.normalize(path)
+    } else if manifest_root.is_empty() {
+        std.path.normalize(path)
+    } else {
+        std.path.normalize(std.path.join(manifest_root, path))
+    }
+}
+
+@cold
+priv fn find_manifest_pkg(manifest: marrow.core.Manifest, name: str) -> Option<marrow.core.PackageSpec> {
+    for i in 0u64..manifest.packages.len() {
+        if manifest.packages[i].name == name {
+            return .Some(manifest.packages[i].clone())
+        }
+    }
+    .None
+}
+
+@cold
+pub fn load_recipe_from_named_registry(
+    manifest_root: str,
+    reg: marrow.core.NamedRegistry,
+    pkg_name: str,
+    offline: bool,
+) -> marrow.registry.Recipe needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let recipe: marrow.registry.Recipe = match reg.source {
+        .LocalPath { path } => {
+            let dir: str = resolve_local_registry_dir(manifest_root, path)
+            try {
+                marrow.registry.load_recipe([dir], pkg_name)?
+            } catch {
+                e => fail StoreError.Registry { detail: e.message() },
+            }
+        },
+        .GitHub { .. } | .HttpsUrl { .. } => {
+            if offline {
+                fail StoreError.Core {
+                    detail: "cannot fetch recipe '$pkg_name' from remote registry '${reg.name}' in offline mode",
+                }
+            }
+            let .Some(url) = reg.recipe_url(pkg_name) else {
+                fail StoreError.Core {
+                    detail: "invalid remote recipe URL for '$pkg_name' in registry '${reg.name}'",
+                }
+            }
+            let text: str = fetch_text_bounded(url, .None, REMOTE_RECIPE_MAX_BYTES)?
+            try {
+                marrow.registry.parse_recipe(text, pkg_name)?
+            } catch {
+                e => fail StoreError.Registry { detail: e.message() },
+            }
+        },
+    }
+    if recipe.name != pkg_name {
+        fail StoreError.Core {
+            detail: "recipe name mismatch in registry '${reg.name}' for '$pkg_name': recipe declares '${recipe.name}'",
+        }
+    }
+    recipe
+}
+
+@cold
+priv fn load_package_recipe(
+    project_root: str,
+    default_reg_dirs: [str],
+    manifest: marrow.core.Manifest,
+    spec: marrow.core.PackageSpec,
+    offline: bool,
+) -> marrow.registry.Recipe needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    if spec.source.is_empty() || spec.source == "default" {
+        return try {
+            marrow.registry.load_recipe(default_reg_dirs, spec.name)?
+        } catch {
+            e => fail StoreError.Registry { detail: e.message() },
+        }
+    }
+    let .Some(reg) = manifest.registries.find_source(spec.source) else {
+        fail StoreError.Core {
+            detail: "package '${spec.name}' references unknown registry '${spec.source}'",
+        }
+    }
+    load_recipe_from_named_registry(project_root, reg, spec.name, offline)?
+}
+
 @cold
 priv fn resolve_project_lock(
     project_root: str,
@@ -362,15 +451,34 @@ priv fn resolve_project_lock(
     let exe_path: str = CommandRunner.self_path()
     let reg_dirs: Vec<str> = marrow.registry.discover_registry_dirs(project_root, manifest.registries.default, exe_path)
     let github_token: Option<str> = if opts.offline { .None } else { std.sys.Env.var("GITHUB_TOKEN") }
+    let empty_mirrors: Vec<str> = Vec.new<str>()
 
     for i in 0u64..manifest.packages.len() {
         let spec: marrow.core.PackageSpec = manifest.packages[i].clone()
         let wants_source: bool = opts.cli_from_source || spec.from_source
+        let .Some(expected_reg) = manifest.registries.expected_lock_registry(spec.source) else {
+            fail StoreError.Core {
+                detail: "package '${spec.name}' references unknown registry '${spec.source}'",
+            }
+        }
+
+        if wants_source {
+            if !spec.repo.is_empty() {
+                fail StoreError.Core {
+                    detail: "package '${spec.name}' cannot combine 'repo' override with source builds",
+                }
+            }
+            if manifest.registries.is_remote_source(spec.source) {
+                fail StoreError.Core {
+                    detail: "package '${spec.name}' cannot use source builds with remote registry '${spec.source}' (clone the registry locally to build from source)",
+                }
+            }
+        }
 
         if opts.reuse_matching_pins && !wants_source {
             if existing_lock is .Some(prev_lock) {
                 if find_unique_lock_package(prev_lock, spec.name) is .Some(prev_pkg) {
-                    if marrow.core.lock_package_matches_spec(prev_pkg, spec, target, opts.cli_from_source) {
+                    if marrow.core.lock_package_matches_spec(prev_pkg, spec, target, opts.cli_from_source, expected_reg) {
                         lock.packages.push(move prev_pkg)
                         continue
                     }
@@ -378,19 +486,27 @@ priv fn resolve_project_lock(
             }
         }
 
-        let recipe: marrow.registry.Recipe = try {
-            marrow.registry.load_recipe(reg_dirs.view_of(), spec.name)?
+        let recipe: marrow.registry.Recipe = load_package_recipe(
+            project_root,
+            reg_dirs.view_of(),
+            manifest,
+            spec,
+            opts.offline,
+        )?
+        let repo_overridden: bool = try {
+            marrow.registry.apply_repo_override(mut recipe, spec.repo, target)?
         } catch {
             e => fail StoreError.Registry { detail: e.message() },
         }
 
         let req_ver: str = spec.version.trim()
+        let mirrors_view: [str] = if repo_overridden { empty_mirrors.view_of() } else { manifest.registries.mirrors.view_of() }
         let resolved: marrow.registry.ResolvedArtifact = try {
             marrow.registry.resolve_artifact(
                 recipe,
                 target,
                 req_ver,
-                manifest.registries.mirrors.view_of(),
+                mirrors_view,
                 wants_source,
             )?
         } catch {
@@ -419,6 +535,8 @@ priv fn resolve_project_lock(
                     strip_components: recipe.strip_components_for(target),
                     store_key: skey,
                     schema_version: recipe.schema_version,
+                    registry: expected_reg,
+                    repo: spec.repo.clone(),
                 })
             },
             .Prebuilt => {
@@ -433,6 +551,8 @@ priv fn resolve_project_lock(
                     effective_version,
                     target,
                     primary_url,
+                    expected_reg,
+                    spec.repo,
                 )
                 let digest: str = resolve_package_sha256(
                     recipe,
@@ -443,6 +563,7 @@ priv fn resolve_project_lock(
                     opts.offline,
                     store_root,
                     github_token,
+                    repo_overridden,
                 )?
                 let skey: str = marrow.core.store_key(recipe.name, effective_version, target.as_str(), digest, recipe.schema_version)
                 lock.packages.push(marrow.core.LockPackage {
@@ -459,6 +580,8 @@ priv fn resolve_project_lock(
                     schema_version: recipe.schema_version,
                     has_wrap: recipe.has_wrap,
                     wrap: recipe.wrap.clone(),
+                    registry: expected_reg,
+                    repo: spec.repo.clone(),
                 })
             },
         }
@@ -497,6 +620,8 @@ priv fn find_matching_prebuilt_sha(
     effective_version: str,
     target: marrow.core.Target,
     primary_url: str,
+    expected_reg: str,
+    expected_repo: str,
 ) -> Option<str> {
     let .Some(prev_lock) = existing_lock else {
         return .None
@@ -505,6 +630,9 @@ priv fn find_matching_prebuilt_sha(
         return .None
     }
     if prev.version != effective_version || prev.target != target.as_str() {
+        return .None
+    }
+    if prev.registry != expected_reg || prev.repo != expected_repo {
         return .None
     }
     if prev.source_kind == "source-build" || prev.source_kind != recipe.source_kind {
@@ -528,6 +656,7 @@ priv fn resolve_package_sha256(
     offline: bool,
     store_root: str,
     github_token: Option<str>,
+    repo_overridden: bool,
 ) -> str needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let pkg_name = recipe.name
     if resolved.pinned_sha256 is .Some(pinned) {
@@ -543,7 +672,7 @@ priv fn resolve_package_sha256(
     if offline {
         fail StoreError.MissingChecksum { pkg: pkg_name.clone() }
     }
-    let release_tag: Option<str> = prepare_release_override_tag(recipe, version, target, resolved)?
+    let release_tag: Option<str> = prepare_release_override_tag(recipe, version, target, resolved, repo_overridden)?
     if resolved.checksum_index is .Some(idx) {
         return fetch_checksum_index_digest(pkg_name, version, resolved, idx, github_token)?
     }
@@ -957,15 +1086,40 @@ priv fn collect_prebuilt_urls(
     if !pkg.url.is_empty() {
         urls.push(pkg.url.clone())
     }
-    // Append mirrors from recipe/manifest if available
-    let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
-    let maybe_recipe: Option<marrow.registry.Recipe> = try {
-        .Some(marrow.registry.load_recipe(reg_dirs.view_of(), pkg.name)?)
-    } catch {
-        marrow.registry.RegistryError.Parse { .. }
-        | marrow.registry.RegistryError.NotFound { .. }
-        | marrow.registry.RegistryError.UnsupportedTarget { .. }
-        | marrow.registry.RegistryError.Io { .. } => .None,
+    if !pkg.repo.is_empty() {
+        return urls
+    }
+    let maybe_spec: Option<marrow.core.PackageSpec> = find_manifest_pkg(manifest, pkg.name)
+    let maybe_recipe: Option<marrow.registry.Recipe> = match maybe_spec {
+        .Some(spec) if !spec.source.is_empty() && spec.source != "default" => {
+            let .Some(reg) = manifest.registries.find_source(spec.source) else {
+                return urls
+            }
+            let .LocalPath { path } = reg.source else {
+                return urls
+            }
+            let local_dir: str = resolve_local_registry_dir(project_root, path)
+            try {
+                let r: marrow.registry.Recipe = marrow.registry.load_recipe([local_dir], pkg.name)?
+                if r.name == pkg.name { .Some(move r) } else { .None }
+            } catch {
+                marrow.registry.RegistryError.Parse { .. }
+                | marrow.registry.RegistryError.NotFound { .. }
+                | marrow.registry.RegistryError.UnsupportedTarget { .. }
+                | marrow.registry.RegistryError.Io { .. } => .None,
+            }
+        },
+        _ => {
+            let reg_dirs: Vec<str> = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
+            try {
+                .Some(marrow.registry.load_recipe(reg_dirs.view_of(), pkg.name)?)
+            } catch {
+                marrow.registry.RegistryError.Parse { .. }
+                | marrow.registry.RegistryError.NotFound { .. }
+                | marrow.registry.RegistryError.UnsupportedTarget { .. }
+                | marrow.registry.RegistryError.Io { .. } => .None,
+            }
+        },
     }
     if maybe_recipe is .Some(recipe) {
         let resolved_opt: Option<marrow.registry.ResolvedArtifact> = try {
@@ -1158,7 +1312,7 @@ priv fn sync_project_with_mode_due(
                 }
             }
             let reg_dirs = ensure_reg_dirs(mut reg_dirs_cache, project_root, manifest.registries.default)
-            verify_source_build_cmd(reg_dirs.view_of(), manifest, target, pkg)?
+            verify_source_build_cmd(project_root, reg_dirs.view_of(), manifest, target, pkg)?
             if check_store_pkg_dir_hit(store_packages_dir(store_root), pkg.name)? && source_build_ready(pkg, pdir)? {
                 cache_hits += 1u64
             } else if offline {
@@ -1329,13 +1483,24 @@ priv fn source_build_requested_for(
 }
 
 priv fn verify_source_build_cmd(
+    project_root: str,
     reg_dirs: [str],
     manifest: marrow.core.Manifest,
     target: marrow.core.Target,
     pkg: marrow.core.LockPackage,
-) needs { std.sys.Fs } fails { StoreError } {
+) needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+    let spec: marrow.core.PackageSpec = find_manifest_pkg(manifest, pkg.name) ?? marrow.core.PackageSpec {
+        name: pkg.name.clone(),
+        version: pkg.version.clone(),
+        from_source: true,
+    }
+    if !spec.repo.is_empty() || manifest.registries.is_remote_source(spec.source) {
+        fail StoreError.Core {
+            detail: "refusing to run source-build command for '${pkg.name}': source builds require a local recipe without repo override",
+        }
+    }
     let recipe: marrow.registry.Recipe = try {
-        marrow.registry.load_recipe(reg_dirs, pkg.name)?
+        load_package_recipe(project_root, reg_dirs, manifest, spec, true)?
     } catch {
         e => fail StoreError.Core {
             detail: "refusing to run source-build command for '${pkg.name}': unable to confirm against recipe (${e.message()})",

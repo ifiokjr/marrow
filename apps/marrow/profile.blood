@@ -76,6 +76,7 @@ priv struct ProfileStoreCtx {
     store_root: str,
     store_pkgs_dir: str,
     target_str: str,
+    manifest_dir: str,
 }
 
 priv struct GenCheckCtx {
@@ -284,6 +285,7 @@ pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
     let shell: str = ""
     let reg_default: str = "packages"
     let reg_mirrors: Vec<str> = Vec.new<str>()
+    let reg_sources: Vec<marrow.core.NamedRegistry> = Vec.new<marrow.core.NamedRegistry>()
     let packages: Vec<marrow.core.PackageSpec> = Vec.new<marrow.core.PackageSpec>()
     let env: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>()
     let shell_init: Vec<marrow.core.EnvVar> = Vec.new<marrow.core.EnvVar>()
@@ -295,6 +297,8 @@ pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
             parse_profile_section(entries, mut name, mut shell)
         } else if sname == "registries" {
             parse_registries_section(entries, mut reg_default, mut reg_mirrors)
+        } else if sname.starts_with("registries.") {
+            .None
         } else if sname == "packages" {
             parse_packages_section(entries, mut packages)
         } else if sname == "env" {
@@ -318,13 +322,47 @@ pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
         }
     }
 
+    let parsed_regs: Result<(), marrow.core.CoreError> = try {
+        marrow.core.parse_named_registries_from_doc(doc, mut reg_sources)?
+    }
+    if parsed_regs is .Err(e) {
+        return .Err(e.message())
+    }
+    for i in 0u64..reg_sources.len() {
+        match reg_sources[i].source {
+            .LocalPath { .. } => {},
+            .GitHub { .. } | .HttpsUrl { .. } => {
+                return .Err(cat3(
+                    "remote registry '",
+                    reg_sources[i].name,
+                    "' is not supported in marrow.profile.toml yet (profiles require local pinned recipes)",
+                ))
+            },
+        }
+    }
+    let registries: marrow.core.RegistriesConfig = marrow.core.RegistriesConfig {
+        default: reg_default,
+        mirrors: move reg_mirrors,
+        sources: move reg_sources,
+    }
+    for i in 0u64..packages.len() {
+        let src: str = packages[i].source
+        if !src.is_empty() && src != "default" && registries.find_source(src).is_none() {
+            return .Err(cat3(
+                "package '",
+                packages[i].name,
+                cat3("' references unknown registry '", src, "' (declare it under [registries])"),
+            ))
+        }
+    }
+
     sort_packages(mut packages)
     sort_env_vars(mut env)
 
     .Ok(ProfileManifest {
         name,
         shell,
-        registries: marrow.core.RegistriesConfig { default: reg_default, mirrors: move reg_mirrors },
+        registries: move registries,
         packages: move packages,
         env: move env,
         shell_init: move shell_init,
@@ -474,8 +512,6 @@ priv fn parse_registries_section(
                 },
                 _ => return .Some("[registries].mirrors must be an array of strings"),
             }
-        } else {
-            return .Some(cat3("unsupported key '", k, "' in [registries]"))
         }
     }
     .None
@@ -519,6 +555,7 @@ priv fn parse_profile_pkg_table(
     let ver: str = ""
     let has_ver: bool = false
     let aliases: Vec<marrow.core.BinAlias> = Vec.new<marrow.core.BinAlias>()
+    let source: str = ""
     for i in 0u64..tbl.len {
         let fk: str = tbl[i].key
         if fk == "version" {
@@ -539,6 +576,17 @@ priv fn parse_profile_pkg_table(
                 .Ok(list) => aliases = move list,
                 .Err(e) => return .Some(e.message()),
             }
+        } else if fk == "source" {
+            let .Str(s) = tbl[i].value else {
+                return .Some(cat3("package '", pkg_name, "' field 'source' must be a string"))
+            }
+            let st: str = s.trim()
+            if st.is_empty() {
+                return .Some(cat3("package '", pkg_name, "' field 'source' must not be empty"))
+            }
+            source = st
+        } else if fk == "repo" {
+            return .Some(cat3("field 'repo' for package '", pkg_name, "' is not supported in marrow.profile.toml yet (profiles require pinned recipe SHA-256)"))
         } else {
             return .Some(cat3("unsupported key '", fk, cat3("' for package '", pkg_name, "' in [packages]")))
         }
@@ -551,6 +599,7 @@ priv fn parse_profile_pkg_table(
         version: ver,
         from_source: false,
         aliases: move aliases,
+        source,
     })
     .None
 }
@@ -572,13 +621,14 @@ priv fn load_profile_manifest(profile_path: str) -> Result<ProfileManifest, str>
 }
 
 @inline(never)
-priv fn build_store_ctx(target: marrow.core.Target) -> ProfileStoreCtx needs { std.sys.Env } {
+priv fn build_store_ctx(target: marrow.core.Target, manifest_dir: str) -> ProfileStoreCtx needs { std.sys.Env } {
     let store_root: str = marrow.store.resolve_store_root()
     let store_pkgs_dir: str = marrow.store.store_packages_dir(store_root)
     ProfileStoreCtx {
         store_root,
         store_pkgs_dir,
         target_str: target.as_str(),
+        manifest_dir: manifest_dir.clone(),
     }
 }
 
@@ -588,12 +638,13 @@ pub fn build_profile_plan(
     target: marrow.core.Target,
 ) -> Result<ProfilePlan, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
     let profile: ProfileManifest = load_profile_manifest(profile_path)?
+    let manifest_dir: str = manifest_parent_dir(profile_path)
     let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
-        manifest_parent_dir(profile_path),
+        manifest_dir,
         profile.registries.default,
         marrow.store.CommandRunner.self_path(),
     )
-    let ctx: ProfileStoreCtx = build_store_ctx(target)
+    let ctx: ProfileStoreCtx = build_store_ctx(target, manifest_dir)
 
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     let cached_count: u64 = 0u64
@@ -602,7 +653,7 @@ pub fn build_profile_plan(
     for i in 0u64..profile.packages.len() {
         let pkg: ResolvedProfilePkg = resolve_profile_package(
             reg_dirs.view_of(),
-            profile.registries.mirrors.view_of(),
+            profile.registries,
             ctx,
             target,
             profile.packages[i],
@@ -663,15 +714,38 @@ pub fn build_profile_plan(
 @cold
 priv fn resolve_profile_package(
     reg_dirs: [str],
-    mirrors: [str],
+    registries: marrow.core.RegistriesConfig,
     ctx: ProfileStoreCtx,
     target: marrow.core.Target,
     pin: marrow.core.PackageSpec,
 ) -> Result<ResolvedProfilePkg, str> needs { std.sys.Fs } {
-    let recipe: marrow.registry.Recipe = try {
-        marrow.registry.load_recipe(reg_dirs, pin.name)?
-    } catch {
-        e => return .Err(e.message()),
+    let recipe: marrow.registry.Recipe = if !pin.source.is_empty() && pin.source != "default" {
+        let .Some(named) = registries.find_source(pin.source) else {
+            return .Err(cat3("package '", pin.name, cat3("' references unknown registry '", pin.source, "'")))
+        }
+        let local_dir: str = match named.source {
+            .LocalPath { path } => if path.starts_with("/") {
+                std.path.normalize(path)
+            } else if ctx.manifest_dir.is_empty() {
+                std.path.normalize(path)
+            } else {
+                std.path.normalize(std.path.join(ctx.manifest_dir, path))
+            },
+            .GitHub { .. } | .HttpsUrl { .. } => {
+                return .Err(cat3("remote registry '", pin.source, "' is not supported in marrow.profile.toml yet (profiles require local pinned recipes)"))
+            },
+        }
+        try {
+            marrow.registry.load_recipe([local_dir], pin.name)?
+        } catch {
+            e => return .Err(e.message()),
+        }
+    } else {
+        try {
+            marrow.registry.load_recipe(reg_dirs, pin.name)?
+        } catch {
+            e => return .Err(e.message()),
+        }
     }
     if recipe.schema_version > 1u64 {
         return .Err(cat3("package '", pin.name, "' uses recipe schema_version 2, which is not supported in profiles yet"))
@@ -692,7 +766,7 @@ priv fn resolve_profile_package(
     }
 
     let resolved: marrow.registry.ResolvedArtifact = try {
-        marrow.registry.resolve_artifact(recipe, target, pin.version, mirrors, false)?
+        marrow.registry.resolve_artifact(recipe, target, pin.version, registries.mirrors.view_of(), false)?
     } catch {
         e => return .Err(e.message()),
     }
@@ -752,12 +826,13 @@ pub fn sync_profile(
     }
 
     let profile: ProfileManifest = load_profile_manifest(profile_path)?
+    let manifest_dir: str = manifest_parent_dir(profile_path)
     let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
-        manifest_parent_dir(profile_path),
+        manifest_dir,
         profile.registries.default,
         marrow.store.CommandRunner.self_path(),
     )
-    let ctx: ProfileStoreCtx = build_store_ctx(target)
+    let ctx: ProfileStoreCtx = build_store_ctx(target, manifest_dir)
     // Package-only profiles never touch profile state. With [env]/[shell.init],
     // resolve the state dir before any network so bad config fails early.
     let snapshots: Vec<str> = render_profile_snapshots(profile)
@@ -869,7 +944,7 @@ priv fn preflight_profile_sync(
     for i in 0u64..profile.packages.len() {
         let pkg: ResolvedProfilePkg = resolve_profile_package(
             reg_dirs,
-            profile.registries.mirrors.view_of(),
+            profile.registries,
             ctx,
             target,
             profile.packages[i],
@@ -1011,12 +1086,13 @@ pub fn switch_profile(
 ) -> Result<ProfileSwitchResult, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
     let profile: ProfileManifest = load_profile_manifest(profile_path)?
     let state_dir: str = resolve_profile_state_dir()?
+    let manifest_dir: str = manifest_parent_dir(profile_path)
     let reg_dirs: Vec<str> = marrow.registry.discover_profile_registry_dirs(
-        manifest_parent_dir(profile_path),
+        manifest_dir,
         profile.registries.default,
         marrow.store.CommandRunner.self_path(),
     )
-    let ctx: ProfileStoreCtx = build_store_ctx(target)
+    let ctx: ProfileStoreCtx = build_store_ctx(target, manifest_dir)
     let snapshots: Vec<str> = render_profile_snapshots(profile)
 
     let (planned_bins, fingerprint) = plan_profile_bins(profile, reg_dirs.view_of(), ctx, target, snapshots.view_of())?
@@ -1074,7 +1150,7 @@ priv fn plan_profile_bins(
     for i in 0u64..profile.packages.len() {
         let pkg: ResolvedProfilePkg = resolve_profile_package(
             reg_dirs,
-            profile.registries.mirrors.view_of(),
+            profile.registries,
             ctx,
             target,
             profile.packages[i],
@@ -1352,7 +1428,7 @@ pub fn rollback_profile(
     target: marrow.core.Target,
 ) -> Result<ProfileSwitchResult, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
     let state_dir: str = resolve_profile_state_dir()?
-    let ctx: ProfileStoreCtx = build_store_ctx(target)
+    let ctx: ProfileStoreCtx = build_store_ctx(target, "")
 
     match stat_path(state_dir) {
         .None => return .Err(cat3("no active profile generation found in '", state_dir, "'")),

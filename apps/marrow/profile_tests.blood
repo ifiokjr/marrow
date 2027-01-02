@@ -2638,3 +2638,70 @@ ripgrep = "16.0.0"
         }
     }
 }
+
+test "profile_supports_local_named_registries_and_rejects_remote_or_repo_override" {
+    // Reject remote registries, repo override, and unknown source in profile manifests.
+    assert parse_profile("[registries]\nteam = \"github:ifiokjr/pkgs@v1.0.0\"\n").is_err()
+    assert parse_profile("[registries]\nhosted = \"https://packages.example.com/marrow\"\n").is_err()
+    assert parse_profile("[registries.team]\ngithub = \"ifiokjr/pkgs\"\nref = \"v1.0.0\"\n").is_err()
+    assert parse_profile("[packages]\njq = { version = \"1.8.2\", repo = \"ifiokjr/jq\" }\n").is_err()
+    assert parse_profile("[packages]\njq = { version = \"1.8.2\", source = \"missing\" }\n").is_err()
+
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-src-")?
+            defer std.r#test.TempDir.close(move tmp)?
+
+            let def_reg: str = tmp.join("reg")?
+            let fork_reg: str = tmp.join("fork-reg")?
+            let manifest_path: str = tmp.join("marrow.profile.toml")?
+            let store_root: str = tmp.join("marrow-home")?
+            let state_home: str = tmp.join("state")?
+            let host: marrow.core.Target = marrow.core.Target.detect()
+
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("XDG_STATE_HOME", state_home)
+            std.sys.Fs.make_dir_all(def_reg)?
+            std.sys.Fs.make_dir_all(fork_reg)?
+
+            let sha_def: str = "3333333333333333333333333333333333333333333333333333333333333333"
+            let sha_fork: str = "4444444444444444444444444444444444444444444444444444444444444444"
+            std.sys.write_text(std.path.join(def_reg, "neovim.toml"), host_recipe_toml("neovim", "0.13.0", "[\"nvim\"]", sha_def))?
+            std.sys.write_text(std.path.join(fork_reg, "neovim.toml"), host_recipe_toml("neovim", "0.13.0", "[\"nvim\"]", sha_fork))?
+            let (_, raw_fork_bin) = seed_store_pkg(store_root, "neovim", "0.13.0", sha_fork, "nvim", "#!/bin/sh\necho fork-nvim\n")?
+            let fork_bin: str = std.sys.Fs.resolve(raw_fork_bin)?
+
+            std.sys.write_text(manifest_path, """
+[registries]
+default = "reg"
+fork = "./fork-reg"
+
+[packages]
+neovim = { version = "0.13.0", source = "fork", aliases = { vim = "nvim" } }
+""")?
+            let .Ok(plan) = build_profile_plan(manifest_path, host) else { assert false; return }
+            assert plan.output.contains(sha_fork)
+            assert !plan.output.contains(sha_def)
+
+            let .Ok(sw) = switch_profile(manifest_path, host) else { assert false; return }
+            assert sw.changed && sw.bin_count == 2u64
+            let cur_bin: str = std.path.join(state_home, "marrow/profile/current/bin")
+            assert std.sys.Fs.read_link(std.path.join(cur_bin, "nvim"))? == fork_bin
+            assert std.sys.Fs.read_link(std.path.join(cur_bin, "vim"))? == fork_bin
+
+            // Named registry must not silently fall back to default when missing a package.
+            std.sys.write_text(std.path.join(def_reg, "onlydef.toml"), host_recipe_toml("onlydef", "1.0.0", "[\"onlydef\"]", sha_def))?
+            std.sys.write_text(manifest_path, """
+[registries]
+default = "reg"
+
+[registries.fork]
+path = "fork-reg"
+
+[packages]
+onlydef = { version = "1.0.0", source = "fork" }
+""")?
+            assert build_profile_plan(manifest_path, host).is_err()
+        }
+    }
+}

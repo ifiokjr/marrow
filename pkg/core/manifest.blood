@@ -34,9 +34,23 @@ pub struct IsolationConfig {
 }
 
 @derive(Eq, Show)
+pub enum RegistrySource {
+    LocalPath { path: str },
+    GitHub { repo: str, git_ref: str, path: str },
+    HttpsUrl { url: str },
+}
+
+@derive(Eq, Show)
+pub struct NamedRegistry {
+    pub name: str,
+    pub source: RegistrySource,
+}
+
+@derive(Eq, Show)
 pub struct RegistriesConfig {
     pub default: str = "packages",
     pub mirrors: Vec<str> = Vec.new<str>(),
+    pub sources: Vec<NamedRegistry> = Vec.new<NamedRegistry>(),
 }
 
 @derive(Eq, Show)
@@ -51,6 +65,8 @@ pub struct PackageSpec {
     pub version: str,
     pub from_source: bool = false,
     pub aliases: Vec<BinAlias> = Vec.new<BinAlias>(),
+    pub source: str = "",
+    pub repo: str = "",
 }
 
 @derive(Eq, Show)
@@ -182,6 +198,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
 
     let reg_default: str = "packages"
     let reg_mirrors: Vec<str> = Vec.new<str>()
+    let reg_sources: Vec<NamedRegistry> = Vec.new<NamedRegistry>()
     if doc.get_section("registries") is .Some(sec) {
         if entry_str(sec.entries.view_of(), "default") is .Some(d) {
             reg_default = d
@@ -189,6 +206,12 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         if entry_str_array(sec.entries.view_of(), "mirrors") is .Some(ms) {
             reg_mirrors = move ms
         }
+    }
+    parse_named_registries_from_doc(doc, mut reg_sources)?
+    let registries: RegistriesConfig = RegistriesConfig {
+        default: reg_default,
+        mirrors: move reg_mirrors,
+        sources: move reg_sources,
     }
 
     let packages: Vec<PackageSpec> = Vec.new<PackageSpec>()
@@ -210,7 +233,9 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
                     packages.push(PackageSpec { name: k, version: ver.clone(), from_source: false })
                 },
                 .Table(tbl) => {
-                    packages.push(parse_package_table(k, tbl.view_of())?)
+                    let spec: PackageSpec = parse_package_table(k, tbl.view_of())?
+                    validate_package_source_spec(spec, registries)?
+                    packages.push(move spec)
                 },
                 _ => fail CoreError.InvalidManifest { message: "package '$k' must be a version string or inline table" },
             }
@@ -314,7 +339,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
     Manifest {
         project: ProjectMeta { name: project_name, description: project_desc },
         isolation: IsolationConfig { mode: iso_mode, restore: iso_restore },
-        registries: RegistriesConfig { default: reg_default, mirrors: move reg_mirrors },
+        registries: move registries,
         packages: move packages,
         tools: move tools,
         ecosystems: move ecosystems,
@@ -325,6 +350,393 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
         setup: if processes { parse_setup_steps(doc)? } else { Vec.new<SetupSpec>() },
         hooks: move hooks,
+    }
+}
+
+@cold
+pub fn is_valid_github_repo(repo: str) -> bool {
+    try {
+        let parts = std.text.split_once(repo, "/")?
+        release_segment(parts.before) && release_segment(parts.after)
+    } catch {
+        NotFound => false,
+    }
+}
+
+@cold
+pub fn is_valid_registry_name(name: str) -> bool {
+    if name.is_empty() || name == "default" || name == "mirrors" {
+        return false
+    }
+    if !std.text.is_ascii_alnum(name.byte(0u64)) {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+priv fn is_valid_git_ref(git_ref: str) -> bool {
+    let n: u64 = git_ref.len()
+    if n == 0u64 || git_ref.byte(0u64) == '/' || git_ref.byte(n - 1u64) == '/' {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    for i in 0u64..(n + 1u64) {
+        if i == n || git_ref.byte(i) == '/' {
+            let slen: u64 = i - seg_start
+            if slen == 0u64 {
+                return false
+            }
+            let seg: str = git_ref[seg_start..i].clone()
+            if !release_segment(seg) {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    true
+}
+
+@cold
+priv fn is_valid_remote_rel_path(path: str) -> bool {
+    if !is_valid_rel_path(path) {
+        return false
+    }
+    for i in 0u64..path.len() {
+        let b: u8 = path.byte(i)
+        if b == ' ' || b == '?' || b == '#' || b == '%' || b == '@' {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+priv fn validate_registry_https_url(name: str, raw: str) -> str fails { CoreError } {
+    let trimmed: str = raw.trim()
+    if trimmed.len() <= 8u64 {
+        fail CoreError.InvalidManifest { message: "registry '$name' URL must be a valid https:// URL" }
+    }
+    let scheme: str = trimmed[0..8].clone()
+    if !std.text.eq_ignore_ascii_case(scheme, "https://") {
+        fail CoreError.InvalidManifest { message: "registry '$name' only supports https:// URLs" }
+    }
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '\\' || b == '@' || b == '?' || b == '#' {
+            fail CoreError.InvalidManifest { message: "registry '$name' URL contains disallowed characters (no userinfo, query, fragment, or whitespace)" }
+        }
+    }
+    let end: u64 = trimmed.len()
+    while end > 8u64 && trimmed.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end <= 8u64 {
+        fail CoreError.InvalidManifest { message: "registry '$name' URL is missing a host" }
+    }
+    let cleaned: str = trimmed[0..end].clone()
+    // Host is between index 8 and first '/' (or end)
+    let slash: u64 = cleaned.len()
+    for i in 8u64..cleaned.len() {
+        if cleaned.byte(i) == '/' {
+            slash = i
+            break
+        }
+    }
+    if slash == 8u64 {
+        fail CoreError.InvalidManifest { message: "registry '$name' URL is missing a host" }
+    }
+    cleaned
+}
+
+@cold
+priv fn validate_registry_local_path(name: str, raw: str) -> str fails { CoreError } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        fail CoreError.InvalidManifest { message: "registry '$name' path must not be empty" }
+    }
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail CoreError.InvalidManifest { message: "registry '$name' path contains control characters" }
+        }
+    }
+    trimmed
+}
+
+@cold
+priv fn parse_github_registry_shorthand(name: str, spec: str) -> RegistrySource fails { CoreError } {
+    // Format: github:<owner>/<repo>@<ref>[/<subpath>]
+    let rest: str = spec[7..spec.len()].clone()
+    let at_parts = try {
+        std.text.split_once(rest, "@")?
+    } catch {
+        NotFound => fail CoreError.InvalidManifest {
+            message: "registry '$name' GitHub source must include a pinned ref: github:owner/repo@<ref>",
+        },
+    }
+    let repo: str = at_parts.before
+    if !is_valid_github_repo(repo) {
+        fail CoreError.InvalidManifest {
+            message: "registry '$name' has invalid GitHub repository '$repo' (expected owner/repo)",
+        }
+    }
+    let after_at: str = at_parts.after
+    let (git_ref, path): (str, str) = try {
+        let slash_parts = std.text.split_once(after_at, "/")?
+        let sub: str = slash_parts.after
+        if sub == "." {
+            (slash_parts.before, "")
+        } else {
+            (slash_parts.before, sub)
+        }
+    } catch {
+        NotFound => (after_at, "packages"),
+    }
+    if !is_valid_git_ref(git_ref) {
+        fail CoreError.InvalidManifest {
+            message: "registry '$name' has invalid GitHub ref '$git_ref'",
+        }
+    }
+    if !path.is_empty() && !is_valid_remote_rel_path(path) {
+        fail CoreError.InvalidManifest {
+            message: "registry '$name' has invalid GitHub subpath '$path'",
+        }
+    }
+    RegistrySource.GitHub { repo, git_ref, path }
+}
+
+@cold
+priv fn parse_registry_source_table(name: str, entries: [TomlEntry]) -> RegistrySource fails { CoreError } {
+    let local_path: Option<str> = .None
+    let github_repo: Option<str> = .None
+    let github_ref: Option<str> = .None
+    let github_path: Option<str> = .None
+    let url_opt: Option<str> = .None
+    for i in 0u64..entries.len {
+        let fk: str = entries[i].key
+        let .Str(v) = entries[i].value else {
+            fail CoreError.InvalidManifest { message: "registry '$name' field '$fk' must be a string" }
+        }
+        if fk == "path" {
+            local_path = .Some(v.clone())
+        } else if fk == "github" {
+            github_repo = .Some(v.clone())
+        } else if fk == "ref" {
+            github_ref = .Some(v.clone())
+        } else if fk == "url" {
+            url_opt = .Some(v.clone())
+        } else {
+            fail CoreError.InvalidManifest { message: "registry '$name' has unknown field '$fk' (expected path, github+ref, or url)" }
+        }
+    }
+    if github_repo is .Some(repo) {
+        if url_opt.is_some() {
+            fail CoreError.InvalidManifest { message: "registry '$name' cannot combine 'github' and 'url'" }
+        }
+        if !is_valid_github_repo(repo) {
+            fail CoreError.InvalidManifest { message: "registry '$name' has invalid GitHub repository '$repo' (expected owner/repo)" }
+        }
+        let .Some(gref) = github_ref else {
+            fail CoreError.InvalidManifest { message: "registry '$name' with 'github' requires a pinned 'ref' (tag or commit SHA)" }
+        }
+        if !is_valid_git_ref(gref) {
+            fail CoreError.InvalidManifest { message: "registry '$name' has invalid GitHub ref '$gref'" }
+        }
+        let sub: str = match local_path {
+            .None => "packages",
+            .Some(p) => {
+                let pt: str = p.trim()
+                if pt.is_empty() || pt == "." {
+                    ""
+                } else if !is_valid_remote_rel_path(pt) {
+                    fail CoreError.InvalidManifest { message: "registry '$name' has invalid GitHub subpath '$pt'" }
+                } else {
+                    pt
+                }
+            },
+        }
+        let _ = github_path
+        return RegistrySource.GitHub { repo, git_ref: gref, path: sub }
+    }
+    if github_ref.is_some() {
+        fail CoreError.InvalidManifest { message: "registry '$name' field 'ref' requires 'github'" }
+    }
+    if url_opt is .Some(raw_url) {
+        if local_path.is_some() {
+            fail CoreError.InvalidManifest { message: "registry '$name' cannot combine 'url' and 'path'" }
+        }
+        return RegistrySource.HttpsUrl { url: validate_registry_https_url(name, raw_url)? }
+    }
+    if local_path is .Some(raw_path) {
+        return RegistrySource.LocalPath { path: validate_registry_local_path(name, raw_path)? }
+    }
+    fail CoreError.InvalidManifest { message: "registry '$name' must declare 'path', 'github' + 'ref', or 'url'" }
+}
+
+@cold
+priv fn push_named_registry(mut sources: Vec<NamedRegistry>, name: str, move source: RegistrySource) fails { CoreError } {
+    if !is_valid_registry_name(name) {
+        fail CoreError.InvalidManifest {
+            message: "invalid registry name '$name': must start with an ASCII letter or digit, contain only letters, digits, '-' or '_', and not be 'default' or 'mirrors'",
+        }
+    }
+    for i in 0u64..sources.len() {
+        if sources[i].name == name {
+            fail CoreError.InvalidManifest { message: "duplicate registry '$name'" }
+        }
+    }
+    sources.push(NamedRegistry { name: name.clone(), source: move source })
+}
+
+@cold
+pub fn parse_named_registries_from_doc(doc: TomlDoc, mut sources: Vec<NamedRegistry>) fails { CoreError } {
+    if doc.get_section("registries") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let k: str = sec.entries[i].key.clone()
+            if k == "default" || k == "mirrors" {
+                continue
+            }
+            match sec.entries[i].value {
+                .Table(tbl) => {
+                    let src: RegistrySource = parse_registry_source_table(k, tbl.view_of())?
+                    push_named_registry(mut sources, k, move src)?
+                },
+                .Str(raw) => {
+                    let trimmed: str = raw.trim()
+                    if trimmed.starts_with("github:") {
+                        let src: RegistrySource = parse_github_registry_shorthand(k, trimmed)?
+                        push_named_registry(mut sources, k, move src)?
+                    } else if trimmed.len() >= 8u64 && std.text.eq_ignore_ascii_case(trimmed[0..8].clone(), "https://") {
+                        let url: str = validate_registry_https_url(k, trimmed)?
+                        push_named_registry(mut sources, k, RegistrySource.HttpsUrl { url })?
+                    } else if trimmed.len() >= 7u64 && std.text.eq_ignore_ascii_case(trimmed[0..7].clone(), "http://") {
+                        fail CoreError.InvalidManifest { message: "registry '$k' only supports https:// URLs" }
+                    } else if trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with("/") {
+                        let p: str = validate_registry_local_path(k, trimmed)?
+                        push_named_registry(mut sources, k, RegistrySource.LocalPath { path: p })?
+                    } else {
+                        fail CoreError.InvalidManifest {
+                            message: "unsupported key '$k' in [registries] (for a named registry, use a path starting with './', '../', or '/', 'github:owner/repo@ref', 'https://...', or an inline table { path = ... })",
+                        }
+                    }
+                },
+                _ => fail CoreError.InvalidManifest {
+                    message: "unsupported key '$k' in [registries]",
+                },
+            }
+        }
+    }
+    for i in 0u64..doc.sections.len() {
+        let sname: str = doc.sections[i].name
+        if !sname.starts_with("registries.") {
+            continue
+        }
+        let rname: str = sname[11..sname.len()].clone()
+        let src: RegistrySource = parse_registry_source_table(rname, doc.sections[i].entries.view_of())?
+        push_named_registry(mut sources, rname, move src)?
+    }
+}
+
+@cold
+pub fn NamedRegistry.lock_id(reg: NamedRegistry) -> str {
+    match reg.source {
+        .LocalPath { path } => "${reg.name}:path:$path",
+        .GitHub { repo, git_ref, path } => {
+            if path.is_empty() {
+                "${reg.name}:github:$repo@$git_ref"
+            } else {
+                "${reg.name}:github:$repo@$git_ref/$path"
+            }
+        },
+        .HttpsUrl { url } => "${reg.name}:url:$url",
+    }
+}
+
+@cold
+pub fn NamedRegistry.recipe_url(reg: NamedRegistry, pkg_name: str) -> Option<str> {
+    if !is_valid_path_component(pkg_name) {
+        return .None
+    }
+    match reg.source {
+        .LocalPath { .. } => .None,
+        .GitHub { repo, git_ref, path } => {
+            if path.is_empty() {
+                .Some("https://raw.githubusercontent.com/$repo/$git_ref/$pkg_name.toml")
+            } else {
+                .Some("https://raw.githubusercontent.com/$repo/$git_ref/$path/$pkg_name.toml")
+            }
+        },
+        .HttpsUrl { url } => .Some("$url/$pkg_name.toml"),
+    }
+}
+
+@inline(never)
+pub fn RegistriesConfig.find_source(cfg: RegistriesConfig, name: str) -> Option<NamedRegistry> {
+    for i in 0u64..cfg.sources.len() {
+        if cfg.sources[i].name == name {
+            return .Some(cfg.sources[i].clone())
+        }
+    }
+    .None
+}
+
+@cold
+pub fn RegistriesConfig.expected_lock_registry(cfg: RegistriesConfig, source_name: str) -> Option<str> {
+    if source_name.is_empty() || source_name == "default" {
+        return .Some("")
+    }
+    match cfg.find_source(source_name) {
+        .Some(reg) => .Some(reg.lock_id()),
+        .None => .None,
+    }
+}
+
+@cold
+pub fn RegistriesConfig.is_remote_source(cfg: RegistriesConfig, source_name: str) -> bool {
+    if source_name.is_empty() || source_name == "default" {
+        return false
+    }
+    match cfg.find_source(source_name) {
+        .Some(reg) => match reg.source {
+            .LocalPath { .. } => false,
+            .GitHub { .. } | .HttpsUrl { .. } => true,
+        },
+        .None => false,
+    }
+}
+
+@cold
+priv fn validate_package_source_spec(spec: PackageSpec, registries: RegistriesConfig) fails { CoreError } {
+    if !spec.source.is_empty() && spec.source != "default" {
+        if registries.find_source(spec.source).is_none() {
+            fail CoreError.InvalidManifest {
+                message: "package '${spec.name}' references unknown registry '${spec.source}' (declare it under [registries])",
+            }
+        }
+        if spec.from_source && registries.is_remote_source(spec.source) {
+            fail CoreError.InvalidManifest {
+                message: "package '${spec.name}' cannot use 'from_source = true' with remote registry '${spec.source}' (clone the registry locally to build from source)",
+            }
+        }
+    }
+    if !spec.repo.is_empty() {
+        if !is_valid_github_repo(spec.repo) {
+            fail CoreError.InvalidManifest {
+                message: "package '${spec.name}' has invalid 'repo' override '${spec.repo}' (expected owner/repo)",
+            }
+        }
+        if spec.from_source {
+            fail CoreError.InvalidManifest {
+                message: "package '${spec.name}' cannot combine 'repo' override with 'from_source = true'",
+            }
+        }
     }
 }
 
@@ -387,6 +799,8 @@ priv fn parse_package_table(k: str, tbl: [TomlEntry]) -> PackageSpec fails { Cor
     let has_ver: bool = false
     let fs: bool = false
     let aliases: Vec<BinAlias> = Vec.new<BinAlias>()
+    let source: str = ""
+    let repo: str = ""
     for i in 0u64..tbl.len {
         let fk: str = tbl[i].key
         if fk == "version" {
@@ -402,6 +816,24 @@ priv fn parse_package_table(k: str, tbl: [TomlEntry]) -> PackageSpec fails { Cor
             fs = b
         } else if fk == "aliases" {
             aliases = parse_package_aliases(k, tbl[i].value)?
+        } else if fk == "source" {
+            let .Str(s) = tbl[i].value else {
+                fail CoreError.InvalidManifest { message: "package '$k' field 'source' must be a string" }
+            }
+            let st: str = s.trim()
+            if st.is_empty() {
+                fail CoreError.InvalidManifest { message: "package '$k' field 'source' must not be empty" }
+            }
+            source = st
+        } else if fk == "repo" {
+            let .Str(s) = tbl[i].value else {
+                fail CoreError.InvalidManifest { message: "package '$k' field 'repo' must be a string" }
+            }
+            let rt: str = s.trim()
+            if rt.is_empty() {
+                fail CoreError.InvalidManifest { message: "package '$k' field 'repo' must not be empty" }
+            }
+            repo = rt
         } else {
             fail CoreError.InvalidManifest { message: "package '$k' has unknown field '$fk'" }
         }
@@ -414,7 +846,7 @@ priv fn parse_package_table(k: str, tbl: [TomlEntry]) -> PackageSpec fails { Cor
             message: "package '$k' has invalid version '$ver': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
         }
     }
-    PackageSpec { name: k.clone(), version: ver, from_source: fs, aliases: move aliases }
+    PackageSpec { name: k.clone(), version: ver, from_source: fs, aliases: move aliases, source, repo }
 }
 
 /// One `[hooks]` check: a bare string, or `{ run = "...", files = ..., always = ... }`.

@@ -15,8 +15,9 @@ priv fn prepare_release_override_tag(
     version: str,
     target: marrow.core.Target,
     resolved: marrow.registry.ResolvedArtifact,
+    repo_overridden: bool = false,
 ) -> Option<str> fails { StoreError } {
-    if version == recipe.version || recipe.source_kind != "github-release" || is_absolute_url(resolved.asset_name) {
+    if (version == recipe.version && !repo_overridden) || recipe.source_kind != "github-release" || is_absolute_url(resolved.asset_name) {
         return .None
     }
     let pkg_name = recipe.name

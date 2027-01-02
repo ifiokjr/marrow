@@ -643,6 +643,42 @@ priv fn safe_source_value(value: str, is_tag: bool) -> bool {
     true
 }
 
+@cold
+pub fn apply_repo_override(
+    mut recipe: Recipe,
+    repo_override: str,
+    target: marrow.core.Target,
+) -> bool fails { RegistryError } {
+    if repo_override.is_empty() {
+        return false
+    }
+    if !marrow.core.is_valid_github_repo(repo_override) {
+        fail parse_err(recipe.name, "invalid 'repo' override '$repo_override' (expected owner/repo)")
+    }
+    if recipe.source_kind != "github-release" {
+        fail parse_err(
+            recipe.name,
+            "cannot apply repo override '$repo_override' to package '${recipe.name}': recipe source_kind is '${recipe.source_kind}' (expected 'github-release')",
+        )
+    }
+    if recipe.asset_for(target) is .Some(raw_asset) {
+        if raw_asset.starts_with("http://") || raw_asset.starts_with("https://") {
+            fail parse_err(
+                recipe.name,
+                "cannot apply repo override '$repo_override' to package '${recipe.name}': target '${target.as_str()}' uses an absolute asset URL",
+            )
+        }
+    }
+    if recipe.repo == repo_override {
+        return false
+    }
+    recipe.repo = repo_override.clone()
+    recipe.sha256 = Vec.new<TargetEntry>()
+    recipe.mirrors = Vec.new<str>()
+    recipe.attestation = "none"
+    true
+}
+
 pub fn resolve_artifact(
     recipe: Recipe,
     target: marrow.core.Target,
