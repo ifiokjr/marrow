@@ -160,10 +160,16 @@ pub fn parse_recipe_toml(input: str) -> TomlDoc fails { CoreError } {
     parse_toml_with_strict_tables(input, "target", false, true)?
 }
 
+// Every table, key and inline field must be unique, and array tables fail.
+@cold
+pub fn parse_toml_strict(input: str) -> TomlDoc fails { CoreError } {
+    parse_toml_with_strict_tables(input, "", false, false, true)?
+}
+
 // Opt selected namespaces into unique tables, keys and inline fields. Preserve
 // the existing merge behavior for all other readers and sections.
-priv fn parse_toml_with_strict_tables(input: str, namespace_key: str, processes: bool = false, recipe_wrap: bool = false) -> TomlDoc fails { CoreError } {
-    let strict = false
+priv fn parse_toml_with_strict_tables(input: str, namespace_key: str, processes: bool = false, recipe_wrap: bool = false, all: bool = false) -> TomlDoc fails { CoreError } {
+    let strict = all
     let root: Vec<TomlEntry> = Vec.new<TomlEntry>()
     let sections: Vec<TomlSection> = Vec.new<TomlSection>()
     let cur_sec_idx: Option<u64> = .None
@@ -189,12 +195,12 @@ priv fn parse_toml_with_strict_tables(input: str, namespace_key: str, processes:
             let setup = processes && (sec_name == "setup" || sec_name.starts_with("setup."))
             let reg_sub = sec_name.starts_with("registries.")
             let wrap = recipe_wrap && sec_name == "wrap"
-            strict = process || setup || reg_sub || wrap || (!namespace_key.is_empty() && (sec_name == namespace_key || sec_name.starts_with("$namespace_key.")))
+            strict = all || process || setup || reg_sub || wrap || (!namespace_key.is_empty() && (sec_name == namespace_key || sec_name.starts_with("$namespace_key.")))
             if strict {
                 let first = start
                 let key = parse_key(input, mut first, line)?
                 let expected = if process { "processes" } else if setup { "setup" } else if reg_sub { "registries" } else if wrap { "wrap" } else { namespace_key }
-                if is_array_table || key != expected {
+                if is_array_table || (!all && key != expected) {
                     fail CoreError.Toml { line, message: "expected a [$sec_name] table" }
                 }
             }
