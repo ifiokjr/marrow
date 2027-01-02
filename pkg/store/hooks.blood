@@ -107,6 +107,7 @@ priv fn rename_hook(from: str, to: str) needs { std.sys.Fs } fails { StoreError 
 
 /// Install one shim per `[hooks]` entry. Shims for hooks this checkout no
 /// longer declares stay: another worktree may still declare them.
+@cold
 pub fn install_git_hooks(cwd: str, force: bool) -> HookInstallReport needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let .Some(project_root) = find_project_root(cwd) else {
         fail StoreError.NoProject { start_dir: cwd.clone() }
@@ -158,6 +159,7 @@ pub fn install_git_hooks(cwd: str, force: bool) -> HookInstallReport needs { std
 
 /// Remove every Marrow shim and move saved hooks back. Works from any
 /// directory of the repository, with or without a marrow.toml.
+@cold
 pub fn uninstall_git_hooks(cwd: str) -> HookUninstallReport needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let hooks_dir: str = git_hooks_dir(cwd, false)?
     let entries: Vec<std.sys.DirEntry> = try {
@@ -257,6 +259,7 @@ priv fn run_hook_command(
 
 /// Run the checks `[hooks]` declares for `hook` in order, inside the project
 /// environment, stopping at the first failure.
+@cold
 pub fn run_git_hook(
     cwd: str,
     target: marrow.core.Target,

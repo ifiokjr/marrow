@@ -205,10 +205,10 @@ pub fn claim_bin_name(mut claimed: Vec<ClaimedBin>, name: str, owner: str) fails
     claimed.push(ClaimedBin { name: name.clone(), lower_name: lower, owner: owner.clone() })
 }
 
-priv fn open_new_executable_bytes_io(path: str, bytes: [u8]) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn open_new_file_bytes_io(path: str, bytes: [u8], mode: u32) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
-    // 0o755 == 493; CreateNew uses O_CREAT | O_EXCL so it never follows or truncates a symlink
-    let fd: std.os.Fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.CreateNew, 493u32)?
+    // CreateNew uses O_CREAT | O_EXCL so it never follows or truncates a symlink.
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.CreateNew, mode)?
     let write_res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
     }
@@ -218,6 +218,11 @@ priv fn open_new_executable_bytes_io(path: str, bytes: [u8]) -> std.os.Fd needs 
         fail e
     }
     fd
+}
+
+priv fn open_new_executable_bytes_io(path: str, bytes: [u8]) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 0o755 == 493
+    open_new_file_bytes_io(path, bytes, 493u32)?
 }
 
 // Same as `open_new_executable_bytes_io`, but copies `src` through one fixed-size buffer.
@@ -241,8 +246,8 @@ priv fn open_new_executable_copy_io(path: str, src: std.os.Fd) -> std.os.Fd need
     fd
 }
 
-priv fn write_new_executable_bytes_io(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd: std.os.Fd = open_new_executable_bytes_io(path, bytes)?
+priv fn write_new_file_bytes_io(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = open_new_file_bytes_io(path, bytes, mode)?
     let close_res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.close(move fd)?
     }
@@ -250,6 +255,16 @@ priv fn write_new_executable_bytes_io(path: str, bytes: [u8]) needs { std.sys.Fs
         remove_file_if_exists(path)
         fail e
     }
+}
+
+priv fn write_new_executable_bytes_io(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_new_file_bytes_io(path, bytes, 493u32)?
+}
+
+priv fn write_new_private_text_io(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 0o600 == 384; private owner-read/write cache file inside an exclusive staging directory.
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    write_new_file_bytes_io(path, bytes.view_of(), 384u32)?
 }
 
 priv fn verify_raw_binary_identity(
@@ -370,6 +385,7 @@ priv fn stage_raw_binary_executable(
     }
 }
 
+@cold
 pub fn extract_blob_to_store(
     blob_file: str,
     pkg: marrow.core.LockPackage,
@@ -1427,6 +1443,7 @@ priv fn verify_existing_env(
     true
 }
 
+@cold
 priv fn materialize_plan_into_stage(
     ctx: StageContext,
     move plan: MaterializePlan,
@@ -1477,20 +1494,21 @@ priv fn materialize_plan_into_stage(
         script_bins.push(script.name)
     }
 
-    // 2. Write pre-rendered activation scripts for every supported shell (durable atomic writes)
+    // 2. Write pre-rendered activation scripts for every supported shell inside the
+    // exclusive staging directory (published atomically by the directory rename below).
     for i in 0u64..plan.shell_files.len() {
         let out_path: str = std.path.join(ctx.stage_dir, plan.shell_files[i].name)
         try {
-            std.sys.write_text(out_path, plan.shell_files[i].content)?
+            write_new_private_text_io(out_path, plan.shell_files[i].content)?
         } catch {
             e => fail io_err(e),
         }
     }
 
-    // 3. Write ready stamp (durable atomic write)
+    // 3. Write ready stamp inside the exclusive staging directory.
     let ready_file: str = std.path.join(ctx.stage_dir, "ready")
     try {
-        std.sys.write_text(ready_file, plan.ready_text)?
+        write_new_private_text_io(ready_file, plan.ready_text)?
     } catch {
         e => fail io_err(e),
     }

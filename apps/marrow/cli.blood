@@ -120,6 +120,7 @@ priv fn format_ms_from_us(us: u64) -> str {
     "$whole.$frac_str"
 }
 
+@cold
 priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let template: str = "minimal"
     let force: bool = false
@@ -334,6 +335,7 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     0u8
 }
 
+@cold
 priv fn cmd_deps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let usage: str = "usage: marrow $DEPS_USAGE"
     if args.len == 0u64 {
@@ -694,6 +696,7 @@ pub fn format_status_json(st: marrow.store.ProjectStatus) -> str {
     b.to_str() ?? "{}\n"
 }
 
+@cold
 priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
         write_stderr("usage: marrow pkg <list|info|search> [...] [--json]")
@@ -887,6 +890,7 @@ priv fn format_recipes_json(list: [marrow.registry.Recipe]) -> str {
     b.to_str() ?? "[]\n"
 }
 
+@cold
 priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if args.len == 0u64 {
         write_stderr("usage: marrow cache <status|path|verify|gc> [--json]")
@@ -1016,6 +1020,7 @@ priv fn cmd_cache(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
 
 priv const HOOKS_USAGE: str = "usage: marrow hooks <install [--force] | uninstall | run <hook> [args...]>"
 
+@cold
 priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     let sub: str = if args.len > 0u64 { args[0].clone() } else { "" }
     let force: bool = args.len == 2u64 && args[1] == "--force"
@@ -1072,6 +1077,7 @@ priv fn cmd_hooks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
 
 priv const MIGRATE_USAGE: str = "usage: marrow migrate devenv [path] [--write] [--target <triple>] [--json] [--check]"
 
+@cold
 priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
         write_stderr(MIGRATE_USAGE)
@@ -1360,6 +1366,7 @@ pub fn format_bench_json(rep: marrow.store.BenchReport) -> str {
     b.to_str() ?? "{}\n"
 }
 
+@cold
 priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let as_json: bool = false
     for i in 0u64..args.len {

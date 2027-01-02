@@ -162,6 +162,7 @@ priv fn close_jobs(jobs: Vec<Job>) needs { std.os.Libc, std.sys.ProcSys, std.sys
     }
 }
 
+@cold
 priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: str) -> u8
     needs { std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock } fails { StoreError } {
     let jobs = Vec.new<Job>()

@@ -244,6 +244,7 @@ priv fn push_overlay(mut inputs: Vec<InputPin>, mut report: Vec<Construct>, inpu
 ///
 /// This follows the block style DevEnv writes. Anything written another way is
 /// reported as not translated instead of being parsed loosely.
+@cold
 priv fn read_devenv_yaml(yaml: str, lock: str, mut inputs: Vec<InputPin>, mut report: Vec<Construct>) {
     let lines: Vec<str> = yaml.lines()
     let section: str = ""
@@ -751,6 +752,7 @@ priv fn profile_tool_end(cmd: str, slash: u64) -> u64 {
 /// with an exact Marrow equivalent: expansions of `DEVENV_ROOT`, the `bin`
 /// directory of the profile, and a tool called by its relative profile path.
 /// Shell comment lines and single-quoted or escaped text are copied unchanged.
+@cold
 priv fn rewrite_devenv_refs(cmd: str, mut refs: Vec<ScriptRef>) -> str {
     if !cmd.contains("DEVENV_") && !cmd.contains("devenv") {
         return cmd.clone()
@@ -1065,6 +1067,7 @@ priv fn push_json_count(mut out: std.bytes.Bytes, key: str, value: u64, last: bo
 
 /// The completeness report as one JSON document. `files` lists the project
 /// files that were read and `target` the platform conditionals were resolved for.
+@cold
 pub fn MigrationResult.report_json(r: MigrationResult, files: [str], target: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     push3(mut out, "{\"schema\":1,\"files\":", json_str_array(files), ",")

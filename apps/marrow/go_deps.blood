@@ -111,6 +111,7 @@ priv fn go_env(go: str, base: str, scratch: str, offline: bool) -> std.sys.EnvMa
     env.set("GOSUMDB", if offline { "off" } else { "sum.golang.org" })?
 }
 
+@cold
 priv fn fetch_go_deps(
     root: str,
     go: str,
@@ -154,6 +155,7 @@ priv fn fetch_go_deps(
     0u8
 }
 
+@cold
 priv fn run_go_deps(
     cwd: str,
     target: marrow.core.Target,

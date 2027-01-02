@@ -276,7 +276,7 @@ priv fn sort_python_wheels(mut wheels: Vec<PythonWheel>) {
 // Compute a stable ascending index permutation using std.Vec.sort<str>,
 // returning None when keys are already non-decreasing.
 @inline(never)
-priv fn sorted_str_indices(keys: [str]) -> Option<Vec<u64>> {
+pub fn sorted_str_indices(keys: [str]) -> Option<Vec<u64>> {
     let n = keys.len
     if n < 2u64 { return .None }
     let in_order = for i in 1u64..n {
@@ -314,7 +314,7 @@ priv fn sorted_str_indices(keys: [str]) -> Option<Vec<u64>> {
     .Some(move order)
 }
 
-priv fn permute_by_indices<T>(mut items: Vec<T>, mut order: Vec<u64>) {
+pub fn permute_by_indices<T>(mut items: Vec<T>, mut order: Vec<u64>) {
     let n = items.len()
     if n < 2u64 || order.len() != n { return }
     let ord = order.view_of_mut()

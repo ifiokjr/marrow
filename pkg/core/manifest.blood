@@ -332,6 +332,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
 }
 
 /// One `[hooks]` check: a bare string, or `{ run = "...", files = ..., always = ... }`.
+@cold
 priv fn parse_hook_check(hook: str, value: TomlValue) -> HookCheck fails { CoreError } {
     let run: str = ""
     let files: Vec<str> = Vec.new<str>()

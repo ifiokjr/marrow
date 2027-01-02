@@ -349,6 +349,7 @@ priv fn write_lockfile_text(project_root: str, serialized: str) needs { std.sys.
     }
 }
 
+@cold
 priv fn resolve_project_lock(
     project_root: str,
     store_root: str,
@@ -1387,6 +1388,7 @@ priv fn source_build_ready(pkg: marrow.core.LockPackage, dir: str) -> bool needs
 // The shell initializes PWD from its working directory. No store path is parsed as shell code.
 priv const SOURCE_BUILD_ENV: str = "export CARGO_INSTALL_ROOT=\"$$PWD\" CARGO_HOME=\"$$PWD/.marrow-cargo-home\"\n"
 
+@cold
 priv fn run_source_build(pkg: marrow.core.LockPackage, store_root: str) -> bool needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let parent = store_packages_dir(store_root)
     let dest_dir = pkg_store_dir(store_root, pkg)
@@ -1924,6 +1926,7 @@ pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus nee
     }
 }
 
+@cold
 pub fn cache_status() -> CacheStatus needs { std.sys.Fs, std.sys.Env } {
     let root: str = resolve_store_root()
     let (blob_count, blob_bytes) = count_files_and_bytes(blobs_dir(root))
@@ -1938,6 +1941,7 @@ pub fn cache_status() -> CacheStatus needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
+@cold
 pub fn cache_verify() -> CacheVerifyReport needs { std.sys.Fs, std.sys.Env } {
     let root: str = resolve_store_root()
     let bdir: str = blobs_dir(root)
@@ -1982,6 +1986,7 @@ pub fn cache_verify() -> CacheVerifyReport needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
+@cold
 pub fn cache_gc() -> CacheGcReport needs { std.sys.Fs, std.sys.Env } {
     let root: str = resolve_store_root()
     let removed_temps: u64 = 0u64
@@ -2216,6 +2221,7 @@ APP_ENV = "bench"
     }
 }
 
+@cold
 pub fn run_doctor(cwd: str, target: marrow.core.Target) -> DoctorReport needs { std.sys.Fs, std.sys.Env } {
     let store_root: str = resolve_store_root()
     let checks: Vec<DoctorCheck> = Vec.new<DoctorCheck>()

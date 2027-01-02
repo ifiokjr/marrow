@@ -17,6 +17,7 @@ priv fn valid_process_name(name: str) -> bool {
     true
 }
 
+@cold
 priv fn parse_process(section: TomlSection) -> ProcessSpec fails { CoreError } {
     let name = section.name[10..section.name.len()].clone()
     if !valid_process_name(name) {
@@ -67,6 +68,7 @@ priv fn parse_process(section: TomlSection) -> ProcessSpec fails { CoreError } {
 
 // Keep dependencies before dependents, including forward references. An iterative
 // pass avoids unbounded recursion on a manifest supplied by a project.
+@cold
 priv fn parse_processes(doc: TomlDoc) -> Vec<ProcessSpec> fails { CoreError } {
     let specs = Vec.new<ProcessSpec>()
     if doc.get_root("processes").is_some() {

@@ -91,6 +91,17 @@ priv fn python_marker(key: str, stamp: std.bytes.Bytes) -> str {
 // Fingerprint the installed files, including dependencies and .pth files.
 // A directory rename preserves its children's identities and change times.
 // Never descend through a link or interpret paths taken from RECORD.
+@inline(never)
+priv fn sort_dir_entries(mut entries: Vec<std.sys.DirEntry>) {
+    if entries.len() < 2u64 { return }
+    let keys = Vec.with_capacity<str>(entries.len())
+    for entry in entries { keys.push(entry.name.clone()) }
+    if marrow.core.sorted_str_indices(keys.view_of()) is .Some(order) {
+        let mut_order = order
+        marrow.core.permute_by_indices(mut entries, mut mut_order)
+    }
+}
+
 priv fn stamp_python_tree(
     dir: str, depth: u64, mut stamp: std.bytes.Bytes,
 ) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
@@ -98,7 +109,7 @@ priv fn stamp_python_tree(
     if !listing.invalid.is_empty() || depth > 64u64 {
         fail python_store_err("invalid Python installation tree at '", dir, "'")
     }
-    listing.entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    sort_dir_entries(mut listing.entries)
     for entry in listing.entries {
         let name = entry.name
         if depth == 0u64 && name == ".marrow-complete" { continue }
@@ -165,6 +176,7 @@ priv fn published_python_tool(
 
 /// Install a locked tool once per native target in a shared, absolute, link-free
 /// store. A hit needs only the installed catalog, CPython and the private venv.
+@cold
 pub fn prepare_python_tool(
     store_root: str,
     pin: marrow.core.PythonToolLock,

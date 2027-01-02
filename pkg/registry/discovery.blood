@@ -140,7 +140,14 @@ pub fn list_recipes(dirs: [str]) -> Vec<Recipe> needs { std.sys.Fs } fails { Reg
         }
     }
 
-    recipes.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    if recipes.len() >= 2u64 {
+        let keys = Vec.with_capacity<str>(recipes.len())
+        for r in recipes { keys.push(r.name.clone()) }
+        if marrow.core.sorted_str_indices(keys.view_of()) is .Some(order) {
+            let mut_order = order
+            marrow.core.permute_by_indices(mut recipes, mut mut_order)
+        }
+    }
     recipes
 }
 
