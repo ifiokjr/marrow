@@ -29,3 +29,8 @@ windows-x86_64 = "7ea575c27b43c69df531bb77cf9ae81e907e7d0e339433a75c477c5a4c4037
 [source_build]
 kind = "cargo"
 cmd = "cargo install --locked --git https://github.com/dprint/dprint --tag {tag} dprint"
+
+[provenance]
+repository_id = "192136193"
+workflow = ".github/workflows/ci.generated.yml"
+ref = "refs/heads/main"

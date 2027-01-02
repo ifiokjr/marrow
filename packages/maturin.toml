@@ -21,3 +21,8 @@ linux-arm64 = "maturin-aarch64-unknown-linux-musl.tar.gz"
 darwin-arm64 = "ebde9d70b2ddb90d2f6612172ec2cbde900ca8eed1044ee71b67bc1502a87191"
 linux-x86_64 = "694350d6f5d0fb3922240ddfa991679e5f854b1cd0b4bd3014e5dddeff32ee15"
 linux-arm64 = "1f9692049b8f20a0d8b9eb4c4d5c4cc4edfa91026df711d775ab3c2d0f2104a6"
+
+[provenance]
+repository_id = "141846986"
+workflow = ".github/workflows/release.yml"
+ref = "refs/tags/{tag}"

@@ -17,6 +17,7 @@ pub struct LockPackage {
     pub wrap: Vec<str> = Vec.new<str>(),
     pub registry: str = "",
     pub repo: str = "",
+    pub verified: Option<LockAttestation> = .None,
 }
 
 @derive(Eq, Show)
@@ -173,6 +174,7 @@ priv fn parse_lock_package_section(
         wrap: move wrap,
         registry,
         repo,
+        verified: parse_lock_attestation(entries, sname)?,
     }
 }
 
@@ -293,6 +295,9 @@ priv fn write_lock_package(mut out: std.bytes.Bytes, p: LockPackage) {
         write_lock_string(mut out, "\nrepo", p.repo)
     }
     write_lock_string(mut out, "\nstore_key", p.store_key)
+    if p.verified is .Some(record) {
+        write_lock_attestation(mut out, record)
+    }
     buf_push_byte(mut out, '\n')
 }
 

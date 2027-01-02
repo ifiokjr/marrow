@@ -21,3 +21,8 @@ linux-arm64 = "act_Linux_arm64.tar.gz"
 darwin-arm64 = "53e650238211e6af86458c252e896dac30497eb16fecf08dd7fef4d9ce6eec5b"
 linux-x86_64 = "244abf6b011257ae959be907d618a8243863991020190c9107e151b545e32cdd"
 linux-arm64 = "e7544abd0d74a06fd63a158a45c0f935c54a3f8759bf4c615034b1eb66d3a950"
+
+[provenance]
+repository_id = "163883279"
+workflow = ".github/workflows/release.yml"
+ref = "refs/tags/{tag}"

@@ -29,3 +29,8 @@ windows-x86_64 = "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c739
 [source_build]
 kind = "cargo"
 cmd = "cargo install --locked --git https://github.com/BurntSushi/ripgrep --tag {tag}"
+
+[provenance]
+repository_id = "53631945"
+workflow = ".github/workflows/release.yml"
+ref = "refs/tags/{tag}"

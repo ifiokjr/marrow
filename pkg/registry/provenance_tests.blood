@@ -1,0 +1,104 @@
+namespace marrow.registry
+
+priv const PROVENANCE_RECIPE: str = """
+name = "tool"
+version = "1.2.3"
+tag = "v1.2.3"
+repo = "acme/tool"
+source_kind = "github-release"
+attestation = "github-provenance"
+
+[assets]
+linux-x86_64 = "tool-{version}.tar.gz"
+
+[provenance]
+repository_id = "4242"
+workflow = ".github/workflows/release.yml"
+ref = "refs/tags/{tag}"
+"""
+
+priv fn provenance_error(text: str) -> str {
+    let parsed: Result<Recipe, RegistryError> = try parse_recipe(text, "tool")
+    match parsed {
+        .Err(e) => e.message(),
+        .Ok(_) => "",
+    }
+}
+
+test "provenance_parses_signer_defaults_and_expands_the_release_ref" {
+    let recipe = parse_recipe(PROVENANCE_RECIPE, "tool")?
+    let .Some(p) = recipe.provenance else {
+        assert false
+        return
+    }
+    assert p == Provenance {
+        repository_id: "4242",
+        signer_repository: "acme/tool",
+        workflow: ".github/workflows/release.yml",
+        source_ref: "refs/tags/{tag}",
+        runner: "github-hosted",
+    }
+    assert recipe.provenance_ref(p, .LinuxX86_64, "1.2.3") == .Some("refs/tags/v1.2.3")
+    // A version override is held to the tag derived for that version.
+    assert recipe.provenance_ref(p, .LinuxX86_64, "2.0.0") == .Some("refs/tags/v2.0.0")
+    assert recipe.provenance_ref(p, .LinuxX86_64, "2.0.0/../x") == .None
+    assert recipe.provenance_ref(p, .LinuxX86_64, "2.0 0") == .None
+
+    let reusable = parse_recipe(
+        PROVENANCE_RECIPE.replace("ref = \"refs/tags/{tag}\"", "ref = \"refs/heads/main\"\nsigner_repository = \"acme/actions\"\nrunner = \"self-hosted\""),
+        "tool",
+    )?
+    let .Some(r) = reusable.provenance else {
+        assert false
+        return
+    }
+    assert r.signer_repository == "acme/actions" && r.runner == "self-hosted"
+    assert reusable.provenance_ref(r, .LinuxX86_64, "9.9.9") == .Some("refs/heads/main")
+
+    assert parse_recipe(PROVENANCE_RECIPE.replace("[provenance]", "[other]"), "tool")?.provenance == .None
+}
+
+test "provenance_rejects_every_incomplete_or_unsafe_signer" {
+    for case in [
+        ("attestation = \"github-provenance\"", "attestation = \"checksum\"", "requires attestation"),
+        ("source_kind = \"github-release\"", "source_kind = \"official-dist\"", "requires attestation"),
+        ("repo = \"acme/tool\"", "repo = \"acme\"", "requires attestation"),
+        ("repository_id = \"4242\"", "repository_id = \"acme\"", "repository_id must be"),
+        ("repository_id = \"4242\"", "repository_id = \"042\"", "repository_id must be"),
+        ("repository_id = \"4242\"", "repository_id = 4242", "non-string key 'repository_id'"),
+        ("repository_id = \"4242\"", "repositry_id = \"4242\"", "unknown or non-string key 'repositry_id'"),
+        ("repository_id = \"4242\"\n", "", "repository_id must be"),
+        ("workflow = \".github/workflows/release.yml\"", "workflow = \"release.yml\"", "workflow must be"),
+        ("workflow = \".github/workflows/release.yml\"", "workflow = \".github/workflows/../x.yml\"", "workflow must be"),
+        ("workflow = \".github/workflows/release.yml\"", "workflow = \".github/workflows/a b.yml\"", "workflow must be"),
+        ("workflow = \".github/workflows/release.yml\"", "workflow = \".github/workflows/release.sh\"", "workflow must be"),
+        ("ref = \"refs/tags/{tag}\"", "ref = \"v1.2.3\"", "ref must be"),
+        ("ref = \"refs/tags/{tag}\"", "ref = \"refs/pull/1/merge\"", "ref must be"),
+        ("ref = \"refs/tags/{tag}\"", "ref = \"refs/tags/{asset}\"", "ref must be"),
+        ("ref = \"refs/tags/{tag}\"", "ref = \"refs/tags/é\"", "ref must be"),
+        ("ref = \"refs/tags/{tag}\"", "ref = \"refs/tags/{tag}\"\nrunner = \"any\"", "runner must be"),
+        ("ref = \"refs/tags/{tag}\"", "ref = \"refs/tags/{tag}\"\nsigner_repository = \"acme/actions/extra\"", "signer_repository must be"),
+    ] {
+        let (from, to, want) = case
+        let message = provenance_error(PROVENANCE_RECIPE.replace(from, to))
+        assert message.contains(want)
+    }
+}
+
+// The catalog only pins a signer where `marrow lock` has verified the release.
+// Every such recipe must still name its build provenance and a GitHub repo.
+test "catalog_provenance_tables_parse" {
+    provide { std.sys.Host } {
+        let pinned = 0u64
+        for entry in std.sys.Fs.list("packages")? {
+            if !entry.name.ends_with(".toml") || entry.name == "index.toml" { continue }
+            let name = entry.name[0..entry.name.len() - 5u64].clone()
+            let recipe = parse_recipe(std.sys.Fs.read_text("packages/${entry.name}")?, name)?
+            let .Some(p) = recipe.provenance else { continue }
+            pinned += 1u64
+            assert recipe.attestation == ATTESTATION_GITHUB_PROVENANCE
+            assert recipe.provenance_ref(p, .LinuxX86_64, recipe.version).is_some()
+        }
+        assert pinned == 25u64
+    }
+}

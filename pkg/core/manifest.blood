@@ -126,6 +126,8 @@ pub struct Manifest {
     pub processes: Vec<ProcessSpec> = Vec.new<ProcessSpec>(),
     pub setup: Vec<SetupSpec> = Vec.new<SetupSpec>(),
     pub hooks: Vec<HookSpec>,
+    /// `[project] require_attestations`: a lock may hold only verified packages.
+    pub require_attestations: bool = false,
 }
 
 pub fn Manifest.ecosystem(m: Manifest, name: str) -> Option<EcosystemConfig> {
@@ -180,9 +182,18 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
 
     let project_name: str = ""
     let project_desc: str = ""
+    let require_attestations = false
     if doc.get_section("project") is .Some(sec) {
         project_name = entry_str(sec.entries.view_of(), "name") ?? ""
         project_desc = entry_str(sec.entries.view_of(), "description") ?? ""
+        // A mistyped value must not quietly turn a security policy off.
+        for entry in sec.entries {
+            if entry.key != "require_attestations" { continue }
+            match entry.value {
+                .Bool(required) => { require_attestations = required },
+                _ => fail CoreError.InvalidManifest { message: "[project] require_attestations must be true or false" },
+            }
+        }
     }
 
     let iso_mode: IsolationMode = .Overlay
@@ -350,6 +361,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         processes: if processes { parse_processes(doc)? } else { Vec.new<ProcessSpec>() },
         setup: if processes { parse_setup_steps(doc)? } else { Vec.new<SetupSpec>() },
         hooks: move hooks,
+        require_attestations,
     }
 }
 

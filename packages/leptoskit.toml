@@ -23,3 +23,8 @@ linux-arm64 = "leptoskit-aarch64-unknown-linux-musl-v{version}.tar.gz"
 darwin-arm64 = "02259117c27e9de06d7eaaf72ff3fac9eace44c9d1a51389baf0e30c9903534a"
 linux-x86_64 = "2596a88f88cd434d5bed6408b0700a2a5ead84c65d40504611248bdc3a8e2cc1"
 linux-arm64 = "4e1366655d1a8d2322f3f930fd88c0884e5fc80e3b2bc5ab5c89751daef122bb"
+
+[provenance]
+repository_id = "598995646"
+workflow = ".github/workflows/publish.yml"
+ref = "refs/tags/{tag}"

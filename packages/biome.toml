@@ -29,3 +29,9 @@ windows-x86_64 = "4079a3bdc2b0eac898ac626831b779bd8547236a10cbbbe2138a005b2e9f3e
 [source_build]
 kind = "cargo"
 cmd = "cargo install --locked --git https://github.com/biomejs/biome --tag {tag} biome_cli"
+
+[provenance]
+repository_id = "671654508"
+workflow = ".github/workflows/release.yml"
+ref = "refs/heads/main"
+runner = "self-hosted"

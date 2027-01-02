@@ -29,3 +29,9 @@ windows-x86_64 = "2ea653d3624705a915eb0e3b142909c54fd0fd49ab0398e3e5fff78f464bff
 [source_build]
 kind = "node"
 cmd = "corepack prepare pnpm@{version} --activate"
+
+[provenance]
+repository_id = "50565430"
+workflow = ".github/workflows/release.yml"
+ref = "refs/tags/{tag}"
+runner = "self-hosted"
