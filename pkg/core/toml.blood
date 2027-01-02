@@ -184,7 +184,7 @@ priv fn parse_toml_with_strict_tables(input: str, namespace_key: str, processes:
                 pos += 1u64
             }
             let start = pos
-            let sec_name: str = parse_dotted_key(input, mut pos, line)?
+            let sec_name: str = parse_dotted_key(input, mut pos, line, processes)?
             let process = processes && (sec_name == "processes" || sec_name.starts_with("processes."))
             let setup = processes && (sec_name == "setup" || sec_name.starts_with("setup."))
             let reg_sub = sec_name.starts_with("registries.")
@@ -351,7 +351,7 @@ priv fn expect_eol(s: str, mut pos: u64, mut line: u64) fails { CoreError } {
     }
 }
 
-priv fn parse_key(s: str, mut pos: u64, line: u64) -> str fails { CoreError } {
+priv fn parse_key(s: str, mut pos: u64, line: u64, allow_colon: bool = false) -> str fails { CoreError } {
     skip_inline_ws(s, mut pos)
     let n: u64 = s.len()
     if pos >= n {
@@ -365,7 +365,7 @@ priv fn parse_key(s: str, mut pos: u64, line: u64) -> str fails { CoreError } {
         return parse_literal_string(s, mut pos, line)?
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    while pos < n && is_bare_key_byte(s.byte(pos)) {
+    while pos < n && (is_bare_key_byte(s.byte(pos)) || (allow_colon && s.byte(pos) == ':')) {
         out.push_byte(s.byte(pos))
         pos += 1u64
     }
@@ -379,7 +379,7 @@ priv fn parse_key(s: str, mut pos: u64, line: u64) -> str fails { CoreError } {
     }
 }
 
-priv fn parse_dotted_key(s: str, mut pos: u64, line: u64) -> str fails { CoreError } {
+priv fn parse_dotted_key(s: str, mut pos: u64, line: u64, allow_process_colon: bool = false) -> str fails { CoreError } {
     let parts: Vec<str> = Vec.new<str>()
     let first: str = parse_key(s, mut pos, line)?
     parts.push(move first)
@@ -388,7 +388,8 @@ priv fn parse_dotted_key(s: str, mut pos: u64, line: u64) -> str fails { CoreErr
         skip_inline_ws(s, mut pos)
         if pos < n && s.byte(pos) == '.' {
             pos += 1u64
-            let seg: str = parse_key(s, mut pos, line)?
+            let seg_colon = allow_process_colon && parts.len() == 1u64 && parts[0] == "processes"
+            let seg: str = parse_key(s, mut pos, line, seg_colon)?
             parts.push(move seg)
         } else {
             break

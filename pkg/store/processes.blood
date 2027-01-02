@@ -72,8 +72,9 @@ priv struct Job {
     reaped: bool = false,
 }
 
-priv fn start_job(spec: marrow.core.ProcessSpec, env: std.sys.EnvMap, shell: str) -> Job
-    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno, std.Malformed, StoreError } {
+@cold
+priv fn build_process_envp(spec: marrow.core.ProcessSpec, env: std.sys.EnvMap) -> Vec<str>
+    needs { std.os.Libc } fails { std.Malformed, StoreError } {
     let vars = env.clone()
     for entry in spec.env { vars = set_env_var(move vars, entry.key, entry.value)? }
     let envp = Vec.new<str>()
@@ -82,6 +83,12 @@ priv fn start_job(spec: marrow.core.ProcessSpec, env: std.sys.EnvMap, shell: str
         let value = entry.value.to_str()?
         envp.push("$key=$value")
     }
+    envp
+}
+
+priv fn start_job(spec: marrow.core.ProcessSpec, env: std.sys.EnvMap, shell: str) -> Job
+    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno, std.Malformed, StoreError } {
+    let envp = build_process_envp(spec, env)?
 
     let pair = std.sys.PipePair { read: -1, write: -1 }
     let _ = std.sys.ProcSys.pipe(mut pair)?
@@ -151,6 +158,45 @@ priv fn drain_job(mut job: Job) -> bool needs { std.os.Libc, std.sys.Stdio } fai
     n > 0
 }
 
+@cold
+priv fn spawn_ready_probe(spec: marrow.core.ProcessSpec, ready_cmd: str, envp: [str], shell: str) -> i32
+    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    check_tar_action(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    check_tar_action(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0u16))?
+    check_tar_action(std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0u16))?
+    check_tar_action(std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0u16))?
+
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    check_tar_action(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let mask = std.sys.SigSet { words: [0u64; 16] }
+    check_tar_action(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF))?
+    check_tar_action(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+    check_tar_action(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+    for sig in [std.os.SIGINT, std.os.SIGTERM, std.sys.SIGPIPE] {
+        mask.words[0] |= 1u64 << (sig - 1).to_u64()
+    }
+    check_tar_action(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut mask))?
+    let command = "cd -P \"$$1\" || exit 1\nshift\n$ready_cmd"
+    let argv: Vec<str> = [shell.clone(), "-c", command, "${spec.name}:ready", spec.cwd.clone()]
+    let env_vec = Vec.new<str>()
+    for entry in envp { env_vec.push(entry.clone()) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    check_tar_action(std.sys.ProcSys.spawn_attrs(mut pid, shell, .Some(actions), .Some(attrs), argv, env_vec)?)?
+    if pid.value <= 0 { fail std.os.Errno { code: std.os.ECHILD } }
+    pid.value
+}
+
+@cold
+priv fn close_probe(pid: i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    if pid <= 0 { return }
+    let _ = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL)
+    let waited = try wait_rust_tar(pid)
+    if waited.is_err() { std.sys.Stdio.eprintln("error: could not reap readiness probe $pid") }
+}
+
 priv fn close_jobs(jobs: Vec<Job>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
     for job in jobs {
         if !job.reaped {
@@ -181,16 +227,41 @@ priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: s
         }
         std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, readable)?
         let pending: Option<std.sys.Signal> = .None
-        for spec in plan {
-            pending = std.sys.Signals.try_recv(watcher)?
-            if pending.is_some() { break }
-            jobs.push(start_job(spec, env, shell)?)
-            let output = jobs[jobs.len() - 1u64].output
-            std.sys.Poll.register(mut poller, output, std.sys.Token { raw: jobs.len() }, readable)?
-        }
+        let next_idx = 0u64
+        let waiting_idx: Option<u64> = .None
+        let probe_pid = 0
+        defer { close_probe(probe_pid) }
+        let ready_envp = Vec.new<str>()
+        let ready_cmd = ""
+        let ready_deadline = 0u64
+        let ready_interval_ns = 0u64
+        let next_probe_at = 0u64
         let result = 0u8
         let deadline = 0u64
         loop {
+            if waiting_idx.is_none() && result == 0u8 && deadline == 0u64 && pending.is_none() {
+                while next_idx < plan.len && waiting_idx.is_none() {
+                    pending = std.sys.Signals.try_recv(watcher)?
+                    if pending.is_some() { break }
+                    let spec = plan[next_idx]
+                    next_idx += 1u64
+                    jobs.push(start_job(spec, env, shell)?)
+                    let output = jobs[jobs.len() - 1u64].output
+                    std.sys.Poll.register(mut poller, output, std.sys.Token { raw: jobs.len() }, readable)?
+                    match spec.ready_cmd {
+                        .Some(cmd) => {
+                            let now = std.sys.Clock.now()
+                            waiting_idx = .Some(jobs.len() - 1u64)
+                            ready_cmd = cmd.clone()
+                            ready_envp = build_process_envp(spec, env)?
+                            ready_interval_ns = spec.ready_interval_ms * 1000000u64
+                            ready_deadline = now + spec.ready_timeout_ms * 1000000u64
+                            next_probe_at = now
+                        },
+                        .None => {},
+                    }
+                }
+            }
             let alive = false
             let just_closed = false
             for i in 0u64..jobs.len() {
@@ -209,12 +280,53 @@ priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: s
                     if !jobs[i].eof { std.sys.Poll.deregister(mut poller, jobs[i].output)? }
                     while drain_job(mut jobs[i])? {}
                     if !jobs[i].line.is_empty() { emit_line(mut jobs[i])? }
-                    if result == 0u8 { result = code }
+                    let exited_waiting = match waiting_idx {
+                        .Some(wi) => wi == i,
+                        .None => false,
+                    }
+                    if exited_waiting {
+                        std.sys.Stdio.eprintln("error: process '${plan[i].name}' exited before becoming ready (status $code)")
+                        close_probe(probe_pid)
+                        probe_pid = 0
+                        waiting_idx = .None
+                        ready_envp.clear()
+                        if result == 0u8 { result = if code == 0u8 { 1u8 } else { code } }
+                    } else if result == 0u8 {
+                        result = code
+                    }
                 } else {
                     alive = true
                 }
             }
-            if !alive && pending.is_none() { break result }
+            match waiting_idx {
+                .Some(wi) if result == 0u8 && pending.is_none() => {
+                    if probe_pid != 0 {
+                        if try_wait_rust_tar(probe_pid)? is .Exited { code } {
+                            let _ = std.sys.ProcSys.kill(-probe_pid, std.sys.SIGKILL)
+                            probe_pid = 0
+                            if code == 0u8 {
+                                waiting_idx = .None
+                                ready_envp.clear()
+                                continue
+                            }
+                            next_probe_at = std.sys.Clock.now() + ready_interval_ns
+                        }
+                    }
+                    let now = std.sys.Clock.now()
+                    if now >= ready_deadline {
+                        std.sys.Stdio.eprintln("error: process '${plan[wi].name}' did not become ready within ${plan[wi].ready_timeout_ms}ms")
+                        close_probe(probe_pid)
+                        probe_pid = 0
+                        waiting_idx = .None
+                        ready_envp.clear()
+                        result = 1u8
+                    } else if probe_pid == 0 && now >= next_probe_at {
+                        probe_pid = spawn_ready_probe(plan[wi], ready_cmd, ready_envp.view_of(), shell)?
+                    }
+                },
+                _ => {},
+            }
+            if !alive && pending.is_none() && (result != 0u8 || next_idx >= plan.len) { break result }
             if pending.is_none() && (result == 0u8 || deadline != 0u64) {
                 // SIGCHLD isn't watchable. Bound the wait for a leader that exits
                 // after closing stdout or leaves a descendant holding the pipe.
@@ -222,6 +334,12 @@ priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: s
                 if deadline != 0u64 && now >= deadline { break result }
                 // On Linux pipe EOF can precede waitpid readiness by a few microseconds.
                 let limit = if just_closed { 1000000u64 } else { 500000000u64 }
+                if waiting_idx.is_some() && result == 0u8 {
+                    let target_at = if probe_pid != 0 { now + 25000000u64 } else { next_probe_at }
+                    if target_at > ready_deadline { target_at = ready_deadline }
+                    let wait_ns = if target_at > now { target_at - now } else { 0u64 }
+                    if wait_ns < limit { limit = wait_ns }
+                }
                 if deadline != 0u64 && deadline - now < limit { limit = deadline - now }
                 let _ = std.sys.Poll.wait(mut poller, mut events, .Some(limit))?
                 pending = std.sys.Signals.try_recv(watcher)?
@@ -231,6 +349,10 @@ priv fn supervise(plan: [marrow.core.ProcessSpec], env: std.sys.EnvMap, shell: s
             if deadline != 0u64 {
                 if signal.is_some() || std.sys.Clock.now() >= deadline { break result }
             } else if result != 0u8 || signal.is_some() {
+                close_probe(probe_pid)
+                probe_pid = 0
+                waiting_idx = .None
+                ready_envp.clear()
                 let sig = signal ?? std.sys.Signal.Term
                 if result == 0u8 { result = if sig is .Int { 130u8 } else { 143u8 } }
                 for job in jobs {

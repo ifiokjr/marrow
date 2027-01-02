@@ -342,22 +342,35 @@ Two forms are supported:
 
 #### `[processes.<name>]`
 
-Run `marrow sync` after editing the manifest. On macOS and Linux, `marrow up` runs all declared processes in the foreground. With the following manifest, `marrow up web` starts `api` first, then `web`. Each runs once, even if you request both by name.
+Run `marrow sync` after editing the manifest. On macOS and Linux, `marrow up` runs all declared processes in the foreground. With the following manifest, `marrow up server:up` starts `db:start` first, waits until its `ready_cmd` succeeds, and then starts `server:up`. Each runs once, even if you request both by name.
 
 ```toml
-[processes.web]
+[processes.server:up]
 cmd = "pnpm dev"
 cwd = "apps/web"
 env = { PORT = "3000" }
-depends_on = ["api"]
+depends_on = ["db:start"]
 
-[processes.api]
-cmd = "pnpm serve"
+[processes."db:start"]
+cmd = "postgres -D .data"
+ready_cmd = "pg_isready -h 127.0.0.1"
+ready_interval_ms = 200
+ready_timeout_ms = 30000
 ```
 
 Only `cmd` is required. Marrow runs it with `/bin/sh -c`, the project's environment and standard input connected to `/dev/null`. The working directory defaults to the project root. Supply a relative `cwd` without `..` components. Symlinks must resolve inside the project. The inline `env` table overrides variables for that process only. Use string values and shell variable names. Marrow reserves `PATH`, working directory variables and its activation state.
 
-Names use ASCII letters, digits, underscores and hyphens, up to 255 characters, with no leading hyphen. Unknown fields, missing dependencies and cycles are errors. `depends_on` controls launch order only. A server may still be starting when its dependents run.
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cmd` | `string` | Required | Shell command executed with `/bin/sh -c`. |
+| `cwd` | `string` | `"."` | Relative project directory without `..` segments. |
+| `env` | `table` | `{}` | Inline table of string overrides for this process and its readiness check. |
+| `depends_on` | `string[]` | `[]` | Other process names that must start (and become ready, if they declare `ready_cmd`) first. |
+| `ready_cmd` | `string` | none | Optional shell command run with `/bin/sh -c` in the process's `cwd` and resolved environment. Exit `0` marks the process ready. |
+| `ready_interval_ms` | `int` | `200` | Poll interval in milliseconds (`10..60000`). Requires `ready_cmd`. |
+| `ready_timeout_ms` | `int` | `30000` | Timeout in milliseconds (`100..600000`). Requires `ready_cmd`. |
+
+Names use ASCII letters, digits, underscores, hyphens and colons (e.g., `server:up`, `db:start`), up to 255 characters, with no leading hyphen and no leading or trailing colon. Bare and quoted keys both work (`[processes.server:up]` and `[processes."server:up"]`). Unknown fields, missing dependencies and cycles are errors. Without `ready_cmd`, `depends_on` controls launch order only. With `ready_cmd`, dependents start only after the probe exits `0`; if the process exits early or the timeout expires, Marrow prints an error, shuts down started process groups (SIGTERM, up to one second, then SIGKILL) and exits nonzero.
 
 Marrow prefixes each line of combined stdout and stderr with `[name]`. A successful exit leaves peers running. A failure stops the remaining groups and returns a nonzero status. Ctrl-C and SIGTERM reach each process group. Marrow allows up to one second for shutdown before forcing termination. Keep commands in the foreground so descendants stay in their group.
 
