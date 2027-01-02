@@ -2,6 +2,9 @@ namespace marrow.core
 
 pub const RUST_STABLE_1_98_0_CHANNEL: str = "1.98.0"
 
+/// Prefix of a cross-compilation standard library ID, before the target triple.
+pub const RUST_TARGET_STD_PREFIX: str = "rust-std-"
+
 @derive(Eq, Show)
 pub struct RustToolchainRequest {
     pub channel: str,
@@ -15,28 +18,81 @@ pub fn RustToolchainRequest.components(request: RustToolchainRequest) -> [str] {
     request.ids.view_of()
 }
 
+/// The IDs to install on one host. Naming the host as a target adds nothing,
+/// because every profile already carries its standard library as `rust-std`.
+pub fn RustToolchainRequest.components_for(request: RustToolchainRequest, host: str) -> Vec<str> {
+    let own: str = "$RUST_TARGET_STD_PREFIX$host"
+    let ids: Vec<str> = Vec.with_capacity<str>(request.ids.len())
+    for id in request.ids {
+        if id != own { ids.push(id.clone()) }
+    }
+    ids
+}
+
 pub fn rust_default_components() -> [str; 6] {
     ["rustc", "cargo", "rust-std", "rust-docs", "rustfmt-preview", "clippy-preview"]
 }
 
-// Only these input spellings are supported. Walk this order after the profile,
-// skipping overlaps so the same union always produces the same archive list.
-priv fn rust_selection_options() -> [(str, str, str); 8] {
+pub fn rust_minimal_components() -> [str; 3] {
+    ["rustc", "cargo", "rust-std"]
+}
+
+// The rustup spelling and the manifest package it names. Which of them a
+// channel offers is decided by that channel's own reviewed manifest pins.
+// Walk this order after the profile, skipping overlaps, so the same union
+// always produces the same archive list.
+priv fn rust_component_options() -> [(str, str); 16] {
     [
-        ("components", "cargo", "cargo"),
-        ("components", "rustfmt", "rustfmt-preview"),
-        ("components", "clippy", "clippy-preview"),
-        ("components", "llvm-tools-preview", "llvm-tools-preview"),
-        ("components", "rust-analyzer", "rust-analyzer-preview"),
-        ("components", "rust-src", "rust-src"),
-        ("targets", "wasm32-unknown-unknown", "rust-std-wasm32-unknown-unknown"),
-        ("targets", "wasm32-wasip1", "rust-std-wasm32-wasip1"),
+        ("cargo", "cargo"),
+        ("rustfmt", "rustfmt-preview"),
+        ("clippy", "clippy-preview"),
+        ("llvm-tools-preview", "llvm-tools-preview"),
+        ("rust-analyzer", "rust-analyzer-preview"),
+        ("rust-src", "rust-src"),
+        ("rustc-dev", "rustc-dev"),
+        ("miri", "miri-preview"),
+        ("rustc", "rustc"),
+        ("rust-std", "rust-std"),
+        ("rust-docs", "rust-docs"),
+        ("rustfmt-preview", "rustfmt-preview"),
+        ("clippy-preview", "clippy-preview"),
+        ("llvm-tools", "llvm-tools-preview"),
+        ("rust-analyzer-preview", "rust-analyzer-preview"),
+        ("miri-preview", "miri-preview"),
     ]
 }
 
 priv fn has_rust_id(ids: [str], id: str) -> bool {
     for item in ids {
         if item == id { return true }
+    }
+    false
+}
+
+// The rustup spelling of one `components` or `targets` entry as its lock ID.
+// Targets are the reviewed names every channel's pins were generated for.
+priv fn rust_selection_id(key: str, item: str) -> Option<str> {
+    if key == "targets" {
+        for target in reviewed_rust_targets() {
+            if target == item { return .Some("$RUST_TARGET_STD_PREFIX$item") }
+        }
+        return .None
+    }
+    for option in rust_component_options() {
+        let (value, id) = option
+        if value == item { return .Some(id.clone()) }
+    }
+    .None
+}
+
+// A lock names its additions by ID. Accept exactly the IDs a request can hold.
+priv fn valid_rust_id(id: str) -> bool {
+    if id.starts_with(RUST_TARGET_STD_PREFIX) {
+        return rust_selection_id("targets", id[RUST_TARGET_STD_PREFIX.len()..id.len()]).is_some()
+    }
+    for option in rust_component_options() {
+        let (_, name) = option
+        if name == id { return true }
     }
     false
 }
@@ -53,18 +109,27 @@ priv fn rust_request(
         for id in rust_default_components() {
             ids.push(id.clone())
         }
-    } else if profile == "minimal" && channel == RUST_STABLE_1_98_0_CHANNEL {
-        ids = ["rustc", "cargo", "rust-std"]
-    } else {
-        fail CoreError.Toml { line, message: "unsupported toolchain profile '$profile' for '$channel'" }
-    }
-    if channel == RUST_STABLE_1_98_0_CHANNEL {
-        for option in rust_selection_options() {
-            let (_, _, id) = option
-            if has_rust_id(selected, id) && !has_rust_id(ids.view_of(), id) {
-                ids.push(id.clone())
-            }
+    } else if profile == "minimal" {
+        for id in rust_minimal_components() {
+            ids.push(id.clone())
         }
+    } else {
+        fail CoreError.Toml { line, message: "unsupported toolchain profile '$profile' (expected 'default' or 'minimal')" }
+    }
+    for option in rust_component_options() {
+        let (_, id) = option
+        if has_rust_id(selected, id) && !has_rust_id(ids.view_of(), id) {
+            ids.push(id.clone())
+        }
+    }
+    // Targets follow the components in byte order.
+    let targets: Vec<str> = Vec.new<str>()
+    for id in selected {
+        if id.starts_with(RUST_TARGET_STD_PREFIX) { targets.push(id.clone()) }
+    }
+    std.Vec.sort(mut targets)
+    for id in targets {
+        ids.push(id.clone())
     }
     RustToolchainRequest {
         channel: channel.clone(),
@@ -105,10 +170,7 @@ priv fn parse_rust_selection(
     skip_ws_and_comments(input, mut pos, mut line)
     while pos < input.len() && input.byte(pos) != ']' {
         let item = rust_string(input, mut pos, line)?
-        let id: str = for option in rust_selection_options() {
-            let (field, value, name) = option
-            if field == key && value == item { break name.clone() }
-        } else {
+        let .Some(id) = rust_selection_id(key, item) else {
             fail CoreError.Toml { line, message: "unsupported '$key' entry '$item' in [toolchain]" }
         }
         if has_rust_id(selected.view_of(), id) {
@@ -190,12 +252,8 @@ pub fn parse_rust_toolchain(input: str) -> RustToolchainRequest fails { CoreErro
     let .Some(ch) = channel else {
         fail CoreError.Toml { line: 1u64, message: "missing required string key 'channel' in [toolchain]" }
     }
-    let .Some(prof) = profile else {
-        fail CoreError.Toml { line: 1u64, message: "missing required string key 'profile' in [toolchain]" }
-    }
-    if ch != RUST_STABLE_1_98_0_CHANNEL && (has_rust_id(keys.view_of(), "components") || has_rust_id(keys.view_of(), "targets")) {
-        fail CoreError.Toml { line, message: "components and targets require channel '1.98.0'" }
-    }
+    // rustup applies its own default profile when the file names none.
+    let prof: str = profile ?? "default"
     rust_request(ch, prof, selected.view_of(), profile_line, sha256_str(input))?
 }
 

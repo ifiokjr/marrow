@@ -1,40 +1,5 @@
 namespace marrow.core
 
-test "rust_toolchain_accepts_only_reviewed_stable_with_explicit_profile" {
-    let input = "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n"
-    let request = parse_rust_toolchain(input)?
-    assert request.channel == "1.98.0" && request.profile == "default"
-    for channel in ["1", "1.98", "1.98.2", "1.98.0 ", "stable-1.98.0", "1.98.0-aarch64-apple-darwin"] {
-        let result = try parse_rust_toolchain(input.replace("1.98.0", channel))
-        assert result.is_err()
-    }
-    for invalid in [
-        input.replace("profile = 'default'", ""),
-        input.replace("default", "complete"),
-        "${input}path = '/opt/rust'",
-    ] {
-        let result = try parse_rust_toolchain(invalid)
-        assert result.is_err()
-    }
-}
-
-test "rust_new_pins_require_the_unmodified_default_profile" {
-    for channel in ["1.96.0", "1.98.1", "nightly-2026-09-07", "nightly-2026-09-15", "nightly-2026-10-21"] {
-        let input = "[toolchain]\nchannel = '$channel'\nprofile = 'default'\n"
-        let request = parse_rust_toolchain(input)?
-        assert request.components().to_vec() == rust_default_components().to_vec()
-        for invalid in [
-            input.replace("default", "minimal"),
-            input.replace("profile = 'default'", ""),
-            "${input}components = []", "${input}targets = []",
-            "${input}components = ['rust-src']", "${input}targets = ['wasm32-wasip1']",
-        ] {
-            let result = try parse_rust_toolchain(invalid)
-            assert result.is_err()
-        }
-    }
-}
-
 test "rust_selection_uses_profile_union_and_canonical_order_for_omissions_and_overlaps" {
     let minimal = "[toolchain]\nchannel = '1.98.0'\nprofile = 'minimal'\n"
     let bare = parse_rust_toolchain(minimal)?
@@ -57,28 +22,6 @@ test "rust_selection_uses_profile_union_and_canonical_order_for_omissions_and_ov
     let b = parse_rust_toolchain(ordered)?
     assert a.components().to_vec() == b.components().to_vec()
     assert a.input_sha256 != b.input_sha256
-}
-
-test "rust_selection_rejects_unsupported_duplicate_and_malformed_entries" {
-    let input = "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n"
-    for bad in [
-        "components = ['rust-docs']", "components = ['rust-analyzer-preview']", "components = ['llvm-tools']",
-        "targets = ['rust-src']", "components = ['wasm32-wasip1']", "targets = ['wasm32-wasi']",
-        "components = ['cargo', \"cargo\"]", "targets = ['wasm32-wasip1',\n'wasm32-wasip1']",
-        "components = []\n'components' = []", "targets = []\n\"targets\" = []",
-        "components = 'cargo'", "targets = [true]", "components = [['cargo']]", "components = [{}]",
-        "components = [,]", "components = ['cargo',,]", "components = ['cargo'\n'clippy']",
-        "components = ['cargo', # ]", "components = [\"\"\"cargo\"\"\"]", "components = [\r'cargo']",
-        "components = ['cargo'] targets = []", "targets = [] extra", "targets = [\n ]\n[toolchain]",
-    ] {
-        let result = try parse_rust_toolchain("$input$bad")
-        assert result.is_err()
-    }
-    let nightly = input.replace("1.98.0", "nightly-2023-10-22")
-    for key in ["components", "targets"] {
-        let result = try parse_rust_toolchain("$nightly$key = []")
-        assert result.is_err()
-    }
 }
 
 test "rust_toolchain_valid_double_quoted_and_trailing_comment" {
@@ -169,17 +112,6 @@ test "rust_toolchain_rejects_floating_paths_and_target_suffix" {
     assert r7.is_err()
 }
 
-test "rust_toolchain_rejects_unsupported_or_missing_profile" {
-    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"minimal\"\n")
-    assert r1.is_err()
-    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"complete\"\n")
-    assert r2.is_err()
-    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\n")
-    assert r3.is_err()
-    let r4: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nprofile = \"default\"\n")
-    assert r4.is_err()
-}
-
 test "rust_toolchain_rejects_duplicate_keys_including_mixed_forms" {
     let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nchannel = \"nightly-2023-10-23\"\nprofile = \"default\"\n")
     assert r1.is_err()
@@ -191,15 +123,6 @@ test "rust_toolchain_rejects_duplicate_keys_including_mixed_forms" {
     assert r4.is_err()
     let r5: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\n'profile' = 'default'\nprofile = \"default\"\n")
     assert r5.is_err()
-}
-
-test "rust_toolchain_rejects_unexpected_keys_and_overrides" {
-    let r1: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\ncomponents = [\"rustfmt\"]\n")
-    assert r1.is_err()
-    let r2: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\ntargets = [\"wasm32-unknown-unknown\"]\n")
-    assert r2.is_err()
-    let r3: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\nextra = \"nope\"\n")
-    assert r3.is_err()
 }
 
 test "rust_toolchain_rejects_sections_array_tables_and_directives_before" {
@@ -250,4 +173,121 @@ test "rust_toolchain_rejects_non_string_multiline_and_malformed" {
     assert r14.is_err()
     let r15: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("['''toolchain''']\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n")
     assert r15.is_err()
+}
+
+test "rust_toolchain_accepts_only_reviewed_stable_and_defaults_a_missing_profile" {
+    let input = "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n"
+    let request = parse_rust_toolchain(input)?
+    assert request.channel == "1.98.0" && request.profile == "default"
+    for channel in ["1", "1.98", "1.98.2", "1.98.0 ", "stable-1.98.0", "1.98.0-aarch64-apple-darwin"] {
+        let result = try parse_rust_toolchain(input.replace("1.98.0", channel))
+        assert result.is_err()
+    }
+    // rustup's default profile applies when the file names none.
+    let implied = parse_rust_toolchain(input.replace("profile = 'default'\n", ""))?
+    assert implied.profile == "default"
+    assert implied.components().to_vec() == request.components().to_vec()
+    assert implied.input_sha256 != request.input_sha256
+    for invalid in [
+        input.replace("default", "complete"),
+        input.replace("default", ""),
+        input.replace("'default'", "true"),
+        "${input}path = '/opt/rust'",
+        "${input}extra = 'nope'",
+        input.replace("channel = '1.98.0'\n", ""),
+    ] {
+        let result = try parse_rust_toolchain(invalid)
+        assert result.is_err()
+    }
+}
+
+test "rust_every_reviewed_channel_accepts_both_profiles_components_and_targets" {
+    for channel in [
+        "1.88.0", "1.90.0", "1.95.0", "1.96.0", "1.98.0", "1.98.1", "1.99.1",
+        "nightly-2023-04-25", "nightly-2023-10-22", "nightly-2024-07-14", "nightly-2025-07-07",
+        "nightly-2025-07-08", "nightly-2026-05-08", "nightly-2026-09-07", "nightly-2026-09-15", "nightly-2026-10-21",
+    ] {
+        let input = "[toolchain]\nchannel = '$channel'\nprofile = 'default'\n"
+        let request = parse_rust_toolchain(input)?
+        assert request.components().to_vec() == rust_default_components().to_vec()
+        let empty = parse_rust_toolchain("${input}components = []\ntargets = []")?
+        assert empty.components().to_vec() == request.components().to_vec()
+        let minimal = parse_rust_toolchain(input.replace("default", "minimal"))?
+        assert minimal.profile == "minimal"
+        assert minimal.components().to_vec() == rust_minimal_components().to_vec()
+        let extra = parse_rust_toolchain("${input}components = ['rustc-dev', 'rust-src']\ntargets = ['wasm32-wasip2']")?
+        assert extra.components().len == 9u64
+        assert extra.components()[6] == "rust-src" && extra.components()[7] == "rustc-dev"
+        assert extra.components()[8] == "rust-std-wasm32-wasip2"
+    }
+}
+
+test "rust_components_accept_both_rustup_spellings_in_one_canonical_order" {
+    let minimal = "[toolchain]\nchannel = 'nightly-2026-09-15'\nprofile = 'minimal'\n"
+    let short = parse_rust_toolchain("${minimal}components = ['miri', 'rustc-dev', 'rust-src', 'rust-analyzer', 'llvm-tools', 'clippy', 'rustfmt', 'cargo']")?
+    let long = parse_rust_toolchain("${minimal}components = ['cargo', 'rustfmt-preview', 'clippy-preview', 'llvm-tools-preview', 'rust-analyzer-preview', 'rust-src', 'rustc-dev', 'miri-preview']")?
+    assert short.components().to_vec() == long.components().to_vec()
+    assert short.components().to_vec() == [
+        "rustc", "cargo", "rust-std", "rustfmt-preview", "clippy-preview", "llvm-tools-preview",
+        "rust-analyzer-preview", "rust-src", "rustc-dev", "miri-preview",
+    ]
+    // A profile component named again, or added to the smaller profile, is installed once.
+    let docs = parse_rust_toolchain("${minimal}components = ['rust-docs', 'rustc', 'rust-std']")?
+    assert docs.components().to_vec() == ["rustc", "cargo", "rust-std", "rust-docs"]
+    let default_docs = parse_rust_toolchain("${minimal.replace("minimal", "default")}components = ['rust-docs']")?
+    assert default_docs.components().to_vec() == rust_default_components().to_vec()
+}
+
+test "rust_targets_sort_by_name_and_the_host_target_adds_nothing" {
+    let input = "[toolchain]\nchannel = 'nightly-2026-10-21'\ntargets = ['x86_64-linux-android', 'wasm32-unknown-unknown', 'aarch64-apple-ios-sim', 'x86_64-unknown-linux-gnu', 'aarch64-apple-ios', 'aarch64-apple-darwin']\n"
+    let request = parse_rust_toolchain(input)?
+    assert request.components().to_vec() == [
+        "rustc", "cargo", "rust-std", "rust-docs", "rustfmt-preview", "clippy-preview",
+        "rust-std-aarch64-apple-darwin", "rust-std-aarch64-apple-ios", "rust-std-aarch64-apple-ios-sim",
+        "rust-std-wasm32-unknown-unknown", "rust-std-x86_64-linux-android", "rust-std-x86_64-unknown-linux-gnu",
+    ]
+    let linux = request.components_for("x86_64-unknown-linux-gnu")
+    assert linux.len() == 11u64 && !linux.contains("rust-std-x86_64-unknown-linux-gnu")
+    assert linux.contains("rust-std-aarch64-apple-darwin") && linux[2] == "rust-std"
+    let mac = request.components_for("aarch64-apple-darwin")
+    assert mac.len() == 11u64 && !mac.contains("rust-std-aarch64-apple-darwin")
+    assert mac.contains("rust-std-x86_64-unknown-linux-gnu")
+    assert request.components_for("aarch64-unknown-linux-gnu").len() == 12u64
+}
+
+test "rust_selection_rejects_unsupported_duplicate_and_malformed_entries" {
+    let input = "[toolchain]\nchannel = '1.98.0'\nprofile = 'default'\n"
+    for bad in [
+        "components = ['rls']", "components = ['rust-mingw']", "components = ['Cargo']", "components = ['']",
+        "targets = ['rust-src']", "components = ['wasm32-wasip1']", "targets = ['wasm32-wasip1-threads']",
+        "targets = ['thumbv8m.main-none-eabi']", "targets = ['../wasm32-wasip1']", "targets = ['']",
+        "components = ['cargo', \"cargo\"]", "targets = ['wasm32-wasip1',\n'wasm32-wasip1']",
+        "components = ['rustfmt', 'rustfmt-preview']", "components = ['llvm-tools-preview', 'llvm-tools']",
+        "components = []\n'components' = []", "targets = []\n\"targets\" = []",
+        "components = 'cargo'", "targets = [true]", "components = [['cargo']]", "components = [{}]",
+        "components = [,]", "components = ['cargo',,]", "components = ['cargo'\n'clippy']",
+        "components = ['cargo', # ]", "components = [\"\"\"cargo\"\"\"]", "components = [\r'cargo']",
+        "components = ['cargo'] targets = []", "targets = [] extra", "targets = [\n ]\n[toolchain]",
+    ] {
+        let result = try parse_rust_toolchain("$input$bad")
+        assert result.is_err()
+    }
+    let named = try parse_rust_toolchain("${input}targets = ['riscv64gc-unknown-linux-gnu']")
+    let .Err(e) = named else { assert false; return }
+    assert e.message().contains("unsupported 'targets' entry 'riscv64gc-unknown-linux-gnu'")
+}
+
+test "rust_toolchain_rejects_unexpected_keys_and_overrides" {
+    for extra in ["extra = \"nope\"", "path = \"/opt/rust\"", "target = \"wasm32-wasip1\"", "component = \"rustfmt\""] {
+        let result = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"default\"\n$extra\n")
+        assert result.is_err()
+    }
+}
+
+test "rust_toolchain_rejects_unsupported_profile_or_missing_channel" {
+    let complete = try parse_rust_toolchain("[toolchain]\nchannel = \"nightly-2023-10-22\"\nprofile = \"complete\"\n")
+    let .Err(e) = complete else { assert false; return }
+    assert e.message().contains("unsupported toolchain profile 'complete'")
+    let r4: Result<RustToolchainRequest, CoreError> = try parse_rust_toolchain("[toolchain]\nprofile = \"default\"\n")
+    assert r4.is_err()
 }

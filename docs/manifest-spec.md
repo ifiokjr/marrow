@@ -214,7 +214,7 @@ The command uses `GOTOOLCHAIN=local`, `GOENV=off` and `GOWORK=off` and ignores h
 
 #### Rust toolchains
 
-Set `enabled = true` and `toolchain = "rust-toolchain.toml"` under `[ecosystems.rust]`. In the project root, create `rust-toolchain.toml` with both fields below.
+Set `enabled = true` and `toolchain = "rust-toolchain.toml"` under `[ecosystems.rust]`. In the project root, create `rust-toolchain.toml` with a `channel`. Without a `profile`, rustup's `default` applies.
 
 ```toml
 [toolchain]
@@ -222,14 +222,14 @@ channel = "1.98.0"
 profile = "default"
 ```
 
-The explicit `default` profile is available for these pinned channels.
+These channels are pinned. Each accepts either profile, and the components and targets its own manifest offers.
 
-- Stable releases include `1.96.0`, `1.98.0` and `1.98.1`.
-- Dated nightlies include `nightly-2023-10-22`, `nightly-2026-09-07`, `nightly-2026-09-15` and `nightly-2026-10-21`.
+- Stable releases: `1.88.0`, `1.90.0`, `1.95.0`, `1.96.0`, `1.98.0`, `1.98.1` and `1.99.1`.
+- Dated nightlies: `nightly-2023-04-25`, `nightly-2023-10-22`, `nightly-2024-07-14`, `nightly-2025-07-07`, `nightly-2025-07-08`, `nightly-2026-05-08`, `nightly-2026-09-07`, `nightly-2026-09-15` and `nightly-2026-10-21`.
 
 The six default components provide rustc (including rustdoc), Cargo, the host standard library, documentation, rustfmt and Clippy. Marrow rejects other releases, floating channels such as `stable`, partial versions such as `1.98` and local paths.
 
-For `1.98.0` only, you can choose `minimal` and add components or targets to either profile. For example, this installs the compiler, Cargo, rustdoc, the host standard library, formatting and lint tools, and the standard library for WebAssembly.
+You can choose `minimal` and add components or targets to either profile. For example, this installs the compiler, Cargo, rustdoc, the host standard library, formatting and lint tools, and the standard library for WebAssembly.
 
 ```toml
 [toolchain]
@@ -240,10 +240,16 @@ targets = ["wasm32-unknown-unknown"]
 ```
 
 - `minimal` starts with `cargo`, `rustc`, `rustdoc` and the host standard library.
-- `components` accepts `cargo`, `rustfmt`, `clippy`, `llvm-tools-preview`, `rust-analyzer` and `rust-src`. Components already included by the profile are installed once. Rustfmt includes `cargo-fmt` and Clippy includes `cargo-clippy` and `clippy-driver`. LLVM tools stay under `lib/rustlib/<host>/bin` in the sysroot.
-- `targets` accepts `wasm32-unknown-unknown` and `wasm32-wasip1`. These are additional compilation targets. The CLI flag `--target` selects the host.
+- `components` accepts `cargo`, `rustfmt`, `clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustc-dev`, `miri`, `rustc`, `rust-std` and `rust-docs`, with or without rustup's `-preview` suffix where it has one. Components already included by the profile are installed once. Rustfmt includes `cargo-fmt`, Clippy includes `cargo-clippy` and `clippy-driver`, and Miri includes `cargo-miri`. LLVM tools stay under `lib/rustlib/<host>/bin` in the sysroot.
+- `targets` accepts the four host triples and these additional compilation targets. Naming the host itself adds nothing. The CLI flag `--target` selects the host.
+  - WebAssembly: `wasm32-unknown-unknown`, `wasm32-unknown-emscripten`, `wasm32-wasi`, `wasm32-wasip1` and `wasm32-wasip2`.
+  - Linux and Windows: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc`, `i686-pc-windows-gnu` and `i686-pc-windows-msvc`.
+  - Android: `aarch64-linux-android`, `x86_64-linux-android`, `i686-linux-android` and `armv7-linux-androideabi`.
+  - iOS: `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
 
-`marrow lock --offline --target <host>` resolves reviewed pins for `darwin-arm64`, `darwin-x86_64`, `linux-arm64` or `linux-x86_64`. The lock records the exact input digest, distribution manifest digest and each selected archive's URL and digest. All listed releases except `nightly-2023-10-22` share one documentation archive across both Mac hosts.
+Each channel's pins come from its own signed distribution manifest. If that manifest does not offer a component or target for the host, `marrow lock` fails and names it. For example, `miri` is only in the nightlies, and `wasm32-wasi` was replaced by `wasm32-wasip1`.
+
+`marrow lock --offline --target <host>` resolves reviewed pins for `darwin-arm64`, `darwin-x86_64`, `linux-arm64` or `linux-x86_64`. The lock records the exact input digest, distribution manifest digest and each selected archive's URL and digest. Most releases share one documentation archive across both Mac hosts.
 
 Run `marrow sync` to verify and install the locked archives. After any edit to the toolchain file, rerun `marrow lock` and `marrow sync`. Comments and list order change the input digest but reuse the same installation. Distinct selections have separate sysroots. Activation checks the lock, local tool links and selected files without downloading anything. A complete installation supports `marrow sync --offline` even after the source archives are removed.
 

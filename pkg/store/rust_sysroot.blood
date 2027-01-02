@@ -5,7 +5,8 @@ priv fn rust_darwin_llvm_layout(dist: marrow.registry.ResolvedRustDist) -> Optio
     if dist.target.os() != "darwin" { return .None }
     let bundled = false
     for component in dist.components {
-        if component.name == "rust-std-wasm32-unknown-unknown" || component.name == "rust-std-wasm32-wasip1" {
+        // Every WebAssembly target links with the bundled rust-lld.
+        if component.name.starts_with("rust-std-wasm32-") {
             return .Some(("rust-lld", "darwin-wasm-lld-v1"))
         }
         if component.name == "llvm-tools-preview" { bundled = true }
@@ -148,20 +149,6 @@ priv fn rust_layout_marker(
                 }
                 rust_sentinel("$dir/share/doc/rust/html/index.html", false, mut stamp)?
             },
-            "rust-std-wasm32-unknown-unknown" => {
-                let target = "$lib/wasm32-unknown-unknown"
-                rust_require_dir(target)?
-                rust_require_dir("$target/lib")?
-                rust_sentinel("$target/lib/libstd-acdd03ff9e5ac310.rlib", false, mut stamp)?
-            },
-            "rust-std-wasm32-wasip1" => {
-                let target = "$lib/wasm32-wasip1"
-                rust_require_dir(target)?
-                rust_require_dir("$target/lib")?
-                rust_sentinel("$target/lib/libstd-73c61ddb1c879c88.rlib", false, mut stamp)?
-                rust_require_dir("$target/lib/self-contained")?
-                rust_sentinel("$target/lib/self-contained/libc.a", false, mut stamp)?
-            },
             "rust-src" => {
                 for path in ["src", "src/rust", "src/rust/library", "src/rust/library/core", "src/rust/library/core/src"] {
                     rust_require_dir("$lib/$path")?
@@ -174,28 +161,52 @@ priv fn rust_layout_marker(
                 rust_sentinel("$host/bin/llvm-profdata", true, mut stamp)?
                 rust_sentinel("$host/bin/llvm-cov", true, mut stamp)?
             },
-            _ => {},
+            name => {
+                // Each selected target brings its own standard library. WASI
+                // also links against the C library shipped beside it.
+                if !name.starts_with(marrow.core.RUST_TARGET_STD_PREFIX) { continue }
+                let triple = name[marrow.core.RUST_TARGET_STD_PREFIX.len()..name.len()]
+                let target = "$lib/$triple"
+                rust_require_dir(target)?
+                rust_require_dir("$target/lib")?
+                rust_sentinel(rust_host_std("$target/lib")?, false, mut stamp)?
+                if triple.starts_with("wasm32-wasi") {
+                    rust_require_dir("$target/lib/self-contained")?
+                    rust_sentinel("$target/lib/self-contained/libc.a", false, mut stamp)?
+                }
+            },
         }
     }
     if rust_darwin_llvm_layout(dist) is .Some((tool, _)) {
         rust_require_dir("$host/bin")?
         rust_sentinel("$host/bin/$tool", true, mut stamp)?
-        rust_sentinel("$dir/lib/libLLVM.dylib", false, mut stamp)?
-        // Both tools search @loader_path/../lib. Only llvm-tools-preview
-        // ships a second regular copy there. Otherwise link rustc's copy.
-        let path = "$host/lib/libLLVM.dylib"
-        let target = "../../../libLLVM.dylib"
-        if llvm_tools {
-            rust_sentinel(path, false, mut stamp)?
-        } else if !link_matches(path, target) {
-            if layout is .Published {
-                fail StoreError.Core { detail: "expected $tool library '$path' to point to '$target'" }
-            }
-            // symlink fails on any existing entry, including dangling links.
-            try {
-                std.sys.Fs.symlink(target, path)?
-            } catch {
-                e => fail io_err(e),
+        // Toolchains from 1.98.0 ship a shared LLVM. Older ones link
+        // LLVM into each tool, so there is no library for the tool to find.
+        let shared: bool = dist.channel == marrow.core.RUST_STABLE_1_98_0_CHANNEL || (try {
+            let _ = std.sys.Fs.lstat("$dir/lib/libLLVM.dylib")?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            e => fail io_err(e),
+        })
+        if shared {
+            rust_sentinel("$dir/lib/libLLVM.dylib", false, mut stamp)?
+            // Both tools search @loader_path/../lib. Only llvm-tools-preview
+            // ships a second regular copy there. Otherwise link rustc's copy.
+            let path = "$host/lib/libLLVM.dylib"
+            let target = "../../../libLLVM.dylib"
+            if llvm_tools {
+                rust_sentinel(path, false, mut stamp)?
+            } else if !link_matches(path, target) {
+                if layout is .Published {
+                    fail StoreError.Core { detail: "expected $tool library '$path' to point to '$target'" }
+                }
+                // symlink fails on any existing entry, including dangling links.
+                try {
+                    std.sys.Fs.symlink(target, path)?
+                } catch {
+                    e => fail io_err(e),
+                }
             }
         }
     }

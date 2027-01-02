@@ -17,10 +17,12 @@ reject() {
   echo "Rejected $label"
 }
 
-sed 's/    cargo: "/    cargo: "0/' "$pins" >"$workdir/edited"
+sed 's/^cargo=/cargo=0/' "$pins" >"$workdir/edited"
 pins="$workdir/edited" reject "edited Blood pins" check_pins
 sed 's/1\.98\.1/1.98.2/' "$stable_channels" >"$workdir/edited"
 stable_channels="$workdir/edited" reject "unreviewed stable version" check_pins
+sed 's/"wasm32-wasip2"/"wasm32-wasip3"/' "$stable_channels" >"$workdir/edited"
+stable_channels="$workdir/edited" reject "unreviewed target" check_pins
 fingerprint="${fingerprint%?}" reject "truncated fingerprint" authenticate "$stable"
 printf '\n' >>"$stable"
 reject "changed signed bytes" authenticate "$stable"
@@ -46,6 +48,12 @@ reject_mutations "$workdir/stable.json" 1.98.0 2026-08-20 stable_1_98_0 1.98.0 <
 .pkg.rustc.target["aarch64-unknown-linux-gnu"].xz_url += "?other"
 .pkg["rust-src"].target["*"].xz_hash = "deadbeef"
 .pkg["rust-docs"].target["x86_64-apple-darwin"].xz_hash = ("a" * 64)
+.pkg["rust-docs"].target["x86_64-apple-darwin"].xz_url |= sub("aarch64-apple-darwin"; "riscv64gc-unknown-linux-gnu")
+.pkg["rust-std"].target["wasm32-wasip2"].xz_url |= sub("wasip2"; "wasip1")
+.pkg.rust.target["aarch64-unknown-linux-gnu"].extensions |= map(select(.target != "aarch64-linux-android"))
+.profiles.minimal += ["rust-docs"]
+.profiles.default -= ["clippy-preview"]
+.renames["llvm-tools"].to = "llvm-tools"
 EOF
 
 timeout 15 yq -p toml -o json '.' "$workdir/nightly_2026_09_15.toml" >"$workdir/nightly.json"
@@ -57,4 +65,6 @@ reject_mutations "$workdir/nightly.json" nightly 2026-09-15 nightly_2026_09_15 1
 del(.pkg["rust-std"].target["aarch64-unknown-linux-gnu"].xz_hash)
 del(.pkg["clippy-preview"].target["x86_64-apple-darwin"].xz_url)
 del(.pkg["rustfmt-preview"].target["x86_64-unknown-linux-gnu"])
+.pkg["rustc-dev"].target["x86_64-unknown-linux-gnu"].xz_hash = "deadbeef"
+.pkg["miri-preview"].target["aarch64-apple-darwin"].xz_url |= sub("2026-09-15"; "2026-09-07")
 EOF
