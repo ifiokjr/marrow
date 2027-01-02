@@ -796,6 +796,7 @@ priv fn materialize_prepared_env(
     python_tools: Vec<PythonToolInstallation> = [],
     npm_tools: Vec<NpmToolInstallation> = [],
     go_tools: Vec<GoReleaseCommand> = [],
+    ci_sdk_overrides: Vec<CiSdkOverride> = [],
 ) -> MaterializedEnv needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     // 1. Validate all planned tools, script names, collisions, and render artifacts once before touching disk
     let plan: MaterializePlan = build_materialize_plan(
@@ -809,6 +810,7 @@ priv fn materialize_prepared_env(
         python_tools,
         npm_tools,
         go_tools,
+        ci_sdk_overrides,
     )?
 
     if prepared.is_some() {
@@ -893,6 +895,9 @@ priv fn claim_env_bins(
         claim_bin_name(mut claimed, tool, "Rust toolchain")?
     }
     for pkg in lock.packages {
+        if !manifest.groups.is_empty() && !manifest.declares_package(pkg.name) {
+            continue
+        }
         let owner = "package '${pkg.name}'"
         let perr: Option<str> = match marrow.core.validate_bins_list(pkg.bins.view_of(), pkg.schema_version, pkg.has_wrap) {
             .Some(e) => .Some(e),
@@ -1059,6 +1064,7 @@ priv fn build_materialize_plan(
     python_tools: Vec<PythonToolInstallation>,
     npm_tools: Vec<NpmToolInstallation>,
     go_tools: Vec<GoReleaseCommand>,
+    ci_sdk_overrides: Vec<CiSdkOverride> = [],
 ) -> MaterializePlan needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let empty = Vec.new<str>()
     let tools = match prepared {
@@ -1091,7 +1097,10 @@ priv fn build_materialize_plan(
 
     for i in 0u64..lock.packages.len() {
         let pkg: marrow.core.LockPackage = lock.packages[i].clone()
-        let pdir: str = pkg_store_dir(store_root, pkg)
+        if !manifest.groups.is_empty() && !manifest.declares_package(pkg.name) {
+            continue
+        }
+        let pdir: str = lookup_ci_sdk_override(ci_sdk_overrides.view_of(), pkg.name) ?? pkg_store_dir(store_root, pkg)
         let owner: str = "package '${pkg.name}'"
         let aliases: Vec<marrow.core.BinAlias> = find_manifest_pkg_aliases(manifest, pkg.name)
         for j in 0u64..pkg.bins.len() {
@@ -1175,6 +1184,7 @@ priv fn build_materialize_plan(
             bin_dirs.view_of(),
             manifest,
             lock.packages.view_of(),
+            ci_sdk_overrides.view_of(),
         )?
         shell_files.push(PlannedFile {
             name: "env.$sh_name",

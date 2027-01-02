@@ -142,6 +142,23 @@ pub fn load_project_files(project_root: str) -> (str, marrow.core.Manifest, str,
     (manifest_text, move manifest, lock_text, .Some(move lock))
 }
 
+@cold
+pub fn load_project_files_with_groups(
+    project_root: str,
+    groups: [str],
+) -> (str, marrow.core.Manifest, str, Option<marrow.core.Lockfile>) needs { std.sys.Fs } fails { StoreError } {
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    if groups.len > 0u64 {
+        try {
+            marrow.core.apply_active_groups(mut manifest, groups)?
+        } catch {
+            e => fail StoreError.Core { detail: e.message() },
+        }
+    }
+    resolve_manifest_fvm_specs(project_root, mut manifest)?
+    (manifest_text, move manifest, lock_text, move maybe_lock)
+}
+
 priv fn is_absolute_url(s: str) -> bool {
     is_https_url(s) || is_http_url(s)
 }
@@ -309,7 +326,29 @@ pub fn lock_project_with(
     target: marrow.core.Target,
     attestations: AttestationPolicy,
 ) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
-    let (_, manifest, _, existing_lock) = load_project_files(project_root)?
+    let empty: [str; 0] = []
+    lock_project_with_groups_and_attestations(project_root, offline, target, empty, attestations)?
+}
+
+@cold
+pub fn lock_project_with_groups(
+    project_root: str,
+    offline: bool,
+    target: marrow.core.Target,
+    groups: [str],
+) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    lock_project_with_groups_and_attestations(project_root, offline, target, groups, .Verify)?
+}
+
+@cold
+pub fn lock_project_with_groups_and_attestations(
+    project_root: str,
+    offline: bool,
+    target: marrow.core.Target,
+    groups: [str],
+    attestations: AttestationPolicy,
+) -> marrow.core.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    let (_, manifest, _, existing_lock) = load_project_files_with_groups(project_root, groups)?
     check_env_references(manifest)?
     if !manifest.tools.is_empty() && (!is_unix_target() || target != marrow.core.Target.detect()) {
         fail StoreError.Core { detail: "locking standalone tools requires the native Linux or macOS target" }
@@ -432,16 +471,13 @@ pub fn load_recipe_from_named_registry(
 priv fn load_package_recipe(
     project_root: str,
     default_reg_dirs: [str],
+    store_root: str,
     manifest: marrow.core.Manifest,
     spec: marrow.core.PackageSpec,
     offline: bool,
-) -> marrow.registry.Recipe needs { std.sys.Fs, CommandRunner } fails { StoreError } {
+) -> marrow.registry.Recipe needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     if spec.source.is_empty() || spec.source == "default" {
-        return try {
-            marrow.registry.load_recipe(default_reg_dirs, spec.name)?
-        } catch {
-            e => fail StoreError.Registry { detail: e.message() },
-        }
+        return load_default_recipe_with_fallback(default_reg_dirs, store_root, spec.name, offline)?
     }
     let .Some(reg) = manifest.registries.find_source(spec.source) else {
         fail StoreError.Core {
@@ -503,6 +539,7 @@ priv fn resolve_project_lock(
         let recipe: marrow.registry.Recipe = load_package_recipe(
             project_root,
             reg_dirs.view_of(),
+            store_root,
             manifest,
             spec,
             opts.offline,
@@ -627,6 +664,12 @@ priv fn resolve_project_lock(
         }
     }
 
+    if !manifest.groups.is_empty() {
+        if existing_lock is .Some(prev_lock) {
+            preserve_inactive_group_locks(mut lock, prev_lock, manifest, target)
+        }
+    }
+
     for i in 0u64..lock.packages.len() {
         let pkg: marrow.core.LockPackage = lock.packages[i]
         let aliases: Vec<marrow.core.BinAlias> = find_manifest_pkg_aliases(manifest, pkg.name)
@@ -711,6 +754,30 @@ priv fn lock_attestation(
             verifier = .Some(gh.clone())
             .Some(verify_package_attestation(store_root, gh, name, expected, digest, urls, github_token)?)
         },
+    }
+}
+
+@cold
+priv fn preserve_inactive_group_locks(
+    mut lock: marrow.core.Lockfile,
+    prev_lock: marrow.core.Lockfile,
+    manifest: marrow.core.Manifest,
+    target: marrow.core.Target,
+) {
+    for i in 0u64..prev_lock.packages.len() {
+        let prev_pkg: marrow.core.LockPackage = prev_lock.packages[i]
+        if manifest.declares_package(prev_pkg.name) {
+            continue
+        }
+        if lock.find_package(prev_pkg.name).is_some() {
+            continue
+        }
+        if find_unique_lock_package(prev_lock, prev_pkg.name).is_none() {
+            continue
+        }
+        if marrow.core.lock_pkg_matches_any_group(prev_pkg, manifest, target, false) {
+            lock.packages.push(prev_pkg.clone())
+        }
     }
 }
 
@@ -1122,7 +1189,8 @@ priv fn sync_project_with_mode(
     mode: SyncMode,
     target: marrow.core.Target,
 ) -> SyncReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
-    let (report, _) = sync_project_with_mode_due(project_root, mode, target, false)?
+    let empty: [str; 0] = []
+    let (report, _) = sync_project_with_mode_due(project_root, mode, target, false, empty)?
     report
 }
 
@@ -1147,15 +1215,37 @@ pub fn sync_project_with_setup_due(
     from_source: bool,
     target: marrow.core.Target,
 ) -> (SyncReport, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    let empty: [str; 0] = []
     let mode: SyncMode = if from_source { .OnlineFromSource } else { .Online }
-    sync_project_with_mode_due(project_root, mode, target, true)?
+    sync_project_with_mode_due(project_root, mode, target, true, empty)?
 }
 
 pub fn sync_project_offline_with_setup_due(
     project_root: str,
     target: marrow.core.Target,
 ) -> (SyncReport, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
-    sync_project_with_mode_due(project_root, .Offline, target, true)?
+    let empty: [str; 0] = []
+    sync_project_with_mode_due(project_root, .Offline, target, true, empty)?
+}
+
+@cold
+pub fn sync_project_with_setup_due_and_groups(
+    project_root: str,
+    from_source: bool,
+    target: marrow.core.Target,
+    groups: [str],
+) -> (SyncReport, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    let mode: SyncMode = if from_source { .OnlineFromSource } else { .Online }
+    sync_project_with_mode_due(project_root, mode, target, true, groups)?
+}
+
+@cold
+pub fn sync_project_offline_with_setup_due_and_groups(
+    project_root: str,
+    target: marrow.core.Target,
+    groups: [str],
+) -> (SyncReport, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
+    sync_project_with_mode_due(project_root, .Offline, target, true, groups)?
 }
 
 priv fn ensure_reg_dirs(
@@ -1345,13 +1435,14 @@ priv fn sync_project_with_mode_due(
     mode: SyncMode,
     target: marrow.core.Target,
     include_setup_due: bool,
+    groups: [str],
 ) -> (SyncReport, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, CommandRunner } fails { StoreError } {
     let offline: bool = mode == .Offline
     let from_source: bool = mode == .OnlineFromSource
     let store_root: str = resolve_store_root()
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
 
-    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files_with_groups(project_root, groups)?
     check_env_references(manifest)?
     check_host_requirements(manifest)?
     let matches = maybe_lock is .Some(existing) && marrow.core.lockfile_matches_manifest(existing, manifest, target, from_source)
@@ -1417,8 +1508,19 @@ priv fn sync_project_with_mode_due(
     let source_built: u64 = 0u64
 
     let missed_indices: Vec<u64> = Vec.new<u64>()
+    let ci_sdk_overrides: Vec<CiSdkOverride> = Vec.new<CiSdkOverride>()
+    let active_packages: u64 = 0u64
     for i in 0u64..lock.packages.len() {
         let pkg = lock.packages[i]
+        if !manifest.groups.is_empty() && !manifest.declares_package(pkg.name) {
+            continue
+        }
+        active_packages += 1u64
+        if ci_sdk_override_dir(pkg)? is .Some(ci_dir) {
+            ci_sdk_overrides.push(CiSdkOverride { name: pkg.name.clone(), dir: ci_dir })
+            cache_hits += 1u64
+            continue
+        }
         let pdir = pkg_store_dir(store_root, pkg)
         if pkg.source_kind == "source-build" {
             if !source_build_requested_for(manifest, pkg.name, from_source) {
@@ -1568,13 +1670,13 @@ priv fn sync_project_with_mode_due(
         ""
     }
 
-    let ekey: str = marrow.core.env_key(manifest_text, final_lock_text, target.as_str(), project_root)
-    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools, npm_tools, go_tools)?
+    let ekey: str = project_env_key(manifest_text, final_lock_text, target.as_str(), project_root, groups, ci_sdk_overrides.view_of())
+    let mat = materialize_prepared_env(store_root, ekey, project_root, manifest, lock, home_dir, prepared, python_tools, npm_tools, go_tools, ci_sdk_overrides)?
 
     (SyncReport {
         env_key: mat.env_key,
         env_dir: mat.env_dir,
-        total_packages: lock.packages.len(),
+        total_packages: active_packages,
         total_tools: python_tools.len() + npm_tools.len() + go_tools.len(),
         downloaded,
         cache_hits,
@@ -1615,7 +1717,20 @@ priv fn verify_source_build_cmd(
         }
     }
     let recipe: marrow.registry.Recipe = try {
-        load_package_recipe(project_root, reg_dirs, manifest, spec, true)?
+        if spec.source.is_empty() || spec.source == "default" {
+            try {
+                marrow.registry.load_recipe(reg_dirs, spec.name)?
+            } catch {
+                e => fail StoreError.Registry { detail: e.message() },
+            }
+        } else {
+            let .Some(reg) = manifest.registries.find_source(spec.source) else {
+                fail StoreError.Core {
+                    detail: "package '${spec.name}' references unknown registry '${spec.source}'",
+                }
+            }
+            load_recipe_from_named_registry(project_root, reg, spec.name, true)?
+        }
     } catch {
         e => fail StoreError.Core {
             detail: "refusing to run source-build command for '${pkg.name}': unable to confirm against recipe (${e.message()})",
@@ -1878,7 +1993,8 @@ pub fn activate_env(
     shell: str,
     target: marrow.core.Target,
 ) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
-    activate_env_with_mode(cwd, shell, target, false)?
+    let empty: [str; 0] = []
+    activate_env_with_mode(cwd, shell, target, false, empty)?
 }
 
 pub fn activate_env_synced_only(
@@ -1886,7 +2002,28 @@ pub fn activate_env_synced_only(
     shell: str,
     target: marrow.core.Target,
 ) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
-    activate_env_with_mode(cwd, shell, target, true)?
+    let empty: [str; 0] = []
+    activate_env_with_mode(cwd, shell, target, true, empty)?
+}
+
+@cold
+pub fn activate_env_with_groups(
+    cwd: str,
+    shell: str,
+    target: marrow.core.Target,
+    groups: [str],
+) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    activate_env_with_mode(cwd, shell, target, false, groups)?
+}
+
+@cold
+pub fn activate_env_synced_only_with_groups(
+    cwd: str,
+    shell: str,
+    target: marrow.core.Target,
+    groups: [str],
+) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    activate_env_with_mode(cwd, shell, target, true, groups)?
 }
 
 priv fn activate_env_with_mode(
@@ -1894,6 +2031,7 @@ priv fn activate_env_with_mode(
     shell: str,
     target: marrow.core.Target,
     synced_only: bool,
+    groups: [str],
 ) -> str needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     if !is_supported_shell(shell) {
         fail StoreError.UnsupportedShell { shell: shell.clone() }
@@ -1956,7 +2094,16 @@ priv fn activate_env_with_mode(
     }
 
     let manifest: marrow.core.Manifest = try {
-        parse_project_manifest(manifest_text, .Activation)?
+        let m = parse_project_manifest(manifest_text, .Activation)?
+        if groups.len > 0u64 {
+            try {
+                marrow.core.apply_active_groups(mut m, groups)?
+            } catch {
+                e => fail StoreError.Core { detail: e.message() },
+            }
+        }
+        resolve_manifest_fvm_specs(project_root, mut m)?
+        m
     } catch {
         e => {
             if synced_only {
@@ -1965,7 +2112,13 @@ priv fn activate_env_with_mode(
             fail e
         },
     }
-    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let (ekey, ci_sdk_overrides): (str, Vec<CiSdkOverride>) = if ci_sdk_enabled() {
+        let parsed_lock: Option<marrow.core.Lockfile> = parse_lock_text(lock_text)?
+        let ov: Vec<CiSdkOverride> = collect_ci_sdk_overrides(manifest, parsed_lock)?
+        (project_env_key(manifest_text, lock_text, target.as_str(), project_root, groups, ov.view_of()), move ov)
+    } else {
+        (marrow.core.env_key_with_groups(manifest_text, lock_text, target.as_str(), project_root, groups), Vec.new<CiSdkOverride>())
+    }
     let snap: SnapshotTarget = SnapshotTarget {
         store_root: store_root.clone(),
         env_key: ekey.clone(),
@@ -1975,7 +2128,7 @@ priv fn activate_env_with_mode(
     // The key includes the locked digest. Editing the input alone leaves it unchanged.
     if manifest.rust_toolchain.is_some() || !manifest.tools.is_empty() {
         return try {
-            load_project_snapshot(snap, manifest, lock_text, target)?
+            load_project_snapshot(snap, manifest, lock_text, target, ci_sdk_overrides.view_of())?
         } catch {
             e => {
                 if synced_only {
@@ -1995,13 +2148,14 @@ priv fn activate_env_with_mode(
 
     // Cold fallback for manual activation without an explicit toolchain.
     let lock: Option<marrow.core.Lockfile> = parse_lock_text(lock_text)?
-    render_project_activation(snap, manifest, lock)?
+    render_project_activation(snap, manifest, lock, ci_sdk_overrides.view_of())?
 }
 
 priv fn render_project_activation(
     snap: SnapshotTarget,
     manifest: marrow.core.Manifest,
     lock: Option<marrow.core.Lockfile>,
+    ci_sdk_overrides: [CiSdkOverride],
 ) -> str needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
     let unlocked: [marrow.core.LockPackage; 0] = []
     let locked: [marrow.core.LockPackage] = match lock {
@@ -2015,6 +2169,7 @@ priv fn render_project_activation(
         bin_dirs.view_of(),
         manifest,
         locked,
+        ci_sdk_overrides,
     )?
 }
 
@@ -2026,13 +2181,14 @@ pub fn build_child_env(
     manifest: marrow.core.Manifest,
     store_root: str,
     lock: Option<marrow.core.Lockfile>,
+    ci_sdk_overrides: Vec<CiSdkOverride> = [],
 ) -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
     let unlocked: [marrow.core.LockPackage; 0] = []
     let locked: [marrow.core.LockPackage] = match lock {
         .Some(file) => file.packages.view_of(),
         .None => unlocked,
     }
-    let (env_vars, unsets) = build_activation_env_plan(store_root, project_root, manifest, locked)?
+    let (env_vars, unsets) = build_activation_env_plan(store_root, project_root, manifest, locked, ci_sdk_overrides.view_of())?
     if manifest.rust_toolchain.is_some() {
         let rust_homes: RustHomePaths = resolve_rust_home_paths(store_root, project_root)?
         verify_rust_home_dirs(rust_homes, store_root)?
@@ -2081,14 +2237,27 @@ pub fn exec_in_env(
     program: str,
     args: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let empty: [str; 0] = []
+    exec_in_env_with_groups(cwd, target, program, args, empty)?
+}
+
+@cold
+pub fn exec_in_env_with_groups(
+    cwd: str,
+    target: marrow.core.Target,
+    program: str,
+    args: Vec<str>,
+    groups: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let .Some(project_root) = find_project_root(cwd) else {
         fail StoreError.NoProject { start_dir: cwd.clone() }
     }
-    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files_with_groups(project_root, groups)?
     let store_root: str = resolve_store_root()
-    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let ci_sdk_overrides: Vec<CiSdkOverride> = collect_ci_sdk_overrides(manifest, maybe_lock)?
+    let ekey: str = project_env_key(manifest_text, lock_text, target.as_str(), project_root, groups, ci_sdk_overrides.view_of())
     require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
-    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root, maybe_lock)?
+    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root, maybe_lock, ci_sdk_overrides)?
 
     // Resolve program in materialized bin dirs first so exec works even if PATH lookup differs
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
@@ -2103,17 +2272,30 @@ pub fn run_script(
     script_name: str,
     extra_args: Vec<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let empty: [str; 0] = []
+    run_script_with_groups(cwd, target, script_name, extra_args, empty)?
+}
+
+@cold
+pub fn run_script_with_groups(
+    cwd: str,
+    target: marrow.core.Target,
+    script_name: str,
+    extra_args: Vec<str>,
+    groups: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let .Some(project_root) = find_project_root(cwd) else {
         fail StoreError.NoProject { start_dir: cwd.clone() }
     }
-    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files_with_groups(project_root, groups)?
     let .Some(spec) = manifest.find_script(script_name) else {
         fail StoreError.ScriptNotFound { name: script_name.clone() }
     }
     let store_root: str = resolve_store_root()
-    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let ci_sdk_overrides: Vec<CiSdkOverride> = collect_ci_sdk_overrides(manifest, maybe_lock)?
+    let ekey: str = project_env_key(manifest_text, lock_text, target.as_str(), project_root, groups, ci_sdk_overrides.view_of())
     require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
-    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root, maybe_lock)?
+    let env_map: std.sys.EnvMap = build_child_env(project_root, ekey, manifest, store_root, maybe_lock, ci_sdk_overrides)?
 
     let sh: str = if spec.shell.is_empty() { "sh" } else { spec.shell.clone() }
     let argv: Vec<str> = Vec.new<str>()
@@ -2131,12 +2313,24 @@ pub fn which_tool(
     target: marrow.core.Target,
     tool_name: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let empty: [str; 0] = []
+    which_tool_with_groups(cwd, target, tool_name, empty)?
+}
+
+@cold
+pub fn which_tool_with_groups(
+    cwd: str,
+    target: marrow.core.Target,
+    tool_name: str,
+    groups: [str],
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let store_root: str = resolve_store_root()
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
 
     if find_project_root(cwd) is .Some(project_root) {
-        let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
-        let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+        let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files_with_groups(project_root, groups)?
+        let ci_sdk_overrides: Vec<CiSdkOverride> = collect_ci_sdk_overrides(manifest, maybe_lock)?
+        let ekey: str = project_env_key(manifest_text, lock_text, target.as_str(), project_root, groups, ci_sdk_overrides.view_of())
         require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)?
         let bin_dirs: Vec<str> = compute_bin_dirs(store_root, ekey, project_root, manifest, home_dir)
         if resolve_prog_in_dirs(tool_name, bin_dirs.view_of()) is .Some(p) {
@@ -2223,6 +2417,16 @@ pub fn check_host_requirements(manifest: marrow.core.Manifest) needs { std.sys.F
 }
 
 pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
+    let empty: [str; 0] = []
+    project_status_with_groups(cwd, target, empty)?
+}
+
+@cold
+pub fn project_status_with_groups(
+    cwd: str,
+    target: marrow.core.Target,
+    groups: [str],
+) -> ProjectStatus needs { std.sys.Fs, std.sys.Env, CommandRunner } fails { StoreError } {
     let store_root: str = resolve_store_root()
     let .Some(project_root) = find_project_root(cwd) else {
         return ProjectStatus {
@@ -2241,8 +2445,9 @@ pub fn project_status(cwd: str, target: marrow.core.Target) -> ProjectStatus nee
         }
     }
 
-    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files(project_root)?
-    let ekey: str = marrow.core.env_key(manifest_text, lock_text, target.as_str(), project_root)
+    let (manifest_text, manifest, lock_text, maybe_lock) = load_project_files_with_groups(project_root, groups)?
+    let ci_sdk_overrides: Vec<CiSdkOverride> = collect_ci_sdk_overrides(manifest, maybe_lock)?
+    let ekey: str = project_env_key(manifest_text, lock_text, target.as_str(), project_root, groups, ci_sdk_overrides.view_of())
     let ready: bool = if manifest.rust_toolchain.is_some() || !manifest.tools.is_empty() {
         let checked: Result<(), StoreError> = try require_project_environment(project_root, manifest, maybe_lock, target, store_root, ekey)
         checked.is_ok()

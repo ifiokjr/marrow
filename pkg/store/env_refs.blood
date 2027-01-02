@@ -18,6 +18,7 @@ priv fn resolve_env_vars(
     project_root: str,
     manifest: marrow.core.Manifest,
     locked: [marrow.core.LockPackage],
+    ci_sdk_overrides: [CiSdkOverride],
 ) -> Vec<marrow.core.EnvVar> fails { StoreError } {
     let out: Vec<marrow.core.EnvVar> = Vec.with_capacity<marrow.core.EnvVar>(manifest.env.len())
     for i in 0u64..manifest.env.len() {
@@ -41,7 +42,7 @@ priv fn resolve_env_vars(
                     }
                     value.push_str(project_root)
                 },
-                .Package(name) => value.push_str(package_root(store_root, manifest, locked, key, name)?),
+                .Package(name) => value.push_str(package_root(store_root, manifest, locked, key, name, ci_sdk_overrides)?),
             }
         }
         out.push(marrow.core.EnvVar { key: key.clone(), value: value.to_str() ?? "" })
@@ -55,6 +56,7 @@ priv fn package_root(
     locked: [marrow.core.LockPackage],
     key: str,
     name: str,
+    ci_sdk_overrides: [CiSdkOverride],
 ) -> str fails { StoreError } {
     if !manifest.declares_package(name) {
         fail StoreError.Core { detail: "invalid marrow.toml: [env] '$key': package '$name' is not declared in [packages]" }
@@ -74,6 +76,9 @@ priv fn package_root(
     }
     let .Some(index) = found else {
         fail StoreError.Core { detail: "[env] '$key': package '$name' is not locked; run `marrow lock`" }
+    }
+    if lookup_ci_sdk_override(ci_sdk_overrides, name) is .Some(ci_dir) {
+        return ci_dir
     }
     pkg_store_dir(store_root, locked[index])
 }

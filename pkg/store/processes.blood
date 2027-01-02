@@ -44,22 +44,30 @@ priv fn process_plan(
 
 pub fn up(cwd: str, target: marrow.core.Target, names: [str]) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.os.Libc, CommandRunner } fails { StoreError } {
+    let empty: [str; 0] = []
+    up_with_groups(cwd, target, names, empty)?
+}
+
+@cold
+pub fn up_with_groups(cwd: str, target: marrow.core.Target, names: [str], groups: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.os.Libc, CommandRunner } fails { StoreError } {
     if !is_unix_target() || !std.sys.allows_native_spawn() {
         fail StoreError.Core { detail: "marrow up requires native POSIX processes" }
     }
     let .Some(root) = find_project_root(cwd) else {
         fail StoreError.NoProject { start_dir: cwd.clone() }
     }
-    let (text, manifest, lock_text, lock) = load_project_files(root)?
+    let (text, manifest, lock_text, lock) = load_project_files_with_groups(root, groups)?
     let plan = process_plan(root, manifest.processes.view_of(), names)?
     let store = resolve_store_root()
-    let key = marrow.core.env_key(text, lock_text, target.as_str(), root)
+    let ci_sdk_overrides = collect_ci_sdk_overrides(manifest, lock)?
+    let key = project_env_key(text, lock_text, target.as_str(), root, groups, ci_sdk_overrides.view_of())
     require_project_environment(root, manifest, lock, target, store, key)?
     if (!manifest.packages.is_empty() || !manifest.scripts.is_empty())
         && verify_regular_file_exact(env_ready_path(store, key), "env_key=$key\nproject_root=$root\n", .EnvPrivate).is_none() {
         fail StoreError.Core { detail: "project environment is not synced; run `marrow sync` first" }
     }
-    let env = build_child_env(root, key, manifest, store, lock)?
+    let env = build_child_env(root, key, manifest, store, lock, ci_sdk_overrides)?
     supervise(plan.view_of(), env, "/bin/sh")?
 }
 

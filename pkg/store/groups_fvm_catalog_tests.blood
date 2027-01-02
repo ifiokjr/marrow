@@ -1,0 +1,392 @@
+namespace marrow.store
+
+test "fvmrc_and_fvm_config_resolution_and_fail_closed" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-fvm-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. .fvmrc resolves exact version
+        let p1: str = tmp.join("p1")?
+        std.sys.Fs.make_dir_all(p1)?
+        std.sys.write_text(std.path.join(p1, ".fvmrc"), "{\"flutter\":\"3.47.7\"}\n")?
+        assert resolve_fvm_flutter_version(p1)? == "3.47.7"
+
+        // 2. .fvm/fvm_config.json fallback resolves exact version
+        let p2: str = tmp.join("p2")?
+        std.sys.Fs.make_dir_all(std.path.join(p2, ".fvm"))?
+        std.sys.write_text(
+            std.path.join(std.path.join(p2, ".fvm"), "fvm_config.json"),
+            "{\"flutterSdkVersion\":\"3.46.2\"}\n",
+        )?
+        assert resolve_fvm_flutter_version(p2)? == "3.46.2"
+
+        // 3. Floating channel rejected
+        let p3: str = tmp.join("p3")?
+        std.sys.Fs.make_dir_all(p3)?
+        std.sys.write_text(std.path.join(p3, ".fvmrc"), "{\"flutter\":\"stable\"}\n")?
+        let r3: Result<str, StoreError> = try resolve_fvm_flutter_version(p3)
+        assert r3.is_err()
+
+        // 4. Malformed JSON rejected
+        let p4: str = tmp.join("p4")?
+        std.sys.Fs.make_dir_all(p4)?
+        std.sys.write_text(std.path.join(p4, ".fvmrc"), "{not-json")?
+        let r4: Result<str, StoreError> = try resolve_fvm_flutter_version(p4)
+        assert r4.is_err()
+
+        // 5. Missing .fvmrc and .fvm/fvm_config.json rejected
+        let p5: str = tmp.join("p5")?
+        std.sys.Fs.make_dir_all(p5)?
+        let r5: Result<str, StoreError> = try resolve_fvm_flutter_version(p5)
+        assert r5.is_err()
+
+        // 6. load_project_files_with_groups resolves flutter = "fvm"
+        std.sys.write_text(std.path.join(p1, "marrow.toml"), "[packages]\nflutter = \"fvm\"\n")?
+        let empty: [str; 0] = []
+        let (_, manifest, _, _) = load_project_files_with_groups(p1, empty)?
+        assert manifest.packages.len() == 1u64
+        assert manifest.packages[0].version == "3.47.7"
+    }
+}
+
+test "ci_sdk_reuse_strict_validation_and_default_off" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cisdk-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let flutter_root: str = tmp.join("flutter-sdk")?
+        std.sys.Fs.make_dir_all(std.path.join(flutter_root, "bin"))?
+        write_executable_file(std.path.join(std.path.join(flutter_root, "bin"), "flutter"), "#!/bin/sh\nexit 0\n")?
+        std.sys.write_text(std.path.join(flutter_root, "version"), "3.47.7\n")?
+
+        let dart_root: str = tmp.join("dart-sdk")?
+        std.sys.Fs.make_dir_all(std.path.join(dart_root, "bin"))?
+        write_executable_file(std.path.join(std.path.join(dart_root, "bin"), "dart"), "#!/bin/sh\nexit 0\n")?
+        std.sys.write_text(std.path.join(dart_root, "version"), "3.10.9 (stable) (Tue Jan 1 2027)\n")?
+
+        let flutter_pkg = marrow.core.LockPackage {
+            name: "flutter",
+            version: "3.47.7",
+            target: "linux-x86_64",
+            store_key: "0123456789abcdef",
+            url: "https://example.invalid/flutter.tar.xz",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            source_kind: "official-dist",
+            attestation: "none",
+            strip_components: 0u64,
+            bins: ["flutter", "dart"],
+        }
+        let dart_pkg = marrow.core.LockPackage {
+            name: "dart",
+            version: "3.10.9",
+            target: "linux-x86_64",
+            store_key: "fedcba9876543210",
+            url: "https://example.invalid/dart.zip",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            source_kind: "official-dist",
+            attestation: "none",
+            strip_components: 0u64,
+            bins: ["dart"],
+        }
+
+        // Default off: ignores FLUTTER_ROOT / DART_SDK
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("FLUTTER_ROOT", flutter_root)
+            std.sys.Env.Test.set("DART_SDK", dart_root)
+            assert ci_sdk_override_dir(flutter_pkg)?.is_none()
+            assert ci_sdk_override_dir(dart_pkg)?.is_none()
+        }
+
+        // Opt-in with exact match reuses CI SDK
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_USE_CI_SDK", "1")
+            std.sys.Env.Test.set("FLUTTER_ROOT", flutter_root)
+            std.sys.Env.Test.set("DART_SDK", dart_root)
+            assert ci_sdk_override_dir(flutter_pkg)? == .Some(flutter_root.clone())
+            assert ci_sdk_override_dir(dart_pkg)? == .Some(dart_root.clone())
+        }
+
+        // Version mismatch fails closed (never silently falls back)
+        let wrong_flutter = flutter_pkg.clone()
+        wrong_flutter.version = "3.48.0"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_USE_CI_SDK", "1")
+            std.sys.Env.Test.set("FLUTTER_ROOT", flutter_root)
+            let res: Result<Option<str>, StoreError> = try ci_sdk_override_dir(wrong_flutter)
+            assert res.is_err()
+        }
+
+        // Symlink dir rejected (must be a real directory)
+        let link_root: str = tmp.join("flutter-link")?
+        std.sys.Fs.symlink(flutter_root, link_root)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_USE_CI_SDK", "1")
+            std.sys.Env.Test.set("FLUTTER_ROOT", link_root)
+            let res: Result<Option<str>, StoreError> = try ci_sdk_override_dir(flutter_pkg)
+            assert res.is_err()
+        }
+    }
+}
+
+test "remote_default_catalog_fallback_caches_and_respects_offline" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cat-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let store: str = tmp.join("store")?
+        let empty_dir: str = tmp.join("no-packages")?
+        let log_file: str = tmp.join("curl.log")?
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.make_dir_all(empty_dir)?
+
+        let catalog_ref: str = "v${marrow.core.VERSION}"
+        let expected_url: str = "https://raw.githubusercontent.com/ifiokjr/marrow/$catalog_ref/packages/demo.toml"
+        let recipe_toml: str = """
+name = "demo"
+version = "1.2.3"
+description = "Demo remote catalog recipe"
+source_kind = "github-release"
+repo = "example/demo"
+bins = ["demo"]
+"""
+        let responses: Vec<MockUrlResponse> = [
+            MockUrlResponse { url: expected_url.clone(), body: recipe_toml.clone() },
+        ]
+
+        // 1. Offline without cache fails closed without invoking curl
+        provide { std.sys.Env.Test, MultiSourceCurlRunner(responses.clone(), log_file.clone()) } {
+            let res: Result<marrow.registry.Recipe, StoreError> = try load_default_recipe_with_fallback([empty_dir.clone()], store, "demo", true)
+            assert res.is_err()
+        }
+        assert !std.sys.Fs.exists(log_file)?
+
+        // 2. Online fetches once and caches under <store_root>/catalog/<ref>/<name>.toml
+        provide { std.sys.Env.Test, MultiSourceCurlRunner(responses.clone(), log_file.clone()) } {
+            let r: marrow.registry.Recipe = load_default_recipe_with_fallback([empty_dir.clone()], store, "demo", false)?
+            assert r.name == "demo"
+            assert r.version == "1.2.3"
+        }
+        let cache_file: str = default_catalog_cache_path(store, catalog_ref, "demo")
+        assert std.sys.Fs.exists(cache_file)?
+        let log1: str = std.sys.Fs.read_text(log_file)?
+        assert log1 == "GET:$expected_url\n"
+
+        // 3. Repeat call hits local cache with zero network (even offline!)
+        provide { std.sys.Env.Test, MultiSourceCurlRunner(responses.clone(), log_file.clone()) } {
+            let r2: marrow.registry.Recipe = load_default_recipe_with_fallback([empty_dir.clone()], store, "demo", true)?
+            assert r2.name == "demo"
+        }
+        let log2: str = std.sys.Fs.read_text(log_file)?
+        assert log2 == log1
+
+        // 4. Invalid MARROW_CATALOG_REF fails closed
+        provide { std.sys.Env.Test, MultiSourceCurlRunner(responses.clone(), log_file.clone()) } {
+            std.sys.Env.Test.set("MARROW_CATALOG_REF", "bad..ref/nope")
+            let res_bad: Result<marrow.registry.Recipe, StoreError> = try load_default_recipe_with_fallback([empty_dir.clone()], store, "demo", false)
+            assert res_bad.is_err()
+        }
+
+        // 5. Recipe name mismatch fails closed and does not cache
+        let bad_url: str = "https://raw.githubusercontent.com/ifiokjr/marrow/$catalog_ref/packages/spoof.toml"
+        let bad_responses: Vec<MockUrlResponse> = [
+            MockUrlResponse { url: bad_url, body: recipe_toml },
+        ]
+        provide { std.sys.Env.Test, MultiSourceCurlRunner(bad_responses, log_file.clone()) } {
+            let res_spoof: Result<marrow.registry.Recipe, StoreError> = try load_default_recipe_with_fallback([empty_dir], store, "spoof", false)
+            assert res_spoof.is_err()
+        }
+        assert !std.sys.Fs.exists(default_catalog_cache_path(store, catalog_ref, "spoof"))?
+    }
+}
+
+test "groups_shared_lock_coexistence_sync_and_isolation" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-grplock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let target: marrow.core.Target = marrow.core.Target.detect()
+        let store: str = tmp.join("store")?
+        let proj: str = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let manifest_text: str = """
+[project]
+name = "grplock"
+
+[packages]
+jq = "1.8.2"
+
+[groups.extra]
+mdbook = "0.4.43"
+"""
+        std.sys.write_text(std.path.join(proj, "marrow.toml"), manifest_text)?
+
+        let jq_sha: str = "1111111111111111111111111111111111111111111111111111111111111111"
+        let md_sha: str = "2222222222222222222222222222222222222222222222222222222222222222"
+        let jq_pkg = marrow.core.LockPackage {
+            name: "jq",
+            version: "1.8.2",
+            target: target.as_str(),
+            url: "https://example.invalid/jq.tar.gz",
+            sha256: jq_sha,
+            source_kind: "github-release",
+            attestation: "none",
+            bins: ["jq"],
+            strip_components: 0u64,
+            store_key: marrow.core.store_key("jq", "1.8.2", target.as_str(), jq_sha, 1u64),
+        }
+        let md_pkg = marrow.core.LockPackage {
+            name: "mdbook",
+            version: "0.4.43",
+            target: target.as_str(),
+            url: "https://example.invalid/mdbook.tar.gz",
+            sha256: md_sha,
+            source_kind: "github-release",
+            attestation: "none",
+            bins: ["mdbook"],
+            strip_components: 0u64,
+            store_key: marrow.core.store_key("mdbook", "0.4.43", target.as_str(), md_sha, 1u64),
+        }
+        let shared_lock = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: [jq_pkg.clone(), md_pkg.clone()],
+        }
+        let lock_text: str = marrow.core.serialize_lockfile(shared_lock)
+        let lock_path: str = std.path.join(proj, "marrow.lock")
+        std.sys.write_text(lock_path, lock_text)?
+
+        // Only populate jq in store for the base-only offline sync test; mdbook MUST NOT be required or exposed.
+        let jq_dir: str = pkg_store_dir(store, jq_pkg)
+        std.sys.Fs.make_dir_all(std.path.join(jq_dir, "bin"))?
+        write_executable_file(std.path.join(std.path.join(jq_dir, "bin"), "jq"), "#!/bin/sh\nexit 0\n")?
+
+        let empty_groups: [str; 0] = []
+        let extra_groups: [str; 1] = ["extra"]
+        let (rep_base, _) = provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            sync_project_offline_with_setup_due_and_groups(proj, target, empty_groups)?
+        }
+        assert rep_base.total_packages == 1u64
+        assert std.sys.Fs.exists(std.path.join(env_bin_dir(store, rep_base.env_key), "jq"))?
+        assert !std.sys.Fs.exists(std.path.join(env_bin_dir(store, rep_base.env_key), "mdbook"))?
+        // marrow.lock must be untouched (still contains mdbook)
+        assert std.sys.Fs.read_text(lock_path)? == lock_text
+
+        // Now populate mdbook and sync with --group extra: both exposed, isolated env_key
+        let md_dir: str = pkg_store_dir(store, md_pkg)
+        std.sys.Fs.make_dir_all(std.path.join(md_dir, "bin"))?
+        write_executable_file(std.path.join(std.path.join(md_dir, "bin"), "mdbook"), "#!/bin/sh\nexit 0\n")?
+        let (rep_extra, _) = provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            sync_project_offline_with_setup_due_and_groups(proj, target, extra_groups)?
+        }
+        assert rep_extra.total_packages == 2u64
+        assert rep_extra.env_key != rep_base.env_key
+        assert std.sys.Fs.exists(std.path.join(env_bin_dir(store, rep_extra.env_key), "jq"))?
+        assert std.sys.Fs.exists(std.path.join(env_bin_dir(store, rep_extra.env_key), "mdbook"))?
+        assert std.sys.Fs.read_text(lock_path)? == lock_text
+
+        // preserve_inactive_group_locks keeps valid inactive group pins when relocking base
+        let base_manifest: marrow.core.Manifest = marrow.core.parse_manifest(manifest_text)?
+        let relocked = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: [jq_pkg],
+        }
+        preserve_inactive_group_locks(mut relocked, shared_lock, base_manifest, target)
+        assert relocked.packages.len() == 2u64
+        assert relocked.find_package("mdbook").is_some()
+    }
+}
+
+test "ci_sdk_env_key_isolation_and_package_ref_resolution" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cisdk-iso-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let target: marrow.core.Target = marrow.core.Target.detect()
+        let store: str = tmp.join("store")?
+        let proj: str = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let flutter_a: str = tmp.join("flutter-a")?
+        let flutter_b: str = tmp.join("flutter-b")?
+        std.sys.Fs.make_dir_all(std.path.join(flutter_a, "bin"))?
+        write_executable_file(std.path.join(std.path.join(flutter_a, "bin"), "flutter"), "#!/bin/sh\nexit 0\n")?
+        std.sys.write_text(std.path.join(flutter_a, "version"), "3.47.7\n")?
+        std.sys.Fs.make_dir_all(std.path.join(flutter_b, "bin"))?
+        write_executable_file(std.path.join(std.path.join(flutter_b, "bin"), "flutter"), "#!/bin/sh\nexit 0\n")?
+        std.sys.write_text(std.path.join(flutter_b, "version"), "3.47.7\n")?
+
+        let manifest_text: str = """
+[project]
+name = "ci-sdk-iso"
+
+[packages]
+flutter = "3.47.7"
+
+[env]
+FLUTTER_HOME = "{package:flutter}"
+"""
+        let manifest: marrow.core.Manifest = marrow.core.parse_manifest(manifest_text)?
+        let fl_sha: str = "3333333333333333333333333333333333333333333333333333333333333333"
+        let flutter_pkg = marrow.core.LockPackage {
+            name: "flutter",
+            version: "3.47.7",
+            target: target.as_str(),
+            url: "https://example.invalid/flutter.tar.xz",
+            sha256: fl_sha,
+            source_kind: "official-dist",
+            attestation: "none",
+            bins: ["flutter"],
+            strip_components: 0u64,
+            store_key: marrow.core.store_key("flutter", "3.47.7", target.as_str(), fl_sha, 1u64),
+        }
+        let lock = marrow.core.Lockfile {
+            version: 1u64,
+            target: target.as_str(),
+            packages: [flutter_pkg.clone()],
+        }
+        let lock_text: str = marrow.core.serialize_lockfile(lock)
+        let empty_groups: [str; 0] = []
+        let base_key: str = marrow.core.env_key_with_groups(manifest_text, lock_text, target.as_str(), proj, empty_groups)
+
+        // Default off: identical env_key and {package:flutter} resolves to store dir
+        let ov_none: Vec<CiSdkOverride> = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("FLUTTER_ROOT", flutter_a)
+            collect_ci_sdk_overrides(manifest, .Some(lock.clone()))?
+        }
+        assert ov_none.is_empty()
+        let key_none: str = project_env_key(manifest_text, lock_text, target.as_str(), proj, empty_groups, ov_none.view_of())
+        assert key_none == base_key
+        let env_none = build_child_env(proj, key_none, manifest, store, .Some(lock.clone()), ov_none)?
+        assert (env_none.get("FLUTTER_HOME") ?? "") == pkg_store_dir(store, flutter_pkg)
+
+        // Opt-in with flutter-a: distinct env_key and {package:flutter} resolves to flutter-a
+        let ov_a: Vec<CiSdkOverride> = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_USE_CI_SDK", "1")
+            std.sys.Env.Test.set("FLUTTER_ROOT", flutter_a)
+            collect_ci_sdk_overrides(manifest, .Some(lock.clone()))?
+        }
+        assert ov_a.len() == 1u64
+        let key_a: str = project_env_key(manifest_text, lock_text, target.as_str(), proj, empty_groups, ov_a.view_of())
+        assert key_a != base_key
+        let env_a = build_child_env(proj, key_a, manifest, store, .Some(lock.clone()), ov_a)?
+        assert (env_a.get("FLUTTER_HOME") ?? "") == flutter_a
+
+        // Opt-in with flutter-b: distinct from both base_key and key_a
+        let ov_b: Vec<CiSdkOverride> = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_USE_CI_SDK", "1")
+            std.sys.Env.Test.set("FLUTTER_ROOT", flutter_b)
+            collect_ci_sdk_overrides(manifest, .Some(lock.clone()))?
+        }
+        let key_b: str = project_env_key(manifest_text, lock_text, target.as_str(), proj, empty_groups, ov_b.view_of())
+        assert key_b != base_key
+        assert key_b != key_a
+        let env_b = build_child_env(proj, key_b, manifest, store, .Some(lock), ov_b)?
+        assert (env_b.get("FLUTTER_HOME") ?? "") == flutter_b
+    }
+}

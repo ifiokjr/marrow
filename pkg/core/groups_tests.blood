@@ -1,0 +1,180 @@
+namespace marrow.core
+
+test "groups_parse_merge_and_env_key_isolation" {
+    let manifest_text: str = """
+[project]
+name = "grp"
+
+[packages]
+jq = "1.8.2"
+
+[groups.docs]
+mdbook = "0.4.43"
+
+[groups.mobile]
+flutter = { version = "3.47.7", aliases = { fl = "flutter" } }
+"""
+    let m: Manifest = parse_manifest(manifest_text)?
+    assert m.packages.len() == 1u64
+    assert m.groups.len() == 2u64
+    assert m.groups[0].name == "docs"
+    assert m.groups[1].name == "mobile"
+    assert m.groups[1].packages[0].aliases.len() == 1u64
+
+    // Empty groups leaves env_key 100% identical
+    let empty: [str; 0] = []
+    let base_key: str = env_key(manifest_text, "", "linux-x86_64", "/tmp/proj")
+    assert env_key_with_groups(manifest_text, "", "linux-x86_64", "/tmp/proj", empty) == base_key
+
+    // Active groups change env_key deterministically
+    let docs_arr: [str; 1] = ["docs"]
+    let both_arr: [str; 2] = ["docs", "mobile"]
+    let docs_key: str = env_key_with_groups(manifest_text, "", "linux-x86_64", "/tmp/proj", docs_arr)
+    let both_key: str = env_key_with_groups(manifest_text, "", "linux-x86_64", "/tmp/proj", both_arr)
+    assert docs_key != base_key
+    assert both_key != base_key
+    assert docs_key != both_key
+
+    // Merge active groups
+    let merged: Manifest = m.clone()
+    apply_active_groups(mut merged, ["mobile", "docs"])?
+    assert merged.packages.len() == 3u64
+    assert merged.packages[0].name == "jq"
+    assert merged.packages[1].name == "mdbook"
+    assert merged.packages[2].name == "flutter"
+}
+
+test "groups_reject_invalid_duplicate_and_unknown" {
+    let invalid_cases: [str; 4] = [
+        "[groups]\nmdbook = \"0.4.43\"\n",
+        "[groups.-bad]\nmdbook = \"0.4.43\"\n",
+        "[packages]\njq = \"1.8.2\"\n[groups.extra]\njq = \"1.8.2\"\n",
+        "[groups.docs]\nmdbook = \"0.4.43\"\n[groups.docs]\nrg = \"16.0.0\"\n",
+    ]
+    for case in invalid_cases {
+        let res: Result<Manifest, CoreError> = try parse_manifest(case)
+        assert res.is_err()
+    }
+
+    // Duplicate package across two active groups fails on apply
+    let overlap_text: str = """
+[groups.a]
+mdbook = "0.4.43"
+[groups.b]
+mdbook = "0.4.43"
+"""
+    let overlap: Manifest = parse_manifest(overlap_text)?
+    let res_dup: Result<(), CoreError> = try apply_active_groups(mut overlap, ["a", "b"])
+    assert res_dup.is_err()
+
+    // Unknown active group fails on apply
+    let unknown_m: Manifest = parse_manifest(overlap_text)?
+    let res_unk: Result<(), CoreError> = try apply_active_groups(mut unknown_m, ["nope"])
+    assert res_unk.is_err()
+
+    // parse_groups_env trims, deduplicates, and sorts
+    let parsed: Vec<str> = parse_groups_env(" mobile, docs , mobile ,, ")?
+    assert parsed.len() == 2u64
+    assert parsed[0] == "docs"
+    assert parsed[1] == "mobile"
+
+    // Invalid name in MARROW_GROUPS fails
+    let bad_env: Result<Vec<str>, CoreError> = try parse_groups_env("docs,../bad")
+    assert bad_env.is_err()
+}
+
+test "groups_shared_lockfile_matches_base_and_group" {
+    let target: Target = Target.LinuxX86_64
+    let manifest_text: str = """
+[project]
+name = "shared"
+
+[packages]
+jq = "1.8.2"
+
+[groups.extra]
+mdbook = "0.4.43"
+"""
+    let base_manifest: Manifest = parse_manifest(manifest_text)?
+    let extra_manifest: Manifest = base_manifest.clone()
+    apply_active_groups(mut extra_manifest, ["extra"])?
+
+    let jq_sha: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    let md_sha: str = "2222222222222222222222222222222222222222222222222222222222222222"
+    let jq_pkg = LockPackage {
+        name: "jq",
+        version: "1.8.2",
+        target: target.as_str(),
+        url: "https://example.invalid/jq.tar.gz",
+        sha256: jq_sha.clone(),
+        source_kind: "github-release",
+        attestation: "none",
+        bins: ["jq"],
+        strip_components: 0u64,
+        store_key: store_key("jq", "1.8.2", target.as_str(), jq_sha, 1u64),
+    }
+    let md_pkg = LockPackage {
+        name: "mdbook",
+        version: "0.4.43",
+        target: target.as_str(),
+        url: "https://example.invalid/mdbook.tar.gz",
+        sha256: md_sha.clone(),
+        source_kind: "github-release",
+        attestation: "none",
+        bins: ["mdbook"],
+        strip_components: 0u64,
+        store_key: store_key("mdbook", "0.4.43", target.as_str(), md_sha, 1u64),
+    }
+    let shared_lock = Lockfile {
+        version: 1u64,
+        target: target.as_str(),
+        packages: [jq_pkg.clone(), md_pkg.clone()],
+    }
+
+    // Shared lock matches BOTH base manifest (no groups) and merged manifest (with group extra)
+    assert lockfile_matches_manifest(shared_lock, base_manifest, target, false)
+    assert lockfile_matches_manifest(shared_lock, extra_manifest, target, false)
+
+    // Without [groups] in manifest, 1:1 check still rejects extra lock entries
+    let no_groups_manifest: Manifest = parse_manifest("[packages]\njq = \"1.8.2\"\n")?
+    assert !lockfile_matches_manifest(shared_lock, no_groups_manifest, target, false)
+
+    // Undeclared extra package in lockfile is rejected even when manifest has groups
+    let rogue_pkg = LockPackage {
+        name: "rogue",
+        version: "1.0.0",
+        target: target.as_str(),
+        url: "https://example.invalid/rogue.tar.gz",
+        sha256: jq_sha.clone(),
+        source_kind: "github-release",
+        attestation: "none",
+        bins: ["rogue"],
+        strip_components: 0u64,
+        store_key: store_key("rogue", "1.0.0", target.as_str(), jq_sha, 1u64),
+    }
+    let rogue_lock = Lockfile {
+        version: 1u64,
+        target: target.as_str(),
+        packages: [jq_pkg.clone(), rogue_pkg],
+    }
+    assert !lockfile_matches_manifest(rogue_lock, base_manifest, target, false)
+
+    // Version mismatch on inactive group package is rejected
+    let stale_md = md_pkg.clone()
+    stale_md.version = "0.4.42"
+    stale_md.store_key = store_key("mdbook", "0.4.42", target.as_str(), md_sha, 1u64)
+    let stale_lock = Lockfile {
+        version: 1u64,
+        target: target.as_str(),
+        packages: [jq_pkg.clone(), stale_md],
+    }
+    assert !lockfile_matches_manifest(stale_lock, base_manifest, target, false)
+
+    // Duplicate package name in lockfile is rejected
+    let dup_lock = Lockfile {
+        version: 1u64,
+        target: target.as_str(),
+        packages: [jq_pkg.clone(), jq_pkg],
+    }
+    assert !lockfile_matches_manifest(dup_lock, base_manifest, target, false)
+}

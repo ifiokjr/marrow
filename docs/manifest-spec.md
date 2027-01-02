@@ -120,7 +120,24 @@ neovim = { version = "0.13.0", source = "fork", aliases = { vim = "nvim", vi = "
 my-jq = { version = "1.8.2", repo = "ifiokjr/jq" }
 ```
 
-Without `source`, Marrow looks up `<package-name>.toml` in the default local registry chain (`MARROW_REGISTRY`, `[registries].default`, bundled `packages/`, `./packages`). `latest` selects the recipe version. Other versions override it and may require an online lock.
+Without `source`, Marrow looks up `<package-name>.toml` in the default local registry chain (`MARROW_REGISTRY`, `[registries].default`, bundled `packages/`, `./packages`). When a default-catalog package is not found locally during an online `marrow lock` or `marrow pkg info <name>`, Marrow checks `<store_root>/catalog/<ref>/<name>.toml` and then falls back to fetching `https://raw.githubusercontent.com/ifiokjr/marrow/<ref>/packages/<name>.toml` (default ref `v<marrow-version>`, overridable via `MARROW_CATALOG_REF`; capped at 256 KiB, never fetched with `--offline`). Fetched recipes are verified for `recipe.name == <name>` and cached locally for zero-network repeat lookups. `latest` selects the recipe version. Other versions override it and may require an online lock.
+
+For Flutter projects using FVM, `flutter = "fvm"` (or `flutter = { version = "fvm", ... }`) reads `<project_root>/.fvmrc` (`{"flutter": "3.47.7"}`) or `<project_root>/.fvm/fvm_config.json` (`{"flutterSdkVersion": "3.47.7"}`) and fails closed if missing, malformed, or pointing at a floating channel such as `"stable"`. In CI environments that pre-install Flutter or Dart, setting `MARROW_USE_CI_SDK=1` alongside `FLUTTER_ROOT` or `DART_SDK` reuses that real directory when `bin/flutter` (or `bin/dart`) and `version` match the pinned version exactly (off by default; fails closed on mismatch rather than silently downloading).
+
+#### `[groups.<name>]`
+Optional package groups let projects keep heavier or role-specific tools out of the default environment. Group entries accept the exact same version string or inline table syntax as `[packages]`.
+
+```toml
+[groups.docs]
+mdbook = "0.4.43"
+
+[groups.mobile]
+flutter = "3.47.7"
+```
+
+- Group names must start with an ASCII letter or digit and contain only ASCII letters, digits, `-`, or `_`. Duplicate group tables, bare `[groups]` entries, and package names that duplicate `[packages]` or another active group are rejected.
+- Activate groups with repeatable `--group <name>` (or `--group=<name>`) or comma-separated `MARROW_GROUPS=a,b` on `marrow lock`, `marrow sync`, `marrow env`, `marrow exec`, `marrow run`, `marrow which`, `marrow status`, and `marrow up`.
+- When no groups are selected, existing behavior, `marrow.lock`, and `env_key` are unchanged. When groups are selected, their packages merge into the effective package list and the sorted active group names are hashed into `env_key` so group views remain isolated under `envs/<env-key>`.
 
 Inline package tables accept:
 - `version` (required string): exact version or `"latest"`.

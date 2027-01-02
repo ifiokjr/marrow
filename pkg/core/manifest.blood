@@ -70,6 +70,12 @@ pub struct PackageSpec {
 }
 
 @derive(Eq, Show)
+pub struct PackageGroup {
+    pub name: str,
+    pub packages: Vec<PackageSpec>,
+}
+
+@derive(Eq, Show)
 pub struct EcosystemConfig {
     pub name: str,
     pub enabled: bool = false,
@@ -136,6 +142,7 @@ pub struct Manifest {
     pub isolation: IsolationConfig,
     pub registries: RegistriesConfig,
     pub packages: Vec<PackageSpec>,
+    pub groups: Vec<PackageGroup> = Vec.new<PackageGroup>(),
     pub tools: Vec<ToolSpec> = Vec.new<ToolSpec>(),
     pub ecosystems: Vec<EcosystemConfig>,
     /// Present only for an explicit, enabled [ecosystems.rust] toolchain.
@@ -249,31 +256,10 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
 
     let packages: Vec<PackageSpec> = Vec.new<PackageSpec>()
     if doc.get_section("packages") is .Some(sec) {
-        for i in 0u64..sec.entries.len() {
-            let k: str = sec.entries[i].key.clone()
-            if !is_valid_path_component(k) {
-                fail CoreError.InvalidManifest {
-                    message: "invalid package name '$k': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
-                }
-            }
-            match sec.entries[i].value {
-                .Str(ver) => {
-                    if !is_valid_path_component(ver) {
-                        fail CoreError.InvalidManifest {
-                            message: "package '$k' has invalid version '$ver': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
-                        }
-                    }
-                    packages.push(PackageSpec { name: k, version: ver.clone(), from_source: false })
-                },
-                .Table(tbl) => {
-                    let spec: PackageSpec = parse_package_table(k, tbl.view_of())?
-                    validate_package_source_spec(spec, registries)?
-                    packages.push(move spec)
-                },
-                _ => fail CoreError.InvalidManifest { message: "package '$k' must be a version string or inline table" },
-            }
-        }
+        parse_package_entries(sec.entries.view_of(), registries, mut packages)?
     }
+
+    let groups: Vec<PackageGroup> = parse_package_groups(doc, registries, packages.view_of())?
 
     let ecosystems: Vec<EcosystemConfig> = Vec.new<EcosystemConfig>()
     let rust_toolchain: Option<str> = .None
@@ -374,6 +360,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         isolation: IsolationConfig { mode: iso_mode, restore: iso_restore },
         registries: move registries,
         packages: move packages,
+        groups: move groups,
         tools: move tools,
         ecosystems: move ecosystems,
         rust_toolchain,
@@ -396,6 +383,23 @@ priv fn is_valid_host_tool_name(value: str) -> bool {
     let bytes: Vec<u8> = std.bytes.of_str(value)
     for i in 0u64..bytes.len() {
         if bytes[i] == 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+pub fn is_valid_group_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    if !std.text.is_ascii_alnum(name.byte(0u64)) {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
             return false
         }
     }
@@ -492,6 +496,170 @@ priv fn parse_host_config(doc: TomlDoc) -> HostConfig fails { CoreError } {
 }
 
 @cold
+pub fn normalize_groups(raw: [str]) -> Vec<str> fails { CoreError } {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..raw.len {
+        let name: str = raw[i].trim()
+        if !is_valid_group_name(name) {
+            fail CoreError.InvalidManifest {
+                message: "invalid package group name '$name': must start with an ASCII letter or digit and contain only letters, digits, '-' or '_'",
+            }
+        }
+        let exists: bool = for j in 0u64..out.len() {
+            if out[j] == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            out.push(name)
+        }
+    }
+    if out.len() >= 2u64 {
+        if sorted_str_indices(out.view_of()) is .Some(order) {
+            let mut_order = order
+            permute_by_indices(mut out, mut mut_order)
+        }
+    }
+    out
+}
+
+@cold
+pub fn parse_groups_env(raw: str) -> Vec<str> fails { CoreError } {
+    let parts: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let n: u64 = raw.len()
+    for i in 0u64..(n + 1u64) {
+        if i == n || raw.byte(i) == ',' {
+            let item: str = raw[start..i].clone().trim()
+            if !item.is_empty() {
+                parts.push(item)
+            }
+            start = i + 1u64
+        }
+    }
+    if parts.is_empty() {
+        return parts
+    }
+    normalize_groups(parts.view_of())?
+}
+
+@cold
+pub fn apply_active_groups(mut manifest: Manifest, groups: [str]) fails { CoreError } {
+    if groups.len == 0u64 {
+        return
+    }
+    let normalized: Vec<str> = normalize_groups(groups)?
+    for gi in 0u64..normalized.len() {
+        let gname: str = normalized[gi]
+        let found: Option<u64> = .None
+        for j in 0u64..manifest.groups.len() {
+            if manifest.groups[j].name == gname {
+                found = .Some(j)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail CoreError.InvalidManifest {
+                message: "unknown package group '$gname' (declare [groups.$gname] in marrow.toml)",
+            }
+        }
+        let gpkgs: Vec<PackageSpec> = manifest.groups[idx].packages.clone()
+        for pi in 0u64..gpkgs.len() {
+            let spec: PackageSpec = gpkgs[pi].clone()
+            for existing in 0u64..manifest.packages.len() {
+                if manifest.packages[existing].name == spec.name {
+                    fail CoreError.InvalidManifest {
+                        message: "package '${spec.name}' in group '$gname' duplicates an existing package",
+                    }
+                }
+            }
+            manifest.packages.push(move spec)
+        }
+    }
+}
+
+priv fn parse_package_entries(
+    entries: [TomlEntry],
+    registries: RegistriesConfig,
+    mut packages: Vec<PackageSpec>,
+) fails { CoreError } {
+    for i in 0u64..entries.len {
+        let k: str = entries[i].key.clone()
+        if !is_valid_path_component(k) {
+            fail CoreError.InvalidManifest {
+                message: "invalid package name '$k': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+            }
+        }
+        match entries[i].value {
+            .Str(ver) => {
+                if !is_valid_path_component(ver) {
+                    fail CoreError.InvalidManifest {
+                        message: "package '$k' has invalid version '$ver': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+                    }
+                }
+                packages.push(PackageSpec { name: k, version: ver.clone(), from_source: false })
+            },
+            .Table(tbl) => {
+                let spec: PackageSpec = parse_package_table(k, tbl.view_of())?
+                validate_package_source_spec(spec, registries)?
+                packages.push(move spec)
+            },
+            _ => fail CoreError.InvalidManifest { message: "package '$k' must be a version string or inline table" },
+        }
+    }
+}
+
+@cold
+priv fn parse_package_groups(
+    doc: TomlDoc,
+    registries: RegistriesConfig,
+    base_packages: [PackageSpec],
+) -> Vec<PackageGroup> fails { CoreError } {
+    let groups: Vec<PackageGroup> = Vec.new<PackageGroup>()
+    if doc.get_section("groups") is .Some(sec) {
+        for i in 0u64..sec.entries.len() {
+            let k: str = sec.entries[i].key
+            fail CoreError.InvalidManifest {
+                message: "group '$k' must be declared as a table [groups.$k]",
+            }
+        }
+    }
+    for i in 0u64..doc.sections.len() {
+        let sname: str = doc.sections[i].name
+        if !sname.starts_with("groups.") {
+            continue
+        }
+        let gname: str = sname[7..sname.len()].clone()
+        if !is_valid_group_name(gname) {
+            fail CoreError.InvalidManifest {
+                message: "invalid package group name '$gname': must start with an ASCII letter or digit and contain only letters, digits, '-' or '_'",
+            }
+        }
+        for j in 0u64..groups.len() {
+            if groups[j].name == gname {
+                fail CoreError.InvalidManifest { message: "duplicate package group '$gname'" }
+            }
+        }
+        let gpkgs: Vec<PackageSpec> = Vec.new<PackageSpec>()
+        parse_package_entries(doc.sections[i].entries.view_of(), registries, mut gpkgs)?
+        for pi in 0u64..gpkgs.len() {
+            let pname: str = gpkgs[pi].name
+            for bi in 0u64..base_packages.len {
+                if base_packages[bi].name == pname {
+                    fail CoreError.InvalidManifest {
+                        message: "package '$pname' in group '$gname' duplicates package in [packages]",
+                    }
+                }
+            }
+        }
+        groups.push(PackageGroup { name: gname, packages: move gpkgs })
+    }
+    groups
+}
+
+@cold
 pub fn is_valid_github_repo(repo: str) -> bool {
     try {
         let parts = std.text.split_once(repo, "/")?
@@ -519,7 +687,7 @@ pub fn is_valid_registry_name(name: str) -> bool {
 }
 
 @cold
-priv fn is_valid_git_ref(git_ref: str) -> bool {
+pub fn is_valid_git_ref(git_ref: str) -> bool {
     let n: u64 = git_ref.len()
     if n == 0u64 || git_ref.byte(0u64) == '/' || git_ref.byte(n - 1u64) == '/' {
         return false
