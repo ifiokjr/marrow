@@ -17,6 +17,7 @@ pub fn pattern_has_wildcard(pattern: str) -> bool {
     false
 }
 
+@cold
 pub fn validate_setup_pattern(step: str, pattern: str, allow_wildcards: bool) fails { CoreError } {
     if pattern.is_empty() {
         fail CoreError.InvalidManifest { message: "setup step '$step' has empty pattern" }
@@ -130,7 +131,7 @@ pub fn match_setup_pattern(pattern: str, rel_path: str) -> bool {
     pi == p_segs.len()
 }
 
-@inline(never)
+@cold
 priv fn parse_setup_step(section: TomlSection) -> SetupSpec fails { CoreError } {
     let name = section.name[6..section.name.len()].clone()
     if !valid_process_name(name) {
@@ -174,6 +175,7 @@ priv fn parse_setup_step(section: TomlSection) -> SetupSpec fails { CoreError } 
     spec
 }
 
+@cold
 priv fn parse_setup_steps(doc: TomlDoc) -> Vec<SetupSpec> fails { CoreError } {
     let specs = Vec.new<SetupSpec>()
     if doc.get_root("setup").is_some() {

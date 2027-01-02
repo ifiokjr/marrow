@@ -38,11 +38,12 @@ priv fn runtime_pin(version: str, sha256: str) -> RuntimePin fails { CoreError }
 }
 
 priv fn python_runtimes(target: Target, packages: [LockPackage]) -> bool {
-    packages.len == 2u64 && packages[0].name == "uv" && packages[1].name == "python3"
+    packages.len == 2u64 && packages[0].name == "uv"
+        && (packages[1].name == "python" || packages[1].name == "python3")
         && packages[0].target == target.as_str() && packages[1].target == target.as_str()
 }
 
-/// Compare against the reviewed catalog's uv and python3 packages, in that order.
+/// Compare against the reviewed catalog's uv and python packages, in that order.
 pub fn PythonToolLock.matches_runtime(pin: PythonToolLock, target: Target, runtimes: [LockPackage]) -> bool {
     pin.target == target && python_runtimes(target, runtimes)
         && pin.uv.version == runtimes[0].version && pin.uv.sha256 == runtimes[0].sha256
@@ -55,7 +56,7 @@ pub fn PythonToolLock.from_graph(
     runtimes: [LockPackage],
 ) -> PythonToolLock fails { CoreError } {
     if !python_runtimes(target, runtimes) {
-        fail invalid_python_lock("expected uv and python3 for ", target.as_str(), "")
+        fail invalid_python_lock("expected uv and python for ", target.as_str(), "")
     }
     PythonToolLock {
         resolution: checked_python_graph(graph.root, graph.packages.clone())?,

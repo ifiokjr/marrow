@@ -158,7 +158,7 @@ priv fn read_line_end(data: str, pos: u64) -> Option<u64> {
     .None
 }
 
-@inline(never)
+@cold
 priv fn read_setup_record(path: str) -> Option<SetupRecord> needs { std.sys.Fs } {
     let data = try {
         std.sys.Fs.read_text(path)?
@@ -229,7 +229,7 @@ priv fn buf_push_i64(mut b: std.bytes.Bytes, v: i64) {
     }
 }
 
-@inline(never)
+@cold
 priv fn write_setup_record(dir: str, name: str, rec: SetupRecord) needs { std.sys.Fs } fails { StoreError } {
     let b = std.bytes.Bytes.new()
     marrow.core.buf_push_str(mut b, "v=1\ntoken=")
@@ -322,7 +322,7 @@ priv fn plain_parent_dir(path: str) -> str {
     if last_slash == path.len() { "" } else { path[0..last_slash].clone() }
 }
 
-@inline(never)
+@cold
 priv fn walk_prefix_for_patterns(
     root: str,
     prefix: str,
@@ -375,7 +375,7 @@ priv fn walk_prefix_for_patterns(
     }
 }
 
-@inline(never)
+@cold
 priv fn collect_step_inputs(
     root: str,
     step_name: str,
@@ -418,7 +418,7 @@ priv fn collect_step_inputs(
     (move out, missing)
 }
 
-@inline(never)
+@cold
 priv fn compute_step_fingerprint(
     root: str,
     step_name: str,
@@ -532,7 +532,7 @@ priv fn find_dep_token(deps: [StepValue], name: str) -> Option<str> {
     .None
 }
 
-@inline(never)
+@cold
 priv fn evaluate_setup_step(
     root: str,
     rec_dir: str,
@@ -585,7 +585,7 @@ priv fn evaluate_setup_step(
     SetupEval { reason: "", missing_input, fp, snap_ns, inputs: move inputs, cache_dirty, record: .Some(move rec) }
 }
 
-@inline(never)
+@cold
 priv fn acquire_setup_lock(rec_dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
     let lock_path = std.path.join(rec_dir, ".lock")
     let announced = false
@@ -604,7 +604,7 @@ priv fn acquire_setup_lock(rec_dir: str) -> Option<std.os.Fd> needs { std.sys.Fs
     }
 }
 
-@inline(never)
+@cold
 priv fn collect_due_steps(
     root: str,
     manifest: marrow.core.Manifest,
@@ -630,7 +630,7 @@ priv fn collect_due_steps(
     due
 }
 
-@inline(never)
+@cold
 pub fn setup_due_line(project_root: str, manifest: marrow.core.Manifest) -> str needs { std.sys.Fs, std.sys.Env } {
     if manifest.setup.is_empty() { return "" }
     let due = try {
@@ -655,7 +655,7 @@ priv fn setup_write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
-@inline(never)
+@cold
 pub fn run_setup(
     cwd: str,
     target: marrow.core.Target,

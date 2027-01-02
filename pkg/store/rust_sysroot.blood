@@ -546,6 +546,7 @@ priv fn prepare_rust_cache_dir(path: str, offline: bool) needs { std.sys.Fs } fa
     rust_require_dir(path)?
 }
 
+@cold
 priv fn prepare_rust_sysroot(
     store_root: str,
     dist: marrow.registry.ResolvedRustDist,

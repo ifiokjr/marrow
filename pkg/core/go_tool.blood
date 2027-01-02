@@ -88,7 +88,14 @@ pub fn GoToolPin.from_inputs(move data: GoToolInputs) -> GoToolPin fails { CoreE
     let sums = Set.new<str>()
     for line in move data.go_sum.lines() { let _ = sums.insert(move line) }
     check_go_module(data.owner, sums)?
-    data.dependencies.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    if data.dependencies.len() >= 2u64 {
+        let keys = Vec.with_capacity<str>(data.dependencies.len())
+        for dep in data.dependencies { keys.push(dep.path.clone()) }
+        if sorted_str_indices(keys.view_of()) is .Some(order) {
+            let mut_order = order
+            permute_by_indices(mut data.dependencies, mut mut_order)
+        }
+    }
     let mod_sha256 = sha256_str(data.go_mod)
     let sum_sha256 = sha256_str(data.go_sum)
     let key = std.bytes.Bytes.new()

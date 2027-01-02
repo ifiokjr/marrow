@@ -3,7 +3,7 @@ namespace marrow.store
 priv fn install_fixture_pin() -> marrow.core.PythonToolLock fails { marrow.core.CoreError } {
     let runtimes: Vec<marrow.core.LockPackage> = [
         test_pkg("uv", "https://example.invalid/uv", ["uv"], "uv"),
-        test_pkg("python3", "https://example.invalid/python3", ["python3"], "python3"),
+        test_pkg("python", "https://example.invalid/python", ["python3", "python"], "python"),
     ]
     marrow.core.PythonToolLock.from_graph(fixture_python_graph(), .DarwinArm64, runtimes.view_of())?
 }

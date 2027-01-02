@@ -11,7 +11,7 @@ priv fn python_runtime_fixture(name: str, version: str) -> LockPackage {
 }
 
 priv fn python_runtimes_fixture() -> Vec<LockPackage> {
-    [python_runtime_fixture("uv", "0.14.0"), python_runtime_fixture("python3", "3.13.18")]
+    [python_runtime_fixture("uv", "0.14.0"), python_runtime_fixture("python", "3.13.18")]
 }
 
 priv fn python_pin_fixture(name: str, dep: str) -> PythonToolLock fails { CoreError } {
@@ -111,7 +111,7 @@ test "python_lock_constructor_canonicalizes_unsorted_input_and_rechecks_wheel_pa
 test "python_lock_rejects_wrong_runtime_and_compares_both_full_digests" {
     let pin = python_pin_fixture("alpha", "1")?
     let uv = python_runtime_fixture("uv", "0.14.0")
-    let py = python_runtime_fixture("python3", "3.13.18")
+    let py = python_runtime_fixture("python", "3.13.18")
     let other = py.clone()
     other.target = "linux-arm64"
     let missing: Vec<LockPackage> = [uv.clone()]
@@ -126,7 +126,7 @@ test "python_lock_rejects_wrong_runtime_and_compares_both_full_digests" {
     assert !pin.matches_runtime(.DarwinArm64, [changed, py.clone()])
     assert !pin.matches_runtime(.DarwinArm64, [uv.clone(), changed_py])
     assert !pin.matches_runtime(.DarwinArm64, [python_runtime_fixture("uv", "0.14.1"), py.clone()])
-    assert !pin.matches_runtime(.DarwinArm64, [uv.clone(), python_runtime_fixture("python3", "3.13.19")])
+    assert !pin.matches_runtime(.DarwinArm64, [uv.clone(), python_runtime_fixture("python", "3.13.19")])
 }
 
 test "python_lock_rejects_malformed_tables_absent_and_orphan_pins" {
@@ -149,7 +149,7 @@ test "python_lock_rejects_malformed_tables_absent_and_orphan_pins" {
         "$alias\n[tools.python.alpha.wheels.Shared_LIB]\n",
         text.replace("shared-lib", "Shared_LIB"), text.replace("tools.python.alpha", "tools.python.Alpha"),
         text.replace(shared, "shared-lib = 'latest'"), text.replace(shared, "shared-lib = '2'"),
-        text.replace("uv_version = \"0.14.0\"", "uv_version = '../uv'"), text.replace(sha256_str("python3"), "bad"),
+        text.replace("uv_version = \"0.14.0\"", "uv_version = '../uv'"), text.replace(sha256_str("python"), "bad"),
         text.replace("python3_sha256", "url"), text.replace("darwin-arm64", "unknown"),
         text.replace("$root\n$version\ntarget = \"darwin-arm64\"", "$root\n$version\ntarget = 'linux-arm64'"),
     ] {
@@ -194,7 +194,7 @@ test "python_lock_exact_serialized_format_multi_tool_stability_and_upper_hex_rej
     let text = serialize_lockfile(lock)
 
     let uv_sha = sha256_str("uv")
-    let py_sha = sha256_str("python3")
+    let py_sha = sha256_str("python")
     let a_native = "alpha-2.0rc1-cp313-cp313-macosx_11_0_arm64.whl"
     let a_plain = "alpha-2.0rc1-py3-none-any.whl"
     let b_native = "beta-2.0rc1-cp313-cp313-macosx_11_0_arm64.whl"

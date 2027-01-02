@@ -207,6 +207,7 @@ priv fn npm_edges(
 
 /// Validate the private v3 graph without invoking npm. npm resolves semver
 /// ranges. Here we check exact pins, registry provenance and graph closure.
+@cold
 pub fn NpmToolLock.parse(spec: ToolSpec, target: Target, input: str) -> NpmToolLock fails { CoreError } {
     require_npm_spec(spec)?
     let doc = try { std.json.Value.parse(input)? } catch {

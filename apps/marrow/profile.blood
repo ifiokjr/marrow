@@ -105,6 +105,7 @@ priv linear struct ProfileWriteLock {
 
 const PROFILE_USAGE: str = "usage: marrow profile <plan|sync|switch|rollback> [path] [--offline] [--target <triple>]"
 
+@cold
 pub fn cmd_profile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
         write_stderr(PROFILE_USAGE)
@@ -266,7 +267,7 @@ pub fn resolve_profile_path(explicit: Option<str>) -> Result<str, str> needs { s
     .Err("could not resolve default profile path: set XDG_CONFIG_HOME or HOME, or pass an explicit path")
 }
 
-@inline(never)
+@cold
 pub fn parse_profile(text: str) -> Result<ProfileManifest, str> {
     let doc: marrow.core.TomlDoc = try {
         marrow.core.parse_toml(text)?
@@ -530,7 +531,7 @@ priv fn build_store_ctx(target: marrow.core.Target) -> ProfileStoreCtx needs { s
     }
 }
 
-@inline(never)
+@cold
 pub fn build_profile_plan(
     profile_path: str,
     target: marrow.core.Target,
@@ -608,7 +609,7 @@ pub fn build_profile_plan(
     })
 }
 
-@inline(never)
+@cold
 priv fn resolve_profile_package(
     reg_dirs: [str],
     mirrors: [str],
@@ -680,7 +681,7 @@ priv fn resolve_profile_package(
     })
 }
 
-@inline(never)
+@cold
 pub fn sync_profile(
     profile_path: str,
     target: marrow.core.Target,
@@ -791,7 +792,7 @@ priv fn prepare_profile_generation(
     .Ok(cat3("profile: prepared ", gen_name, " with zsh/bash/fish/nu snapshots (current unchanged, run `marrow profile switch` to activate)\n"))
 }
 
-@inline(never)
+@cold
 priv fn preflight_profile_sync(
     profile: ProfileManifest,
     reg_dirs: [str],
@@ -936,7 +937,7 @@ priv fn format_sync_result(
     }
 }
 
-@inline(never)
+@cold
 pub fn switch_profile(
     profile_path: str,
     target: marrow.core.Target,
@@ -988,7 +989,7 @@ pub fn switch_profile(
     .Ok(format_switch_result(gen_name, planned_bins.len(), true, "profile: switched ", from_label))
 }
 
-@inline(never)
+@cold
 priv fn plan_profile_bins(
     profile: ProfileManifest,
     reg_dirs: [str],
@@ -1259,7 +1260,7 @@ priv fn commit_profile_generation(
     .Ok(gen_name)
 }
 
-@inline(never)
+@cold
 pub fn rollback_profile(
     target: marrow.core.Target,
 ) -> Result<ProfileSwitchResult, str> needs { std.sys.Fs, std.sys.Env, marrow.store.CommandRunner } {
@@ -1318,7 +1319,7 @@ priv fn profile_lock_path(state_dir: str) -> str {
     std.path.join(state_dir, ".lock")
 }
 
-@inline(never)
+@cold
 priv fn acquire_profile_lock(
     state_dir: str,
     create_dir: bool,
@@ -1460,7 +1461,7 @@ priv fn create_unique_stage_dir(state_dir: str, gen_name: str, pid: u32) -> Resu
     .Err(cat3("could not allocate unique staging directory in '", state_dir, "' (existing paths left untouched)"))
 }
 
-@inline(never)
+@cold
 priv fn stage_generation(
     stage_dir: str,
     spec: StageSpec,

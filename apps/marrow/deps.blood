@@ -251,6 +251,7 @@ priv fn find_locked_provider(
     }
 }
 
+@cold
 priv fn resolve_locked_executable(
     store_root: str,
     bin_dir: str,
@@ -510,6 +511,7 @@ priv fn exec_deps_plan(
     }
 }
 
+@cold
 pub fn run_deps(
     cwd: str,
     target: marrow.core.Target,

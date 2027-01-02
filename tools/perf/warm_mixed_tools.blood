@@ -27,7 +27,7 @@ priv const MIXED_NPM_INTEGRITY: str = "sha512-8C4H1jdrgNusTQr3Yu4SCm+ZKsAlDFbpa0
 priv const MIXED_EXPECTED_WRAPPER_COUNT: u64 = 3u64
 
 priv const PINNED_UV_RECIPE_SHA256: str = "0a17de90152564d9c70d6353d4629f111781e49c48fac5bdd0a0980f3d654f08"
-priv const PINNED_PYTHON3_RECIPE_SHA256: str = "cde17f049ebc8e9e01530fb8e7709e5c6c8c1ec3ea167a4a27f397c9912ca7f9"
+priv const PINNED_PYTHON_RECIPE_SHA256: str = "60cc583d08171ed26152d966534f0bdb348dcccacc36bbc655b16b092789f536"
 priv const PINNED_NODE_RECIPE_SHA256: str = "c7d53453caf720b012c501da96147d6f5e72953c7ad5799c73538b8ca8849972"
 
 priv const EMBEDDED_UV_RECIPE: str = r#"name = "uv"
@@ -63,7 +63,7 @@ kind = "cargo"
 cmd = "cargo install --locked --git https://github.com/astral-sh/uv --tag {tag} uv"
 "#
 
-priv const EMBEDDED_PYTHON3_RECIPE: str = r#"name = "python3"
+priv const EMBEDDED_PYTHON_RECIPE: str = r#"name = "python"
 version = "3.13.18"
 tag = "20261215"
 description = "CPython interpreter from Astral's python-build-standalone"
@@ -224,7 +224,8 @@ printf '#!/usr/bin/env node\nconsole.log("transitive-npm");\n' > "$dep/bin/dep.j
 @derive(Eq, Show)
 priv struct MixedRuntimeRecipes {
     uv: str = EMBEDDED_UV_RECIPE,
-    python3: str = EMBEDDED_PYTHON3_RECIPE,
+    python_name: str = "python",
+    python: str = EMBEDDED_PYTHON_RECIPE,
     node: str = EMBEDDED_NODE_RECIPE,
 }
 
@@ -283,13 +284,26 @@ priv fn read_runtime_recipe(path: str) -> str needs { std.sys.Fs } fails { PerfE
     }
 }
 
-priv fn mixed_runtime_recipes(dir: Option<str>) -> MixedRuntimeRecipes needs { std.sys.Fs } fails { PerfError } {
+priv fn mixed_runtime_recipes(dir: Option<str>, allow_legacy_python3: bool) -> MixedRuntimeRecipes needs { std.sys.Fs } fails { PerfError } {
     let .Some(path) = dir else {
         return MixedRuntimeRecipes {}
     }
+    let py_name: str = "python"
+    let py_text: str = try {
+        read_runtime_recipe("$path/python.toml")?
+    } catch {
+        e => {
+            if !allow_legacy_python3 {
+                fail e
+            }
+            py_name = "python3"
+            read_runtime_recipe("$path/python3.toml")?
+        },
+    }
     MixedRuntimeRecipes {
         uv: read_runtime_recipe("$path/uv.toml")?,
-        python3: read_runtime_recipe("$path/python3.toml")?,
+        python_name: py_name,
+        python: py_text,
         node: read_runtime_recipe("$path/node.toml")?,
     }
 }
@@ -297,15 +311,15 @@ priv fn mixed_runtime_recipes(dir: Option<str>) -> MixedRuntimeRecipes needs { s
 priv fn mixed_catalogs(cfg: BenchConfig) -> [MixedRuntimeRecipes; 2] needs { std.sys.Fs } fails { PerfError } {
     // Only the candidate's pins are compiled into the harness. Each staged CLI
     // checks its own exact recipe bytes during the mandatory offline lock.
-    let head = mixed_runtime_recipes(cfg.head_catalog)?
+    let head = mixed_runtime_recipes(cfg.head_catalog, false)?
     if head != (MixedRuntimeRecipes {})
         || marrow.core.sha256_str(head.uv) != PINNED_UV_RECIPE_SHA256
-        || marrow.core.sha256_str(head.python3) != PINNED_PYTHON3_RECIPE_SHA256
+        || marrow.core.sha256_str(head.python) != PINNED_PYTHON_RECIPE_SHA256
         || marrow.core.sha256_str(head.node) != PINNED_NODE_RECIPE_SHA256
     {
         fail PerfError.VerificationFailed { detail: "head runtime recipes do not match the embedded pinned catalog" }
     }
-    [mixed_runtime_recipes(cfg.base_catalog)?, move head]
+    [mixed_runtime_recipes(cfg.base_catalog, true)?, move head]
 }
 
 priv fn parse_runtime(
@@ -368,7 +382,7 @@ priv fn wheel_for_fixture(filename: str, data: str) -> marrow.core.PythonWheel {
 
 priv fn build_mixed_tools_pins(recipes: MixedRuntimeRecipes, target: marrow.core.Target) -> MixedToolPins fails { PerfError } {
     let uv = parse_runtime("uv", recipes.uv, target)?
-    let python3 = parse_runtime("python3", recipes.python3, target)?
+    let python3 = parse_runtime(recipes.python_name, recipes.python, target)?
     let node = parse_runtime("node", recipes.node, target)?
 
     let npm_spec = marrow.core.ToolSpec { provider: .Npm, name: MIXED_NPM_NAME, version: MIXED_NPM_VERSION }
@@ -465,7 +479,7 @@ priv fn stage_release_cli_with_catalog(install_dir: str, bin_src: str, recipes: 
     let staged_bin: str = "$bin_dir/marrow"
     copy_exec_file_exclusive(bin_src, staged_bin)?
     write_new_text_exclusive("$pkgs_dir/uv.toml", recipes.uv)?
-    write_new_text_exclusive("$pkgs_dir/python3.toml", recipes.python3)?
+    write_new_text_exclusive("$pkgs_dir/${recipes.python_name}.toml", recipes.python)?
     write_new_text_exclusive("$pkgs_dir/node.toml", recipes.node)?
     staged_bin
 }

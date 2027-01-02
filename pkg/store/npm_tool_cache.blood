@@ -35,7 +35,7 @@ priv fn stamp_npm_tree(
     if depth > 64u64 || !listing.invalid.is_empty() {
         fail StoreError.Core { detail: "invalid npm tree at '$dir'" }
     }
-    listing.entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    sort_dir_entries(mut listing.entries)
     for entry in listing.entries {
         let name = entry.name
         if installation_root && (name == ".marrow-complete" || name == "aliases") { continue }
@@ -102,6 +102,7 @@ priv fn publish_npm_tool(
 
 /// Prepare a native, locked npm tool in a shared absolute store. Hits need
 /// only the pinned catalog, installed Node and the complete installation.
+@cold
 pub fn prepare_npm_tool(
     store_root: str,
     pin: marrow.core.NpmToolPin,

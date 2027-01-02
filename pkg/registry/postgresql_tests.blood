@@ -1,22 +1,31 @@
 namespace marrow.registry
 
-test "postgresql_recipes_resolve_verified_targets_and_bins" {
+test "postgresql_recipe_resolves_default_and_version_override_targets_and_bins" {
     provide { std.sys.Host } {
         let index_text: str = std.sys.Fs.read_text("packages/index.toml")?
-        let majors: [str; 2] = ["16", "19"]
-        let versions: [str; 2] = ["16.16.0", "19.0.0"]
-        // Digests from the published <asset>.sha256 files, in target order.
-        let shas: [[str; 3]; 2] = [
-            [
-                "b7f002d554cd8a916d189e24b8f885d088b7909bb6d2de092f82c10274cb8251",
-                "f668fbc685cdcb71d6a82f57035bed7d97b059e2d8a1d3adf317ec36c5e861d2",
-                "05f13472e1da9df11e801fc7b1ad92408ba02fb6af7f7cbaffd346934a5e5b0a",
-            ],
-            [
-                "3165a453906bb345f54e189f65db828a76d60e7696191afd26fca6dc73ba51a4",
-                "ec7044fb9e2f1126383a869e463c8028d403d161c6a4a88501f43ca64112b623",
-                "256ae47d0e9e0e6e22586643e10ed554b54d5679b6f401ef63d09a0fbc3368d2",
-            ],
+        assert index_text.contains("\"postgresql\" = { version = \"19.0.0\", manifest = \"postgresql.toml\" }")
+        assert !index_text.contains("\"postgresql_16\"")
+        assert !index_text.contains("\"postgresql_19\"")
+
+        let r: Recipe = parse_recipe(std.sys.Fs.read_text("packages/postgresql.toml")?, "postgresql")?
+        assert r.name == "postgresql" && r.version == "19.0.0" && r.tag == "19.0.0"
+        assert r.repo == "theseus-rs/postgresql-binaries"
+        assert r.source_kind == "github-release" && r.attestation == "checksum"
+        assert r.checksum_asset == "{asset}.sha256"
+        assert r.strip_components == 1u64
+
+        let bins: [str; 12] = [
+            "postgres", "initdb", "pg_ctl", "psql", "pg_isready", "createdb",
+            "dropdb", "createuser", "dropuser", "pg_dump", "pg_dumpall", "pg_restore",
+        ]
+        assert r.bins.len() == 12u64
+        for i in 0u64..12u64 { assert r.bins[i] == bins[i] }
+
+        // Digests from the published <asset>.sha256 files for default 19.0.0, in target order.
+        let pinned_shas: [str; 3] = [
+            "3165a453906bb345f54e189f65db828a76d60e7696191afd26fca6dc73ba51a4",
+            "ec7044fb9e2f1126383a869e463c8028d403d161c6a4a88501f43ca64112b623",
+            "256ae47d0e9e0e6e22586643e10ed554b54d5679b6f401ef63d09a0fbc3368d2",
         ]
         let targets: [marrow.core.Target; 3] = [
             marrow.core.Target.DarwinArm64,
@@ -24,38 +33,36 @@ test "postgresql_recipes_resolve_verified_targets_and_bins" {
             marrow.core.Target.LinuxArm64,
         ]
         let triples: [str; 3] = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
-        let bins: [str; 12] = [
-            "postgres", "initdb", "pg_ctl", "psql", "pg_isready", "createdb",
-            "dropdb", "createuser", "dropuser", "pg_dump", "pg_dumpall", "pg_restore",
-        ]
         let empty_mirrors: Vec<str> = Vec.new<str>()
-        for m in 0u64..2u64 {
-            let name = "postgresql_${majors[m]}"
-            let v = versions[m]
-            assert index_text.contains("\"$name\" = { version = \"$v\", manifest = \"$name.toml\" }")
-            let r: Recipe = parse_recipe(std.sys.Fs.read_text("packages/$name.toml")?, name)?
-            assert r.name == name && r.version == v && r.tag == v
-            assert r.repo == "theseus-rs/postgresql-binaries"
-            assert r.source_kind == "github-release" && r.attestation == "checksum"
-            assert r.checksum_asset == "{asset}.sha256"
-            assert r.strip_components == 1u64
-            assert r.bins.len() == 12u64
-            for i in 0u64..12u64 { assert r.bins[i] == bins[i] }
-            for i in 0u64..3u64 {
-                let res: ResolvedArtifact = resolve_artifact(r, targets[i], v, empty_mirrors.view_of(), false)?
-                let asset = "postgresql-$v-${triples[i]}.tar.gz"
-                let url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/$v/$asset"
-                assert res.kind == ArtifactKind.Prebuilt
-                assert res.asset_name == asset
-                assert res.urls.len() == 1u64 && res.urls[0] == url
-                assert res.checksum_url == .Some("$url.sha256")
-                assert res.pinned_sha256 == .Some(shas[m][i].clone())
-            }
-            // Targets without a published archive fail closed.
-            for t in [marrow.core.Target.DarwinX86_64, marrow.core.Target.WindowsX86_64] {
-                let other: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(r, t, v, empty_mirrors.view_of(), false)
-                assert other.is_err()
-            }
+
+        // Default version resolves with pinned SHA-256 digests and checksum sidecar URL.
+        for i in 0u64..3u64 {
+            let res: ResolvedArtifact = resolve_artifact(r, targets[i], "19.0.0", empty_mirrors.view_of(), false)?
+            let asset = "postgresql-19.0.0-${triples[i]}.tar.gz"
+            let url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/19.0.0/$asset"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.asset_name == asset
+            assert res.urls.len() == 1u64 && res.urls[0] == url
+            assert res.checksum_url == .Some("$url.sha256")
+            assert res.pinned_sha256 == .Some(pinned_shas[i].clone())
+        }
+
+        // Another major version (16.16.0) uses the same single recipe with upstream checksum verification.
+        for i in 0u64..3u64 {
+            let res: ResolvedArtifact = resolve_artifact(r, targets[i], "16.16.0", empty_mirrors.view_of(), false)?
+            let asset = "postgresql-16.16.0-${triples[i]}.tar.gz"
+            let url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/$asset"
+            assert res.kind == ArtifactKind.Prebuilt
+            assert res.asset_name == asset
+            assert res.urls.len() == 1u64 && res.urls[0] == url
+            assert res.checksum_url == .Some("$url.sha256")
+            assert res.pinned_sha256.is_none()
+        }
+
+        // Targets without a published archive fail closed.
+        for t in [marrow.core.Target.DarwinX86_64, marrow.core.Target.WindowsX86_64] {
+            let other: Result<ResolvedArtifact, RegistryError> = try resolve_artifact(r, t, "19.0.0", empty_mirrors.view_of(), false)
+            assert other.is_err()
         }
     }
 }

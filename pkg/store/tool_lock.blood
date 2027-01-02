@@ -1,5 +1,6 @@
 namespace marrow.store
 
+@cold
 priv fn resolve_go_locks(
     tools: [marrow.core.ToolSpec],
     existing: Option<marrow.core.Lockfile>,
@@ -45,6 +46,7 @@ priv fn resolve_go_locks(
 }
 
 // Reuse each graph independently, even if a sibling changed or was removed.
+@cold
 priv fn resolve_python_locks(
     tools: [marrow.core.ToolSpec],
     existing: Option<marrow.core.Lockfile>,
@@ -89,6 +91,7 @@ priv fn resolve_python_locks(
     pins
 }
 
+@cold
 priv fn resolve_npm_locks(
     tools: [marrow.core.ToolSpec],
     existing: Option<marrow.core.Lockfile>,

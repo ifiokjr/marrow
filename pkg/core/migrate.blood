@@ -670,6 +670,7 @@ pub fn migrate_devenv_project(
     migrate_devenv_with_pins_opt(nix_text, yaml_text, lock_text, available_pins, .Some(target))
 }
 
+@cold
 priv fn migrate_devenv_with_pins_opt(
     nix_text: str,
     yaml_text: str,
@@ -1142,6 +1143,7 @@ priv fn pin_note(input: str, inputs: [InputPin]) -> str {
 }
 
 /// Turns the marks collected while scanning into report entries.
+@cold
 priv fn report_marks(
     nix_text: str,
     tokens: [ExtractedPkgToken],
@@ -1324,6 +1326,20 @@ priv fn is_plausible_nix_pkg_token(tok: str) -> bool {
     true
 }
 
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+@cold
 priv fn map_nix_pkg_name(raw: str) -> str {
     let cleaned: str = raw.trim()
     if cleaned.starts_with("pkgs.") {
@@ -1334,10 +1350,25 @@ priv fn map_nix_pkg_name(raw: str) -> str {
         "fd" | "fdfind" => "fd",
         "yq-go" => "yq",
         "nodePackages.pnpm" => "pnpm",
-        other => other.clone(),
+        "nodejs" => "node",
+        "python3" => "python",
+        other => {
+            if other.starts_with("nodejs_") && is_ascii_digits(other[7..other.len()]) {
+                "node"
+            } else if other.starts_with("postgresql_") && is_ascii_digits(other[11..other.len()]) {
+                "postgresql"
+            } else if other.starts_with("tailwindcss_") && is_ascii_digits(other[12..other.len()]) {
+                "tailwindcss"
+            } else if other.starts_with("python3") && is_ascii_digits(other[7..other.len()]) {
+                "python"
+            } else {
+                other.clone()
+            }
+        },
     }
 }
 
+@cold
 priv fn scan_nix_module(
     nix_text: str,
     target: Option<Target>,

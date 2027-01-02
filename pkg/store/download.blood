@@ -567,6 +567,7 @@ priv fn run_live_blob_download_batch_with_program(
     )?
 }
 
+@cold
 priv fn run_live_blob_download_batch_with_timeout(
     program: str,
     tasks: Vec<BlobDownloadTask>,
