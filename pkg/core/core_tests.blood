@@ -975,3 +975,189 @@ ripgrep = { version = "16.0.0", from_source = true, aliases = { grep = "rg" } }
         assert res.is_err()
     }
 }
+
+test "manifest_parses_multi_source_registries_and_lockfile_provenance" {
+    let m: Manifest = parse_manifest("""
+[registries]
+default = "packages"
+mirrors = []
+fork = "../my-packages"
+team = "github:ifiokjr/marrow-packages@v1.0.0"
+sub = "github:ifiokjr/tools@abc123/catalog"
+rootrepo = "github:ifiokjr/root-pkgs@v2.0.0/."
+hosted = "https://packages.example.com/marrow/"
+inline_local = { path = "local-pkgs" }
+
+[registries.tagged]
+github = "ifiokjr/marrow-packages"
+ref = "releases/v1.2.3"
+path = "pkgs"
+
+[packages]
+ripgrep = "16.0.0"
+neovim = { version = "0.13.0", source = "fork", aliases = { vim = "nvim" } }
+custom = { version = "1.0.0", source = "team" }
+forked = { version = "0.13.0", repo = "ifiokjr/neovim" }
+hosted-pkg = { version = "2.0.0", source = "hosted" }
+""")?
+    assert m.registries.sources.len() == 7u64
+    let .Some(r_fork) = m.registries.find_source("fork") else { assert false; return }
+    assert r_fork.lock_id() == "fork:path:../my-packages"
+    assert r_fork.recipe_url("neovim").is_none()
+    assert !m.registries.is_remote_source("fork")
+
+    let .Some(r_team) = m.registries.find_source("team") else { assert false; return }
+    assert r_team.lock_id() == "team:github:ifiokjr/marrow-packages@v1.0.0/packages"
+    assert r_team.recipe_url("custom") == .Some("https://raw.githubusercontent.com/ifiokjr/marrow-packages/v1.0.0/packages/custom.toml")
+    assert m.registries.is_remote_source("team")
+
+    let .Some(r_sub) = m.registries.find_source("sub") else { assert false; return }
+    assert r_sub.recipe_url("x") == .Some("https://raw.githubusercontent.com/ifiokjr/tools/abc123/catalog/x.toml")
+
+    let .Some(r_root) = m.registries.find_source("rootrepo") else { assert false; return }
+    assert r_root.recipe_url("x") == .Some("https://raw.githubusercontent.com/ifiokjr/root-pkgs/v2.0.0/x.toml")
+
+    let .Some(r_hosted) = m.registries.find_source("hosted") else { assert false; return }
+    assert r_hosted.lock_id() == "hosted:url:https://packages.example.com/marrow"
+    assert r_hosted.recipe_url("hosted-pkg") == .Some("https://packages.example.com/marrow/hosted-pkg.toml")
+
+    let .Some(r_tagged) = m.registries.find_source("tagged") else { assert false; return }
+    assert r_tagged.recipe_url("x") == .Some("https://raw.githubusercontent.com/ifiokjr/marrow-packages/releases/v1.2.3/pkgs/x.toml")
+
+    // Lockfile serialization omits registry/repo for default-catalog packages, and preserves them when set.
+    let sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let lock_def: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: [LockPackage {
+            name: "ripgrep",
+            version: "16.0.0",
+            target: "darwin-arm64",
+            url: "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/rg.tar.gz",
+            sha256: sha.clone(),
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: ["rg"],
+            strip_components: 1u64,
+            store_key: store_key("ripgrep", "16.0.0", "darwin-arm64", sha),
+        }],
+    }
+    let ser_def: str = serialize_lockfile(lock_def)
+    assert !ser_def.contains("registry =") && !ser_def.contains("repo =")
+
+    let lock_multi: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: [
+            LockPackage {
+                name: "ripgrep",
+                version: "16.0.0",
+                target: "darwin-arm64",
+                url: "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/rg.tar.gz",
+                sha256: sha.clone(),
+                source_kind: "github-release",
+                attestation: "checksum",
+                bins: ["rg"],
+                strip_components: 1u64,
+                store_key: store_key("ripgrep", "16.0.0", "darwin-arm64", sha),
+            },
+            LockPackage {
+                name: "neovim",
+                version: "0.13.0",
+                target: "darwin-arm64",
+                url: "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim.tar.gz",
+                sha256: sha.clone(),
+                source_kind: "github-release",
+                attestation: "checksum",
+                bins: ["nvim"],
+                strip_components: 1u64,
+                store_key: store_key("neovim", "0.13.0", "darwin-arm64", sha),
+                registry: "fork:path:../my-packages",
+            },
+            LockPackage {
+                name: "custom",
+                version: "1.0.0",
+                target: "darwin-arm64",
+                url: "https://example.com/custom.tar.gz",
+                sha256: sha.clone(),
+                source_kind: "github-release",
+                attestation: "checksum",
+                bins: ["custom"],
+                strip_components: 0u64,
+                store_key: store_key("custom", "1.0.0", "darwin-arm64", sha),
+                registry: "team:github:ifiokjr/marrow-packages@v1.0.0/packages",
+            },
+            LockPackage {
+                name: "forked",
+                version: "0.13.0",
+                target: "darwin-arm64",
+                url: "https://github.com/ifiokjr/neovim/releases/download/v0.13.0/nvim.tar.gz",
+                sha256: sha.clone(),
+                source_kind: "github-release",
+                attestation: "none",
+                bins: ["nvim"],
+                strip_components: 1u64,
+                store_key: store_key("forked", "0.13.0", "darwin-arm64", sha),
+                repo: "ifiokjr/neovim",
+            },
+            LockPackage {
+                name: "hosted-pkg",
+                version: "2.0.0",
+                target: "darwin-arm64",
+                url: "https://packages.example.com/marrow/hosted-pkg.tar.gz",
+                sha256: sha.clone(),
+                source_kind: "official-dist",
+                attestation: "checksum",
+                bins: ["hosted-pkg"],
+                strip_components: 0u64,
+                store_key: store_key("hosted-pkg", "2.0.0", "darwin-arm64", sha),
+                registry: "hosted:url:https://packages.example.com/marrow",
+            },
+        ],
+    }
+    let parsed_lock: Lockfile = parse_lockfile(serialize_lockfile(lock_multi))?
+    assert lockfile_matches_manifest(parsed_lock, m, Target.DarwinArm64, false)
+
+    // Bumping team registry ref invalidates the lock.
+    let bumped: Manifest = parse_manifest("""
+[registries]
+fork = "../my-packages"
+team = "github:ifiokjr/marrow-packages@v2.0.0"
+hosted = "https://packages.example.com/marrow"
+
+[packages]
+ripgrep = "16.0.0"
+neovim = { version = "0.13.0", source = "fork", aliases = { vim = "nvim" } }
+custom = { version = "1.0.0", source = "team" }
+forked = { version = "0.13.0", repo = "ifiokjr/neovim" }
+hosted-pkg = { version = "2.0.0", source = "hosted" }
+""")?
+    assert !lockfile_matches_manifest(parsed_lock, bumped, Target.DarwinArm64, false)
+
+    // Forged URL that does not match spec.repo fails lock matching.
+    let bad_repo_lock: Lockfile = parsed_lock.clone()
+    bad_repo_lock.packages[1].url = "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim.tar.gz"
+    assert !lockfile_matches_manifest(bad_repo_lock, m, Target.DarwinArm64, false)
+
+    // Fail-closed manifest validation on bad registries and package source/repo options.
+    for bad in [
+        "[registries]\ntoken = \"abc\"\n",
+        "[registries]\nhttp_bad = \"http://packages.example.com\"\n",
+        "[registries]\nuserinfo = \"https://user:pass@packages.example.com\"\n",
+        "[registries]\nquery = \"https://packages.example.com/marrow?x=1\"\n",
+        "[registries]\nfrag = \"https://packages.example.com/marrow#a\"\n",
+        "[registries]\nnoref = \"github:ifiokjr/marrow-packages\"\n",
+        "[registries]\nbadrepo = \"github:not-a-repo@v1.0.0\"\n",
+        "[registries]\nbadsub = \"github:ifiokjr/marrow-packages@v1.0.0/../escape\"\n",
+        "[registries]\nfork = \"../a\"\n[registries.fork]\npath = \"../b\"\n",
+        "[registries.fork]\npath = \"../a\"\n[registries.fork]\npath = \"../b\"\n",
+        "[registries.default]\npath = \"../a\"\n",
+        "[packages]\nneovim = { version = \"0.13.0\", source = \"missing\" }\n",
+        "[packages]\nneovim = { version = \"0.13.0\", repo = \"not-owner-repo\" }\n",
+        "[packages]\nneovim = { version = \"0.13.0\", repo = \"ifiokjr/neovim\", from_source = true }\n",
+        "[registries]\nteam = \"github:ifiokjr/pkgs@v1.0.0\"\n[packages]\nneovim = { version = \"0.13.0\", source = \"team\", from_source = true }\n",
+    ] {
+        let res: Result<Manifest, CoreError> = try parse_manifest(bad)
+        assert res.is_err()
+    }
+}

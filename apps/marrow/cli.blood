@@ -699,29 +699,70 @@ pub fn format_status_json(st: marrow.store.ProjectStatus) -> str {
 @cold
 priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, marrow.store.CommandRunner } {
     if args.len == 0u64 {
-        write_stderr("usage: marrow pkg <list|info|search> [...] [--json]")
+        write_stderr("usage: marrow pkg <list|info|search> [...] [--source <name>] [--json]")
         return 2u8
     }
     let sub: str = args[0]
     if sub == "-h" || sub == "--help" {
-        write_stdout("usage: marrow pkg <list|info <name>|search <query>> [--json]\n")
+        write_stdout("usage: marrow pkg <list|info <name>|search <query>> [--source <name>] [--json]\n")
         return 0u8
     }
 
     let as_json: bool = false
+    let source_name: str = ""
     let pos: Vec<str> = Vec.new<str>()
-    for i in 1u64..args.len {
-        if args[i] == "--json" {
+    let ai: u64 = 1u64
+    while ai < args.len {
+        let a: str = args[ai]
+        if a == "--json" {
             as_json = true
+            ai += 1u64
+        } else if a == "--source" {
+            if ai + 1u64 >= args.len {
+                write_stderr("error: --source requires a registry name")
+                return 2u8
+            }
+            source_name = args[ai + 1u64].clone()
+            ai += 2u64
+        } else if a.starts_with("--source=") {
+            source_name = a[9..a.len()].clone()
+            ai += 1u64
         } else {
-            pos.push(args[i].clone())
+            pos.push(a.clone())
+            ai += 1u64
         }
     }
 
     let cwd: str = marrow.store.current_dir()
     let proj_root: str = marrow.store.find_project_root(cwd) ?? cwd
-    let manifest_default: str = load_registry_default(proj_root)
-    let dirs: Vec<str> = marrow.registry.discover_registry_dirs(proj_root, manifest_default, marrow.store.CommandRunner.self_path())
+    let regs: marrow.core.RegistriesConfig = load_project_registries(proj_root)
+    let dirs: Vec<str> = Vec.new<str>()
+    let named_reg: Option<marrow.core.NamedRegistry> = .None
+    if !source_name.is_empty() && source_name != "default" {
+        let .Some(reg) = regs.find_source(source_name) else {
+            write_stderr("error: unknown registry '$source_name' (declare it under [registries] in marrow.toml)")
+            return 1u8
+        }
+        match reg.source {
+            .LocalPath { path } => {
+                let d: str = if path.starts_with("/") {
+                    std.path.normalize(path)
+                } else {
+                    std.path.normalize(std.path.join(proj_root, path))
+                }
+                dirs.push(d)
+            },
+            .GitHub { .. } | .HttpsUrl { .. } => {
+                if sub != "info" {
+                    write_stderr("error: remote registry '$source_name' does not support `marrow pkg $sub`; use `marrow pkg info <name> --source $source_name`")
+                    return 1u8
+                }
+                named_reg = .Some(move reg)
+            },
+        }
+    } else {
+        dirs = marrow.registry.discover_registry_dirs(proj_root, regs.default, marrow.store.CommandRunner.self_path())
+    }
 
     match sub {
         "list" => {
@@ -767,16 +808,26 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         },
         "info" => {
             if pos.is_empty() {
-                write_stderr("usage: marrow pkg info <name> [--json]")
+                write_stderr("usage: marrow pkg info <name> [--source <name>] [--json]")
                 return 2u8
             }
             let name: str = pos[0].clone()
-            let r: marrow.registry.Recipe = try {
-                marrow.registry.load_recipe(dirs.view_of(), name)?
-            } catch {
-                e => {
-                    write_stderr("error: ${e.message()}")
-                    return 1u8
+            let r: marrow.registry.Recipe = match named_reg {
+                .Some(reg) => try {
+                    marrow.store.load_recipe_from_named_registry(proj_root, reg, name, false)?
+                } catch {
+                    e => {
+                        write_stderr("error: ${e.message()}")
+                        return 1u8
+                    },
+                },
+                .None => try {
+                    marrow.registry.load_recipe(dirs.view_of(), name)?
+                } catch {
+                    e => {
+                        write_stderr("error: ${e.message()}")
+                        return 1u8
+                    },
                 },
             }
             if as_json {
@@ -815,23 +866,24 @@ priv fn cmd_pkg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     }
 }
 
-priv fn load_registry_default(project_root: str) -> str needs { std.sys.Fs } {
+@cold
+priv fn load_project_registries(project_root: str) -> marrow.core.RegistriesConfig needs { std.sys.Fs } {
     let mpath: str = std.path.join(project_root, "marrow.toml")
     let text_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(mpath)?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => .None,
     }
-    let .Some(text) = text_opt else { return "packages" }
+    let .Some(text) = text_opt else { return marrow.core.RegistriesConfig {} }
     try {
         let m: marrow.core.Manifest = marrow.core.parse_manifest(text)?
-        m.registries.default
+        m.registries
     } catch {
         marrow.core.CoreError.Toml { .. }
         | marrow.core.CoreError.InvalidManifest { .. }
         | marrow.core.CoreError.InvalidLockfile { .. }
         | marrow.core.CoreError.UnsupportedTarget { .. }
-        | marrow.core.CoreError.UnknownTemplate { .. } => "packages",
+        | marrow.core.CoreError.UnknownTemplate { .. } => marrow.core.RegistriesConfig {},
     }
 }
 
@@ -1178,7 +1230,7 @@ priv fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
 
     let cwd: str = marrow.store.current_dir()
     let proj_root: str = marrow.store.find_project_root(cwd) ?? cwd
-    let manifest_default: str = load_registry_default(proj_root)
+    let manifest_default: str = load_project_registries(proj_root).default
     let dirs: Vec<str> = marrow.registry.discover_registry_dirs(proj_root, manifest_default, marrow.store.CommandRunner.self_path())
     let recipes: Vec<marrow.registry.Recipe> = try {
         marrow.registry.list_recipes(dirs.view_of())?

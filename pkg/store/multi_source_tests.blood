@@ -1,0 +1,318 @@
+namespace marrow.store
+
+priv struct MockUrlResponse {
+    url: str,
+    body: str,
+}
+
+priv fn mock_find_url_arg(args: Vec<str>) -> str {
+    for i in 0u64..args.len() {
+        if args[i] == "--url" && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+    }
+    ""
+}
+
+priv fn mock_append_log(log_file: str, line: str) needs { std.sys.Fs } fails { StoreError } {
+    if log_file.is_empty() {
+        return
+    }
+    let exists: bool = try { std.sys.Fs.exists(log_file)? } catch { e => fail io_err(e) }
+    let prev: str = if exists {
+        try {
+            std.sys.Fs.read_text(log_file)?
+        } catch {
+            std.sys.IoError { path, kind } => fail StoreError.Io { path, detail: kind.message() },
+            std.Malformed { .. } => fail StoreError.Core { detail: "invalid utf-8 in mock log" },
+        }
+    } else {
+        ""
+    }
+    try {
+        std.sys.write_text(log_file, "$prev$line\n")?
+    } catch {
+        e => fail io_err(e),
+    }
+}
+
+priv layer MultiSourceCurlRunner(
+    responses: Vec<MockUrlResponse>,
+    log_file: str,
+): CommandRunner needs { std.sys.Fs } {
+    fn run_capture(program: str, args: Vec<str>, _cwd: str) -> RunnerOutput fails { StoreError } {
+        if program == "curl" {
+            let url: str = mock_find_url_arg(args)
+            mock_append_log(log_file, "GET:$url")?
+            for i in 0u64..responses.len() {
+                if responses[i].url == url {
+                    return RunnerOutput { exit_code: 0u8, stdout: responses[i].body.clone(), stderr: "" }
+                }
+            }
+            return RunnerOutput { exit_code: 22u8, stdout: "", stderr: "404: $url" }
+        }
+        fail StoreError.Core { detail: "unexpected command '$program' in MultiSourceCurlRunner" }
+    }
+    fn run_capture_stdin(program: str, args: Vec<str>, _cwd: str, _stdin: str) -> RunnerOutput fails { StoreError } {
+        if program == "curl" {
+            let url: str = mock_find_url_arg(args)
+            mock_append_log(log_file, "AUTH_GET:$url")?
+            for i in 0u64..responses.len() {
+                if responses[i].url == url {
+                    return RunnerOutput { exit_code: 0u8, stdout: responses[i].body.clone(), stderr: "" }
+                }
+            }
+            return RunnerOutput { exit_code: 22u8, stdout: "", stderr: "404: $url" }
+        }
+        fail StoreError.Core { detail: "unexpected stdin command '$program' in MultiSourceCurlRunner" }
+    }
+    fn run_inherit(_program: str, _args: Vec<str>, _cwd: str, _env: Option<std.sys.EnvMap>) -> u8 fails { StoreError } {
+        fail StoreError.Core { detail: "unexpected run_inherit in MultiSourceCurlRunner" }
+    }
+    fn download_blobs_batch(_tasks: Vec<BlobDownloadTask>, _github_token: Option<str>, _max_concurrency: u64) -> bool fails { StoreError } {
+        false
+    }
+    fn self_path() -> str { "/missing/marrow" }
+    fn pid() -> u32 { 4242u32 }
+}
+
+test "multi_source_local_remote_and_repo_fork_override_lock_and_offline_sync" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-multisrc-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.join("project")?
+        let def_reg: str = std.path.join(root, "packages")
+        let fork_reg: str = tmp.join("fork-packages")?
+        let store: str = tmp.join("store")?
+        let home: str = tmp.join("home")?
+        let log_file: str = tmp.join("curl.log")?
+        std.sys.Fs.make_dir_all(def_reg)?
+        std.sys.Fs.make_dir_all(fork_reg)?
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.Fs.make_dir_all(home)?
+
+        let def_body: str = "#!/bin/sh\necho default-nvim\n"
+        let def_sha: str = marrow.core.sha256_str(def_body)
+        let fork_body: str = "#!/bin/sh\necho fork-nvim\n"
+        let fork_sha: str = marrow.core.sha256_str(fork_body)
+        let gh_body: str = "#!/bin/sh\necho gh-tool\n"
+        let gh_sha: str = marrow.core.sha256_str(gh_body)
+        let hosted_body: str = "#!/bin/sh\necho hosted-tool\n"
+        let hosted_sha: str = marrow.core.sha256_str(hosted_body)
+        let repo_fork_body: str = "#!/bin/sh\necho ifiok-fork-jq\n"
+        let repo_fork_sha: str = marrow.core.sha256_str(repo_fork_body)
+
+        // Seed default catalog with neovim and jq.
+        std.sys.write_text(std.path.join(def_reg, "neovim.toml"), """
+name = "neovim"
+version = "0.13.0"
+tag = "v0.13.0"
+repo = "neovim/neovim"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["nvim"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "nvim-default-mac"
+
+[sha256]
+darwin-arm64 = "$def_sha"
+""")?
+        std.sys.write_text(std.path.join(def_reg, "jq.toml"), """
+name = "jq"
+version = "1.8.2"
+tag = "jq-1.8.2"
+repo = "jqlang/jq"
+source_kind = "github-release"
+attestation = "github-provenance"
+bins = ["jq"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "jq-macos-arm64"
+
+[sha256]
+darwin-arm64 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+""")?
+
+        // Seed separate local fork registry with a different neovim pin.
+        std.sys.write_text(std.path.join(fork_reg, "neovim.toml"), """
+name = "neovim"
+version = "0.13.0"
+tag = "v0.13.0-custom"
+repo = "ifiokjr/neovim"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["nvim"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "nvim-fork-mac"
+
+[sha256]
+darwin-arm64 = "$fork_sha"
+""")?
+
+        let gh_recipe_url: str = "https://raw.githubusercontent.com/ifiokjr/marrow-packages/v1.0.0/packages/ghtool.toml"
+        let gh_recipe_body: str = """
+name = "ghtool"
+version = "2.1.0"
+tag = "v2.1.0"
+repo = "ifiokjr/ghtool"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["ghtool"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "ghtool-mac"
+
+[sha256]
+darwin-arm64 = "$gh_sha"
+"""
+        let hosted_recipe_url: str = "https://packages.example.invalid/marrow/hostedtool.toml"
+        let hosted_recipe_body: str = """
+name = "hostedtool"
+version = "3.0.0"
+source_kind = "official-dist"
+attestation = "checksum"
+bins = ["hostedtool"]
+strip_components = 0
+
+[assets]
+darwin-arm64 = "https://packages.example.invalid/blobs/hostedtool-3.0.0-mac"
+
+[sha256]
+darwin-arm64 = "$hosted_sha"
+"""
+        let fork_api_url: str = "https://api.github.com/repos/ifiokjr/jq/releases/tags/jq-1.8.2"
+        let fork_dl_url: str = "https://github.com/ifiokjr/jq/releases/download/jq-1.8.2/jq-macos-arm64"
+        let fork_api_body: str = """
+{"tag_name":"jq-1.8.2","draft":false,"html_url":"https://github.com/ifiokjr/jq/releases/tag/jq-1.8.2",
+"assets":[{"name":"jq-macos-arm64","state":"uploaded","browser_download_url":"$fork_dl_url","digest":"sha256:$repo_fork_sha"}]}
+"""
+
+        let manifest_text: str = """
+[project]
+name = "multi-source-demo"
+
+[registries]
+default = "packages"
+fork = "../fork-packages"
+team = "github:ifiokjr/marrow-packages@v1.0.0"
+hosted = "https://packages.example.invalid/marrow"
+
+[packages]
+neovim = { version = "0.13.0", source = "fork", aliases = { vim = "nvim" } }
+ghtool = { version = "2.1.0", source = "team" }
+hostedtool = { version = "3.0.0", source = "hosted" }
+jq = { version = "1.8.2", repo = "ifiokjr/jq", aliases = { json = "jq" } }
+"""
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_text)?
+        std.sys.write_text(blob_path(store, fork_sha), fork_body)?
+        std.sys.write_text(blob_path(store, gh_sha), gh_body)?
+        std.sys.write_text(blob_path(store, hosted_sha), hosted_body)?
+        std.sys.write_text(blob_path(store, repo_fork_sha), repo_fork_body)?
+
+        let responses: Vec<MockUrlResponse> = [
+            MockUrlResponse { url: gh_recipe_url.clone(), body: gh_recipe_body },
+            MockUrlResponse { url: hosted_recipe_url.clone(), body: hosted_recipe_body },
+            MockUrlResponse { url: fork_api_url.clone(), body: fork_api_body },
+        ]
+        let target: marrow.core.Target = marrow.core.Target.DarwinArm64
+
+        provide { std.sys.Env.Test, MultiSourceCurlRunner(responses, log_file) } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("GITHUB_TOKEN", "ghp_test_secret_token")
+
+            // 1. Offline lock refuses remote registries before existing pins exist.
+            let off_fail: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, true, target)
+            assert off_fail.is_err()
+            if off_fail is .Err(e) {
+                assert e.message().contains("remote registry")
+                assert e.message().contains("offline")
+            }
+
+            // 2. Online lock resolves all four packages from their distinct sources.
+            let locked: marrow.core.Lockfile = lock_project(root, false, target)?
+            assert locked.packages.len() == 4u64
+            let .Some(p_nvim) = locked.find_package("neovim") else { assert false; return }
+            assert p_nvim.sha256 == fork_sha
+            assert p_nvim.registry == "fork:path:../fork-packages"
+            assert p_nvim.url.contains("ifiokjr/neovim")
+
+            let .Some(p_gh) = locked.find_package("ghtool") else { assert false; return }
+            assert p_gh.sha256 == gh_sha
+            assert p_gh.registry == "team:github:ifiokjr/marrow-packages@v1.0.0/packages"
+
+            let .Some(p_hosted) = locked.find_package("hostedtool") else { assert false; return }
+            assert p_hosted.sha256 == hosted_sha
+            assert p_hosted.registry == "hosted:url:https://packages.example.invalid/marrow"
+
+            let .Some(p_jq) = locked.find_package("jq") else { assert false; return }
+            assert p_jq.sha256 == repo_fork_sha
+            assert p_jq.repo == "ifiokjr/jq"
+            assert p_jq.url == fork_dl_url
+            assert p_jq.attestation == "none"
+
+            // Verify GITHUB_TOKEN was sent ONLY to api.github.com (never raw.githubusercontent.com or hosted URL).
+            let curl_log: str = std.sys.Fs.read_text(log_file)?
+            assert curl_log.contains("GET:$gh_recipe_url\n")
+            assert curl_log.contains("GET:$hosted_recipe_url\n")
+            assert curl_log.contains("AUTH_GET:$fork_api_url\n")
+            assert !curl_log.contains("AUTH_GET:$gh_recipe_url")
+            assert !curl_log.contains("AUTH_GET:$hosted_recipe_url")
+
+            // 3. Offline sync succeeds with ZERO network requests and links all bins + aliases.
+            std.sys.write_text(log_file, "")?
+            let rep: SyncReport = sync_project_offline(root, target)?
+            assert rep.total_packages == 4u64
+            assert rep.linked_bins == 6u64 // nvim, vim, ghtool, hostedtool, jq, json
+            assert std.sys.Fs.read_text(log_file)?.is_empty()
+            let bin_dir: str = env_bin_dir(store, rep.env_key)
+            assert std.sys.Fs.exists(std.path.join(bin_dir, "vim"))?
+            assert std.sys.Fs.exists(std.path.join(bin_dir, "json"))?
+
+            // 4. Local named registry fails closed when package is absent (never falls back to default catalog).
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[registries]
+default = "packages"
+fork = "../fork-packages"
+
+[packages]
+jq = { version = "1.8.2", source = "fork" }
+""")?
+            let missing_in_fork: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, true, target)
+            assert missing_in_fork.is_err()
+            if missing_in_fork is .Err(e) {
+                assert e.message().contains("not found")
+            }
+
+            // 5. Repo override on a non-github-release recipe fails closed.
+            std.sys.write_text(std.path.join(fork_reg, "distpkg.toml"), """
+name = "distpkg"
+version = "1.0.0"
+source_kind = "official-dist"
+bins = ["distpkg"]
+
+[assets]
+darwin-arm64 = "https://dist.example/distpkg.tar.gz"
+""")?
+            std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[registries]
+fork = "../fork-packages"
+
+[packages]
+distpkg = { version = "1.0.0", source = "fork", repo = "ifiokjr/distpkg" }
+""")?
+            let bad_repo_kind: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, false, target)
+            assert bad_repo_kind.is_err()
+            if bad_repo_kind is .Err(e) {
+                assert e.message().contains("github-release")
+            }
+        }
+    }
+}

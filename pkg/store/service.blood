@@ -517,3 +517,7 @@ pub fn download_file(url: str, dest_path: str, github_token: Option<str>) needs 
 pub fn fetch_text(url: str, github_token: Option<str>) -> str needs { CommandRunner } fails { StoreError } {
     run_curl(url, .None, false, github_token, .None)?.stdout
 }
+
+pub fn fetch_text_bounded(url: str, github_token: Option<str>, max_bytes: u64) -> str needs { CommandRunner } fails { StoreError } {
+    run_curl(url, .None, false, github_token, .Some(max_bytes))?.stdout
+}

@@ -15,6 +15,8 @@ pub struct LockPackage {
     pub schema_version: u64 = 1u64,
     pub has_wrap: bool = false,
     pub wrap: Vec<str> = Vec.new<str>(),
+    pub registry: str = "",
+    pub repo: str = "",
 }
 
 @derive(Eq, Show)
@@ -139,6 +141,21 @@ priv fn parse_lock_package_section(
         },
         .Some(_) => fail lock_pkg_err(sname, "' field 'store_key' must be a string"),
     }
+    let registry: str = match find_entry_view(entries, "registry") {
+        .None => "",
+        .Some(.Str(s)) => s.clone(),
+        .Some(_) => fail lock_pkg_err(sname, "' field 'registry' must be a string"),
+    }
+    let repo: str = match find_entry_view(entries, "repo") {
+        .None => "",
+        .Some(.Str(s)) => {
+            if !s.is_empty() && !is_valid_github_repo(s) {
+                fail lock_pkg_err(sname, "' has invalid 'repo' field")
+            }
+            s.clone()
+        },
+        .Some(_) => fail lock_pkg_err(sname, "' field 'repo' must be a string"),
+    }
     let strip_i: i64 = entry_i64(entries, "strip_components") ?? 0i64
     LockPackage {
         name,
@@ -154,6 +171,8 @@ priv fn parse_lock_package_section(
         schema_version: pkg_schema,
         has_wrap,
         wrap: move wrap,
+        registry,
+        repo,
     }
 }
 
@@ -267,6 +286,12 @@ priv fn write_lock_package(mut out: std.bytes.Bytes, p: LockPackage) {
     if p.schema_version >= 2u64 && p.has_wrap {
         write_lock_str_array(mut out, "\nwrap", p.wrap.view_of())
     }
+    if !p.registry.is_empty() {
+        write_lock_string(mut out, "\nregistry", p.registry)
+    }
+    if !p.repo.is_empty() {
+        write_lock_string(mut out, "\nrepo", p.repo)
+    }
     write_lock_string(mut out, "\nstore_key", p.store_key)
     buf_push_byte(mut out, '\n')
 }
@@ -326,12 +351,24 @@ pub fn lock_package_matches_spec(
     spec: PackageSpec,
     target: Target,
     cli_from_source: bool,
+    expected_registry: str = "",
 ) -> bool {
     if pkg.schema_version < 1u64 || pkg.schema_version > MAX_RECIPE_SCHEMA {
         return false
     }
     if pkg.schema_version < 2u64 && pkg.has_wrap {
         return false
+    }
+    if pkg.registry != expected_registry || pkg.repo != spec.repo {
+        return false
+    }
+    if !spec.repo.is_empty() {
+        if !is_valid_github_repo(spec.repo) || pkg.source_kind != "github-release" {
+            return false
+        }
+        if !pkg.url.starts_with("https://github.com/${spec.repo}/releases/download/") {
+            return false
+        }
     }
     if !is_valid_path_component(spec.name) || !is_valid_path_component(pkg.name) {
         return false
@@ -439,7 +476,10 @@ pub fn lockfile_matches_manifest(
         let .Some(pkg) = lock.find_package(spec.name) else {
             return false
         }
-        if !lock_package_matches_spec(pkg, spec, target, cli_from_source) {
+        let .Some(expected_reg) = manifest.registries.expected_lock_registry(spec.source) else {
+            return false
+        }
+        if !lock_package_matches_spec(pkg, spec, target, cli_from_source, expected_reg) {
             return false
         }
     }
