@@ -1,4 +1,4 @@
-name = "python3"
+name = "python"
 version = "3.13.18"
 tag = "20261215"
 description = "CPython interpreter from Astral's python-build-standalone"

@@ -126,7 +126,7 @@ Run `marrow cache path` to print the cache root. Marrow uses the first available
 
 | Milestone | Targets | Scope |
 | --- | --- | --- |
-| **Milestone 1** | `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `darwin-x86_64` | Project environments, Bash, Zsh, fish and Nushell hooks, SHA-256 checks and package-only profiles. The [44-package catalog](../packages/index.toml) varies by target. |
+| **Milestone 1** | `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `darwin-x86_64` | Project environments, Bash, Zsh, fish and Nushell hooks, SHA-256 checks and package-only profiles. The [104-package catalog](../packages/index.toml) varies by target. |
 | **Milestone 2 (planned)** | `windows-x86_64`, `windows-arm64` and the Linux/macOS machine tier | PowerShell and Nushell activation on Windows, executable links and ZIP extraction on Windows, machine generations and service management with systemd or launchd. |
 
 Some recipes already include `windows-x86_64` assets and the CLI recognizes that target for locking. Windows activation and runtime provenance verification remain planned. Other planned work includes user shell configuration and dotfiles, and garbage collection based on live project and profile references.

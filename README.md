@@ -173,6 +173,7 @@ dev = "pnpm run dev"
 | `marrow hook <zsh\|bash\|fish\|nu>` | Print the shell’s directory hook. |
 | `marrow exec -- <cmd...>` | Run a command in the project environment from the current directory. |
 | `marrow run <script> [args...]` | Run a declared script from the project root. |
+| `marrow setup [--check \| --force] [name...]` | Run due `[setup]` steps to prepare a fresh checkout. |
 | `marrow up [name...]` | Start all [project processes](docs/manifest-spec.md#processesname) or the named processes and their dependencies in the foreground. |
 | `marrow which <tool>` | Search project bin directories, then the system paths allowed by the isolation mode. |
 | `marrow status [--json]` | Show project, environment key and readiness. |
@@ -188,7 +189,7 @@ Use `marrow --help` (`-h`) for the command list and `marrow --version` (`-V`) fo
 
 ## Package catalog
 
-The [catalog](packages/index.toml) contains 44 packages, including compilers, runtimes, package managers, search tools, formatters, linters and CI utilities. Each recipe lists the available targets and release artifacts.
+The [catalog](packages/index.toml) contains 104 packages, including compilers, runtimes, package managers, search tools, formatters, linters and CI utilities. Each recipe lists the available targets and release artifacts.
 
 ## Docs & identity
 

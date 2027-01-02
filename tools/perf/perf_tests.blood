@@ -1800,10 +1800,10 @@ test "evaluate_transfer_metric_and_aggregate_report_fail_closed_on_budget_violat
 test "warm_mixed_tools_embedded_recipes_match_catalog_and_locks_validate_all_unix_targets" {
     provide { std.sys.Host } {
         assert std.sys.Fs.read_text("packages/uv.toml")? == EMBEDDED_UV_RECIPE
-        assert std.sys.Fs.read_text("packages/python3.toml")? == EMBEDDED_PYTHON3_RECIPE
+        assert std.sys.Fs.read_text("packages/python.toml")? == EMBEDDED_PYTHON_RECIPE
         assert std.sys.Fs.read_text("packages/node.toml")? == EMBEDDED_NODE_RECIPE
         assert marrow.core.sha256_str(EMBEDDED_UV_RECIPE) == PINNED_UV_RECIPE_SHA256
-        assert marrow.core.sha256_str(EMBEDDED_PYTHON3_RECIPE) == PINNED_PYTHON3_RECIPE_SHA256
+        assert marrow.core.sha256_str(EMBEDDED_PYTHON_RECIPE) == PINNED_PYTHON_RECIPE_SHA256
         assert marrow.core.sha256_str(EMBEDDED_NODE_RECIPE) == PINNED_NODE_RECIPE_SHA256
 
         let manifest: marrow.core.Manifest = marrow.core.parse_manifest(MIXED_TOOLS_MANIFEST)?
@@ -1844,7 +1844,7 @@ test "warm_mixed_tools_stages_each_catalog_and_separates_different_locks" {
         let original = build_mixed_tools_pins(embedded[1], target)?
         let changed = EMBEDDED_UV_RECIPE.replace(original.uv.sha256, marrow.core.sha256_str("other uv artifact"))
         std.sys.write_text("$root/uv.toml", changed)?
-        std.sys.write_text("$root/python3.toml", EMBEDDED_PYTHON3_RECIPE)?
+        std.sys.write_text("$root/python3.toml", EMBEDDED_PYTHON_RECIPE.replace("name = \"python\"", "name = \"python3\""))?
         std.sys.write_text("$root/node.toml", EMBEDDED_NODE_RECIPE)?
         let cfg = parse_compare_args([
             "--base-bin", "/bin/sh", "--head-bin", "/bin/sh",
@@ -1864,7 +1864,9 @@ test "warm_mixed_tools_stages_each_catalog_and_separates_different_locks" {
         let _ = stage_release_cli_with_catalog("$root/base", cfg.base_bin, catalogs[0])?
         let _ = stage_release_cli_with_catalog("$root/head", cfg.head_bin, catalogs[1])?
         assert read_text_checked("$root/base/packages/uv.toml")? == changed
+        assert read_text_checked("$root/base/packages/python3.toml")? == EMBEDDED_PYTHON_RECIPE.replace("name = \"python\"", "name = \"python3\"")
         assert read_text_checked("$root/head/packages/uv.toml")? == EMBEDDED_UV_RECIPE
+        assert read_text_checked("$root/head/packages/python.toml")? == EMBEDDED_PYTHON_RECIPE
         let shared = mixed_projects("$root/head", original, head)?
         assert shared[0] == shared[1]
     }
@@ -1878,7 +1880,7 @@ test "warm_mixed_tools_rejects_mismatched_head_and_missing_catalogs" {
         let cfg = BenchConfig { base_catalog: .Some("packages"), head_catalog: .Some(root.clone()) }
         assert (try mixed_catalogs(cfg)) is .Err(.Io { .. })
         std.sys.write_text("$root/uv.toml", "${EMBEDDED_UV_RECIPE}\n")?
-        std.sys.write_text("$root/python3.toml", EMBEDDED_PYTHON3_RECIPE)?
+        std.sys.write_text("$root/python.toml", EMBEDDED_PYTHON_RECIPE)?
         std.sys.write_text("$root/node.toml", EMBEDDED_NODE_RECIPE)?
         assert (try mixed_catalogs(cfg)) is .Err(.VerificationFailed { .. })
         assert (try parse_compare_args(["--base-bin", "a", "--head-bin", "b", "--base-catalog", root])) is .Err(.InvalidArg { .. })

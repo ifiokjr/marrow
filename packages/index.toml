@@ -22,7 +22,7 @@ schema_version = 1
 "bun" = { version = "1.5.0", manifest = "bun.toml" }
 "pnpm" = { version = "12.31.0", manifest = "pnpm.toml" }
 "uv" = { version = "0.14.0", manifest = "uv.toml" }
-"python3" = { version = "3.13.18", manifest = "python3.toml" }
+"python" = { version = "3.13.18", manifest = "python.toml" }
 "starship" = { version = "1.28.1", manifest = "starship.toml" }
 "atuin" = { version = "18.30.1", manifest = "atuin.toml" }
 "cargo-nextest" = { version = "0.9.155", manifest = "cargo-nextest.toml" }
@@ -42,9 +42,7 @@ schema_version = 1
 "mbx" = { version = "2.7.1", manifest = "mbx.toml" }
 "monochange" = { version = "0.27.1", manifest = "monochange.toml" }
 "node" = { version = "26.15.1", manifest = "node.toml" }
-"nodejs_24" = { version = "24.24.0", manifest = "nodejs_24.toml" }
-"postgresql_16" = { version = "16.16.0", manifest = "postgresql_16.toml" }
-"postgresql_19" = { version = "19.0.0", manifest = "postgresql_19.toml" }
+"postgresql" = { version = "19.0.0", manifest = "postgresql.toml" }
 "go" = { version = "1.27.5", manifest = "go.toml" }
 "rustup" = { version = "1.29.4", manifest = "rustup.toml" }
 "binaryen" = { version = "134.a", manifest = "binaryen.toml" }
@@ -66,7 +64,7 @@ schema_version = 1
 "trunk" = { version = "0.22.3", manifest = "trunk.toml" }
 "cargo-semver-checks" = { version = "0.52.0", manifest = "cargo-semver-checks.toml" }
 "maturin" = { version = "1.17.3", manifest = "maturin.toml" }
-"tailwindcss_4" = { version = "4.3.5", manifest = "tailwindcss_4.toml" }
+"tailwindcss" = { version = "4.3.5", manifest = "tailwindcss.toml" }
 "leptoskit" = { version = "0.5.2", manifest = "leptoskit.toml" }
 "geckodriver" = { version = "0.37.1", manifest = "geckodriver.toml" }
 "osv-scanner" = { version = "2.8.1", manifest = "osv-scanner.toml" }

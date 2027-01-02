@@ -20,7 +20,7 @@ pub struct ToolRuntime {
 priv fn runtime_recipe(name: str) -> marrow.registry.Recipe needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     let expected = match name {
         "uv" => "0a17de90152564d9c70d6353d4629f111781e49c48fac5bdd0a0980f3d654f08",
-        "python3" => "cde17f049ebc8e9e01530fb8e7709e5c6c8c1ec3ea167a4a27f397c9912ca7f9",
+        "python" => "60cc583d08171ed26152d966534f0bdb348dcccacc36bbc655b16b092789f536",
         "node" => "c7d53453caf720b012c501da96147d6f5e72953c7ad5799c73538b8ca8849972",
         "go" => "9eaf0ea56933c9da04532f4e32fc16b08118c896b20012c55767171c7ac0439a",
         _ => fail StoreError.Registry { detail: "unknown tool runtime '$name'" },
@@ -94,13 +94,13 @@ priv fn runtime_package(name: str, target: marrow.core.Target) -> marrow.core.Lo
 }
 
 /// Resolve canonical lock inputs without consulting a project, installing or
-/// downloading anything. Order is uv then python3, node alone, or go alone.
+/// downloading anything. Order is uv then python, node alone, or go alone.
 pub fn tool_runtime_packages(
     spec: marrow.core.ToolSpec,
     target: marrow.core.Target,
 ) -> Vec<marrow.core.LockPackage> needs { std.sys.Fs, CommandRunner } fails { StoreError } {
     match spec.provider {
-        .Python => [runtime_package("uv", target)?, runtime_package("python3", target)?],
+        .Python => [runtime_package("uv", target)?, runtime_package("python", target)?],
         .Npm => [runtime_package("node", target)?],
         .Go if spec.from_source => [runtime_package("go", target)?],
         .Go => fail StoreError.Core { detail: "a Go tool build requires explicit from_source = true" },

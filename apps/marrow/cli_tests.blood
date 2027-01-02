@@ -375,26 +375,34 @@ test "cli_migrate_devenv_target_platform_lists" {
     }
 }
 
-test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
+test "cli_migrate_devenv_maps_versioned_nix_packages_to_unified_recipes" {
     provide { std.sys.Host } {
         let index_text: str = std.sys.Fs.read_text("packages/index.toml")?
         assert index_text.contains("\"node\" = { version = \"26.15.1\", manifest = \"node.toml\" }")
-        assert index_text.contains("\"nodejs_24\" = { version = \"24.24.0\", manifest = \"nodejs_24.toml\" }")
+        assert index_text.contains("\"postgresql\" = { version = \"19.0.0\", manifest = \"postgresql.toml\" }")
+        assert index_text.contains("\"tailwindcss\" = { version = \"4.3.5\", manifest = \"tailwindcss.toml\" }")
+        assert index_text.contains("\"python\" = { version = \"3.13.18\", manifest = \"python.toml\" }")
+        assert !index_text.contains("\"nodejs_24\"")
+        assert !index_text.contains("\"postgresql_16\"")
+        assert !index_text.contains("\"postgresql_19\"")
+        assert !index_text.contains("\"tailwindcss_4\"")
+        assert !index_text.contains("\"python3\"")
 
         let reg_dir: str = std.path.join(marrow.store.current_dir(), "packages")
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-nodejs24-")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-unified-pkgs-")?
         defer std.r#test.TempDir.close(move tmp)?
 
         let with_pkgs: str = tmp.join("with-pkgs.nix")?
         let qual_pkgs: str = tmp.join("qual-pkgs.nix")?
         std.sys.write_text(with_pkgs, """
 { pkgs, ... }: {
-  packages = with pkgs; [ nodejs_24 ];
+  packages = with pkgs; [ nodejs_24 postgresql_16 tailwindcss_4 python3 ];
 }
 """)?
         std.sys.write_text(qual_pkgs, """
 { pkgs, ... }: {
-  packages = [ pkgs.nodejs_24 ];
+  packages = [ pkgs.nodejs_24 pkgs.postgresql_16 pkgs.tailwindcss_4 pkgs.python313 ];
+  env.PG_ROOT = "$${pkgs.postgresql_16}";
 }
 """)?
 
@@ -407,17 +415,24 @@ test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
             a_with.push(with_pkgs)
             assert dispatch(a_with) == 0u8
             let out_with: str = std.sys.Stdio.Capture.stdout_text()?
-            assert out_with.contains("nodejs_24 = \"24.24.0\"")
-            assert !out_with.contains("\nnode = ")
-            assert !out_with.contains("26.15.1")
+            assert out_with.contains("node = \"26.15.1\"")
+            assert out_with.contains("postgresql = \"19.0.0\"")
+            assert out_with.contains("tailwindcss = \"4.3.5\"")
+            assert out_with.contains("python = \"3.13.18\"")
+            assert !out_with.contains("nodejs_24 =")
+            assert !out_with.contains("postgresql_16 =")
+            assert !out_with.contains("tailwindcss_4 =")
+            assert !out_with.contains("python3 =")
             assert !out_with.contains("UNRESOLVED:")
             let err_with: str = std.sys.Stdio.Capture.stderr_text()?
-            assert err_with.contains("migration report: 1 construct(s) found: 0 translated, 1 translated with a change, 0 not translated")
+            assert err_with.contains("migration report: 4 construct(s) found: 0 translated, 4 translated with a change, 0 not translated")
             assert !err_with.contains("warning:")
             let m_with: marrow.core.Manifest = marrow.core.parse_manifest(out_with)?
-            assert m_with.packages.len() == 1u64
-            assert m_with.packages[0].name == "nodejs_24"
-            assert m_with.packages[0].version == "24.24.0"
+            assert m_with.packages.len() == 4u64
+            assert m_with.packages[0].name == "node"
+            assert m_with.packages[1].name == "postgresql"
+            assert m_with.packages[2].name == "tailwindcss"
+            assert m_with.packages[3].name == "python"
             std.sys.Stdio.Capture.clear_stdout()
 
             let a_qual: Vec<str> = Vec.new<str>()
@@ -426,15 +441,19 @@ test "cli_migrate_devenv_nodejs_24_pins_without_alias" {
             a_qual.push(qual_pkgs)
             assert dispatch(a_qual) == 0u8
             let out_qual: str = std.sys.Stdio.Capture.stdout_text()?
-            assert out_qual.contains("nodejs_24 = \"24.24.0\"")
-            assert !out_qual.contains("\nnode = ")
-            assert !out_qual.contains("26.15.1")
+            assert out_qual.contains("node = \"26.15.1\"")
+            assert out_qual.contains("postgresql = \"19.0.0\"")
+            assert out_qual.contains("tailwindcss = \"4.3.5\"")
+            assert out_qual.contains("python = \"3.13.18\"")
+            assert out_qual.contains("PG_ROOT = \"{package:postgresql}\"")
             assert !out_qual.contains("UNRESOLVED:")
             assert !(std.sys.Stdio.Capture.stderr_text()?).contains("warning:")
             let m_qual: marrow.core.Manifest = marrow.core.parse_manifest(out_qual)?
-            assert m_qual.packages.len() == 1u64
-            assert m_qual.packages[0].name == "nodejs_24"
-            assert m_qual.packages[0].version == "24.24.0"
+            assert m_qual.packages.len() == 4u64
+            assert m_qual.packages[0].name == "node"
+            assert m_qual.packages[1].name == "postgresql"
+            assert m_qual.packages[2].name == "tailwindcss"
+            assert m_qual.packages[3].name == "python"
         }
     }
 }

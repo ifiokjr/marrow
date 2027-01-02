@@ -248,20 +248,14 @@ test "node_official_dist_recipe_resolves_mac_linux_targets" {
     }
 }
 
-test "nodejs_24_official_dist_recipe_resolves_mac_linux_targets" {
+test "node_official_dist_recipe_resolves_older_major_override" {
     provide { std.sys.Host } {
-        let text: str = std.sys.Fs.read_text("packages/nodejs_24.toml")?
-        let r: Recipe = parse_recipe(text, "nodejs_24")?
-        assert r.name == "nodejs_24"
-        assert r.version == "24.24.0"
-        assert r.tag == "v24.24.0"
-        assert r.source_kind == "official-dist"
-        assert r.attestation == "checksum"
-        assert r.strip_components == 1u64
-        assert r.bins.len() == 3u64
-        assert r.bins[0] == "node"
-        assert r.bins[1] == "npm"
-        assert r.bins[2] == "npx"
+        let index_text: str = std.sys.Fs.read_text("packages/index.toml")?
+        assert !index_text.contains("\"nodejs_24\"")
+        let text: str = std.sys.Fs.read_text("packages/node.toml")?
+        let r: Recipe = parse_recipe(text, "node")?
+        assert r.name == "node"
+        assert r.version == "26.15.1"
 
         let empty_mirrors: Vec<str> = Vec.new<str>()
         let targets: [marrow.core.Target; 4] = [
@@ -276,12 +270,6 @@ test "nodejs_24_official_dist_recipe_resolves_mac_linux_targets" {
             "node-v24.24.0-linux-x64.tar.gz",
             "node-v24.24.0-linux-arm64.tar.gz",
         ]
-        let expected_shas: [str; 4] = [
-            "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
-            "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
-            "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
-            "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
-        ]
         for i in 0u64..4u64 {
             let res: ResolvedArtifact = resolve_artifact(r, targets[i], "24.24.0", empty_mirrors.view_of(), false)?
             let expected_url: str = "https://nodejs.org/dist/v24.24.0/${expected_names[i]}"
@@ -289,10 +277,7 @@ test "nodejs_24_official_dist_recipe_resolves_mac_linux_targets" {
             assert res.urls.len() == 1u64
             assert res.urls[0] == expected_url
             assert res.checksum_url == .Some("https://nodejs.org/dist/v24.24.0/SHASUMS256.txt")
-            assert res.pinned_sha256 == .Some(expected_shas[i].clone())
-            if res.pinned_sha256 is .Some(hex) {
-                assert marrow.core.is_valid_sha256_hex(hex)
-            }
+            assert res.pinned_sha256.is_none()
         }
 
         // Unverified target must fail closed rather than guessing an asset or hash
@@ -304,6 +289,53 @@ test "nodejs_24_official_dist_recipe_resolves_mac_linux_targets" {
             false,
         )
         assert win.is_err()
+    }
+}
+
+test "catalog_recipes_match_index_without_version_suffixed_duplicates" {
+    provide { std.sys.Host } {
+        let index_doc: marrow.core.TomlDoc = try {
+            marrow.core.parse_toml(std.sys.Fs.read_text("packages/index.toml")?)?
+        } catch {
+            e => { assert false; return },
+        }
+        let .Some(pkg_sec) = index_doc.get_section("packages") else { assert false; return }
+        let dirs: [str; 1] = ["packages"]
+        let recipes: Vec<Recipe> = list_recipes(dirs)?
+        assert recipes.len() == pkg_sec.entries.len()
+
+        let repos: Vec<str> = Vec.new<str>()
+        for r in recipes {
+            // Reject Nix-style version suffixes like foo_16 or bar_4.
+            let has_ver_suffix: bool = false
+            for i in 0u64..r.name.len() {
+                if r.name.byte(i) == '_' && i + 1u64 < r.name.len() {
+                    let all_digits: bool = true
+                    for j in (i + 1u64)..r.name.len() {
+                        let b: u8 = r.name.byte(j)
+                        if b < '0' || b > '9' {
+                            all_digits = false
+                            break
+                        }
+                    }
+                    if all_digits {
+                        has_ver_suffix = true
+                    }
+                }
+            }
+            assert !has_ver_suffix
+
+            // Every recipe must be listed in packages/index.toml with matching version and manifest.
+            let .Some(.Table(fields)) = pkg_sec.get(r.name) else { assert false; return }
+            assert marrow.core.entry_str(fields.view_of(), "version") == .Some(r.version.clone())
+            assert marrow.core.entry_str(fields.view_of(), "manifest") == .Some("${r.name}.toml")
+
+            // One recipe per upstream repo; version selection belongs in [packages].
+            if !r.repo.is_empty() {
+                assert !repos.contains(r.repo)
+                repos.push(r.repo.clone())
+            }
+        }
     }
 }
 

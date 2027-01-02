@@ -847,7 +847,8 @@ layer ChecksumOnlyCurlRunner(
 test "official_dist_unpinned_lock_matches_checksum_without_downloading_artifact" {
     provide { std.sys.Host } {
         let rustup_recipe: str = std.sys.Fs.read_text("packages/rustup.toml")?
-        let node24_recipe: str = std.sys.Fs.read_text("packages/nodejs_24.toml")?
+        let node_recipe: str = std.sys.Fs.read_text("packages/node.toml")?
+        let pg_recipe: str = std.sys.Fs.read_text("packages/postgresql.toml")?
 
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dist-cs-")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -857,7 +858,8 @@ test "official_dist_unpinned_lock_matches_checksum_without_downloading_artifact"
         let reg_dir: str = std.path.join(root, "packages")
         std.sys.Fs.make_dir_all(reg_dir)?
         std.sys.write_text(std.path.join(reg_dir, "rustup.toml"), rustup_recipe)?
-        std.sys.write_text(std.path.join(reg_dir, "nodejs_24.toml"), node24_recipe)?
+        std.sys.write_text(std.path.join(reg_dir, "node.toml"), node_recipe)?
+        std.sys.write_text(std.path.join(reg_dir, "postgresql.toml"), pg_recipe)?
 
         // 1. Non-default rustup version (1.28.2 != pinned 1.29.4): matches *./rustup-init with ZERO artifact download
         let rustup_1282_sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -913,7 +915,7 @@ rustup = "1.28.2"
             assert rep.downloaded == 0u64
         }
 
-        // 3. Non-default nodejs_24 version (24.20.0 != pinned 24.24.0): matches multi-file SHASUMS256.txt with ZERO artifact download
+        // 3. Non-default node version (24.20.0 != pinned 26.15.1): matches multi-file SHASUMS256.txt with ZERO artifact download
         remove_file_if_exists(std.path.join(root, "marrow.lock"))
         let node_arm_sha: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         let node_linux_sha: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -932,7 +934,7 @@ name = "dist-node"
 default = "packages"
 
 [packages]
-nodejs_24 = "24.20.0"
+node = "24.20.0"
 """)?
         provide {
             std.sys.Env.Test,
@@ -943,12 +945,42 @@ nodejs_24 = "24.20.0"
 
             let locked_mac: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
             assert locked_mac.packages.len() == 1u64
+            assert locked_mac.packages[0].name == "node"
             assert locked_mac.packages[0].version == "24.20.0"
             assert locked_mac.packages[0].sha256 == node_arm_sha
             assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
 
             let locked_lin: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.LinuxArm64)?
             assert locked_lin.packages[0].sha256 == node_linux_sha
+            assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
+        }
+
+        // 3b. Non-default postgresql major version (16.16.0 != pinned 19.0.0): resolves via {asset}.sha256 with ZERO artifact download
+        remove_file_if_exists(std.path.join(root, "marrow.lock"))
+        let pg16_sha: str = "b7f002d554cd8a916d189e24b8f885d088b7909bb6d2de092f82c10274cb8251"
+        let pg16_cs_url: str = "https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-aarch64-apple-darwin.tar.gz.sha256"
+        std.sys.write_text(std.path.join(root, "marrow.toml"), """
+[project]
+name = "dist-pg"
+
+[registries]
+default = "packages"
+
+[packages]
+postgresql = "16.16.0"
+""")?
+        provide {
+            std.sys.Env.Test,
+            ChecksumOnlyCurlRunner(pg16_cs_url, 0u8, "$pg16_sha\n", false, ""),
+        } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", root)
+
+            let locked_pg: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
+            assert locked_pg.packages.len() == 1u64
+            assert locked_pg.packages[0].name == "postgresql"
+            assert locked_pg.packages[0].version == "16.16.0"
+            assert locked_pg.packages[0].sha256 == pg16_sha
             assert !std.sys.Fs.exists(blobs_dir(cache_dir))?
         }
 
@@ -963,7 +995,8 @@ default = "packages"
 
 [packages]
 rustup = "1.29.4"
-nodejs_24 = "24.24.0"
+node = "26.15.1"
+postgresql = "19.0.0"
 """)?
         provide { std.sys.Env.Test, CommandRunner.Noop } {
             std.sys.Env.Test.set("MARROW_HOME", cache_dir)
@@ -972,15 +1005,19 @@ nodejs_24 = "24.24.0"
             let pin_offline: marrow.core.Lockfile = lock_project(root, true, marrow.core.Target.DarwinArm64)?
             assert pin_offline.find_package("rustup") is .Some(rp)
                 && rp.sha256 == "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8"
-            assert pin_offline.find_package("nodejs_24") is .Some(np)
-                && np.sha256 == "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+            assert pin_offline.find_package("node") is .Some(np)
+                && np.sha256 == "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515"
+            assert pin_offline.find_package("postgresql") is .Some(pp)
+                && pp.sha256 == "3165a453906bb345f54e189f65db828a76d60e7696191afd26fca6dc73ba51a4"
 
             remove_file_if_exists(std.path.join(root, "marrow.lock"))
             let pin_online_noop: marrow.core.Lockfile = lock_project(root, false, marrow.core.Target.DarwinArm64)?
             assert pin_online_noop.find_package("rustup") is .Some(rp2)
                 && rp2.sha256 == "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8"
-            assert pin_online_noop.find_package("nodejs_24") is .Some(np2)
-                && np2.sha256 == "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+            assert pin_online_noop.find_package("node") is .Some(np2)
+                && np2.sha256 == "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515"
+            assert pin_online_noop.find_package("postgresql") is .Some(pp2)
+                && pp2.sha256 == "3165a453906bb345f54e189f65db828a76d60e7696191afd26fca6dc73ba51a4"
         }
 
         // 5. Offline lock on unpinned non-default version still fails cleanly with MissingChecksum

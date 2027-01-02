@@ -1,12 +1,13 @@
 namespace marrow.registry
 
-test "python3_resolves_verified_standalone_interpreters" {
+test "python_resolves_verified_standalone_interpreters" {
     provide { std.sys.Host } {
         let index = std.sys.Fs.read_text("packages/index.toml")?
-        assert index.contains("\"python3\" = { version = \"3.13.18\", manifest = \"python3.toml\" }")
+        assert index.contains("\"python\" = { version = \"3.13.18\", manifest = \"python.toml\" }")
+        assert !index.contains("\"python3\"")
         let dirs: [str; 1] = ["packages"]
-        let r = load_recipe(dirs, "python3")?
-        assert r.name == "python3"
+        let r = load_recipe(dirs, "python")?
+        assert r.name == "python"
         assert r.version == "3.13.18"
         assert r.tag == "20261215"
         assert r.repo == "astral-sh/python-build-standalone"
@@ -62,10 +63,10 @@ test "python3_resolves_verified_standalone_interpreters" {
     }
 }
 
-test "python3_owns_both_interpreter_names" {
+test "python_owns_both_interpreter_names" {
     provide { std.sys.Host } {
         let dirs: [str; 1] = ["packages"]
-        let r = load_recipe(dirs, "python3")?
+        let r = load_recipe(dirs, "python")?
         assert r.bins.len() == 2u64
         assert r.bins[0] == "python3"
         assert r.bins[1] == "python"

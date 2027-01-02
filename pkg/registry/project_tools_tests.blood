@@ -31,7 +31,7 @@ test "project_tool_recipes_match_index_and_pin_every_target" {
         ]
         let names: [str; 25] = [
             "cargo-audit", "pina", "sbpf-linker", "swiftlint", "ninja", "fvm", "protobuf",
-            "geckodriver", "cargo-make", "trunk", "tailwindcss_4", "cargo-semver-checks",
+            "geckodriver", "cargo-make", "trunk", "tailwindcss", "cargo-semver-checks",
             "maturin", "osv-scanner", "sops", "lychee", "bazelisk", "doctl", "nats-server",
             "leptoskit", "cvc5", "z3", "git", "lua-language-server", "restic",
         ]

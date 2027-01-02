@@ -885,3 +885,43 @@ test "migrate_report_flags_a_module_it_cannot_read" {
     let empty: MigrationResult = report_of("", "", "")
     assert empty.constructs.is_empty()
 }
+
+test "migrate_maps_versioned_nix_package_names_without_affecting_subpackages" {
+    let pins: Vec<PackagePin> = [
+        PackagePin { name: "node", version: "26.15.1" },
+        PackagePin { name: "postgresql", version: "19.0.0" },
+        PackagePin { name: "tailwindcss", version: "4.3.5" },
+        PackagePin { name: "python", version: "3.13.18" },
+    ]
+    let nix: str = r#"
+{ pkgs, ... }:
+{
+  packages = with pkgs; [
+    nodejs_24
+    nodejs
+    postgresql_16
+    tailwindcss_4
+    python313
+    python3
+    nodejs_slim
+    postgresql_16.out
+    python3Packages.pytest
+  ];
+  env.PG_BIN = "${pkgs.postgresql_16}/bin";
+  env.PY_HOME = "${pkgs.python313}";
+}
+"#
+    let r: MigrationResult = migrate_devenv_project(nix, "", "", pins.view_of(), Target.DarwinArm64)
+    let m: Manifest = parse_manifest(r.manifest)?
+    m.check_env_references()?
+    assert m.packages.len() == 4u64
+    assert r.manifest.contains("node = \"26.15.1\"\n")
+    assert r.manifest.contains("postgresql = \"19.0.0\"\n")
+    assert r.manifest.contains("tailwindcss = \"4.3.5\"\n")
+    assert r.manifest.contains("python = \"3.13.18\"\n")
+    assert r.manifest.contains("PG_BIN = \"{package:postgresql}/bin\"\n")
+    assert r.manifest.contains("PY_HOME = \"{package:python}\"\n")
+    assert r.manifest.contains("# UNRESOLVED: nodejs_slim ")
+    assert r.manifest.contains("# UNRESOLVED: postgresql_16.out ")
+    assert r.manifest.contains("# UNRESOLVED: python3Packages.pytest ")
+}
