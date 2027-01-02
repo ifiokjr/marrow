@@ -1693,3 +1693,102 @@ test "extract_archive_keeps_chmod_behavior_and_raw_binary_memfs_skips_chmod" {
         assert std.sys.Fs.read_text(std.path.join(sdir, "jq"))? == body
     }
 }
+
+test "sync_materializes_and_validates_package_aliases" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-alias-sync-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let root: str = tmp.join("project")?
+        let cache_dir: str = tmp.join("cache")?
+        let fake_home: str = tmp.join("home")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(fake_home)?
+        std.sys.Fs.make_dir_all(blobs_dir(cache_dir))?
+
+        let jq_bytes: str = "#!/bin/sh\necho jq-alias-ok\n"
+        let jq_sha: str = marrow.core.sha256_str(jq_bytes)
+        let jq_skey: str = marrow.core.store_key("jq", "1.8.2", "darwin-arm64", jq_sha)
+        std.sys.write_text(blob_path(cache_dir, jq_sha), jq_bytes)?
+
+        let manifest_with_aliases: str = """
+[project]
+name = "alias-demo"
+
+[packages]
+jq = { version = "1.8.2", aliases = { json = "jq", j = "jq" } }
+"""
+        let lock_text: str = """
+version = 1
+target = "darwin-arm64"
+
+[package.jq]
+name = "jq"
+version = "1.8.2"
+target = "darwin-arm64"
+url = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64"
+sha256 = "$jq_sha"
+source_kind = "github-release"
+attestation = "checksum"
+bins = ["jq"]
+strip_components = 0
+store_key = "$jq_skey"
+"""
+        std.sys.write_text(std.path.join(root, "marrow.toml"), manifest_with_aliases)?
+        std.sys.write_text(std.path.join(root, "marrow.lock"), lock_text)?
+
+        provide { std.sys.Env.Test, CommandRunner.Noop } {
+            std.sys.Env.Test.set("MARROW_HOME", cache_dir)
+            std.sys.Env.Test.set("HOME", fake_home)
+
+            // 1. Offline sync creates direct OS symlinks for jq, j, and json without needing re-lock.
+            let rep1: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep1.linked_bins == 3u64
+            let bin_dir: str = env_bin_dir(cache_dir, rep1.env_key)
+            let store_bin: str = std.path.join(
+                std.path.join(store_packages_dir(cache_dir), "jq-1.8.2-darwin-arm64-$jq_skey"),
+                "jq",
+            )
+            assert std.sys.Fs.read_link(std.path.join(bin_dir, "jq"))? == store_bin
+            assert std.sys.Fs.read_link(std.path.join(bin_dir, "j"))? == store_bin
+            assert std.sys.Fs.read_link(std.path.join(bin_dir, "json"))? == store_bin
+            assert which_tool(root, marrow.core.Target.DarwinArm64, "json")? == .Some(std.path.join(bin_dir, "json"))
+
+            // 2. Tampering an alias symlink is detected and repaired on next sync.
+            std.sys.Fs.remove(std.path.join(bin_dir, "j"))?
+            std.sys.Fs.symlink("/bin/sh", std.path.join(bin_dir, "j"))?
+            let rep_fix: SyncReport = sync_project_offline(root, marrow.core.Target.DarwinArm64)?
+            assert rep_fix.env_key == rep1.env_key
+            assert std.sys.Fs.read_link(std.path.join(bin_dir, "j"))? == store_bin
+
+            // 3. Unknown target binary fails closed on both lock and sync.
+            std.sys.write_text(
+                std.path.join(root, "marrow.toml"),
+                "[packages]\njq = { version = \"1.8.2\", aliases = { json = \"missing\" } }\n",
+            )?
+            let bad_lock: Result<marrow.core.Lockfile, StoreError> = try lock_project(root, true, marrow.core.Target.DarwinArm64)
+            assert bad_lock.is_err()
+            if bad_lock is .Err(e) {
+                assert e.message().contains("targets unknown binary 'missing'")
+                assert e.message().contains("available: jq")
+            }
+            let bad_target: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert bad_target.is_err()
+            if bad_target is .Err(e) {
+                assert e.message().contains("targets unknown binary 'missing'")
+                assert e.message().contains("available: jq")
+            }
+
+            // 4. Alias colliding with a script (including case-only collision) fails closed.
+            std.sys.write_text(
+                std.path.join(root, "marrow.toml"),
+                "[packages]\njq = { version = \"1.8.2\", aliases = { CHECK = \"jq\" } }\n[scripts]\ncheck = \"echo hi\"\n",
+            )?
+            let bad_col: Result<SyncReport, StoreError> = try sync_project_offline(root, marrow.core.Target.DarwinArm64)
+            assert bad_col.is_err()
+            if bad_col is .Err(e) {
+                assert e.message().contains("colliding") || e.message().contains("duplicate")
+            }
+        }
+    }
+}

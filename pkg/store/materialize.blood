@@ -848,6 +848,38 @@ priv fn materialize_prepared_env(
     }
 }
 
+@inline(never)
+priv fn find_manifest_pkg_aliases(manifest: marrow.core.Manifest, pkg_name: str) -> Vec<marrow.core.BinAlias> {
+    for i in 0u64..manifest.packages.len() {
+        if manifest.packages[i].name == pkg_name {
+            return manifest.packages[i].aliases.clone()
+        }
+    }
+    Vec.new<marrow.core.BinAlias>()
+}
+
+@cold
+priv fn has_pkg_bin_command(bins: [str], target: str) -> bool {
+    for i in 0u64..bins.len {
+        if marrow.core.bin_command_name(bins[i]) == target {
+            return true
+        }
+    }
+    false
+}
+
+@cold
+priv fn missing_alias_target_err(pkg: marrow.core.LockPackage, alias: marrow.core.BinAlias) -> StoreError {
+    let avail: Vec<str> = Vec.new<str>()
+    for i in 0u64..pkg.bins.len() {
+        avail.push(marrow.core.bin_command_name(pkg.bins[i]))
+    }
+    let list: str = if avail.is_empty() { "none" } else { std.text.join(avail, ", ") }
+    StoreError.Core {
+        detail: "alias '${alias.name}' for package '${pkg.name}' targets unknown binary '${alias.target}' (available: $list)",
+    }
+}
+
 // Activation checks this same set against the published bin directory.
 priv fn claim_env_bins(
     tools: [str],
@@ -871,6 +903,14 @@ priv fn claim_env_bins(
         }
         for entry in pkg.bins {
             claim_bin_name(mut claimed, marrow.core.bin_command_name(entry), owner)?
+        }
+        let aliases: Vec<marrow.core.BinAlias> = find_manifest_pkg_aliases(manifest, pkg.name)
+        for alias in aliases {
+            validate_bin_name(owner, alias.name)?
+            if !has_pkg_bin_command(pkg.bins.view_of(), alias.target) {
+                fail missing_alias_target_err(pkg, alias)
+            }
+            claim_bin_name(mut claimed, alias.name, owner)?
         }
     }
     for spec in manifest.scripts {
@@ -1053,22 +1093,41 @@ priv fn build_materialize_plan(
         let pkg: marrow.core.LockPackage = lock.packages[i].clone()
         let pdir: str = pkg_store_dir(store_root, pkg)
         let owner: str = "package '${pkg.name}'"
+        let aliases: Vec<marrow.core.BinAlias> = find_manifest_pkg_aliases(manifest, pkg.name)
         for j in 0u64..pkg.bins.len() {
             let entry: str = pkg.bins[j].clone()
             let cmd: str = marrow.core.bin_command_name(entry)
             match find_package_bin(pdir, entry) {
                 .Some(target_path) => {
                     if pkg.has_wrap {
+                        let wrapper: str = render_package_wrapper(pdir, target_path, pkg.wrap.view_of())
                         planned_scripts.push(PlannedScript {
-                            name: cmd,
-                            wrapper: render_package_wrapper(pdir, target_path, pkg.wrap.view_of()),
+                            name: cmd.clone(),
+                            wrapper: wrapper.clone(),
                         })
+                        for k in 0u64..aliases.len() {
+                            if aliases[k].target == cmd {
+                                planned_scripts.push(PlannedScript {
+                                    name: aliases[k].name.clone(),
+                                    wrapper: wrapper.clone(),
+                                })
+                            }
+                        }
                     } else {
                         planned_links.push(PlannedLink {
-                            name: cmd,
-                            target_path,
+                            name: cmd.clone(),
+                            target_path: target_path.clone(),
                             owner: owner.clone(),
                         })
+                        for k in 0u64..aliases.len() {
+                            if aliases[k].target == cmd {
+                                planned_links.push(PlannedLink {
+                                    name: aliases[k].name.clone(),
+                                    target_path: target_path.clone(),
+                                    owner: owner.clone(),
+                                })
+                            }
+                        }
                     }
                 },
                 .None => {

@@ -464,6 +464,16 @@ priv fn resolve_project_lock(
         }
     }
 
+    for i in 0u64..lock.packages.len() {
+        let pkg: marrow.core.LockPackage = lock.packages[i]
+        let aliases: Vec<marrow.core.BinAlias> = find_manifest_pkg_aliases(manifest, pkg.name)
+        for j in 0u64..aliases.len() {
+            if !has_pkg_bin_command(pkg.bins.view_of(), aliases[j].target) {
+                fail missing_alias_target_err(pkg, aliases[j])
+            }
+        }
+    }
+
     let serialized: str = marrow.core.serialize_lockfile(lock)
     (move lock, serialized)
 }

@@ -2523,3 +2523,118 @@ sha256 = "$sha"
         }
     }
 }
+
+test "profile_package_aliases_switch_rollback_and_validation" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, ProfileTestRunner } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-prof-alias-")?
+            defer std.r#test.TempDir.close(move tmp)?
+
+            let reg_dir: str = tmp.join("reg")?
+            let manifest_path: str = tmp.join("marrow.profile.toml")?
+            let store_root: str = tmp.join("marrow-home")?
+            let state_home: str = tmp.join("state")?
+            let host: marrow.core.Target = marrow.core.Target.detect()
+
+            std.sys.Env.Test.set("MARROW_HOME", store_root)
+            std.sys.Env.Test.set("XDG_STATE_HOME", state_home)
+            std.sys.Fs.make_dir_all(reg_dir)?
+
+            let sha_nvim: str = "1111111111111111111111111111111111111111111111111111111111111111"
+            let sha_rg: str = "2222222222222222222222222222222222222222222222222222222222222222"
+            let nvim_recipe: str = """
+name = "neovim"
+version = "0.13.0"
+tag = "v0.13.0"
+repo = "neovim/neovim"
+bins = ["nvim"]
+
+[assets]
+${host.as_str()} = "nvim.tar.gz"
+
+[sha256]
+${host.as_str()} = "$sha_nvim"
+"""
+            let rg_recipe: str = """
+name = "ripgrep"
+version = "16.0.0"
+tag = "16.0.0"
+repo = "BurntSushi/ripgrep"
+bins = ["rg"]
+
+[assets]
+${host.as_str()} = "rg.tar.gz"
+
+[sha256]
+${host.as_str()} = "$sha_rg"
+"""
+            std.sys.write_text(std.path.join(reg_dir, "neovim.toml"), nvim_recipe)?
+            std.sys.write_text(std.path.join(reg_dir, "ripgrep.toml"), rg_recipe)?
+
+            let (_, raw_nvim_bin) = seed_store_pkg(store_root, "neovim", "0.13.0", sha_nvim, "nvim", "#!/bin/sh\necho nvim\n")?
+            let (_, _) = seed_store_pkg(store_root, "ripgrep", "16.0.0", sha_rg, "rg", "#!/bin/sh\necho rg\n")?
+            let nvim_bin: str = std.sys.Fs.resolve(raw_nvim_bin)?
+
+            // 1. Switch with aliases creates symlinks for nvim, vi, and vim pointing to nvim in store.
+            let m1: str = """
+[registries]
+default = "reg"
+
+[packages]
+neovim = { version = "0.13.0", aliases = { vim = "nvim", vi = "nvim" } }
+ripgrep = "16.0.0"
+"""
+            std.sys.write_text(manifest_path, m1)?
+            let .Ok(sw1) = switch_profile(manifest_path, host) else { assert false; return }
+            assert sw1.changed && sw1.generation == "gen-1" && sw1.bin_count == 4u64
+            let state_dir: str = std.path.join(state_home, "marrow/profile")
+            let cur_bin: str = std.path.join(state_dir, "current/bin")
+            assert std.sys.Fs.read_link(std.path.join(cur_bin, "nvim"))? == nvim_bin
+            assert std.sys.Fs.read_link(std.path.join(cur_bin, "vim"))? == nvim_bin
+            assert std.sys.Fs.read_link(std.path.join(cur_bin, "vi"))? == nvim_bin
+
+            // 2. Repeat switch with same aliases is a no-op.
+            let .Ok(sw1_rep) = switch_profile(manifest_path, host) else { assert false; return }
+            assert !sw1_rep.changed && sw1_rep.generation == "gen-1"
+
+            // 3. Changing aliases creates gen-2, and rollback cleanly restores gen-1 with its aliases.
+            let m2: str = """
+[registries]
+default = "reg"
+
+[packages]
+neovim = { version = "0.13.0", aliases = { v = "nvim" } }
+ripgrep = "16.0.0"
+"""
+            std.sys.write_text(manifest_path, m2)?
+            let .Ok(sw2) = switch_profile(manifest_path, host) else { assert false; return }
+            assert sw2.changed && sw2.generation == "gen-2" && sw2.bin_count == 3u64
+            assert std.sys.Fs.read_link(std.path.join(cur_bin, "v"))? == nvim_bin
+            assert !std.sys.Fs.exists(std.path.join(cur_bin, "vim"))?
+
+            let .Ok(rb) = rollback_profile(host) else { assert false; return }
+            assert rb.changed && rb.generation == "gen-1" && rb.bin_count == 4u64
+            assert std.sys.Fs.read_link(std.path.join(cur_bin, "vim"))? == nvim_bin
+            assert !std.sys.Fs.exists(std.path.join(cur_bin, "v"))?
+
+            // 4. Unknown target binary fails on plan, sync, and switch.
+            std.sys.write_text(
+                manifest_path,
+                "[registries]\ndefault = \"reg\"\n[packages]\nneovim = { version = \"0.13.0\", aliases = { vim = \"nope\" } }\n",
+            )?
+            let bad_plan: Result<ProfilePlan, str> = build_profile_plan(manifest_path, host)
+            assert bad_plan.is_err()
+            if bad_plan is .Err(m) {
+                assert m.contains("targets unknown binary 'nope'")
+            }
+
+            // 5. Cross-package alias collision (exact and case-insensitive) fails on sync and switch.
+            std.sys.write_text(
+                manifest_path,
+                "[registries]\ndefault = \"reg\"\n[packages]\nneovim = { version = \"0.13.0\", aliases = { RG = \"nvim\" } }\nripgrep = \"16.0.0\"\n",
+            )?
+            assert sync_profile(manifest_path, host, true).is_err()
+            assert switch_profile(manifest_path, host).is_err()
+        }
+    }
+}

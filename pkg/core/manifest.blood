@@ -40,10 +40,17 @@ pub struct RegistriesConfig {
 }
 
 @derive(Eq, Show)
+pub struct BinAlias {
+    pub name: str,
+    pub target: str,
+}
+
+@derive(Eq, Show)
 pub struct PackageSpec {
     pub name: str,
     pub version: str,
     pub from_source: bool = false,
+    pub aliases: Vec<BinAlias> = Vec.new<BinAlias>(),
 }
 
 @derive(Eq, Show)
@@ -203,17 +210,7 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
                     packages.push(PackageSpec { name: k, version: ver.clone(), from_source: false })
                 },
                 .Table(tbl) => {
-                    let ver: str = entry_str(tbl.view_of(), "version") ?? ""
-                    if ver.is_empty() {
-                        fail CoreError.InvalidManifest { message: "package '$k' inline table is missing 'version'" }
-                    }
-                    if !is_valid_path_component(ver) {
-                        fail CoreError.InvalidManifest {
-                            message: "package '$k' has invalid version '$ver': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
-                        }
-                    }
-                    let fs: bool = entry_bool(tbl.view_of(), "from_source") ?? false
-                    packages.push(PackageSpec { name: k, version: ver, from_source: fs })
+                    packages.push(parse_package_table(k, tbl.view_of())?)
                 },
                 _ => fail CoreError.InvalidManifest { message: "package '$k' must be a version string or inline table" },
             }
@@ -329,6 +326,95 @@ priv fn parse_manifest_sections(text: str, processes: bool) -> Manifest fails { 
         setup: if processes { parse_setup_steps(doc)? } else { Vec.new<SetupSpec>() },
         hooks: move hooks,
     }
+}
+
+/// Parses and validates an inline `aliases = { <alias> = "<target>" }` table.
+@cold
+pub fn parse_package_aliases(pkg_name: str, value: TomlValue) -> Vec<BinAlias> fails { CoreError } {
+    let .Table(entries) = value else {
+        fail CoreError.InvalidManifest {
+            message: "package '$pkg_name' field 'aliases' must be an inline table",
+        }
+    }
+    let aliases: Vec<BinAlias> = Vec.with_capacity<BinAlias>(entries.len())
+    for i in 0u64..entries.len() {
+        let alias_name: str = entries[i].key
+        if !is_valid_command_name(alias_name) || alias_name.trim() != alias_name {
+            fail CoreError.InvalidManifest {
+                message: "invalid alias name '$alias_name' for package '$pkg_name': must be a single command name without '/', '\\', '=', '.', '..', surrounding whitespace, or control characters",
+            }
+        }
+        let .Str(target) = entries[i].value else {
+            fail CoreError.InvalidManifest {
+                message: "alias '$alias_name' for package '$pkg_name' must map to a string binary name",
+            }
+        }
+        if !is_valid_command_name(target) || target.trim() != target {
+            fail CoreError.InvalidManifest {
+                message: "alias '$alias_name' for package '$pkg_name' has invalid target binary '$target'",
+            }
+        }
+        if std.text.eq_ignore_ascii_case(alias_name, target) {
+            fail CoreError.InvalidManifest {
+                message: "alias '$alias_name' for package '$pkg_name' cannot target itself ('$target')",
+            }
+        }
+        for j in 0u64..aliases.len() {
+            if std.text.eq_ignore_ascii_case(aliases[j].name, alias_name) {
+                fail CoreError.InvalidManifest {
+                    message: "duplicate or case-colliding alias '$alias_name' for package '$pkg_name'",
+                }
+            }
+        }
+        aliases.push(BinAlias { name: alias_name.clone(), target: target.clone() })
+    }
+    if aliases.len() >= 2u64 {
+        let keys = Vec.with_capacity<str>(aliases.len())
+        for a in aliases {
+            keys.push(a.name.clone())
+        }
+        if sorted_str_indices(keys.view_of()) is .Some(order) {
+            let mut_order = order
+            permute_by_indices(mut aliases, mut mut_order)
+        }
+    }
+    aliases
+}
+
+@cold
+priv fn parse_package_table(k: str, tbl: [TomlEntry]) -> PackageSpec fails { CoreError } {
+    let ver: str = ""
+    let has_ver: bool = false
+    let fs: bool = false
+    let aliases: Vec<BinAlias> = Vec.new<BinAlias>()
+    for i in 0u64..tbl.len {
+        let fk: str = tbl[i].key
+        if fk == "version" {
+            let .Str(s) = tbl[i].value else {
+                fail CoreError.InvalidManifest { message: "package '$k' field 'version' must be a string" }
+            }
+            ver = s.clone()
+            has_ver = true
+        } else if fk == "from_source" {
+            let .Bool(b) = tbl[i].value else {
+                fail CoreError.InvalidManifest { message: "package '$k' field 'from_source' must be a boolean" }
+            }
+            fs = b
+        } else if fk == "aliases" {
+            aliases = parse_package_aliases(k, tbl[i].value)?
+        } else {
+            fail CoreError.InvalidManifest { message: "package '$k' has unknown field '$fk'" }
+        }
+    }
+    if !has_ver || ver.is_empty() {
+        fail CoreError.InvalidManifest { message: "package '$k' inline table is missing 'version'" }
+    }
+    if !is_valid_path_component(ver) {
+        fail CoreError.InvalidManifest {
+            message: "package '$k' has invalid version '$ver': must be a single path component without '/', '\\', ':', '.', '..', surrounding whitespace, or control characters",
+        }
+    }
+    PackageSpec { name: k.clone(), version: ver, from_source: fs, aliases: move aliases }
 }
 
 /// One `[hooks]` check: a bare string, or `{ run = "...", files = ..., always = ... }`.

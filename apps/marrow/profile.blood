@@ -36,6 +36,7 @@ priv struct ResolvedProfilePkg {
     name: str,
     version: str,
     bins: Vec<str>,
+    aliases: Vec<marrow.core.BinAlias>,
     sha: str,
     skey: str,
     dir_name: str,
@@ -498,9 +499,59 @@ priv fn parse_packages_section(
                 }
                 packages.push(marrow.core.PackageSpec { name: pkg_name.clone(), version: vt, from_source: false })
             },
-            _ => return .Some(cat3("invalid pin for package '", pkg_name, "' (expected exact version string)")),
+            .Table(tbl) => {
+                if parse_profile_pkg_table(pkg_name, tbl.view_of(), mut packages) is .Some(err) {
+                    return .Some(err)
+                }
+            },
+            _ => return .Some(cat3("invalid pin for package '", pkg_name, "' (expected exact version string or inline table)")),
         }
     }
+    .None
+}
+
+@cold
+priv fn parse_profile_pkg_table(
+    pkg_name: str,
+    tbl: [marrow.core.TomlEntry],
+    mut packages: Vec<marrow.core.PackageSpec>,
+) -> Option<str> {
+    let ver: str = ""
+    let has_ver: bool = false
+    let aliases: Vec<marrow.core.BinAlias> = Vec.new<marrow.core.BinAlias>()
+    for i in 0u64..tbl.len {
+        let fk: str = tbl[i].key
+        if fk == "version" {
+            let .Str(v) = tbl[i].value else {
+                return .Some(cat3("invalid pin for package '", pkg_name, "' (expected exact version string)"))
+            }
+            let vt: str = v.trim()
+            if is_floating_version(vt) || !is_ascii_ident(vt, true, true, true) {
+                return .Some(cat3("invalid pin '", v, cat3("' for package '", pkg_name, "' (expected exact version string)")))
+            }
+            ver = vt
+            has_ver = true
+        } else if fk == "aliases" {
+            let parsed: Result<Vec<marrow.core.BinAlias>, marrow.core.CoreError> = try {
+                marrow.core.parse_package_aliases(pkg_name, tbl[i].value)?
+            }
+            match parsed {
+                .Ok(list) => aliases = move list,
+                .Err(e) => return .Some(e.message()),
+            }
+        } else {
+            return .Some(cat3("unsupported key '", fk, cat3("' for package '", pkg_name, "' in [packages]")))
+        }
+    }
+    if !has_ver {
+        return .Some(cat3("package '", pkg_name, "' inline table is missing 'version'"))
+    }
+    packages.push(marrow.core.PackageSpec {
+        name: pkg_name.clone(),
+        version: ver,
+        from_source: false,
+        aliases: move aliases,
+    })
     .None
 }
 
@@ -632,6 +683,13 @@ priv fn resolve_profile_package(
     if recipe.version != pin.version {
         return .Err(cat3("package '", pin.name, cat3("' pinned to '", pin.version, cat3("', but registry recipe provides '", recipe.version, "'"))))
     }
+    for i in 0u64..pin.aliases.len() {
+        let a: marrow.core.BinAlias = pin.aliases[i]
+        if !recipe.bins.contains(a.target) {
+            let avail: str = if recipe.bins.is_empty() { "none" } else { std.text.join(recipe.bins, ", ") }
+            return .Err(cat3("alias '", a.name, cat3("' for package '", pin.name, cat3("' targets unknown binary '", a.target, cat3("' (available: ", avail, ")")))))
+        }
+    }
 
     let resolved: marrow.registry.ResolvedArtifact = try {
         marrow.registry.resolve_artifact(recipe, target, pin.version, mirrors, false)?
@@ -669,6 +727,7 @@ priv fn resolve_profile_package(
         name: recipe.name.clone(),
         version: pin.version.clone(),
         bins: recipe.bins.clone(),
+        aliases: pin.aliases.clone(),
         sha,
         skey,
         dir_name,
@@ -820,6 +879,14 @@ priv fn preflight_profile_sync(
             try {
                 marrow.store.validate_bin_name(owner, pkg.bins[j])?
                 marrow.store.claim_bin_name(mut claimed, pkg.bins[j], owner)?
+            } catch {
+                e => return .Err(e.message()),
+            }
+        }
+        for j in 0u64..pkg.aliases.len() {
+            try {
+                marrow.store.validate_bin_name(owner, pkg.aliases[j].name)?
+                marrow.store.claim_bin_name(mut claimed, pkg.aliases[j].name, owner)?
             } catch {
                 e => return .Err(e.message()),
             }
@@ -1053,6 +1120,15 @@ priv fn collect_pkg_bins(
             e => return .Err(e.message()),
         }
     }
+    for j in 0u64..pkg.aliases.len() {
+        let aname: str = pkg.aliases[j].name
+        try {
+            marrow.store.validate_bin_name(owner, aname)?
+            marrow.store.claim_bin_name(mut claimed, aname, owner)?
+        } catch {
+            e => return .Err(e.message()),
+        }
+    }
 
     match stat_path(pkg.pdir) {
         .None => {
@@ -1073,7 +1149,18 @@ priv fn collect_pkg_bins(
     let canon_pdir: str = validate_store_pkg_dir(pkg, store_base, store_pkgs_dir, owner)?
 
     for j in 0u64..pkg.bins.len() {
-        let planned: PlannedProfileBin = validate_store_pkg_bin(pkg, canon_pdir, pkg.bins[j], owner)?
+        let bname: str = pkg.bins[j]
+        let planned: PlannedProfileBin = validate_store_pkg_bin(pkg, canon_pdir, bname, owner)?
+        for k in 0u64..pkg.aliases.len() {
+            if pkg.aliases[k].target == bname {
+                planned_bins.push(PlannedProfileBin {
+                    name: pkg.aliases[k].name.clone(),
+                    pkg_dir: planned.pkg_dir.clone(),
+                    link_path: planned.link_path.clone(),
+                    owner: owner.clone(),
+                })
+            }
+        }
         planned_bins.push(move planned)
     }
     .Ok(())
