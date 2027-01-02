@@ -112,6 +112,56 @@ test "go_activation_verifies_only_the_pinned_command_link_and_synced_file_identi
     }
 }
 
+test "go_activation_verifies_package_alias_symlinks" {
+    provide { std.sys.Host, RuntimeRunner("/missing/marrow") } {
+        let tmp = std.r#test.TempDir.with_prefix("go-alias-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let store = "$root/store"
+        let target = marrow.core.Target.detect()
+        let (pin, zip) = go_cache_fixture(target, true)?
+        let jq_bytes: str = "#!/bin/sh\necho jq\n"
+        let jq_sha: str = marrow.core.sha256_str(jq_bytes)
+        let jq_skey: str = marrow.core.store_key("jq", "1.8.2", target.as_str(), jq_sha)
+        std.sys.Fs.make_dir_all(blobs_dir(store))?
+        std.sys.Fs.write_atomic(blob_path(store, pin.sha256().to_owned()), zip.view_of())?
+        std.sys.write_text(blob_path(store, jq_sha), jq_bytes)?
+        let jq_pkg: marrow.core.LockPackage = marrow.core.LockPackage {
+            name: "jq",
+            version: "1.8.2",
+            target: target.as_str(),
+            url: "https://example.invalid/jq",
+            sha256: jq_sha,
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: ["jq"],
+            strip_components: 0u64,
+            store_key: jq_skey,
+        }
+        let mixed_lock = marrow.core.serialize_lockfile(marrow.core.Lockfile {
+            target: target.as_str(),
+            packages: [move jq_pkg],
+            go_tools: [pin.clone()],
+        })
+        let mixed_manifest = "${GO_PROJECT}[packages]\njq = { version = '1.8.2', aliases = { json = 'jq' } }\n"
+        std.sys.write_text("$root/marrow.toml", mixed_manifest)?
+        std.sys.write_text("$root/marrow.lock", mixed_lock)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_HOME", store)
+            let mrep = sync_project_offline(root, target)?
+            let alias_link = "${mrep.env_dir}/bin/json"
+            assert which_tool(root, target, "json")? == .Some(alias_link.clone())
+            assert activate_env_synced_only(root, "zsh", target)?.contains("${mrep.env_dir}/bin")
+            std.sys.Env.Test.set("MARROW_ACTIVE_ENV", mrep.env_key)
+            std.sys.Fs.remove(alias_link)?
+            std.sys.Fs.symlink("/bin/sh", alias_link)?
+            assert_tool_activation_refused(root, target, "json")?
+            assert sync_project_offline(root, target)? == mrep
+            assert activate_env_synced_only(root, "zsh", target)?.contains("${mrep.env_dir}/bin")
+        }
+    }
+}
+
 test "go_activation_resolves_env_references" {
     provide { std.sys.Host, RuntimeRunner("/missing/marrow") } {
         let tmp = std.r#test.TempDir.with_prefix("go-refs-")?

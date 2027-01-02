@@ -917,3 +917,61 @@ sha256 = "$sha_pre"
     }
     assert !lock_package_matches_spec(bad_pkg, bad_spec, Target.DarwinArm64, false)
 }
+
+test "manifest_parses_and_validates_package_aliases" {
+    let m: Manifest = parse_manifest("""
+[packages]
+neovim = { version = "0.13.0", aliases = { vim = "nvim", vi = "nvim" } }
+ripgrep = { version = "16.0.0", from_source = true, aliases = { grep = "rg" } }
+""")?
+    assert m.packages.len() == 2u64
+    assert m.packages[0].name == "neovim"
+    assert m.packages[0].version == "0.13.0"
+    assert !m.packages[0].from_source
+    // Sorted deterministically by alias name
+    assert m.packages[0].aliases.len() == 2u64
+    assert m.packages[0].aliases[0] == BinAlias { name: "vi", target: "nvim" }
+    assert m.packages[0].aliases[1] == BinAlias { name: "vim", target: "nvim" }
+    assert m.packages[1].from_source
+    assert m.packages[1].aliases.len() == 1u64
+    assert m.packages[1].aliases[0] == BinAlias { name: "grep", target: "rg" }
+
+    // Aliases do not invalidate lockfile package matching (env_key handles manifest changes).
+    let sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let lock: Lockfile = Lockfile {
+        version: 1u64,
+        target: "darwin-arm64",
+        packages: [LockPackage {
+            name: "neovim",
+            version: "0.13.0",
+            target: "darwin-arm64",
+            url: "https://example.com/nvim.tar.gz",
+            sha256: sha.clone(),
+            source_kind: "github-release",
+            attestation: "checksum",
+            bins: ["nvim"],
+            strip_components: 1u64,
+            store_key: store_key("neovim", "0.13.0", "darwin-arm64", sha),
+        }],
+    }
+    assert lock_package_matches_spec(lock.packages[0], m.packages[0], Target.DarwinArm64, false)
+
+    // Invalid alias shapes, duplicate/case-colliding keys, self-aliases, bad names, and unknown fields fail closed.
+    for bad in [
+        "[packages]\nneovim = { version = '0.13.0', aliases = 'vim' }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { vim = 1 } }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { '../vim' = 'nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { 'a=b' = 'nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { ' vim' = 'nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { vim = '../nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { nvim = 'nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { NVIM = 'nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { vim = 'nvim', vim = 'nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', aliases = { vim = 'nvim', VIM = 'nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', alias = { vim = 'nvim' } }\n",
+        "[packages]\nneovim = { version = '0.13.0', from_source = 'yes' }\n",
+    ] {
+        let res: Result<Manifest, CoreError> = try parse_manifest(bad)
+        assert res.is_err()
+    }
+}

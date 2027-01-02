@@ -611,7 +611,7 @@ priv fn parse_inline_table(s: str, mut pos: u64, mut line: u64, strict: bool) ->
         pos += 1u64
         skip_inline_ws(s, mut pos)
         let val: TomlValue = parse_value(s, mut pos, mut line, strict)?
-        upsert_entry(mut entries, TomlEntry { key, value: move val }, line, strict)?
+        upsert_entry(mut entries, TomlEntry { key, value: move val }, line, true)?
         skip_inline_ws(s, mut pos)
         if pos >= n {
             fail CoreError.Toml { line, message: "unterminated inline table" }

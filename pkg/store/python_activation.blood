@@ -126,16 +126,33 @@ priv fn require_tool_environment(
         for pkg in file.packages {
             let dir = pkg_store_dir(store, pkg)
             check_wheel_path(dir)?
+            let aliases = find_manifest_pkg_aliases(manifest, pkg.name)
             for entry in pkg.bins {
                 let cmd = marrow.core.bin_command_name(entry)
                 let .Some(path) = find_package_bin(dir, entry) else { fail StoreError.Core { detail: invalid } }
                 if pkg.has_wrap {
+                    let wrapper = render_package_wrapper(dir, path, pkg.wrap.view_of())
                     scripts.push(PlannedScript {
-                        name: cmd,
-                        wrapper: render_package_wrapper(dir, path, pkg.wrap.view_of()),
+                        name: cmd.clone(),
+                        wrapper: wrapper.clone(),
                     })
-                } else if !link_matches("$bin/$cmd", path) {
-                    fail StoreError.Core { detail: invalid }
+                    for alias in aliases {
+                        if alias.target == cmd {
+                            scripts.push(PlannedScript {
+                                name: alias.name.clone(),
+                                wrapper: wrapper.clone(),
+                            })
+                        }
+                    }
+                } else {
+                    if !link_matches("$bin/$cmd", path) {
+                        fail StoreError.Core { detail: invalid }
+                    }
+                    for alias in aliases {
+                        if alias.target == cmd && !link_matches("$bin/${alias.name}", path) {
+                            fail StoreError.Core { detail: invalid }
+                        }
+                    }
                 }
             }
         }

@@ -103,7 +103,18 @@ test "materialize_rename_link_unwrapped_symlink_and_wrapped_launcher" {
             project: marrow.core.ProjectMeta { name: "wrap-test", description: "" },
             isolation: marrow.core.IsolationConfig { mode: marrow.core.IsolationMode.Overlay, restore: true },
             registries: marrow.core.RegistriesConfig { default: "packages", mirrors: Vec.new<str>() },
-            packages: Vec.new<marrow.core.PackageSpec>(),
+            packages: [
+                marrow.core.PackageSpec {
+                    name: "renamer",
+                    version: "1.0.0",
+                    aliases: [marrow.core.BinAlias { name: "mycmd-alt", target: "mycmd" }],
+                },
+                marrow.core.PackageSpec {
+                    name: "wrapped",
+                    version: "1.0.0",
+                    aliases: [marrow.core.BinAlias { name: "wt", target: "wtool" }],
+                },
+            ],
             ecosystems: Vec.new<marrow.core.EcosystemConfig>(),
             env: Vec.new<marrow.core.EnvVar>(),
             scripts: Vec.new<marrow.core.ScriptSpec>(),
@@ -112,16 +123,28 @@ test "materialize_rename_link_unwrapped_symlink_and_wrapped_launcher" {
 
         let mat: MaterializedEnv = materialize_env(store_root, "wrap-env-0001", proj_root, manifest, lock, "/tmp")?
 
-        // Unwrapped renamed command must be a plain symlink to nested/orig_bin.
+        // Unwrapped renamed command and its alias must both be plain symlinks to nested/orig_bin.
         let link_path: str = std.path.join(mat.bin_dir, "mycmd")
         let link_st: std.sys.Stat = std.sys.Fs.lstat(link_path)?
         assert link_st.kind == std.sys.FileKind.Symlink
         assert std.sys.Fs.read_link(link_path)? == orig_path
+        let alt_link: str = std.path.join(mat.bin_dir, "mycmd-alt")
+        assert std.sys.Fs.lstat(alt_link)?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(alt_link)? == orig_path
 
-        // Wrapped command must be a regular executable launcher file (not a symlink).
+        // Wrapped command and its alias must both be regular executable launcher files (not symlinks).
         let launcher_path: str = std.path.join(mat.bin_dir, "wtool")
         let launcher_st: std.sys.Stat = std.sys.Fs.lstat(launcher_path)?
         assert launcher_st.kind == std.sys.FileKind.File
+        let alias_launcher: str = std.path.join(mat.bin_dir, "wt")
+        assert std.sys.Fs.lstat(alias_launcher)?.kind == std.sys.FileKind.File
+        assert std.sys.Fs.read_text(alias_launcher)? == std.sys.Fs.read_text(launcher_path)?
+
+        // Execute alias launcher: default env var populated and arguments preserved.
+        let wt_args: Vec<str> = ["from-alias", "arg2"]
+        let out_wt: RunnerOutput = CommandRunner.run_capture(alias_launcher, wt_args, "")?
+        assert out_wt.exit_code == 0u8
+        assert out_wt.stdout.trim() == "VAL=${std.path.join(wrap_pdir, "share/data")}|ARG1=from-alias|ARG2=arg2"
 
         // Execute launcher: default env var populated, arguments with spaces/quotes preserved.
         let run_args: Vec<str> = Vec.new<str>()

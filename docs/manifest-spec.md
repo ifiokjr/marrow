@@ -93,9 +93,15 @@ Map package names to version strings or inline tables.
 ripgrep = "16.0.0"
 fd = "10.5.2"
 jq = "1.8.2"
+neovim = { version = "0.13.0", aliases = { vim = "nvim", vi = "nvim" } }
 ```
 
-Marrow looks up `<package-name>.toml` in local registry directories. `latest` selects the recipe version. Other versions override it and may require an online lock. To request a source build for one package, use an inline table such as `ripgrep = { version = "16.0.0", from_source = true }`.
+Marrow looks up `<package-name>.toml` in local registry directories. `latest` selects the recipe version. Other versions override it and may require an online lock.
+
+Inline package tables accept:
+- `version` (required string): exact version or `"latest"`.
+- `from_source` (optional bool, default `false`): build this package from its recipe `[source_build]` command.
+- `aliases` (optional inline table): maps extra command names (`<alias> = "<target-bin>"`) to binaries provided by that package. Aliases are additive alongside the package's declared binaries, are materialized as direct OS symlinks in `envs/<env-key>/bin/` (or matching launchers for schema-2 `[wrap]` recipes), and fail closed if the target binary is unknown or an alias collides (exact or case-insensitive) with any other binary, alias, script, or tool. Changing `aliases` changes `env_key` and takes effect on `marrow sync` without requiring `marrow lock`. Unknown fields in `[packages]` inline tables are rejected.
 
 #### Standalone npm and Python tools
 
@@ -556,6 +562,7 @@ mirrors = []
 ripgrep = "16.0.0"
 fd = "10.5.2"
 bat = "0.27.0"
+neovim = { version = "0.13.0", aliases = { vim = "nvim", vi = "nvim" } }
 starship = "1.28.1"
 atuin = "18.30.1"
 gh = "2.108.0"
@@ -580,7 +587,7 @@ nu = "use ~/.cache/starship/init.nu"
 2. `[registries].default` resolved relative to the profile manifest directory (or verbatim when absolute).
 3. A bundled `packages/` directory next to the `marrow` executable (`<exe_dir>/../packages` and `<exe_dir>/packages`).
 
-User profile planning, syncing, and switching never consult an implicit current project directory or fall back to `./packages` relative to the current working directory. `plan` verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. When present, it also lists `[env]` variable names and `[shell.init]` shells (never values). It performs no network requests, writes no files, and executes no hooks or shell init.
+User profile planning, syncing, and switching never consult an implicit current project directory or fall back to `./packages` relative to the current working directory. `[packages]` entries accept an exact pinned version string or an inline table `{ version = "<exact>", aliases = { <alias> = "<target-bin>" } }` (`from_source` and unknown keys are rejected; aliases are symlinked into `gen-<N>/bin/`, included in generation metadata and fingerprints, and restored on `profile rollback`). `plan` verifies exact pinned package versions and SHA-256 recipe metadata for the target, and prints sorted packages with their state (`cached (store)`, `cached (blob)`, or `download`) and `sha256` digest without printing raw asset URLs. When present, it also lists `[env]` variable names and `[shell.init]` shells (never values). It performs no network requests, writes no files, and executes no hooks or shell init.
 
 #### `[env]` and `[shell.init]`
 
